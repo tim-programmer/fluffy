@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Base class for memory-mapped peripherals. Registers are declared as data, and code
+// is needed only for those with side effects. See tests/sample_timer.hpp.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "system/device.hpp"
+
+namespace fluffy {
+
+enum class FieldAccess : std::uint8_t {
+  ReadWrite,
+  ReadOnly,   // Writes are ignored.
+  WriteOnly,  // Reads as zero. Handlers can still see the value.
+  WriteOneToClear,
+  WriteOneToSet,
+  ReadToClear,  // Writes are ignored.
+};
+
+struct Field {
+  unsigned lsb = 0;
+  unsigned width = 1;
+  FieldAccess access = FieldAccess::ReadWrite;
+};
+
+struct RegisterSpec {
+  std::string name;
+  std::uint32_t offset = 0;
+  std::uint32_t reset = 0;
+  AccessSize size = AccessSize::Word;
+  // Bits outside every field keep their reset value. With no fields at all, the whole
+  // register is read-write.
+  std::vector<Field> fields{};
+  bool privileged_only = false;
+  bool secure_only = false;
+};
+
+class Register {
+ public:
+  // Returns what the master reads, given the stored value. Runs before any
+  // read-to-clear fields are cleared.
+  using ReadHandler = std::function<std::uint32_t(std::uint32_t stored)>;
+  // Runs after the stored value is updated. `written` is the raw data in register
+  // position, zero in any bytes that were not written.
+  using WriteHandler = std::function<void(std::uint32_t written, std::uint32_t previous)>;
+
+  explicit Register(RegisterSpec spec);
+
+  Register& on_read(ReadHandler handler);
+  Register& on_write(WriteHandler handler);
+
+  [[nodiscard]] const RegisterSpec& spec() const { return spec_; }
+  // Direct access for the peripheral itself, ignoring access types.
+  [[nodiscard]] std::uint32_t value() const { return value_; }
+  void set(std::uint32_t value) { value_ = value; }
+
+ private:
+  friend class Peripheral;
+  std::uint32_t read(std::uint32_t lanes);
+  void write(std::uint32_t data, std::uint32_t lanes);
+
+  RegisterSpec spec_;
+  std::uint32_t value_;
+  std::uint32_t read_write_ = 0;
+  std::uint32_t write_only_ = 0;
+  std::uint32_t one_to_clear_ = 0;
+  std::uint32_t one_to_set_ = 0;
+  std::uint32_t read_to_clear_ = 0;
+  ReadHandler read_handler_;
+  WriteHandler write_handler_;
+};
+
+class Peripheral : public Device {
+ public:
+  // Accesses that miss every register, cross a register boundary, or lack the
+  // required privilege or security, fault. Narrow accesses within a register work.
+  DeviceResponse access(const BusRequest& request) final;
+
+  // Restores every register's reset value, then calls on_reset().
+  void reset();
+
+ protected:
+  explicit Peripheral(std::uint32_t wait_states = 0) : wait_states_(wait_states) {}
+
+  // For use in constructors. The reference stays valid for the peripheral's life.
+  // Throws std::invalid_argument if the register is malformed or overlaps another.
+  Register& add_register(RegisterSpec spec);
+
+  virtual void on_reset() {}
+
+ private:
+  std::vector<std::unique_ptr<Register>> registers_;  // Sorted by offset.
+  std::uint32_t wait_states_;
+};
+
+}  // namespace fluffy

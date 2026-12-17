@@ -9,22 +9,45 @@ Last updated: 2026-12-18
 
 | Milestone | State |
 |---|---|
-| M0 Foundations | In progress: CI has not run yet |
-| M1 to M12 | Not started |
+| M0 Foundations | Done locally. CI has not run: the repository has no remote |
+| M1 System skeleton | Done locally. CI has not run |
+| M2 to M12 | Not started |
 
 ## What exists
 
 - CMake build with GCC, Clang and sanitizer presets.
 - `fluffy_core` library holding per-core configuration and its validation.
 - `fluffy` command supporting `--version` and `--help`.
-- Unit tests using GoogleTest.
+- `src/core/bus.hpp`: the contract between a bus master, such as a CPU, and the system.
+- `fluffy_system` library: deterministic scheduler, event queue, per-master memory
+  maps, arbitration, memory, interrupt signals, and the declarative peripheral API.
+- `fluffy_host` library: ELF loader.
+- Unit tests using GoogleTest, with one firmware image built by the Arm toolchain when
+  it is installed. `tests/sample_timer.hpp` is an example vendor peripheral.
 - GitHub Actions workflow.
 
-No instructions can be executed yet.
+No instructions can be executed yet. Scripted bus masters stand in for CPU cores.
+
+### How a cycle works
+
+Within each cycle, events run first, then masters run privately, then bus requests are
+granted. A signal raised in one cycle is seen by masters in the next. A master may run
+ahead until the next event, or to the cycle after any other master's next step, because
+nothing can reach it sooner.
+
+A request granted in cycle `t` completes in `t + 1` plus wait states, and the device is
+busy until then. The highest priority wins a contended device, and equal priorities
+take turns. Losers compete again when the device is free.
 
 ## Differences from the design
 
-None.
+None intended. These parts of the design are not built yet, although they belong to
+the same area of code:
+
+- Direct host-pointer access to memory. Every access goes through the fabric.
+- Striped memory, exclusive monitors and peripherals acting as bus masters.
+- Choosing what happens on access to an unmodelled register. It always faults.
+- The event queue can allocate if more events are pending than ever before.
 
 ## Decisions
 
@@ -32,12 +55,18 @@ None.
 |---|---|---|
 | 2026-12-18 | C++20, not C++23 | Works with compilers on current CI images |
 | 2026-12-18 | `cycle` and `fast` modes share one set of semantics | Meets both accuracy and performance goals |
+| 2026-12-18 | Masters return requests instead of calling the bus | Lets requests from the same cycle be arbitrated fairly |
 | 2026-12-18 | Board probes run from RAM | Zero wait states, and flash is left alone |
 
 ## Timing status
 
-No timing rules exist yet. Once they do, each is listed here by core and instruction
-class as published, measured or estimated.
+Each rule is listed here as published, measured or estimated.
+
+| Area | Rule | Status |
+|---|---|---|
+| Bus | An access to unmapped memory takes 2 cycles | Estimated |
+
+No instruction timing exists yet.
 
 ## Reference hardware observations
 

@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "host/elf.hpp"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <fstream>
+#include <iterator>
+#include <random>
+
+#include "scripted_master.hpp"
+
+namespace fluffy {
+namespace {
+
+using Bytes = std::vector<std::uint8_t>;
+
+void put32(Bytes& file, std::size_t at, std::uint32_t value) {
+  for (std::size_t i = 0; i < 4; ++i) file[at + i] = static_cast<std::uint8_t>(value >> (8 * i));
+}
+
+// One segment of four bytes, stored at 0x100 and run from 0x20000000.
+Bytes sample() {
+  Bytes file(88);
+  constexpr std::array<std::uint8_t, 6> kIdent{0x7F, 'E', 'L', 'F', 1, 1};
+  std::copy(kIdent.begin(), kIdent.end(), file.begin());
+  file[16] = 2;   // Executable.
+  file[18] = 40;  // Arm.
+  put32(file, 24, 0x101);
+  put32(file, 28, 52);
+  file[42] = 32;
+  file[44] = 1;
+  put32(file, 52, 1);  // Loadable.
+  put32(file, 56, 84);
+  put32(file, 60, 0x2000'0000);
+  put32(file, 64, 0x100);
+  put32(file, 68, 4);
+  put32(file, 72, 64);  // The rest is zero-initialised.
+  put32(file, 84, 0xDEADBEEF);
+  return file;
+}
+
+TEST(Elf, LoadsAtTheLoadAddress) {
+  const auto parsed = parse_elf(sample());
+  ASSERT_TRUE(std::holds_alternative<ElfImage>(parsed));
+  const auto& image = std::get<ElfImage>(parsed);
+  EXPECT_EQ(image.entry, 0x101U);
+
+  test::ScriptedMaster m({test::read(0x100)});
+  System system;
+  const PortId port = system.add_master(m);
+  system.map(port, 0, 0x200, system.add_device<Memory>(0x200, Memory::Options{.writable = false}));
+  EXPECT_EQ(load_elf(image, system, port), "");
+  system.run();
+  EXPECT_EQ(m.results.at(0).data, 0xDEADBEEFU);
+}
+
+TEST(Elf, ReportsSegmentsWithNowhereToGo) {
+  const auto parsed = parse_elf(sample());
+  test::ScriptedMaster m({});
+  System system;
+  const PortId port = system.add_master(m);
+  EXPECT_EQ(load_elf(std::get<ElfImage>(parsed), system, port),
+            "no single memory holds 4 bytes at 0x00000100");
+}
+
+TEST(Elf, RejectsBadFiles) {
+  const auto rejected = [](const Bytes& file) {
+    return std::holds_alternative<ElfError>(parse_elf(file));
+  };
+  EXPECT_TRUE(rejected({}));
+  for (const std::size_t at : {0U, 4U, 5U, 16U, 18U, 42U, 44U}) {
+    Bytes file = sample();
+    file[at] = 0;
+    EXPECT_TRUE(rejected(file)) << "byte " << at;
+  }
+  for (const std::size_t at : {28U, 56U, 68U}) {
+    Bytes file = sample();
+    put32(file, at, 0xFFFF'FFFF);
+    EXPECT_TRUE(rejected(file)) << "word " << at;
+  }
+  Bytes cut = sample();
+  while (!cut.empty()) {
+    cut.pop_back();
+    EXPECT_TRUE(rejected(cut));
+  }
+}
+
+TEST(Elf, SurvivesCorruption) {
+  std::mt19937 random(1);
+  for (int i = 0; i < 20'000; ++i) {
+    Bytes file = sample();
+    for (int n = 0; n < 4; ++n) file[random() % file.size()] = static_cast<std::uint8_t>(random());
+    (void)parse_elf(file);
+  }
+}
+
+#ifdef FLUFFY_TEST_FIRMWARE
+TEST(Elf, LoadsToolchainOutput) {
+  std::ifstream stream(FLUFFY_TEST_FIRMWARE, std::ios::binary);
+  const Bytes file{std::istreambuf_iterator<char>(stream), {}};
+  const auto parsed = parse_elf(file);
+  ASSERT_TRUE(std::holds_alternative<ElfImage>(parsed));
+  test::ScriptedMaster m({test::read(0), test::read(4), test::read(8)});
+  System system;
+  const PortId port = system.add_master(m);
+  system.map(port, 0, 0x1000,
+             system.add_device<Memory>(0x1000, Memory::Options{.writable = false}));
+  ASSERT_EQ(load_elf(std::get<ElfImage>(parsed), system, port), "");
+  system.run();
+  EXPECT_EQ(m.results.at(0).data, 0x2000'1000U);  // Initial stack pointer.
+  EXPECT_EQ(m.results.at(1).data, 0x0000'0009U);  // Reset vector, with the Thumb bit.
+  EXPECT_EQ(m.results.at(2).data, 0xE7FE'BF30U);  // wfi, then a branch to itself.
+}
+#endif
+
+}  // namespace
+}  // namespace fluffy

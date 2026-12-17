@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "system/system.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <random>
+#include <stdexcept>
+#include <tuple>
+
+#include "sample_timer.hpp"
+#include "scripted_master.hpp"
+
+namespace fluffy {
+namespace {
+
+using test::Delay;
+using test::read;
+using test::SampleTimer;
+using test::ScriptedMaster;
+using test::Sleep;
+using test::Step;
+using test::write;
+
+constexpr Addr kRam = 0x2000'0000;
+constexpr Addr kDevice = 0x4000'0000;
+
+std::vector<Cycle> grants(const ScriptedMaster& master) {
+  std::vector<Cycle> cycles;
+  for (const BusResult& result : master.results) cycles.push_back(result.granted);
+  return cycles;
+}
+
+// Lets a test run code from a bus write.
+class Trigger final : public Device {
+ public:
+  explicit Trigger(std::function<void()> action) : action_(std::move(action)) {}
+  DeviceResponse access(const BusRequest&) override {
+    action_();
+    return {};
+  }
+
+ private:
+  std::function<void()> action_;
+};
+
+TEST(System, TransfersDataOfEverySize) {
+  ScriptedMaster m({write(kRam, 0x44332211), write(kRam + 1, 0xFFFFFFAA, AccessSize::Byte),
+                    read(kRam), read(kRam + 2, AccessSize::Half),
+                    read(kRam + 3, AccessSize::Byte)});
+  System system;
+  system.add_master(m);
+  system.map_all(kRam, 16, system.add_device<Memory>(16));
+  EXPECT_EQ(system.run(), StopReason::Asleep);
+  ASSERT_EQ(m.results.size(), 5U);
+  EXPECT_EQ(m.results[2].data, 0x4433AA11U);
+  EXPECT_EQ(m.results[3].data, 0x4433U);
+  EXPECT_EQ(m.results[4].data, 0x44U);
+  EXPECT_EQ(grants(m), (std::vector<Cycle>{0, 1, 2, 3, 4}));
+}
+
+TEST(System, FaultsOnBadAccesses) {
+  ScriptedMaster m({read(0x100), read(kRam + 2), read(kRam + 16), write(0, 1), read(0)});
+  System system;
+  const PortId port = system.add_master(m);
+  system.map(port, kRam, 16, system.add_device<Memory>(16));
+  Memory& rom = system.add_device<Memory>(4, Memory::Options{.writable = false, .fill = 0xFF});
+  system.map(port, 0, 4, rom);
+  system.run();
+  ASSERT_EQ(m.results.size(), 5U);
+  EXPECT_TRUE(m.results[0].fault);  // Unmapped.
+  EXPECT_TRUE(m.results[1].fault);  // Misaligned.
+  EXPECT_TRUE(m.results[2].fault);  // Just past the end.
+  EXPECT_TRUE(m.results[3].fault);  // Read-only.
+  EXPECT_FALSE(m.results[4].fault);
+  EXPECT_EQ(m.results[4].data, 0xFFFFFFFFU);
+}
+
+TEST(System, EachMasterHasItsOwnMap) {
+  ScriptedMaster a({read(kRam)});
+  ScriptedMaster b({read(kRam)});
+  System system;
+  const PortId pa = system.add_master(a);
+  const PortId pb = system.add_master(b);
+  Memory& shared = system.add_device<Memory>(8);
+  system.map(pa, kRam, 4, shared);
+  system.map(pb, kRam, 4, shared, 4);
+  const std::array<std::uint8_t, 4> one{1, 0, 0, 0};
+  const std::array<std::uint8_t, 4> two{2, 0, 0, 0};
+  ASSERT_TRUE(system.debug_write(pa, kRam, one));
+  ASSERT_TRUE(system.debug_write(pb, kRam, two));
+  EXPECT_FALSE(system.debug_write(pa, kRam + 4, one));
+  system.run();
+  EXPECT_EQ(a.results.at(0).data, 1U);
+  EXPECT_EQ(b.results.at(0).data, 2U);
+}
+
+TEST(System, RejectsBadMaps) {
+  ScriptedMaster m({});
+  System system;
+  const PortId port = system.add_master(m);
+  Memory& ram = system.add_device<Memory>(16);
+  system.map(port, 0x100, 16, ram);
+  EXPECT_THROW(system.map(port, 0x0FC, 8, ram), std::invalid_argument);
+  EXPECT_THROW(system.map(port, 0x10C, 4, ram), std::invalid_argument);
+  EXPECT_THROW(system.map(port, 0x202, 4, ram), std::invalid_argument);
+  EXPECT_THROW(system.map(port, 0x200, 0, ram), std::invalid_argument);
+  EXPECT_THROW(system.map(port, 0xFFFF'FFFC, 8, ram), std::invalid_argument);
+  EXPECT_NO_THROW(system.map(port, 0x0FC, 4, ram));
+  EXPECT_NO_THROW(system.map(port, 0xFFFF'FFFC, 4, ram));
+}
+
+TEST(System, EqualPrioritiesTakeTurns) {
+  const std::vector<Step> script(3, read(kRam));
+  ScriptedMaster a(script);
+  ScriptedMaster b(script);
+  System system;
+  system.add_master(a);
+  system.add_master(b);
+  system.map_all(kRam, 4, system.add_device<Memory>(4));
+  system.run();
+  EXPECT_EQ(grants(a), (std::vector<Cycle>{0, 2, 4}));
+  EXPECT_EQ(grants(b), (std::vector<Cycle>{1, 3, 5}));
+}
+
+TEST(System, HigherPriorityNeverWaits) {
+  const std::vector<Step> script(3, read(kRam));
+  ScriptedMaster low(script);
+  ScriptedMaster high(script);
+  System system;
+  system.add_master(low);
+  system.add_master(high, {.priority = 1});
+  system.map_all(kRam, 4, system.add_device<Memory>(4));
+  system.run();
+  EXPECT_EQ(grants(high), (std::vector<Cycle>{0, 1, 2}));
+  EXPECT_EQ(grants(low), (std::vector<Cycle>{3, 4, 5}));
+}
+
+TEST(System, DifferentMemoriesDoNotContend) {
+  const std::vector<Step> script_a(3, read(0x0));
+  const std::vector<Step> script_b(3, read(0x100));
+  ScriptedMaster a(script_a);
+  ScriptedMaster b(script_b);
+  System system;
+  system.add_master(a);
+  system.add_master(b);
+  system.map_all(0x0, 4, system.add_device<Memory>(4));
+  system.map_all(0x100, 4, system.add_device<Memory>(4));
+  system.run();
+  EXPECT_EQ(grants(a), (std::vector<Cycle>{0, 1, 2}));
+  EXPECT_EQ(grants(b), grants(a));
+}
+
+TEST(System, WaitStatesDelayBothMasters) {
+  ScriptedMaster a({read(kRam), read(kRam)});
+  ScriptedMaster b({Delay{1}, read(kRam)});
+  System system;
+  system.add_master(a);
+  system.add_master(b);
+  system.map_all(kRam, 4, system.add_device<Memory>(4, Memory::Options{.wait_states = 2}));
+  system.run();
+  EXPECT_EQ(grants(a), (std::vector<Cycle>{0, 6}));
+  EXPECT_EQ(grants(b), (std::vector<Cycle>{3}));
+  EXPECT_EQ(a.results[1].done, 9U);
+}
+
+TEST(System, RunsPrivatelyUpToTheHorizon) {
+  ScriptedMaster m({Delay{1'000'000}});
+  System system;
+  system.add_master(m);
+  system.run();
+  EXPECT_EQ(system.now(), 0U);
+  EXPECT_EQ(m.advances, 1);
+}
+
+TEST(System, TimerInterruptWakesMaster) {
+  using T = SampleTimer;
+  ScriptedMaster m({write(kDevice + T::kLoad, 100), Delay{9}, read(kDevice + T::kCount), Sleep{},
+                    read(kDevice + T::kStatus), write(kDevice + T::kStatus, 1),
+                    read(kDevice + T::kStatus)});
+  System system;
+  const PortId port = system.add_master(m);
+  auto& timer = system.add_device<SampleTimer>();
+  system.map(port, kDevice, 0x10, timer);
+  timer.irq.connect([&](bool level) {
+    if (level) system.wake(port);
+  });
+  system.run();
+  ASSERT_EQ(m.results.size(), 5U);
+  EXPECT_EQ(m.results[1].granted, 10U);
+  EXPECT_EQ(m.results[1].data, 90U);
+  EXPECT_EQ(m.results[2].granted, 101U);  // Expires in 100, seen in 101.
+  EXPECT_EQ(m.results[2].data, 1U);
+  EXPECT_EQ(m.results[4].data, 0U);
+  EXPECT_FALSE(timer.irq.level());
+}
+
+TEST(System, BusWriteWakesMasterFallingAsleepInTheSameCycle) {
+  // Both orders of visiting the masters within the racing cycle.
+  for (const bool sleeper_first : {true, false}) {
+    ScriptedMaster sleeper({Delay{5}, Sleep{}, read(kRam)});
+    ScriptedMaster waker({Delay{5}, write(kDevice, 0)});
+    System system;
+    PortId port{};
+    if (sleeper_first) port = system.add_master(sleeper);
+    system.add_master(waker);
+    if (!sleeper_first) port = system.add_master(sleeper);
+    system.map_all(kRam, 4, system.add_device<Memory>(4));
+    system.map_all(kDevice, 4, system.add_device<Trigger>([&] { system.wake(port); }));
+    system.run();
+    EXPECT_EQ(grants(sleeper), (std::vector<Cycle>{6}));
+  }
+}
+
+// Events come first in a cycle, so the wake arrives while the master is still running.
+TEST(System, EventWakesMasterFallingAsleepInTheSameCycle) {
+  ScriptedMaster sleeper({Delay{5}, Sleep{}, read(kRam)});
+  System system;
+  const PortId port = system.add_master(sleeper);
+  system.map_all(kRam, 4, system.add_device<Memory>(4));
+  Event event([&] { system.wake(port); });
+  system.schedule(event, 5);
+  system.run();
+  EXPECT_EQ(grants(sleeper), (std::vector<Cycle>{6}));
+}
+
+TEST(System, WakeBeforeSleepingIsNotRemembered) {
+  ScriptedMaster sleeper({Delay{5}, Sleep{}, read(kRam)});
+  System system;
+  const PortId port = system.add_master(sleeper);
+  system.map_all(kRam, 4, system.add_device<Memory>(4));
+  Event event([&] { system.wake(port); });
+  system.schedule(event, 2);
+  EXPECT_EQ(system.run(), StopReason::Asleep);
+  EXPECT_TRUE(sleeper.results.empty());
+}
+
+TEST(System, HeldMasterStartsWhenReleased) {
+  ScriptedMaster first({Delay{20}, write(kDevice, 0)});
+  ScriptedMaster second({read(kRam)});
+  System system;
+  system.add_master(first);
+  const PortId port = system.add_master(second, {.held = true});
+  system.map_all(kRam, 4, system.add_device<Memory>(4));
+  system.map_all(kDevice, 4, system.add_device<Trigger>([&] { system.release(port); }));
+  system.run();
+  EXPECT_EQ(second.resets, (std::vector<Cycle>{21}));
+  EXPECT_EQ(grants(second), (std::vector<Cycle>{21}));
+}
+
+TEST(System, MasterThatResetsItselfNeverSeesTheResult) {
+  ScriptedMaster m({read(kRam), write(kDevice, 0), read(kRam)});
+  System system;
+  const PortId port = system.add_master(m);
+  int times = 0;
+  system.map_all(kRam, 4, system.add_device<Memory>(4));
+  system.map_all(kDevice, 4, system.add_device<Trigger>([&] {
+    if (times++ > 0) return;
+    system.hold(port);
+    system.release(port);
+  }));
+  system.run();
+  EXPECT_EQ(m.resets, (std::vector<Cycle>{0, 2}));
+  // One read, then after the reset the whole script again.
+  EXPECT_EQ(grants(m), (std::vector<Cycle>{0, 2, 3, 4}));
+}
+
+TEST(System, StopEndsTheRunAndCanResume) {
+  ScriptedMaster m({write(kDevice, 0), read(kRam)});
+  System system;
+  system.add_master(m);
+  system.map_all(kRam, 4, system.add_device<Memory>(4));
+  system.map_all(kDevice, 4, system.add_device<Trigger>([&] { system.stop(); }));
+  EXPECT_EQ(system.run(), StopReason::Stopped);
+  EXPECT_EQ(m.results.size(), 1U);
+  EXPECT_EQ(system.run(), StopReason::Asleep);
+  EXPECT_EQ(m.results.size(), 2U);
+}
+
+TEST(EventQueue, MatchesASortedList) {
+  EventQueue queue;
+  std::mt19937 random(1);
+  std::vector<int> fired;
+  std::vector<std::unique_ptr<Event>> events;
+  std::vector<std::tuple<Cycle, int, int>> expected;  // When, order scheduled, which.
+  for (int i = 0; i < 200; ++i) {
+    events.push_back(std::make_unique<Event>([&fired, i] { fired.push_back(i); }));
+  }
+  for (int order = 0; order < 2000; ++order) {
+    const auto which = static_cast<int>(random() % events.size());
+    Event& event = *events[static_cast<std::size_t>(which)];
+    std::erase_if(expected, [&](const auto& e) { return std::get<2>(e) == which; });
+    if (random() % 4 == 0) {
+      queue.cancel(event);
+    } else {
+      const Cycle when = random() % 50;
+      queue.schedule(event, when);
+      expected.emplace_back(when, order, which);
+    }
+  }
+  std::sort(expected.begin(), expected.end());
+  std::vector<int> wanted;
+  for (const auto& e : expected) wanted.push_back(std::get<2>(e));
+  while (queue.next() != kNever) queue.run_next();
+  EXPECT_EQ(fired, wanted);
+}
+
+// Runs random scripts on several contending masters and returns everything observed.
+std::vector<std::tuple<std::uint32_t, bool, Cycle, Cycle>> random_run(unsigned seed, Cycle slice) {
+  std::mt19937 random(seed);
+  const auto pick = [&](std::uint32_t count) {
+    return static_cast<std::uint32_t>(random()) % count;
+  };
+  std::vector<std::unique_ptr<ScriptedMaster>> masters;
+  System system;
+  auto& timer = system.add_device<SampleTimer>();
+  // Wakes everyone now and then, so that no script is left asleep for good.
+  std::vector<PortId> ports;
+  Event heartbeat([&] {
+    for (const PortId port : ports) system.wake(port);
+    if (system.now() < 15'000) system.schedule(heartbeat, 40);
+  });
+  system.schedule(heartbeat, 40);
+  for (int i = 0; i < 4; ++i) {
+    std::vector<Step> script;
+    for (int n = 0; n < 200; ++n) {
+      const Addr addr = kRam + pick(4) * 4;
+      switch (pick(8)) {
+        case 0:
+          script.push_back(Delay{pick(20)});
+          break;
+        case 1:
+          script.push_back(Sleep{});
+          break;
+        case 2:
+          script.push_back(write(kDevice, 1 + pick(30)));
+          break;
+        case 3:
+          script.push_back(write(kDevice + SampleTimer::kStatus, 1));
+          break;
+        case 4:
+          script.push_back(read(kDevice + SampleTimer::kCount));
+          break;
+        case 5:
+          script.push_back(write(addr, static_cast<std::uint32_t>(random())));
+          break;
+        default:
+          script.push_back(read(addr));
+          break;
+      }
+    }
+    masters.push_back(std::make_unique<ScriptedMaster>(std::move(script)));
+    const PortId port = system.add_master(*masters.back(), {.priority = pick(2)});
+    ports.push_back(port);
+    timer.irq.connect([&system, port](bool) { system.wake(port); });
+  }
+  system.map_all(kRam, 8, system.add_device<Memory>(8));
+  system.map_all(kRam + 8, 8, system.add_device<Memory>(8, Memory::Options{.wait_states = 2}));
+  system.map_all(kDevice, 0x10, timer);
+  if (slice == 0) {
+    system.run();
+  } else {
+    for (Cycle at = slice; at < 20'000; at += slice) system.run(at);
+    system.run();
+  }
+  std::vector<std::tuple<std::uint32_t, bool, Cycle, Cycle>> seen;
+  for (const auto& master : masters) {
+    for (const BusResult& r : master->results) {
+      seen.emplace_back(r.data, r.fault, r.granted, r.done);
+    }
+  }
+  return seen;
+}
+
+TEST(System, ContendingMastersAreRepeatable) {
+  for (unsigned seed = 0; seed < 50; ++seed) {
+    const auto reference = random_run(seed, 0);
+    EXPECT_GT(reference.size(), 500U);
+    EXPECT_EQ(random_run(seed, 0), reference) << "seed " << seed;
+    // Where the host chooses to pause must not matter either.
+    EXPECT_EQ(random_run(seed, 1), reference) << "seed " << seed;
+    EXPECT_EQ(random_run(seed, 7), reference) << "seed " << seed;
+  }
+}
+
+}  // namespace
+}  // namespace fluffy
