@@ -11,22 +11,25 @@ Last updated: 2026-12-18
 |---|---|
 | M0 Foundations | Done locally. CI has not run: the repository has no remote |
 | M1 System skeleton | Done locally. CI has not run |
-| M2 to M12 | Not started |
+| M2 Cortex-M0+ behaviour | Done locally. CI has not run |
+| M3 to M12 | Not started |
 
 ## What exists
 
 - CMake build with GCC, Clang and sanitizer presets.
 - `fluffy_core` library holding per-core configuration and its validation.
-- `fluffy` command supporting `--version` and `--help`.
+- `fluffy run`, which exits with the firmware's exit code.
 - `src/core/bus.hpp`: the contract between a bus master, such as a CPU, and the system.
 - `fluffy_system` library: deterministic scheduler, event queue, per-master memory
   maps, arbitration, memory, interrupt signals, and the declarative peripheral API.
-- `fluffy_host` library: ELF loader.
-- Unit tests using GoogleTest, with one firmware image built by the Arm toolchain when
-  it is installed. `tests/sample_timer.hpp` is an example vendor peripheral.
+- `Cpu` in `fluffy_core`: the Cortex-M0+ with NVIC, SysTick, faults and sleep modes.
+- `fluffy_board` library: a generic board with a UART, at MPS2 addresses.
+- `fluffy_host` library: ELF loader and semihosting. Firmware can print and exit, but
+  cannot open host files.
+- `hw/compare`: random instruction comparison against an RP2040, with captures that the
+  tests replay. `bench` is a build target that measures speed.
+- Unit tests using GoogleTest. Firmware tests need the Arm toolchain. `tests/sample_timer.hpp` is an example vendor peripheral.
 - GitHub Actions workflow.
-
-No instructions can be executed yet. Scripted bus masters stand in for CPU cores.
 
 ### How a cycle works
 
@@ -44,7 +47,14 @@ take turns. Losers compete again when the device is free.
 None intended. These parts of the design are not built yet, although they belong to
 the same area of code:
 
-- Direct host-pointer access to memory. Every access goes through the fabric.
+- Instruction fetches from plain memory take no time and never contend for it. Timing is
+  milestone 3, and both memory paths behave the same way in this respect.
+- `cycle` and `fast` modes. There is one mode, with estimated timing.
+- Decoding is cached per instruction within 1 KB pages, not as linked blocks.
+- SysTick has no external reference clock. `CLKSOURCE` always reads as one.
+- Vendor registers in the private peripheral space.
+- Reporting of unpredictable behaviour. Most such encodings are treated as undefined.
+- The NVIC holds 32 interrupts, which is enough for the M0+ only.
 - Striped memory, exclusive monitors and peripherals acting as bus masters.
 - Choosing what happens on access to an unmodelled register. It always faults.
 - The event queue can allocate if more events are pending than ever before.
@@ -65,8 +75,25 @@ Each rule is listed here as published, measured or estimated.
 | Area | Rule | Status |
 |---|---|---|
 | Bus | An access to unmapped memory takes 2 cycles | Estimated |
+| Cortex-M0+ | All instructions, exception entry and return | Estimated |
 
-No instruction timing exists yet.
+## Verification against hardware
+
+`hw/compare` runs the same random sequences on an RP2040 and on Fluffy, hashing all
+registers, flags, fault addresses and memory. Five seeds agree exactly, which is 81,920
+sequences. Three are replayed by the tests. Changing how sequences are generated means
+capturing again with `hw/compare/capture.sh`.
+
+Not compared with hardware yet: interrupts, priorities, SysTick, sleep, unprivileged
+code, stack switching, and cycle counts. These have only Fluffy's own tests.
+
+Found this way: when an `SVC` escalates to HardFault, the stacked address is that of the
+next instruction.
+
+## Performance
+
+`cmake --build --preset gcc --target bench` runs about 160 million instructions per second
+on the development machine. Link-time optimisation accounts for about 40% of that.
 
 ## Reference hardware observations
 
@@ -98,7 +125,9 @@ running probes on this board.
 ### Raspberry Pi Pico
 
 RP2040 revision B1, connected by USB in bootloader mode. Its flash contains a program
-named `pcl_bench_rp2040`, which must not be overwritten. From the datasheet, section
+named `pcl_bench_rp2040`, which must not be overwritten. `CPUID` reads `0x410CC601`
+(r0p1), `CCR` `0x208` and `MPU_TYPE` `0x800`. Results left in RAM survive a return to the
+bootloader, so tests need no debugger. From the datasheet, section
 2.4.1.2: 26 interrupts, 8 MPU regions, `VTOR`, single-cycle multiplier and
 single-cycle I/O port.
 

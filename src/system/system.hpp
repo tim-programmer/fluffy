@@ -63,6 +63,9 @@ class System {
   // The same, for every master added so far.
   void map_all(Addr base, std::uint64_t size, Device& device, std::uint32_t offset = 0);
 
+  // Fast access to memory for the master on this port. Lives as long as the system.
+  DirectMemory& direct_memory(PortId port);
+
   // Runs all cycles before `until`.
   StopReason run(Cycle until = kNever);
   // Ends the current run once the current cycle's work allows. Safe from devices.
@@ -86,6 +89,16 @@ class System {
   bool debug_write(PortId port, Addr addr, std::span<const std::uint8_t> in);
 
  private:
+  class PortMemory final : public DirectMemory {
+   public:
+    PortMemory(System& system, PortId port) : system_(system), port_(port) {}
+    DirectWindow window(Addr addr) override;
+
+   private:
+    System& system_;
+    PortId port_;
+  };
+
   struct Region {
     Addr base;
     std::uint64_t size;
@@ -105,6 +118,7 @@ class System {
     BusRequest request{};
     Device* device = nullptr;       // Target of the request, or null if unmapped.
     std::vector<Region> regions{};  // Sorted by base.
+    std::unique_ptr<PortMemory> memory{};
   };
 
   void attach(std::unique_ptr<Device> device);

@@ -17,7 +17,11 @@ struct CoreConfig {
   bool trustzone = false;
   bool coprocessors = false;
   bool custom_instructions = false;
-  bool slow_multiplier = false;  // M0+ only: 32 cycles instead of 1.
+  bool slow_multiplier = false;    // M0+ only: 32 cycles instead of 1.
+  bool unprivileged = true;        // M0+ only: optional there, always present elsewhere.
+  bool vtor = true;                // M0+ only: optional there, always present elsewhere.
+  unsigned irq_count = 32;         // External interrupts.
+  std::uint32_t vector_table = 0;  // VTOR at reset.
 };
 
 // Returns an empty string if the core can be built with these options, otherwise

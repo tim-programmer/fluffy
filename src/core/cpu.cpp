@@ -1,0 +1,1155 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Behaviour follows the Armv6-M Architecture Reference Manual (DDI 0419): chapter A6 for
+// instructions and B1 for exceptions. Cycle counts are estimates for now. See AS-BUILT.md.
+#include "core/cpu.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace fluffy {
+namespace {
+
+constexpr unsigned kSp = 13;
+constexpr unsigned kLr = 14;
+
+constexpr std::uint32_t kXpsrThumb = 1U << 24;
+constexpr std::uint32_t kXpsrAligned = 1U << 9;  // The frame was padded to 8 bytes.
+
+constexpr std::uint32_t kReturnHandler = 0xFFFF'FFF1;
+constexpr std::uint32_t kReturnThreadMain = 0xFFFF'FFF9;
+constexpr std::uint32_t kReturnThreadProcess = 0xFFFF'FFFD;
+
+// Estimated cycles beyond the first, and beyond any bus accesses.
+constexpr Cycle kBranchExtra = 1;
+constexpr Cycle kBranchLinkExtra = 2;
+constexpr Cycle kSpecialExtra = 2;
+constexpr std::uint8_t kPopPcExtra = 2;
+constexpr std::uint8_t kEntryExtra = 5;
+constexpr std::uint8_t kReturnExtra = 4;
+
+constexpr Addr kSystControl = 0xE000'E010;
+constexpr Addr kSystReload = 0xE000'E014;
+constexpr Addr kSystCurrent = 0xE000'E018;
+constexpr Addr kIser = 0xE000'E100;
+constexpr Addr kIcer = 0xE000'E180;
+constexpr Addr kIspr = 0xE000'E200;
+constexpr Addr kIcpr = 0xE000'E280;
+constexpr Addr kIpr = 0xE000'E400;
+constexpr Addr kCpuid = 0xE000'ED00;
+constexpr Addr kIcsr = 0xE000'ED04;
+constexpr Addr kVtor = 0xE000'ED08;
+constexpr Addr kAircr = 0xE000'ED0C;
+constexpr Addr kScr = 0xE000'ED10;
+constexpr Addr kCcr = 0xE000'ED14;
+constexpr Addr kShpr2 = 0xE000'ED1C;
+constexpr Addr kShpr3 = 0xE000'ED20;
+constexpr Addr kShcsr = 0xE000'ED24;
+
+constexpr std::uint32_t kAircrKey = 0x05FA;
+constexpr std::uint32_t kAircrResetRequest = 1U << 2;
+
+constexpr bool is_private(Addr addr) { return (addr >> 20) == 0xE00; }
+
+// Code cannot run from the peripheral, device or system regions of the default map.
+constexpr bool is_executable(Addr addr) {
+  const std::uint32_t region = addr >> 29;
+  return region != 2 && region < 5;
+}
+
+}  // namespace
+
+// Decoded instructions for one page of memory.
+struct Cpu::CodePage {
+  Addr number = 0;
+  const std::uint8_t* data = nullptr;
+  const std::uint32_t* current_version = nullptr;
+  std::uint32_t version = 0;
+  std::uint32_t bytes = 0;  // Less than a full page at the end of a memory.
+  std::array<Op, DirectWindow::kPageSize / 2> ops{};
+};
+
+constexpr std::size_t kCachedPages = 1024;
+
+Cpu::Cpu(const CoreConfig& config)
+    : config_(config), nvic_(std::min(config.irq_count, 32U)), pages_(kCachedPages) {
+  const std::string_view problem = validate(config);
+  if (!problem.empty()) throw std::invalid_argument(std::string(problem));
+  if (config.type != CoreType::CortexM0Plus) {
+    throw std::invalid_argument("only Cortex-M0+ is implemented");
+  }
+}
+
+Cpu::~Cpu() = default;
+
+void Cpu::reset(Cycle at) {
+  t_ = at;
+  regs_.fill(0);
+  regs_[kLr] = 0xFFFF'FFFF;
+  other_sp_ = 0;
+  flag_n_ = 0;
+  flag_z_ = 1;
+  flag_c_ = flag_v_ = false;
+  thumb_ = true;
+  ipsr_ = 0;
+  process_stack_ = unprivileged_thread_ = primask_ = false;
+  event_ = sleep_on_exit_ = send_event_on_pend_ = false;
+  attention_ = yield_ = uncached_ready_ = false;
+  vtor_ = config_.vector_table;
+  nvic_.reset();
+  systick_.reset(at);
+  windows_.fill({});
+  page_ = nullptr;
+  begin(After::Reset, vtor_, 2, false);
+}
+
+// --- Inputs ---
+
+void Cpu::set_irq(unsigned irq, bool level) {
+  if (irq >= config_.irq_count || !nvic_.set_line(irq, level)) return;
+  attention_ = true;
+  if (send_event_on_pend_) event_ = true;
+  if (hooks_.wake) hooks_.wake();
+}
+
+void Cpu::set_nmi() {
+  nvic_.pend(exception::kNmi);
+  attention_ = true;
+  if (send_event_on_pend_) event_ = true;
+  if (hooks_.wake) hooks_.wake();
+}
+
+void Cpu::receive_event() {
+  event_ = true;
+  if (hooks_.wake) hooks_.wake();
+}
+
+// --- Registers ---
+
+void Cpu::set_reg(unsigned number, std::uint32_t value) {
+  if (number == 15) {
+    pc_ = value & ~1U;
+  } else {
+    regs_[number] = number == kSp ? value & ~3U : value;
+  }
+}
+
+std::uint32_t Cpu::apsr() const {
+  return (flag_n_ & 0x8000'0000) | (flag_z_ == 0 ? 1U << 30 : 0U) | (flag_c_ ? 1U << 29 : 0U) |
+         (flag_v_ ? 1U << 28 : 0U);
+}
+
+void Cpu::set_apsr(std::uint32_t value) {
+  flag_n_ = value;
+  flag_z_ = (value >> 30 & 1) ^ 1;
+  flag_c_ = (value >> 29 & 1) != 0;
+  flag_v_ = (value >> 28 & 1) != 0;
+}
+
+std::uint32_t Cpu::xpsr() const { return apsr() | (thumb_ ? kXpsrThumb : 0) | ipsr_; }
+
+void Cpu::select_stack(bool process) {
+  if (process != process_stack_) std::swap(regs_[kSp], other_sp_);
+  process_stack_ = process;
+}
+
+std::uint32_t Cpu::add(std::uint32_t a, std::uint32_t b, std::uint32_t carry) {
+  const std::uint64_t wide = std::uint64_t{a} + b + carry;
+  const auto result = static_cast<std::uint32_t>(wide);
+  set_nz(result);
+  flag_c_ = (wide >> 32) != 0;
+  flag_v_ = ((~(a ^ b) & (a ^ result)) >> 31) != 0;
+  return result;
+}
+
+bool Cpu::condition(unsigned code) const {
+  const bool n = (flag_n_ >> 31) != 0;
+  const bool z = flag_z_ == 0;
+  bool result = false;
+  switch (code >> 1) {
+    case 0:
+      result = z;
+      break;
+    case 1:
+      result = flag_c_;
+      break;
+    case 2:
+      result = n;
+      break;
+    case 3:
+      result = flag_v_;
+      break;
+    case 4:
+      result = flag_c_ && !z;
+      break;
+    case 5:
+      result = n == flag_v_;
+      break;
+    case 6:
+      result = n == flag_v_ && !z;
+      break;
+    default:
+      return true;
+  }
+  return result != ((code & 1) != 0);
+}
+
+std::uint32_t Cpu::read_special(std::uint32_t number) const {
+  std::uint32_t value = 0;
+  if (number < 8) {  // Views of the program status register.
+    if ((number & 1) != 0 && privileged()) value |= ipsr_;
+    if ((number & 4) == 0) value |= apsr();
+    return value;  // The Thumb bit always reads as zero here.
+  }
+  switch (number) {
+    case 8:
+      return !privileged() ? 0 : process_stack_ ? other_sp_ : regs_[kSp];
+    case 9:
+      return !privileged() ? 0 : process_stack_ ? regs_[kSp] : other_sp_;
+    case 16:
+      return privileged() && primask_ ? 1 : 0;
+    case 20:
+      return (unprivileged_thread_ ? 1U : 0U) | (process_stack_ ? 2U : 0U);
+    default:
+      return 0;
+  }
+}
+
+void Cpu::write_special(std::uint32_t number, std::uint32_t value) {
+  if (number < 4) {
+    set_apsr(value);
+    return;
+  }
+  if (!privileged()) return;
+  switch (number) {
+    case 8:
+      (process_stack_ ? other_sp_ : regs_[kSp]) = value & ~3U;
+      break;
+    case 9:
+      (process_stack_ ? regs_[kSp] : other_sp_) = value & ~3U;
+      break;
+    case 16:
+      primask_ = (value & 1) != 0;
+      attention_ = true;
+      break;
+    case 20:
+      if (handler_mode()) break;
+      unprivileged_thread_ = config_.unprivileged && (value & 1) != 0;
+      select_stack((value & 2) != 0);
+      break;
+    default:
+      break;
+  }
+}
+
+// --- Memory ---
+
+const DirectWindow* Cpu::window(Addr addr) {
+  DirectWindow& cached = windows_[addr >> 29];
+  if (cached.data != nullptr && addr - cached.base < cached.size) return &cached;
+  if (memory_ == nullptr) return nullptr;
+  const DirectWindow found = memory_->window(addr);
+  if (found.data == nullptr) return nullptr;
+  cached = found;
+  return &cached;
+}
+
+// Makes an aligned access in cycle `t_` without the bus, if that is sure to be
+// equivalent. On success, advances `t_` as the bus would have.
+bool Cpu::direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data) {
+  if (!direct_data_) return false;
+  const DirectWindow* w = window(addr);
+  if (w == nullptr || t_ + 1 + w->wait_states >= horizon_ || t_ < *w->free_at) return false;
+  const std::uint32_t offset = addr - w->base;
+  if (offset + std::uint64_t{size} > w->size || (write && !w->writable)) return false;
+  std::uint8_t* host = w->data + offset;
+  if (write) {
+    std::memcpy(host, &data, size);
+    std::uint32_t& version = w->versions[offset / DirectWindow::kPageSize];
+    ++version;
+    if (page_ != nullptr && page_->current_version == &version) page_ = nullptr;
+  } else {
+    data = 0;
+    std::memcpy(&data, host, size);
+  }
+  *w->last_granted = w->port;
+  t_ += 1 + w->wait_states;
+  return true;
+}
+
+// The whole of a single load or store. The register is written now if possible.
+void Cpu::access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsigned reg) {
+  if ((addr & (size - 1)) != 0) {
+    fault();
+    return;
+  }
+  std::uint32_t data = 0;
+  if (write) data = size == 4 ? regs_[reg] : regs_[reg] & ((1U << (size * 8)) - 1);
+  if (is_private(addr)) {
+    // This may reset the whole system, which must be at this exact cycle first. Run the
+    // instruction again if it is not.
+    if (write && addr == kAircr && t_ - 1 != advance_start_) {
+      --t_;
+      --instructions_;
+      pc_ = instruction_;
+      yield_ = true;
+      return;
+    }
+    if (size != 4 || !system_access(addr, write, data)) {
+      fault();
+      return;
+    }
+    ++t_;
+    if (!write) regs_[reg] = data;
+    return;
+  }
+  if (direct(addr, size, write, data)) {
+    if (write) return;
+    if (sign)
+      data = size == 1 ? static_cast<std::uint32_t>(static_cast<std::int8_t>(data))
+                       : static_cast<std::uint32_t>(static_cast<std::int16_t>(data));
+    regs_[reg] = data;
+    return;
+  }
+  begin(write ? After::Store : After::Load, addr, 1, write);
+  transfer_.data[0] = data;
+  transfer_.size = static_cast<AccessSize>(size);
+  transfer_.sign = sign;
+  transfer_.registers = reg;
+}
+
+void Cpu::begin(After after, Addr addr, unsigned count, bool write) {
+  transfer_.addr = addr;
+  transfer_.count = static_cast<std::uint8_t>(count);
+  transfer_.index = 0;
+  transfer_.size = AccessSize::Word;
+  transfer_.after = after;
+  transfer_.write = write;
+  transfer_.sign = false;
+  transfer_.fault = false;
+  transfer_.extra = 0;
+  phase_ = Phase::Transferring;
+}
+
+// Continues the current transfer. Returns false if the system must act first.
+bool Cpu::transfer(Cycle horizon, Action& action) {
+  Transfer& x = transfer_;
+  while (x.index < x.count && !x.fault) {
+    if (t_ >= horizon) {
+      action = Action::yield(horizon);
+      return false;
+    }
+    const Addr addr = x.addr + x.index * 4U;
+    const auto size = static_cast<std::uint32_t>(x.size);
+    if ((addr & (size - 1)) != 0) {
+      x.fault = true;
+    } else if (is_private(addr) && x.after != After::Fetch) {
+      x.fault = !system_access(addr, x.write, x.data[x.index]);
+      ++x.index;
+      ++t_;
+    } else if (direct(addr, size, x.write, x.data[x.index])) {
+      ++x.index;
+    } else {
+      const bool code =
+          x.after == After::Fetch || x.after == After::Vector || x.after == After::Reset;
+      action = Action::access(t_, {.addr = addr,
+                                   .data = x.write ? x.data[x.index] : 0,
+                                   .size = x.size,
+                                   .write = x.write,
+                                   .instruction = code,
+                                   .privileged = privileged()});
+      return false;
+    }
+  }
+  t_ += x.extra;
+  phase_ = Phase::Running;
+  finish_transfer();
+  return true;
+}
+
+void Cpu::complete(const BusResult& result) {
+  t_ = result.done;
+  if (phase_ != Phase::Transferring) return;
+  Transfer& x = transfer_;
+  if (!x.write) x.data[x.index] = result.data;
+  x.fault = result.fault;
+  ++x.index;
+}
+
+void Cpu::finish_transfer() {
+  Transfer& x = transfer_;
+  if (x.fault) {
+    switch (x.after) {
+      case After::Reset:
+      case After::Vector:
+        phase_ = Phase::LockedUp;
+        return;
+      case After::Stack:
+        // The fault is taken in place of the exception being entered.
+        if (nvic_.priority(entering_) < 0) {
+          phase_ = Phase::LockedUp;
+        } else {
+          nvic_.pend(exception::kHardFault);
+          fetch_vector();
+        }
+        return;
+      case After::Unstack:
+        instruction_ = pc_;
+        break;
+      default:
+        break;
+    }
+    fault();
+    return;
+  }
+
+  switch (x.after) {
+    case After::Store:
+      break;
+    case After::Load: {
+      std::uint32_t data = x.data[0];
+      if (x.sign)
+        data = x.size == AccessSize::Byte
+                   ? static_cast<std::uint32_t>(static_cast<std::int8_t>(data))
+                   : static_cast<std::uint32_t>(static_cast<std::int16_t>(data));
+      regs_[x.registers] = data;
+      break;
+    }
+    case After::StoreMultiple:
+      // PUSH moves the stack pointer down, and STM moves its base up.
+      regs_[x.base] = x.base == kSp ? x.addr : x.addr + x.count * 4U;
+      break;
+    case After::LoadMultiple:
+    case After::Pop: {
+      // LDM leaves its base alone if the base is also loaded.
+      if ((x.registers >> x.base & 1) == 0) regs_[x.base] = x.addr + x.count * 4U;
+      unsigned i = 0;
+      for (std::uint32_t list = x.registers & 0x7FFF; list != 0; list &= list - 1) {
+        regs_[static_cast<std::size_t>(std::countr_zero(list))] = x.data[i++];
+      }
+      if ((x.registers >> 15) != 0) branch_exchange(x.data[i]);
+      break;
+    }
+    case After::Fetch:
+      if (x.count == 1 && is_wide(x.data[0])) {
+        // Go back for the second half, which is not a word further on.
+        const std::uint32_t first = x.data[0];
+        begin(After::Fetch, x.addr + 2 - 4, 2, false);
+        x.size = AccessSize::Half;
+        x.index = 1;
+        x.data[0] = first;
+        return;
+      }
+      uncached_op_ = decode_v6m(x.data[0], x.data[1]);
+      uncached_ready_ = true;
+      break;
+    case After::Reset:
+      regs_[kSp] = x.data[0] & ~3U;
+      pc_ = x.data[1] & ~1U;
+      thumb_ = (x.data[1] & 1) != 0;
+      attention_ = true;
+      break;
+    case After::Stack: {
+      regs_[kSp] = x.addr;
+      const bool process = process_stack_;
+      regs_[kLr] = handler_mode() ? kReturnHandler
+                   : process      ? kReturnThreadProcess
+                                  : kReturnThreadMain;
+      select_stack(false);
+      fetch_vector();
+      break;
+    }
+    case After::Vector:
+      ipsr_ = entering_;
+      nvic_.activate(entering_);
+      event_ = true;
+      pc_ = x.data[0] & ~1U;
+      thumb_ = (x.data[0] & 1) != 0;
+      attention_ = true;
+      break;
+    case After::Unstack: {
+      const std::uint32_t status = x.data[7];
+      const bool to_handler = (x.registers & 8) == 0;
+      const std::uint32_t sp = (x.addr + 32) | ((status & kXpsrAligned) != 0 ? 4U : 0U);
+      ipsr_ = status & 0x3F;
+      select_stack((x.registers & 4) != 0);
+      regs_[kSp] = sp;
+      std::copy_n(x.data.begin(), 4, regs_.begin());
+      regs_[12] = x.data[4];
+      regs_[kLr] = x.data[5];
+      pc_ = x.data[6] & ~1U;
+      set_apsr(status);
+      thumb_ = (status & kXpsrThumb) != 0;
+      event_ = true;
+      attention_ = true;
+      if (to_handler != (ipsr_ != 0)) {  // The frame does not match where we returned to.
+        ipsr_ = 0;
+        instruction_ = pc_;
+        fault();
+      } else if (!to_handler && sleep_on_exit_) {
+        phase_ = Phase::Sleeping;
+      }
+      break;
+    }
+  }
+}
+
+// --- Exceptions ---
+
+int Cpu::execution_priority() const {
+  const int priority = nvic_.active_priority();
+  return primask_ ? std::min(priority, 0) : priority;
+}
+
+void Cpu::sync_systick() {
+  if (!systick_.update(t_)) return;
+  nvic_.pend(exception::kSysTick);
+  attention_ = true;
+  if (send_event_on_pend_) event_ = true;
+}
+
+// Starts handling the most urgent pending exception, if it can preempt.
+bool Cpu::take_pending() {
+  const unsigned number = nvic_.next(execution_priority());
+  if (number == 0) return false;
+  entering_ = number;
+  enter(pc_);
+  return true;
+}
+
+void Cpu::enter(std::uint32_t return_address) {
+  uncached_ready_ = false;  // Any instruction already fetched will not run now.
+  const std::uint32_t sp = regs_[kSp];
+  begin(After::Stack, (sp - 32) & ~7U, 8, true);
+  std::copy_n(regs_.begin(), 4, transfer_.data.begin());
+  transfer_.data[4] = regs_[12];
+  transfer_.data[5] = regs_[kLr];
+  transfer_.data[6] = return_address;
+  transfer_.data[7] = xpsr() | ((sp & 4) != 0 ? kXpsrAligned : 0);
+  transfer_.extra = kEntryExtra;
+}
+
+// Something more urgent may have arrived during stacking, so choose again.
+void Cpu::fetch_vector() {
+  sync_systick();
+  const unsigned number = nvic_.next(execution_priority());
+  if (number != 0) entering_ = number;
+  begin(After::Vector, vtor_ + entering_ * 4, 1, false);
+}
+
+void Cpu::exception_return(std::uint32_t value) {
+  const bool known =
+      value == kReturnHandler || value == kReturnThreadMain || value == kReturnThreadProcess;
+  if (!known) {
+    fault();
+    return;
+  }
+  nvic_.deactivate(ipsr_);
+  sync_systick();
+  const unsigned next = nvic_.next(execution_priority());
+  if (next != 0) {
+    // Tail-chain: the frame stays where it is for the next handler.
+    entering_ = next;
+    regs_[kLr] = value;
+    begin(After::Vector, vtor_ + next * 4, 1, false);
+    return;
+  }
+  const bool process = value == kReturnThreadProcess;
+  begin(After::Unstack, process ? other_sp_ : regs_[kSp], 8, false);
+  transfer_.registers = value;
+  transfer_.extra = kReturnExtra;
+}
+
+// Raises a HardFault for the current instruction.
+void Cpu::fault() {
+  pc_ = instruction_;
+  escalate();
+}
+
+// Raises a HardFault that returns to `pc_`.
+void Cpu::escalate() {
+  if (nvic_.active_priority() < 0) {
+    phase_ = Phase::LockedUp;
+    return;
+  }
+  nvic_.pend(exception::kHardFault);
+  attention_ = true;
+}
+
+// --- Execution ---
+
+Action Cpu::advance(Cycle now, Cycle horizon) {
+  advance_start_ = now;
+  t_ = std::max(t_, now);
+  horizon_ = horizon;
+  page_ = nullptr;  // Other masters may have written to it.
+  return run(horizon);
+}
+
+Action Cpu::run(Cycle horizon) {
+  Action action;
+  for (;;) {
+    switch (phase_) {
+      case Phase::Transferring:
+        if (!transfer(horizon, action)) return action;
+        continue;
+      case Phase::LockedUp:
+      case Phase::AwaitingReset:
+        if (t_ >= horizon) return Action::yield(horizon);
+        return Action::sleep(t_);
+      case Phase::Sleeping:
+      case Phase::WaitingEvent: {
+        if (t_ >= horizon) return Action::yield(horizon);
+        sync_systick();
+        // PRIMASK does not stop an interrupt from waking the core.
+        const bool wake =
+            nvic_.next(nvic_.active_priority()) != 0 || (phase_ == Phase::WaitingEvent && event_);
+        if (wake) {
+          if (phase_ == Phase::WaitingEvent) event_ = false;
+          phase_ = Phase::Running;
+          attention_ = true;
+          break;
+        }
+        const Cycle timer = systick_.next_zero();
+        if (timer == kNever) return Action::sleep(t_);
+        t_ = std::min(timer, horizon);
+        continue;
+      }
+      case Phase::Running:
+        break;
+    }
+
+    if (t_ >= horizon) return Action::yield(horizon);
+    sync_systick();
+    const Cycle limit = std::min(horizon, systick_.next_zero());
+    while (t_ < limit && phase_ == Phase::Running) {
+      if (attention_) {
+        attention_ = false;
+        if (take_pending()) break;
+        if (!thumb_) {
+          instruction_ = pc_;
+          fault();
+          continue;
+        }
+      }
+      const Op* op = fetch();
+      if (op == nullptr) continue;
+      execute(*op);
+      if (yield_) {
+        yield_ = false;
+        return Action::yield(std::min(std::max(t_, advance_start_ + 1), horizon));
+      }
+    }
+  }
+}
+
+// Returns the instruction at `pc_`, or null if it is not ready or cannot be fetched.
+const Op* Cpu::fetch() {
+  constexpr std::uint32_t kPage = DirectWindow::kPageSize;
+  const Addr number = pc_ / kPage;
+  if (page_ == nullptr || page_->number != number) {
+    page_ = nullptr;
+    instruction_ = pc_;
+    if (!is_executable(pc_)) {
+      fault();
+      return nullptr;
+    }
+    const DirectWindow* w = window(pc_);
+    if (w != nullptr) {
+      std::unique_ptr<CodePage>& slot = pages_[number % kCachedPages];
+      if (slot == nullptr) slot = std::make_unique<CodePage>();
+      const std::uint32_t start = number * kPage - w->base;
+      const std::uint32_t* version = &w->versions[start / kPage];
+      if (slot->number != number || slot->current_version != version || slot->version != *version) {
+        slot->number = number;
+        slot->data = w->data + start;
+        slot->current_version = version;
+        slot->version = *version;
+        slot->bytes = static_cast<std::uint32_t>(std::min<std::uint64_t>(kPage, w->size - start));
+        slot->ops.fill({});
+      }
+      page_ = slot.get();
+    }
+  }
+
+  const std::uint32_t offset = pc_ % kPage;
+  if (page_ != nullptr && offset < page_->bytes) {
+    Op& op = page_->ops[offset / 2];
+    if (op.kind != OpKind::NotDecoded) return &op;
+    const auto half = [&](std::uint32_t at) {
+      std::uint16_t value = 0;
+      std::memcpy(&value, page_->data + at, 2);
+      return std::uint32_t{value};
+    };
+    const std::uint32_t first = half(offset);
+    if (!is_wide(first)) {
+      op = decode_v6m(first, 0);
+      return &op;
+    }
+    if (offset + 2 < page_->bytes) {
+      op = decode_v6m(first, half(offset + 2));
+      return &op;
+    }
+    // The second half is on another page, so it cannot be cached here.
+  }
+
+  if (uncached_ready_) {
+    uncached_ready_ = false;
+    return &uncached_op_;
+  }
+  instruction_ = pc_;
+  begin(After::Fetch, pc_, 1, false);
+  transfer_.size = AccessSize::Half;
+  return nullptr;
+}
+
+void Cpu::branch_exchange(std::uint32_t target) {
+  if (handler_mode() && (target >> 28) == 0xF) {
+    exception_return(target);
+    return;
+  }
+  pc_ = target & ~1U;
+  thumb_ = (target & 1) != 0;
+  if (!thumb_) attention_ = true;
+}
+
+// For instructions whose effects reach beyond this core. The rest of the system must
+// be at this exact cycle first, so the instruction runs again if it is not.
+void Cpu::host_call(const Op& op) {
+  yield_ = true;
+  if (t_ != advance_start_) {
+    pc_ = instruction_;
+    return;
+  }
+  ++t_;
+  ++instructions_;
+  if (op.kind == OpKind::Sev) {
+    event_ = true;
+    if (hooks_.send_event) hooks_.send_event();
+    return;
+  }
+  // The host may read registers or change memory.
+  page_ = nullptr;
+  if (!hooks_.breakpoint || !hooks_.breakpoint(op.imm)) fault();
+}
+
+void Cpu::execute(const Op& op) {
+  instruction_ = pc_;
+  const std::uint32_t pc = pc_ + 4;  // As seen by the instruction.
+  pc_ += 2;
+  const auto read = [&](unsigned n) { return n == 15 ? pc : regs_[n]; };
+  const auto result = [&](std::uint32_t value) {
+    regs_[op.a] = value;
+    set_nz(value);
+  };
+  const auto branch = [&](std::uint32_t target) {
+    pc_ = target;
+    t_ += kBranchExtra;
+  };
+
+  if (op.kind == OpKind::Bkpt || op.kind == OpKind::Sev) {
+    host_call(op);
+    return;
+  }
+  ++t_;
+  ++instructions_;
+
+  switch (op.kind) {
+    case OpKind::NotDecoded:
+    case OpKind::Undefined:
+      fault();
+      break;
+
+    case OpKind::LslImm:
+      if (op.imm != 0) flag_c_ = (regs_[op.b] >> (32 - op.imm) & 1) != 0;
+      result(regs_[op.b] << op.imm);
+      break;
+    case OpKind::LsrImm:
+      flag_c_ = (regs_[op.b] >> (op.imm - 1) & 1) != 0;
+      result(op.imm == 32 ? 0 : regs_[op.b] >> op.imm);
+      break;
+    case OpKind::AsrImm: {
+      const auto value = static_cast<std::int32_t>(regs_[op.b]);
+      flag_c_ = (value >> (op.imm - 1) & 1) != 0;
+      result(static_cast<std::uint32_t>(value >> std::min(op.imm, 31U)));
+      break;
+    }
+    case OpKind::AddReg:
+      regs_[op.a] = add(regs_[op.b], regs_[op.c], 0);
+      break;
+    case OpKind::SubReg:
+      regs_[op.a] = add(regs_[op.b], ~regs_[op.c], 1);
+      break;
+    case OpKind::AddImm:
+      regs_[op.a] = add(regs_[op.b], op.imm, 0);
+      break;
+    case OpKind::SubImm:
+      regs_[op.a] = add(regs_[op.b], ~op.imm, 1);
+      break;
+    case OpKind::MovImm:
+      result(op.imm);
+      break;
+    case OpKind::CmpImm:
+      add(regs_[op.b], ~op.imm, 1);
+      break;
+
+    case OpKind::And:
+      result(regs_[op.b] & regs_[op.c]);
+      break;
+    case OpKind::Eor:
+      result(regs_[op.b] ^ regs_[op.c]);
+      break;
+    case OpKind::Orr:
+      result(regs_[op.b] | regs_[op.c]);
+      break;
+    case OpKind::Bic:
+      result(regs_[op.b] & ~regs_[op.c]);
+      break;
+    case OpKind::Mvn:
+      result(~regs_[op.c]);
+      break;
+    case OpKind::Tst:
+      set_nz(regs_[op.b] & regs_[op.c]);
+      break;
+    case OpKind::LslReg: {
+      const std::uint32_t shift = regs_[op.c] & 0xFF;
+      const std::uint32_t value = regs_[op.b];
+      if (shift != 0) flag_c_ = shift <= 32 && (value >> (32 - shift) & 1) != 0;
+      result(shift < 32 ? value << shift : 0);
+      break;
+    }
+    case OpKind::LsrReg: {
+      const std::uint32_t shift = regs_[op.c] & 0xFF;
+      const std::uint32_t value = regs_[op.b];
+      if (shift != 0) flag_c_ = shift <= 32 && (value >> (shift - 1) & 1) != 0;
+      result(shift < 32 ? value >> shift : 0);
+      break;
+    }
+    case OpKind::AsrReg: {
+      const std::uint32_t shift = std::min(regs_[op.c] & 0xFF, 32U);
+      const auto value = static_cast<std::int32_t>(regs_[op.b]);
+      if (shift != 0) flag_c_ = (value >> (shift - 1) & 1) != 0;
+      result(static_cast<std::uint32_t>(value >> std::min(shift, 31U)));
+      break;
+    }
+    case OpKind::RorReg: {
+      const std::uint32_t shift = regs_[op.c] & 0xFF;
+      const std::uint32_t value = std::rotr(regs_[op.b], static_cast<int>(shift % 32));
+      if (shift != 0) flag_c_ = (value >> 31) != 0;
+      result(value);
+      break;
+    }
+    case OpKind::Adc:
+      regs_[op.a] = add(regs_[op.b], regs_[op.c], flag_c_ ? 1 : 0);
+      break;
+    case OpKind::Sbc:
+      regs_[op.a] = add(regs_[op.b], ~regs_[op.c], flag_c_ ? 1 : 0);
+      break;
+    case OpKind::Rsb:
+      regs_[op.a] = add(~regs_[op.c], 0, 1);
+      break;
+    case OpKind::CmpReg:
+      add(read(op.b), ~read(op.c), 1);
+      break;
+    case OpKind::Cmn:
+      add(regs_[op.b], regs_[op.c], 0);
+      break;
+    case OpKind::Mul:
+      result(regs_[op.b] * regs_[op.c]);
+      if (config_.slow_multiplier) t_ += 31;
+      break;
+
+    case OpKind::AddHigh:
+      set_reg(op.a, regs_[op.b] + read(op.c));
+      break;
+    case OpKind::MovHigh:
+      set_reg(op.a, read(op.c));
+      break;
+    case OpKind::AddToPc:
+      branch((pc + read(op.c)) & ~1U);
+      break;
+    case OpKind::MovToPc:
+      branch(read(op.c) & ~1U);
+      break;
+    case OpKind::Bx:
+      t_ += kBranchExtra;
+      branch_exchange(read(op.c));
+      break;
+    case OpKind::Blx: {
+      const std::uint32_t target = read(op.c);
+      regs_[kLr] = pc_ | 1;
+      t_ += kBranchExtra;
+      pc_ = target & ~1U;
+      thumb_ = (target & 1) != 0;
+      if (!thumb_) attention_ = true;
+      break;
+    }
+    case OpKind::B:
+      branch(pc + op.imm);
+      break;
+    case OpKind::BCond:
+      if (condition(op.a)) branch(pc + op.imm);
+      break;
+    case OpKind::Bl:
+      regs_[kLr] = (pc_ + 2) | 1;
+      pc_ = pc + op.imm;
+      t_ += kBranchLinkExtra;
+      break;
+
+    case OpKind::LdrLiteral:
+      access_one((pc & ~3U) + op.imm, 4, false, false, op.a);
+      break;
+    case OpKind::StoreReg:
+      access_one(regs_[op.b] + regs_[op.imm], op.c, true, false, op.a);
+      break;
+    case OpKind::LoadReg:
+      access_one(regs_[op.b] + regs_[op.imm], op.c, false, false, op.a);
+      break;
+    case OpKind::LoadSignedReg:
+      access_one(regs_[op.b] + regs_[op.imm], op.c, false, true, op.a);
+      break;
+    case OpKind::StoreImm:
+      access_one(regs_[op.b] + op.imm, op.c, true, false, op.a);
+      break;
+    case OpKind::LoadImm:
+      access_one(regs_[op.b] + op.imm, op.c, false, false, op.a);
+      break;
+
+    case OpKind::Push:
+    case OpKind::Stm: {
+      const auto count = static_cast<unsigned>(std::popcount(op.imm));
+      const bool push = op.kind == OpKind::Push;
+      const unsigned base = push ? kSp : op.b;
+      begin(After::StoreMultiple, push ? regs_[kSp] - count * 4 : regs_[base], count, true);
+      transfer_.base = static_cast<std::uint8_t>(base);
+      unsigned i = 0;
+      for (std::uint32_t list = op.imm; list != 0; list &= list - 1) {
+        transfer_.data[i++] = regs_[static_cast<std::size_t>(std::countr_zero(list))];
+      }
+      break;
+    }
+    case OpKind::Pop:
+    case OpKind::PopPc:
+    case OpKind::Ldm: {
+      const bool pop = op.kind != OpKind::Ldm;
+      const unsigned base = pop ? kSp : op.b;
+      begin(pop ? After::Pop : After::LoadMultiple, regs_[base],
+            static_cast<unsigned>(std::popcount(op.imm)), false);
+      transfer_.base = static_cast<std::uint8_t>(base);
+      transfer_.registers = op.imm;
+      if (op.kind == OpKind::PopPc) transfer_.extra = kPopPcExtra;
+      break;
+    }
+
+    case OpKind::Adr:
+      regs_[op.a] = (pc & ~3U) + op.imm;
+      break;
+    case OpKind::AddSpImm:
+      regs_[op.a] = regs_[kSp] + op.imm;
+      break;
+    case OpKind::AdjustSp:
+      regs_[kSp] += op.imm;
+      break;
+
+    case OpKind::Sxth:
+      regs_[op.a] = static_cast<std::uint32_t>(static_cast<std::int16_t>(regs_[op.c]));
+      break;
+    case OpKind::Sxtb:
+      regs_[op.a] = static_cast<std::uint32_t>(static_cast<std::int8_t>(regs_[op.c]));
+      break;
+    case OpKind::Uxth:
+      regs_[op.a] = regs_[op.c] & 0xFFFF;
+      break;
+    case OpKind::Uxtb:
+      regs_[op.a] = regs_[op.c] & 0xFF;
+      break;
+    case OpKind::Rev:
+      regs_[op.a] = __builtin_bswap32(regs_[op.c]);
+      break;
+    case OpKind::Rev16:
+      regs_[op.a] = std::rotl(__builtin_bswap32(regs_[op.c]), 16);
+      break;
+    case OpKind::Revsh:
+      regs_[op.a] = static_cast<std::uint32_t>(
+          static_cast<std::int16_t>(__builtin_bswap32(regs_[op.c]) >> 16));
+      break;
+
+    case OpKind::Cps:
+      if (privileged()) {
+        primask_ = op.imm != 0;
+        attention_ = true;
+      }
+      break;
+    case OpKind::Svc:
+      // Escalates if it cannot be taken now. The return address is still the next
+      // instruction, as measured on an RP2040.
+      if (nvic_.priority(exception::kSvCall) >= execution_priority()) {
+        escalate();
+      } else {
+        nvic_.pend(exception::kSvCall);
+        attention_ = true;
+      }
+      break;
+    case OpKind::Nop:
+      break;
+    case OpKind::Wfe:
+      if (event_) {
+        event_ = false;
+      } else {
+        phase_ = Phase::WaitingEvent;
+      }
+      break;
+    case OpKind::Wfi:
+      phase_ = Phase::Sleeping;
+      break;
+    case OpKind::Mrs:
+      pc_ += 2;
+      t_ += kSpecialExtra;
+      set_reg(op.a, read_special(op.imm));
+      break;
+    case OpKind::Msr:
+      pc_ += 2;
+      t_ += kSpecialExtra;
+      write_special(op.imm, read(op.b));
+      break;
+    case OpKind::Barrier:
+      pc_ += 2;
+      t_ += kSpecialExtra;
+      break;
+    case OpKind::Bkpt:
+    case OpKind::Sev:
+      break;  // Handled above.
+  }
+}
+
+// --- Private peripherals ---
+
+bool Cpu::system_access(Addr addr, bool write, std::uint32_t& data) {
+  if (!privileged()) return false;
+  sync_systick();
+  if (write) {
+    system_write(addr, data);
+  } else {
+    data = system_read(addr);
+  }
+  return true;
+}
+
+// Registers that are not implemented read as zero.
+std::uint32_t Cpu::system_read(Addr addr) {
+  if (addr >= kIpr && addr < kIpr + 32) {
+    std::uint32_t value = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+      const int priority = nvic_.priority(exception::kFirstIrq + addr - kIpr + i);
+      value |= static_cast<std::uint32_t>(priority) << (8 * i);
+    }
+    return value;
+  }
+  switch (addr) {
+    case kSystControl:
+      return systick_.read_control();
+    case kSystReload:
+      return systick_.reload();
+    case kSystCurrent:
+      return systick_.current(t_);
+    case kIser:
+    case kIcer:
+      return nvic_.irqs_enabled();
+    case kIspr:
+    case kIcpr:
+      return nvic_.irqs_pending();
+    case kCpuid:
+      return 0x410C'C601;  // Cortex-M0+ r0p1.
+    case kIcsr: {
+      const unsigned next = nvic_.next(Nvic::kThreadPriority);
+      return ipsr_ | (next << 12) | (nvic_.irqs_pending() != 0 ? 1U << 22 : 0U) |
+             (nvic_.pending(exception::kSysTick) ? 1U << 26 : 0U) |
+             (nvic_.pending(exception::kPendSv) ? 1U << 28 : 0U) |
+             (nvic_.pending(exception::kNmi) ? 1U << 31 : 0U);
+    }
+    case kVtor:
+      return vtor_;
+    case kAircr:
+      return kAircrKey << 16;
+    case kScr:
+      return (sleep_on_exit_ ? 2U : 0U) | (send_event_on_pend_ ? 16U : 0U);
+    case kCcr:
+      return 0x208;  // Stack alignment, and traps for unaligned access.
+    case kShpr2:
+      return static_cast<std::uint32_t>(nvic_.priority(exception::kSvCall)) << 24;
+    case kShpr3:
+      return (static_cast<std::uint32_t>(nvic_.priority(exception::kPendSv)) << 16) |
+             (static_cast<std::uint32_t>(nvic_.priority(exception::kSysTick)) << 24);
+    case kShcsr:
+      return nvic_.pending(exception::kSvCall) ? 1U << 15 : 0;
+    default:
+      return 0;
+  }
+}
+
+void Cpu::system_write(Addr addr, std::uint32_t data) {
+  attention_ = true;
+  if (addr >= kIpr && addr < kIpr + 32) {
+    for (unsigned i = 0; i < 4; ++i) {
+      nvic_.set_priority(exception::kFirstIrq + addr - kIpr + i, data >> (8 * i));
+    }
+    return;
+  }
+  switch (addr) {
+    case kSystControl:
+      systick_.write_control(t_, data);
+      break;
+    case kSystReload:
+      systick_.write_reload(t_, data);
+      break;
+    case kSystCurrent:
+      systick_.clear_current(t_);
+      break;
+    case kIser:
+      nvic_.enable_irqs(data);
+      break;
+    case kIcer:
+      nvic_.disable_irqs(data);
+      break;
+    case kIspr:
+      nvic_.pend_irqs(data);
+      break;
+    case kIcpr:
+      nvic_.unpend_irqs(data);
+      break;
+    case kIcsr:
+      if ((data >> 31 & 1) != 0) nvic_.pend(exception::kNmi);
+      if ((data >> 28 & 1) != 0) nvic_.pend(exception::kPendSv);
+      if ((data >> 27 & 1) != 0) nvic_.unpend(exception::kPendSv);
+      if ((data >> 26 & 1) != 0) nvic_.pend(exception::kSysTick);
+      if ((data >> 25 & 1) != 0) nvic_.unpend(exception::kSysTick);
+      break;
+    case kVtor:
+      if (config_.vtor) vtor_ = data & ~0xFFU;
+      break;
+    case kAircr:
+      if ((data >> 16) == kAircrKey && (data & kAircrResetRequest) != 0) {
+        phase_ = Phase::AwaitingReset;
+        if (hooks_.system_reset) hooks_.system_reset();
+      }
+      break;
+    case kScr:
+      sleep_on_exit_ = (data & 2) != 0;
+      send_event_on_pend_ = (data & 16) != 0;
+      break;
+    case kShpr2:
+      nvic_.set_priority(exception::kSvCall, data >> 24);
+      break;
+    case kShpr3:
+      nvic_.set_priority(exception::kPendSv, data >> 16);
+      nvic_.set_priority(exception::kSysTick, data >> 24);
+      break;
+    default:
+      break;
+  }
+}
+
+}  // namespace fluffy

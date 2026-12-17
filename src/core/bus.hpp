@@ -4,6 +4,7 @@
 // and the system that surrounds it.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 
@@ -47,6 +48,36 @@ struct Action {
   static Action yield(Cycle at) { return {Kind::Yield, at, {}}; }
   static Action sleep(Cycle at) { return {Kind::Sleep, at, {}}; }
   static Action access(Cycle at, const BusRequest& request) { return {Kind::Request, at, request}; }
+};
+
+// Memory that a master may access without making a request, to save time. An access in
+// cycle `t` is allowed only if both of these hold:
+//   - The memory is free, that is t >= *free_at.
+//   - It would complete strictly before the last cycle below the horizon, that is
+//     t + 1 + wait_states < horizon. No other master can want the memory that soon.
+// The result is then the same as for a request.
+//
+// The user of a window must record each access in `last_granted`, and increment the
+// version of the page it writes to.
+struct DirectWindow {
+  static constexpr std::uint32_t kPageSize = 1024;
+
+  std::uint8_t* data = nullptr;  // Null if there is no window.
+  Addr base = 0;                 // A multiple of the page size.
+  std::uint64_t size = 0;
+  bool writable = false;
+  std::uint32_t wait_states = 0;
+  std::uint32_t* versions = nullptr;  // One per page, changed by every write.
+  const Cycle* free_at = nullptr;
+  std::size_t* last_granted = nullptr;
+  std::size_t port = 0;  // Value to store in `last_granted`.
+};
+
+class DirectMemory {
+ public:
+  virtual ~DirectMemory() = default;
+  // The window holding `addr`. The memory map must not change once this is used.
+  virtual DirectWindow window(Addr addr) = 0;
 };
 
 class Master {

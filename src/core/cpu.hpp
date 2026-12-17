@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#include "core/bus.hpp"
+#include "core/config.hpp"
+#include "core/nvic.hpp"
+#include "core/systick.hpp"
+#include "core/thumb.hpp"
+
+namespace fluffy {
+
+// A CPU core with its private peripherals. Only the Cortex-M0+ exists so far.
+class Cpu final : public Master {
+ public:
+  // Connections to the rest of the system. All are optional.
+  struct Hooks {
+    // Called when the core may need to leave sleep.
+    std::function<void()> wake;
+    // Called for BKPT, with r0 and up available. Returns false if nothing handles it,
+    // which causes a HardFault as there is no debugger.
+    std::function<bool(std::uint32_t comment)> breakpoint;
+    // Called when software requests a system reset. The core then waits for reset().
+    std::function<void()> system_reset;
+    // Called for SEV, to signal other cores.
+    std::function<void()> send_event;
+  };
+
+  // Throws std::invalid_argument if the configuration is not valid.
+  explicit Cpu(const CoreConfig& config);
+  ~Cpu() override;
+
+  void connect(Hooks hooks) { hooks_ = std::move(hooks); }
+  // How the core reaches plain memory. `Code` and `CodeAndData` give identical results and
+  // timing. With `None`, instructions are fetched over the bus, which takes extra cycles
+  // because fetch timing is not modelled properly yet.
+  enum class Direct : std::uint8_t { None, Code, CodeAndData };
+  void use_direct_memory(DirectMemory& memory, Direct use = Direct::CodeAndData) {
+    memory_ = use == Direct::None ? nullptr : &memory;
+    direct_data_ = use == Direct::CodeAndData;
+  }
+
+  void reset(Cycle at) override;
+  Action advance(Cycle now, Cycle horizon) override;
+  void complete(const BusResult& result) override;
+
+  // Interrupt input. Call it from events and bus accesses.
+  void set_irq(unsigned irq, bool level);
+  void set_nmi();
+  // An event from another core, for WFE.
+  void receive_event();
+
+  // State for debuggers, semihosting and tests. Register 13 is the current stack
+  // pointer, and 15 is the address of the next instruction.
+  [[nodiscard]] std::uint32_t reg(unsigned number) const {
+    return number == 15 ? pc_ : regs_[number];
+  }
+  void set_reg(unsigned number, std::uint32_t value);
+  [[nodiscard]] std::uint32_t xpsr() const;
+  [[nodiscard]] bool locked_up() const { return phase_ == Phase::LockedUp; }
+  [[nodiscard]] std::uint64_t instructions() const { return instructions_; }
+  [[nodiscard]] Cycle cycle() const { return t_; }
+
+ private:
+  enum class Phase : std::uint8_t {
+    Running,
+    Transferring,  // Part-way through `transfer_`.
+    Sleeping,      // WFI.
+    WaitingEvent,  // WFE.
+    AwaitingReset,
+    LockedUp,
+  };
+
+  // What to do once a transfer finishes.
+  enum class After : std::uint8_t {
+    Load,
+    Store,
+    LoadMultiple,
+    StoreMultiple,
+    Pop,
+    Fetch,
+    Reset,
+    Stack,
+    Vector,
+    Unstack,
+  };
+
+  // A run of bus accesses to rising addresses. Loads are held here until all have
+  // finished, so an instruction that faults changes no registers.
+  struct Transfer {
+    std::array<std::uint32_t, 9> data{};
+    Addr addr = 0;
+    std::uint8_t count = 0;
+    std::uint8_t index = 0;
+    AccessSize size = AccessSize::Word;
+    After after = After::Load;
+    bool write = false;
+    bool sign = false;
+    bool fault = false;
+    std::uint8_t base = 0;        // Register to write back to, for multiple transfers.
+    std::uint8_t extra = 0;       // Extra cycles at the end.
+    std::uint32_t registers = 0;  // Register to load, or register list.
+  };
+
+  struct CodePage;
+
+  // Execution.
+  Action run(Cycle horizon);
+  const Op* fetch();
+  void execute(const Op& op);
+  bool condition(unsigned code) const;
+  void host_call(const Op& op);
+
+  // Memory.
+  const DirectWindow* window(Addr addr);
+  bool direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data);
+  void access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsigned reg);
+  void begin(After after, Addr addr, unsigned count, bool write);
+  bool transfer(Cycle horizon, Action& action);
+  void finish_transfer();
+  std::uint32_t& push_frame_word();
+
+  // Private peripherals.
+  bool system_access(Addr addr, bool write, std::uint32_t& data);
+  std::uint32_t system_read(Addr addr);
+  void system_write(Addr addr, std::uint32_t data);
+
+  // Exceptions.
+  [[nodiscard]] int execution_priority() const;
+  bool take_pending();
+  void enter(std::uint32_t return_address);
+  void fetch_vector();
+  void exception_return(std::uint32_t value);
+  void fault();
+  void escalate();
+  void sync_systick();
+
+  // Registers.
+  [[nodiscard]] bool handler_mode() const { return ipsr_ != 0; }
+  [[nodiscard]] bool privileged() const { return handler_mode() || !unprivileged_thread_; }
+  void select_stack(bool process);
+  void branch_exchange(std::uint32_t target);
+  std::uint32_t add(std::uint32_t a, std::uint32_t b, std::uint32_t carry);
+  void set_nz(std::uint32_t result) { flag_n_ = flag_z_ = result; }
+  [[nodiscard]] std::uint32_t apsr() const;
+  void set_apsr(std::uint32_t value);
+  std::uint32_t read_special(std::uint32_t number) const;
+  void write_special(std::uint32_t number, std::uint32_t value);
+
+  CoreConfig config_;
+  Hooks hooks_;
+  DirectMemory* memory_ = nullptr;
+  bool direct_data_ = false;
+
+  // Hot state. `pc_` is the next instruction, and `instruction_` the current one.
+  Cycle t_ = 0;
+  Cycle advance_start_ = 0;
+  Cycle horizon_ = 0;
+  std::array<std::uint32_t, 15> regs_{};
+  std::uint32_t pc_ = 0;
+  std::uint32_t instruction_ = 0;
+  std::uint32_t flag_n_ = 0;  // Negative if bit 31 is set.
+  std::uint32_t flag_z_ = 1;  // Zero flag is set if this is zero.
+  bool flag_c_ = false;
+  bool flag_v_ = false;
+  bool thumb_ = true;
+  bool attention_ = false;  // Something may need handling before the next instruction.
+  bool yield_ = false;      // Return to the system after this instruction.
+  Phase phase_ = Phase::Running;
+  std::uint64_t instructions_ = 0;
+
+  std::uint32_t ipsr_ = 0;
+  std::uint32_t other_sp_ = 0;  // The stack pointer not in r13.
+  bool process_stack_ = false;
+  bool unprivileged_thread_ = false;
+  bool primask_ = false;
+  bool event_ = false;
+  bool sleep_on_exit_ = false;
+  bool send_event_on_pend_ = false;
+  std::uint32_t vtor_ = 0;
+  unsigned entering_ = 0;  // Exception being entered.
+
+  Nvic nvic_;
+  SysTick systick_;
+  Transfer transfer_;
+
+  // Caches.
+  std::array<DirectWindow, 8> windows_{};  // By the top three address bits.
+  std::vector<std::unique_ptr<CodePage>> pages_;
+  CodePage* page_ = nullptr;  // The page being executed, if known to be current.
+  Op uncached_op_;
+  bool uncached_ready_ = false;
+};
+
+}  // namespace fluffy

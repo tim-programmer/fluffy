@@ -22,8 +22,10 @@ PortId System::add_master(Master& master, PortOptions options) {
                     .priority = options.priority,
                     .state = options.held ? State::Held : State::Ready,
                     .at = options.held ? kNever : now_});
+  const PortId id{ports_.size() - 1};
+  ports_.back().memory = std::make_unique<PortMemory>(*this, id);
   if (!options.held) master.reset(now_);
-  return PortId{ports_.size() - 1};
+  return id;
 }
 
 void System::attach(std::unique_ptr<Device> device) {
@@ -62,6 +64,24 @@ const System::Region* System::find(const Port& port, Addr addr, std::uint64_t si
   if (next == port.regions.begin()) return nullptr;
   const Region& region = *std::prev(next);
   return addr - region.base + size <= region.size ? &region : nullptr;
+}
+
+DirectMemory& System::direct_memory(PortId id) { return *port(id).memory; }
+
+DirectWindow System::PortMemory::window(Addr addr) {
+  constexpr std::uint32_t kPage = DirectWindow::kPageSize;
+  const Region* region = find(system_.port(port_), addr, 1);
+  if (region == nullptr || region->base % kPage != 0 || region->offset % kPage != 0) return {};
+  DirectWindow window = region->device->direct();
+  if (window.data == nullptr || region->offset + (addr - region->base) >= window.size) return {};
+  window.data += region->offset;
+  window.versions += region->offset / kPage;
+  window.size = std::min(window.size - region->offset, region->size);
+  window.base = region->base;
+  window.free_at = &region->device->free_at_;
+  window.last_granted = &region->device->last_granted_;
+  window.port = static_cast<std::size_t>(port_);
+  return window;
 }
 
 void System::schedule(Event& event, Cycle delay) {

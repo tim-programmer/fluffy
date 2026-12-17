@@ -3,8 +3,8 @@
 A cycle-accurate emulator for Arm Cortex-M0+, Cortex-M4 and Cortex-M33 systems,
 including multi-core ones. It is built for testing firmware on the bench and in CI.
 
-**Status:** early development. Fluffy cannot run firmware yet. See
-[AS-BUILT.md](docs/AS-BUILT.md) for what exists today.
+**Status:** early development. Fluffy runs Cortex-M0+ firmware on a generic board, with
+estimated timing. See [AS-BUILT.md](docs/AS-BUILT.md) for what exists today.
 
 ## Aims
 
@@ -25,6 +25,18 @@ ctest --preset gcc
 ```
 
 Other presets: `clang`, and `sanitize` for address and undefined-behaviour checks.
+
+Firmware tests also need the Arm GNU toolchain, and are skipped without it.
+
+## Running firmware
+
+```sh
+build/gcc/fluffy run --max-cycles 100000000 firmware.elf
+```
+
+Flash is at `0x00000000` and RAM at `0x20000000`, 4 MB each, with a UART at `0x40004000`.
+Output can use the UART or semihosting. The command exits with the firmware's exit code, or
+124 if it reaches the cycle limit. `tests/firmware` has examples.
 
 ## Documents
 

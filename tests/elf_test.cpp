@@ -97,7 +97,7 @@ TEST(Elf, SurvivesCorruption) {
 
 #ifdef FLUFFY_TEST_FIRMWARE
 TEST(Elf, LoadsToolchainOutput) {
-  std::ifstream stream(FLUFFY_TEST_FIRMWARE, std::ios::binary);
+  std::ifstream stream(FLUFFY_TEST_FIRMWARE "/minimal.elf", std::ios::binary);
   const Bytes file{std::istreambuf_iterator<char>(stream), {}};
   const auto parsed = parse_elf(file);
   ASSERT_TRUE(std::holds_alternative<ElfImage>(parsed));
