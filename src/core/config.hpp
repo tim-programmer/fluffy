@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include <string_view>
+
+namespace fluffy {
+
+enum class CoreType : std::uint8_t { CortexM0Plus, CortexM4, CortexM33 };
+
+// Implementation options for one core. Cores in the same system may differ.
+struct CoreConfig {
+  CoreType type = CoreType::CortexM0Plus;
+  bool mpu = false;
+  bool fpu = false;
+  bool dsp = false;  // Always present on the M4, so must be set there.
+  bool trustzone = false;
+  bool coprocessors = false;
+  bool custom_instructions = false;
+  bool slow_multiplier = false;  // M0+ only: 32 cycles instead of 1.
+};
+
+// Returns an empty string if the core can be built with these options, otherwise
+// a description of the first problem found.
+[[nodiscard]] std::string_view validate(const CoreConfig& config) noexcept;
+
+}  // namespace fluffy
