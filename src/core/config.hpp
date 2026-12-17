@@ -22,6 +22,10 @@ struct CoreConfig {
   bool vtor = true;                // M0+ only: optional there, always present elsewhere.
   unsigned irq_count = 32;         // External interrupts.
   std::uint32_t vector_table = 0;  // VTOR at reset.
+  // M0+ only: the single-cycle I/O port. Single loads and stores there take one cycle, not
+  // two. A size of zero means there is none.
+  std::uint32_t io_port_base = 0;
+  std::uint32_t io_port_size = 0;
 };
 
 // Returns an empty string if the core can be built with these options, otherwise

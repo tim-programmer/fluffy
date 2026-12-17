@@ -4,9 +4,10 @@
 // image runs from RAM on an RP2040 and on Fluffy, and the results must match. Changing how
 // tests are generated means capturing again: see capture.sh.
 //
-// Every sequence ends in SVC or in a fault. Either way, the handler records all registers,
-// so faults are compared as thoroughly as anything else.
-#include <stdint.h>
+// Every sequence ends in SVC, in a fault, or in a SysTick interrupt that arrives in a random
+// cycle. In each case the handler records all registers and the time, so faults and
+// interrupted instructions are compared as thoroughly as anything else.
+#include "../common/board.h"
 
 #ifndef SEED
 #define SEED 1
@@ -17,6 +18,7 @@
 #define DATA_WORDS 256
 #define STACK_WORDS 256
 #define MAGIC 0x464C5546
+#define END_WORDS (8 + 8 + 3)
 
 struct results {
   uint32_t magic;  // Written last.
@@ -31,7 +33,8 @@ __attribute__((section(".results"))) volatile struct results results;
 struct detail {
   uint16_t code[2 * INSTRUCTIONS + 2];
   uint32_t start[16];
-  uint32_t end[18];
+  uint32_t end[END_WORDS];
+  uint32_t interrupt_after;
   uint32_t data_hash;
   uint32_t stack_hash;
 };
@@ -46,8 +49,9 @@ static uint32_t digest(const uint32_t* words, uint32_t count) {
 
 // Used by the assembly below: r0-r12, sp, lr and flags.
 uint32_t start_state[16];
-// r4-r11, the exception frame, the stack pointer and the exception number.
-uint32_t end_state[8 + 8 + 2];
+// r4-r11, the exception frame, the stack pointer, the exception number and SysTick.
+uint32_t end_state[END_WORDS];
+uint32_t interrupt_after;  // In cycles from a fixed point before the sequence.
 uint32_t saved_sp;
 
 // Sequences can see these addresses, so the linker script fixes them. Otherwise the results
@@ -69,7 +73,13 @@ __asm(
     "  ldr r0, =saved_sp\n"
     "  mov r1, sp\n"
     "  str r1, [r0]\n"
+    // Start SysTick. Its first period ends in the interrupt, and the next is very long.
+    "  ldr r2, =interrupt_after\n  ldr r2, [r2]\n"
+    "  ldr r3, =0xE000E010\n"
     "  ldr r0, =start_state\n"
+    "  str r2, [r3, #4]\n  str r2, [r3, #8]\n"
+    "  movs r1, #7\n  str r1, [r3]\n"
+    "  movs r1, #0\n  mvns r1, r1\n  str r1, [r3, #4]\n"
     "  ldr r1, [r0, #60]\n  msr apsr_nzcvq, r1\n"
     "  ldr r1, [r0, #56]\n  mov lr, r1\n"
     "  ldr r1, [r0, #52]\n  mov sp, r1\n"
@@ -83,6 +93,8 @@ __asm(
     ".global capture\n"
     ".thumb_func\n"
     "capture:\n"
+    "  ldr r3, =0xE000E010\n"
+    "  ldr r3, [r3, #8]\n"
     "  ldr r0, =end_state\n"
     "  stmia r0!, {r4-r7}\n"
     "  mov r4, r8\n  mov r5, r9\n  mov r6, r10\n  mov r7, r11\n"
@@ -92,7 +104,11 @@ __asm(
     "  ldmia r2!, {r4-r7}\n  stmia r0!, {r4-r7}\n"
     "  ldmia r2!, {r4-r7}\n  stmia r0!, {r4-r7}\n"
     "  mrs r2, ipsr\n"
-    "  stmia r0!, {r1, r2}\n"
+    "  stmia r0!, {r1-r3}\n"
+    // Stop SysTick, and forget its interrupt if it came too late.
+    "  ldr r3, =0xE000E010\n  movs r1, #4\n  str r1, [r3]\n"
+    "  ldr r3, =0xE000ED04\n  movs r1, #1\n  lsls r1, r1, #25\n  str r1, [r3]\n"
+    "  dsb\n"
     // Return to launch's caller through a frame of our own.
     "  ldr r0, =saved_sp\n"
     "  ldr r0, [r0]\n"
@@ -120,11 +136,11 @@ __asm(
     ".text\n");
 void launch(void);
 void capture(void);
-extern uint32_t __stack;
 
 __attribute__((aligned(256), used)) static const void* vectors[16] = {
     [3] = capture,
     [11] = capture,
+    [15] = capture,
 };
 
 static uint32_t state = SEED;
@@ -277,42 +293,29 @@ static void run_one(void) {
   start_state[13] = (uint32_t)sp;
   start_state[14] = 0x12345679;
   start_state[15] = random32() & 0xF0000000;
+  // Never so early as to interrupt launch(), whose registers depend on the compiler.
+  interrupt_after = 41 + pick(90);
   __asm volatile("msr psp, %0" : : "r"(0x20001000));
   __asm volatile("dsb; isb");
   launch();
   if (end_state[17] == 3) ++results.faults;
-  for (uint32_t i = 0; i < 18; ++i) mix(end_state[i]);
+  for (uint32_t i = 0; i < END_WORDS; ++i) mix(end_state[i]);
   for (uint32_t i = 0; i < DATA_WORDS; ++i) {
     mix(data[i]);
     mix(stack[i]);
   }
 }
 
-#define REG(address) (*(volatile uint32_t*)(address))
-
-__attribute__((noreturn)) static void finish(void) {
-  if ((REG(0x10) & 0xFFFFFF) == 0x01754D) {  // "Mu", then 1: the RP2040 boot ROM.
-    typedef void* (*lookup)(uint16_t* table, uint32_t name);
-    typedef void (*reset_to_usb)(uint32_t, uint32_t);
-    const uint32_t table = *(volatile uint16_t*)0x14;
-    const uint32_t find = *(volatile uint16_t*)0x18;
-    ((reset_to_usb)((lookup)find)((uint16_t*)table, 'U' | 'B' << 8))(0, 0);
-  } else {
-    register uint32_t operation __asm("r0") = 0x18;
-    register uint32_t reason __asm("r1") = 0x20026;
-    __asm volatile("bkpt 0xAB" : "+r"(operation) : "r"(reason) : "memory");
-  }
-  for (;;) {}
-}
-
 __attribute__((used, noreturn)) int main(void) {
   REG(0xE000ED08) = (uint32_t)vectors;
+  start_watchdog();
   results.magic = 0;
   results.seed = SEED;
   results.faults = 0;
   for (uint32_t i = 0; i < 1024; ++i) code[i] = (uint16_t)(0xDF00 | (i & 0xFF));
   for (uint32_t chunk = 0; chunk < CHUNKS; ++chunk) {
     hash = 2166136261u;
+    feed_watchdog();
     for (uint32_t i = 0; i < TESTS_PER_CHUNK; ++i) {
       run_one();
 #ifdef DETAIL
@@ -320,7 +323,8 @@ __attribute__((used, noreturn)) int main(void) {
         volatile struct detail* d = &detail[i];
         for (uint32_t n = 0; n < 2 * INSTRUCTIONS + 2; ++n) d->code[n] = code[n];
         for (uint32_t n = 0; n < 16; ++n) d->start[n] = start_state[n];
-        for (uint32_t n = 0; n < 18; ++n) d->end[n] = end_state[n];
+        for (uint32_t n = 0; n < END_WORDS; ++n) d->end[n] = end_state[n];
+        d->interrupt_after = interrupt_after;
         d->data_hash = digest(data, DATA_WORDS);
         d->stack_hash = digest(stack, STACK_WORDS);
       }

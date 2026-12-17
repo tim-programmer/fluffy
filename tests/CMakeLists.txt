@@ -49,15 +49,21 @@ if(ARM_GCC)
   add_custom_target(firmware_minimal DEPENDS ${minimal})
   add_dependencies(test_firmware firmware_minimal)
 
-  set(compare ${PROJECT_SOURCE_DIR}/hw/compare)
-  foreach(seed 1 2 3)
-    set(elf ${CMAKE_CURRENT_BINARY_DIR}/compare${seed}.elf)
+  # Programs that have also run on real boards.
+  set(hw ${PROJECT_SOURCE_DIR}/hw)
+  function(add_hw_program name program)
+    set(elf ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf)
+    file(GLOB sources CONFIGURE_DEPENDS ${hw}/${program}/*.[cS])
     add_custom_command(OUTPUT ${elf}
-      COMMAND ${CMAKE_COMMAND} -E env ARM_GCC=${ARM_GCC} ${compare}/build.sh ${seed} ${elf}
-      DEPENDS ${compare}/build.sh ${compare}/compare.c ${compare}/ram.ld VERBATIM)
-    add_custom_target(firmware_compare${seed} DEPENDS ${elf})
-    add_dependencies(test_firmware firmware_compare${seed})
+      COMMAND ${CMAKE_COMMAND} -E env ARM_GCC=${ARM_GCC} ${hw}/build.sh ${program} ${elf} ${ARGN}
+      DEPENDS ${sources} ${hw}/build.sh ${hw}/common/ram.ld ${hw}/common/board.h VERBATIM)
+    add_custom_target(firmware_${name} DEPENDS ${elf})
+    add_dependencies(test_firmware firmware_${name})
+  endfunction()
+  foreach(seed 1 2 3)
+    add_hw_program(compare${seed} compare -DSEED=${seed})
   endforeach()
+  add_hw_program(timing timing)
   target_sources(fluffy_tests PRIVATE compare_test.cpp)
   add_dependencies(fluffy_tests test_firmware)
   target_compile_definitions(fluffy_tests PRIVATE

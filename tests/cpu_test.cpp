@@ -8,6 +8,7 @@
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "core/systick.hpp"
@@ -240,6 +241,75 @@ TEST(Cpu, InterruptBetweenFetchAndExecution) {
     system.run(10'000);
     EXPECT_EQ(cpu.reg(4), 200U) << "period " << period;
     EXPECT_GT(cpu.reg(7), 10U) << "period " << period;
+  }
+}
+
+// Raises an interrupt line in cycle `at`. Returns how long the handler takes to start, and
+// the value of r4 when it does.
+std::pair<Cycle, std::uint32_t> interrupt_at(Cycle at, const std::vector<std::uint16_t>& code,
+                                             Cpu::Direct path) {
+  std::array<std::uint32_t, 17> vectors{};
+  vectors[0] = kRam + 0x1000;
+  vectors[1] = kRam + 0x101;
+  vectors[16] = kRam + 0x201;
+  const std::uint16_t handler = 0xBE00;  // bkpt #0
+  std::vector<std::uint8_t> image(0x1000);
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 0x100, code.data(), code.size() * 2);
+  std::memcpy(image.data() + 0x200, &handler, sizeof handler);
+
+  Cpu cpu({.type = CoreType::CortexM0Plus, .vector_table = kRam});
+  System system;
+  const PortId port = system.add_master(cpu);
+  system.map(port, kRam, 0x1000, system.add_device<Memory>(0x1000));
+  EXPECT_TRUE(system.debug_write(port, kRam, image));
+  cpu.use_direct_memory(system.direct_memory(port), path);
+  Cycle entered = 0;
+  cpu.connect({.wake = [&] { system.wake(port); },
+               .breakpoint =
+                   [&](std::uint32_t) {
+                     entered = system.now();
+                     system.stop();
+                     return true;
+                   },
+               .system_reset = {},
+               .send_event = {}});
+  Event raise([&] { cpu.set_irq(0, true, system.now()); });
+  system.schedule(raise, at);
+  EXPECT_EQ(system.run(10'000), StopReason::Stopped);
+  return {entered - at, cpu.reg(4)};
+}
+
+// The RP2040 takes the same time whatever it was running.
+TEST(Cpu, InterruptLatencyIsConstant) {
+  const std::vector<std::uint16_t> code{
+      0x21E1, 0x0609,  // movs r1, #0xE1; lsls r1, r1, #24
+      0x2201, 0x4668,  // movs r2, #1; mov r0, sp
+      0x3840, 0x4B04,  // subs r0, #64; ldr r3, [pc, #16]: 0xE000E100
+      0x601A, 0xB41F,  // str r2, [r3]: enables IRQ 0. loop: push {r0-r4}
+      0xBC1F, 0x6805,  // pop {r0-r4}; ldr r5, [r0]
+      0xF3EF, 0x8608,  // mrs r6, msp
+      0x4355, 0xE7F8,  // muls r5, r2; b loop
+      0xE100, 0xE000,
+  };
+  for (const auto path : {Cpu::Direct::Code, Cpu::Direct::CodeAndData}) {
+    const Cycle latency = interrupt_at(200, code, path).first;
+    for (Cycle at = 201; at < 280; ++at) {
+      EXPECT_EQ(interrupt_at(at, code, path).first, latency) << "at " << at;
+    }
+  }
+}
+
+// A core that wakes must run the handler before the instruction after WFI.
+TEST(Cpu, InterruptIsTakenBeforeLeavingSleep) {
+  const std::vector<std::uint16_t> code{
+      0x2201, 0x4B02,  // movs r2, #1; ldr r3, [pc, #8]: 0xE000E100
+      0x601A, 0x2400,  // str r2, [r3]; movs r4, #0
+      0xBF30, 0x3401,  // wfi; adds r4, #1
+      0xE100, 0xE000,
+  };
+  for (const auto path : {Cpu::Direct::None, Cpu::Direct::Code, Cpu::Direct::CodeAndData}) {
+    EXPECT_EQ(interrupt_at(200, code, path).second, 0U);
   }
 }
 

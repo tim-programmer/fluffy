@@ -74,7 +74,7 @@ int run(const Options& options) {
     return kCannotRun;
   }
 
-  GenericBoard board({.uart_output = [](char c) { std::fputc(c, stdout); }});
+  GenericBoard board({.core = {.mpu = true}, .uart_output = [](char c) { std::fputc(c, stdout); }});
   Semihosting semihosting(board.system(), board.port(), board.cpu(), [](std::string_view text) {
     std::fwrite(text.data(), 1, text.size(), stdout);
   });

@@ -9,10 +9,11 @@ Last updated: 2026-12-18
 
 | Milestone | State |
 |---|---|
-| M0 Foundations | Done locally. CI has not run: the repository has no remote |
+| M0 Foundations | Done locally. CI has not run: nothing has been pushed yet |
 | M1 System skeleton | Done locally. CI has not run |
 | M2 Cortex-M0+ behaviour | Done locally. CI has not run |
-| M3 to M12 | Not started |
+| M3 Cortex-M0+ timing | Done locally. CI has not run |
+| M4 to M12 | Not started |
 
 ## What exists
 
@@ -23,12 +24,14 @@ Last updated: 2026-12-18
 - `fluffy_system` library: deterministic scheduler, event queue, per-master memory
   maps, arbitration, memory, interrupt signals, the declarative peripheral API, and
   `CallbackDevice` for devices made of a read and a write function.
-- `Cpu` in `fluffy_core`: the Cortex-M0+ with NVIC, SysTick, faults and sleep modes.
+- `Cpu` in `fluffy_core`: the Cortex-M0+ with NVIC, SysTick, MPU, single-cycle I/O port,
+  faults and sleep modes. `fluffy run` has the MPU but no I/O port.
 - `fluffy_board` library: a generic board with a UART, at MPS2 addresses.
 - `fluffy_host` library: ELF loader and semihosting. Firmware can print and exit, but
   cannot open host files.
-- `hw/compare`: random instruction comparison against an RP2040, with captures that the
-  tests replay. `bench` is a build target that measures speed.
+- `hw/compare`: random instruction comparison against an RP2040. `hw/timing`: 489 timing
+  probes. Both run from RAM through `hw/capture.sh`, and the tests replay their captures.
+- `bench`: a build target that measures speed.
 - Unit tests using GoogleTest. Firmware tests need the Arm toolchain. `tests/sample_timer.hpp` is an example vendor peripheral.
 - GitHub Actions workflow.
 
@@ -48,9 +51,10 @@ take turns. Losers compete again when the device is free.
 None intended. These parts of the design are not built yet, although they belong to
 the same area of code:
 
-- Instruction fetches from plain memory take no time and never contend for it. Timing is
-  milestone 3, and both memory paths behave the same way in this respect.
-- `cycle` and `fast` modes. There is one mode, with estimated timing.
+- Instruction fetches from plain memory take no extra time and never contend for it. This
+  matches the RP2040 running from RAM on one core, but not slow flash or shared memory.
+  `Cpu::Direct::None` fetches over the bus instead, which costs extra cycles.
+- `cycle` and `fast` modes. There is one mode.
 - Decoding is cached per instruction within 1 KB pages, not as linked blocks.
 - SysTick has no external reference clock. `CLKSOURCE` always reads as one.
 - Vendor registers in the private peripheral space.
@@ -76,25 +80,56 @@ Each rule is listed here as published, measured or estimated.
 
 | Area | Rule | Status |
 |---|---|---|
-| Bus | An access to unmapped memory takes 2 cycles | Estimated |
-| Cortex-M0+ | All instructions, exception entry and return | Estimated |
+| Bus | An access to unmapped memory takes 2 cycles | Measured on the RP2040 |
+| Cortex-M0+ | Instructions, from RAM with no wait states | Measured |
+| Cortex-M0+ | Faults, including MPU, bus, alignment and stacking faults | Measured |
+| Cortex-M0+ | SysTick, and interrupts raised by SysTick or by software | Measured |
+| Cortex-M0+ | Late arrival, preemption, tail-chaining and abandoned returns | Measured |
+| Cortex-M0+ | `WFI`, `WFE` and `SLEEPONEXIT` | Measured |
+| Cortex-M0+ | Single-cycle I/O port | Measured |
+| Cortex-M0+ | Interrupts from devices: 15 cycles to the handler's first instruction | Published |
+| Cortex-M0+ | The slow multiplier (32 cycles) | Published. Interrupts wait for it: estimated |
+| Cortex-M0+ | NMI, faults while restoring registers, and three or more exceptions at once | Estimated |
+| Cortex-M0+ | Interrupts during accesses with wait states | Estimated |
+
+### How Cortex-M0+ interrupts are timed
+
+- A pending exception is ready 2 cycles after SysTick reaches zero, or 3 after a store or an
+  input raises it. The core then acts at once. Instructions that cannot finish in time are
+  abandoned and run again after the handler, so latency does not depend on the code.
+- Entry stores 8 words, chooses the vector, then refills. A more urgent exception can take
+  over until the vector has been fetched.
+- A return can be abandoned for a tail-chain until the registers have been restored.
+- With `SLEEPONEXIT` the core sleeps with the registers still stacked.
+- Writes to SysTick take effect a cycle after other system registers.
+
+The constants are at the top of `src/core/cpu.cpp`.
 
 ## Verification against hardware
 
-`hw/compare` runs the same random sequences on an RP2040 and on Fluffy, hashing all
-registers, flags, fault addresses and memory. Five seeds agree exactly, which is 81,920
-sequences. Three are replayed by the tests. Changing how sequences are generated means
-capturing again with `hw/compare/capture.sh`.
+`hw/compare` runs random sequences on an RP2040 and on Fluffy, hashing all registers,
+flags, fault addresses, memory and cycle counts. Each sequence ends in an `SVC`, a fault or
+a SysTick interrupt in a random cycle. Eight seeds agree exactly, which is 131,072
+sequences. Seeds 1 to 3 are replayed by the tests.
 
-Not compared with hardware yet: interrupts, priorities, SysTick, sleep, unprivileged
-code, stack switching, and cycle counts. These have only Fluffy's own tests.
+`hw/timing` runs directed probes. All 489 agree exactly, and all are replayed by the tests.
 
-Found this way: when an `SVC` escalates to HardFault, the stacked address is that of the
-next instruction.
+Both replays use `Cpu::Direct::Code` and `CodeAndData`, which must give the same results.
+Changing either program means capturing again with `hw/capture.sh`. A program that hangs is
+stopped by the watchdog, which returns the board to its USB bootloader.
+
+Found this way:
+
+- When an `SVC` escalates to HardFault, the stacked address is that of the next instruction.
+- A handler can change `CONTROL.nPRIV`, but not `CONTROL.SPSEL`.
+- A fault while stacking does not stop the entry. HardFault runs first, and the original
+  exception stays pending.
+
+Not compared with hardware: the RP2040's second core, device interrupts, and `SEVONPEND`.
 
 ## Performance
 
-`cmake --build --preset gcc --target bench` runs about 160 million instructions per second
+`cmake --build --preset gcc --target bench` runs about 150 million instructions per second
 on the development machine. Link-time optimisation accounts for about 40% of that.
 
 ## Reference hardware observations

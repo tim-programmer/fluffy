@@ -258,7 +258,12 @@ Op extract(const Encoding& e, std::uint32_t op) {
 }  // namespace
 
 Op decode_v6m(std::uint32_t first, std::uint32_t second) {
-  if (is_wide(first)) return decode_wide(first, second);
+  if (is_wide(first)) {
+    Op op = decode_wide(first, second);
+    // Sharing a prefix with BL and MSR makes an undefined instruction take a cycle longer.
+    if (op.kind == K::Undefined) op.imm = (first & 0xF800) == 0xF000 ? 1 : 0;
+    return op;
+  }
   for (const Encoding& e : kEncodings) {
     if ((first & e.mask) == e.value) return extract(e, first);
   }

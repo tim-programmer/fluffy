@@ -25,6 +25,9 @@ class SysTick {
     return reload_ == 0 ? kNever : base_ + 1 + reload_;
   }
 
+  // The next cycle in which the exception should become pending.
+  [[nodiscard]] Cycle next_interrupt() const { return interrupt_ ? next_zero() : kNever; }
+
   // Processes every zero up to and including cycle `now`. Returns true if the
   // exception should become pending.
   bool update(Cycle now) {

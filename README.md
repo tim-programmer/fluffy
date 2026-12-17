@@ -4,7 +4,7 @@ A cycle-accurate emulator for Arm Cortex-M0+, Cortex-M4 and Cortex-M33 systems,
 including multi-core ones. It is built for testing firmware on the bench and in CI.
 
 **Status:** early development. Fluffy runs Cortex-M0+ firmware on a generic board, with
-estimated timing. See [AS-BUILT.md](docs/AS-BUILT.md) for what exists today.
+cycle timing measured against an RP2040. See [AS-BUILT.md](docs/AS-BUILT.md) for what exists today.
 
 ## Aims
 

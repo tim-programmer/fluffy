@@ -19,6 +19,7 @@ namespace fluffy {
 namespace {
 
 constexpr Addr kResults = 0x2002'0000;
+constexpr Addr kIoPort = 0xD000'0000;
 constexpr std::size_t kHeader = 3;  // Magic number, seed and fault count.
 constexpr std::size_t kWords = kHeader + 64;
 
@@ -51,37 +52,76 @@ TEST(Firmware, RunsByEveryMemoryPath) {
   }
 }
 
-class Compare : public testing::TestWithParam<int> {};
-
-TEST_P(Compare, MatchesRp2040) {
-  const std::string seed = std::to_string(GetParam());
-  const auto parsed = parse_elf(load(FLUFFY_TEST_FIRMWARE "/compare" + seed + ".elf"));
-  ASSERT_TRUE(std::holds_alternative<ElfImage>(parsed));
+// Runs a program from hw/ as a bench RP2040 would, and returns what it left in memory.
+std::vector<std::uint8_t> run_from_ram(const std::string& name, Cpu::Direct path,
+                                       std::size_t size) {
+  const auto parsed = parse_elf(load(FLUFFY_TEST_FIRMWARE "/" + name + ".elf"));
+  if (!std::holds_alternative<ElfImage>(parsed)) {
+    ADD_FAILURE() << "cannot read " << name;
+    return {};
+  }
   const auto& image = std::get<ElfImage>(parsed);
-
-  GenericBoard board({});
+  // The RP2040 has an MPU and an I/O port. Only one register of the port is used.
+  GenericBoard board({.core = {.mpu = true, .io_port_base = kIoPort, .io_port_size = 0x1000},
+                      .direct_memory = path});
+  board.system().map(board.port(), kIoPort, 0x1000,
+                     board.system().add_device<Memory>(std::uint32_t{0x1000}));
   Semihosting semihosting(board.system(), board.port(), board.cpu(), [](std::string_view) {});
   board.on_breakpoint = [&](std::uint32_t comment) { return semihosting.handle(comment); };
   // The image lives entirely in RAM, so add a vector table to start it.
   const std::array<std::uint32_t, 2> vectors{0x2001'0000, image.entry};
   std::array<std::uint8_t, sizeof vectors> bytes{};
   std::memcpy(bytes.data(), vectors.data(), bytes.size());
-  ASSERT_TRUE(board.system().debug_write(board.port(), 0, bytes));
-  ASSERT_EQ(load_elf(image, board.system(), board.port()), "");
-  ASSERT_EQ(board.system().run(1'000'000'000), StopReason::Stopped);
-  ASSERT_EQ(semihosting.exit_code(), 0U);
+  EXPECT_TRUE(board.system().debug_write(board.port(), 0, bytes));
+  EXPECT_EQ(load_elf(image, board.system(), board.port()), "");
+  EXPECT_EQ(board.system().run(1'000'000'000), StopReason::Stopped);
+  EXPECT_EQ(semihosting.exit_code(), 0U);
+  std::vector<std::uint8_t> memory(size);
+  EXPECT_TRUE(board.system().debug_read(board.port(), kResults, memory));
+  return memory;
+}
 
-  std::vector<std::uint8_t> memory(kWords * 4);
-  ASSERT_TRUE(board.system().debug_read(board.port(), kResults, memory));
-  const auto actual = words(memory);
+constexpr std::array kPaths{Cpu::Direct::Code, Cpu::Direct::CodeAndData};
+
+class Compare : public testing::TestWithParam<int> {};
+
+TEST_P(Compare, MatchesRp2040) {
+  const std::string seed = std::to_string(GetParam());
   const auto expected = words(load(FLUFFY_CAPTURES "/rp2040-b1-seed" + seed + ".bin"));
-  for (std::size_t i = 0; i < kHeader; ++i) ASSERT_EQ(actual[i], expected[i]) << "word " << i;
-  for (std::size_t i = kHeader; i < kWords; ++i) {
-    EXPECT_EQ(actual[i], expected[i]) << "chunk " << i - kHeader;
+  for (const auto path : kPaths) {
+    const auto actual = words(run_from_ram("compare" + seed, path, kWords * 4));
+    for (std::size_t i = 0; i < kHeader; ++i) ASSERT_EQ(actual[i], expected[i]) << "word " << i;
+    for (std::size_t i = kHeader; i < kWords; ++i) {
+      EXPECT_EQ(actual[i], expected[i]) << "chunk " << i - kHeader;
+    }
   }
 }
 
 INSTANTIATE_TEST_SUITE_P(Seeds, Compare, testing::Values(1, 2, 3));
+
+// The layout of the results in hw/timing/timing.c.
+struct TimingRecord {
+  std::array<char, 24> name;
+  std::array<std::uint32_t, 18> words;
+};
+
+TEST(Timing, MatchesRp2040) {
+  const auto expected = load(FLUFFY_CAPTURES "/rp2040-b1-timing.bin");
+  ASSERT_GT(expected.size(), 8U);
+  for (const auto path : kPaths) {
+    const auto actual = run_from_ram("timing", path, expected.size());
+    ASSERT_EQ(actual.size(), expected.size());
+    // The magic number and the number of probes.
+    ASSERT_TRUE(std::equal(actual.begin(), actual.begin() + 8, expected.begin()));
+    for (std::size_t at = 8; at < expected.size(); at += sizeof(TimingRecord)) {
+      TimingRecord want{}, got{};
+      std::memcpy(&want, &expected[at], sizeof want);
+      std::memcpy(&got, &actual[at], sizeof got);
+      ASSERT_EQ(got.name, want.name);
+      EXPECT_EQ(got.words, want.words) << want.name.data();
+    }
+  }
+}
 
 }  // namespace
 }  // namespace fluffy

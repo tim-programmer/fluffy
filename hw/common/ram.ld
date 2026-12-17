@@ -10,9 +10,11 @@ ENTRY(_start)
 __stack = ORIGIN(RAM) + LENGTH(RAM);
 SECTIONS
 {
-  .text : { *(.text.start) *(.text*) *(.rodata*) } > RAM
+  .text : { *(.text.start) *(.text*) *(.rodata*)
+    . = ALIGN(4); __probes = .; *(.probes) __probes_end = .; } > RAM
   .data : { *(.data*) } > RAM
   .bss (NOLOAD) : { *(.bss*) *(COMMON) } > RAM
+  .probes.text 0x20008000 : { *(.probes.text) } > RAM
   .arena (NOLOAD) : {
     *(.arena.data) . = ALIGN(0x1000);
     *(.arena.stack) . = ALIGN(0x1000);

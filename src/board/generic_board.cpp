@@ -18,8 +18,10 @@ GenericBoard::GenericBoard(Options options)
   uart_ = &system_.add_device<Uart>(std::move(options.uart_output));
   system_.map(port_, kUart, 0x1000, *uart_);
 
-  uart_->receive_irq.connect([this](bool level) { cpu_.set_irq(kUartReceiveIrq, level); });
-  uart_->transmit_irq.connect([this](bool level) { cpu_.set_irq(kUartTransmitIrq, level); });
+  uart_->receive_irq.connect(
+      [this](bool level) { cpu_.set_irq(kUartReceiveIrq, level, system_.now()); });
+  uart_->transmit_irq.connect(
+      [this](bool level) { cpu_.set_irq(kUartTransmitIrq, level, system_.now()); });
   cpu_.use_direct_memory(system_.direct_memory(port_), options.direct_memory);
   cpu_.connect(
       {.wake = [this] { system_.wake(port_); },

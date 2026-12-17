@@ -9,6 +9,7 @@
 
 #include "core/bus.hpp"
 #include "core/config.hpp"
+#include "core/mpu.hpp"
 #include "core/nvic.hpp"
 #include "core/systick.hpp"
 #include "core/thumb.hpp"
@@ -49,9 +50,9 @@ class Cpu final : public Master {
   Action advance(Cycle now, Cycle horizon) override;
   void complete(const BusResult& result) override;
 
-  // Interrupt input. Call it from events and bus accesses.
-  void set_irq(unsigned irq, bool level);
-  void set_nmi();
+  // Interrupt inputs, for events and bus accesses to call. `now` is the current cycle.
+  void set_irq(unsigned irq, bool level, Cycle now);
+  void set_nmi(Cycle now);
   // An event from another core, for WFE.
   void receive_event();
 
@@ -102,6 +103,7 @@ class Cpu final : public Master {
     bool write = false;
     bool sign = false;
     bool fault = false;
+    bool stacking_fault = false;  // Entry carries on regardless, then takes HardFault.
     std::uint8_t base = 0;        // Register to write back to, for multiple transfers.
     std::uint8_t extra = 0;       // Extra cycles at the end.
     std::uint32_t registers = 0;  // Register to load, or register list.
@@ -119,11 +121,19 @@ class Cpu final : public Master {
   // Memory.
   const DirectWindow* window(Addr addr);
   bool direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data);
+  // Whether the MPU applies to what the core is doing now.
+  [[nodiscard]] bool protection_on() const {
+    return mpu_.enabled() && (mpu_.covers_faults() || nvic_.active_priority() >= 0);
+  }
+  [[nodiscard]] bool permitted(Addr addr, MpuV6::Access access) {
+    return !mpu_.enabled() || !protection_on() || mpu_.permits(addr, access, privileged());
+  }
+  bool fetch_permitted();
   void access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsigned reg);
   void begin(After after, Addr addr, unsigned count, bool write);
   bool transfer(Cycle horizon, Action& action);
   void finish_transfer();
-  std::uint32_t& push_frame_word();
+  void abandon_transfer();
 
   // Private peripherals.
   bool system_access(Addr addr, bool write, std::uint32_t& data);
@@ -133,12 +143,23 @@ class Cpu final : public Master {
   // Exceptions.
   [[nodiscard]] int execution_priority() const;
   bool take_pending();
+  void update_next_interrupt();
+  void refill(Cycle cycles);
   void enter(std::uint32_t return_address);
-  void fetch_vector();
+  void fetch_vector(Cycle by);
+  void tail_chain(unsigned number, std::uint32_t return_value, Cycle at);
+  bool abandon_return(Cycle by);
+  bool wait_for_pending();
+  void wake_from_exit();
+  void restore(std::uint32_t value);
+  [[nodiscard]] bool returns_from_exception(std::uint32_t target) const {
+    return handler_mode() && (target >> 28) == 0xF;
+  }
   void exception_return(std::uint32_t value);
   void fault();
   void escalate();
-  void sync_systick();
+  void sync_systick() { sync_systick(t_); }
+  void sync_systick(Cycle now);
 
   // Registers.
   [[nodiscard]] bool handler_mode() const { return ipsr_ != 0; }
@@ -183,10 +204,16 @@ class Cpu final : public Master {
   bool sleep_on_exit_ = false;
   bool send_event_on_pend_ = false;
   std::uint32_t vtor_ = 0;
-  unsigned entering_ = 0;  // Exception being entered.
+  unsigned entering_ = 0;              // Exception being entered.
+  std::uint32_t sleeping_return_ = 0;  // EXC_RETURN, if asleep with registers stacked.
+  Cycle unmasked_at_ = 0;              // No interrupt is taken before this cycle.
+  Cycle next_interrupt_ = kNever;      // When one will be, unless something changes.
 
   Nvic nvic_;
   SysTick systick_;
+  MpuV6 mpu_;
+  static constexpr Addr kNotPrefetched = 0xFFFF'FFF0;  // Never executable.
+  Addr prefetched_ = kNotPrefetched;  // A word fetched before privilege last changed.
   Transfer transfer_;
 
   // Caches.

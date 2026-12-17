@@ -34,6 +34,7 @@ TEST(CoreConfig, RejectsOptionsTheCoreCannotHave) {
   EXPECT_NE(validate({.type = CoreType::CortexM4, .dsp = true, .coprocessors = true}), "");
   EXPECT_NE(validate({.type = CoreType::CortexM4, .dsp = true, .custom_instructions = true}), "");
   EXPECT_NE(validate({.type = CoreType::CortexM33, .slow_multiplier = true}), "");
+  EXPECT_NE(validate({.type = CoreType::CortexM33, .io_port_size = 0x1000}), "");
 }
 
 }  // namespace

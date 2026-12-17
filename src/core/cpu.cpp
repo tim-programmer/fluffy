@@ -9,6 +9,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace fluffy {
 namespace {
@@ -28,8 +29,10 @@ constexpr Cycle kBranchExtra = 1;
 constexpr Cycle kBranchLinkExtra = 2;
 constexpr Cycle kSpecialExtra = 2;
 constexpr std::uint8_t kPopPcExtra = 2;
-constexpr std::uint8_t kEntryExtra = 5;
-constexpr std::uint8_t kReturnExtra = 4;
+constexpr std::uint8_t kEntryExtra = 2;
+constexpr std::uint8_t kReturnExtra = 2;
+// Refilling the pipeline after exception entry or return.
+constexpr Cycle kExceptionRefill = 1;
 
 constexpr Addr kSystControl = 0xE000'E010;
 constexpr Addr kSystReload = 0xE000'E014;
@@ -48,9 +51,59 @@ constexpr Addr kCcr = 0xE000'ED14;
 constexpr Addr kShpr2 = 0xE000'ED1C;
 constexpr Addr kShpr3 = 0xE000'ED20;
 constexpr Addr kShcsr = 0xE000'ED24;
+constexpr Addr kMpu = 0xE000'ED90;
+constexpr Addr kMpuSize = 0x14;
 
 constexpr std::uint32_t kAircrKey = 0x05FA;
 constexpr std::uint32_t kAircrResetRequest = 1U << 2;
+
+// From an interrupt input changing, or a store to the system registers, to the core acting
+// on it. An instruction that would finish later than that is abandoned, and runs again after
+// the handler. Branches are the exception: they take effect at once, and only the refill
+// that follows is cut short. So with no wait states, interrupt latency is the same whatever
+// is running.
+constexpr Cycle kRecognitionDelay = 3;
+// The same, from SysTick reaching zero.
+constexpr Cycle kTimerRecognitionDelay = 2;
+// From the end of CPSIE.
+constexpr Cycle kUnmaskDelay = 1;
+// Leaving sleep takes longer than interrupting a running core. If PRIMASK holds the
+// interrupt off, the next instruction starts a cycle later than the handler's entry would.
+constexpr Cycle kWakeExtra = 1;
+constexpr Cycle kMaskedWakeExtra = 2;
+// From a handler returning to the next handler's vector being fetched, with no stacking.
+constexpr Cycle kTailChainDelay = 7;
+// The same, from an interrupt that arrives too late to preempt the handler, but before the
+// registers have been restored.
+constexpr Cycle kLateTailChainDelay = 4;
+// The same, when the core was asleep with the registers still stacked.
+constexpr Cycle kSleepingTailChainDelay = 6;
+// A more urgent exception can replace the one being entered until its vector has been
+// fetched. Doing so after stacking has finished means fetching again.
+constexpr Cycle kRefetchDelay = 2;
+
+// Cycles for an instruction that can be abandoned before it has any effect, or zero.
+constexpr Cycle abandonable_cycles(const Op& op) {
+  switch (op.kind) {
+    case OpKind::Undefined:  // The slower form loses even to an interrupt as it finishes.
+      return op.imm != 0 ? 3 : 0;
+    case OpKind::Cps:  // In the last cycle, CPSID is too late to stop the interrupt.
+    case OpKind::LdrLiteral:
+    case OpKind::StoreReg:
+    case OpKind::LoadReg:
+    case OpKind::LoadSignedReg:
+    case OpKind::StoreImm:
+    case OpKind::LoadImm:
+      return 2;
+    case OpKind::Bl:  // Unlike other branches, it takes effect only at the end.
+    case OpKind::Mrs:
+    case OpKind::Msr:
+    case OpKind::Barrier:
+      return 3;
+    default:
+      return 0;
+  }
+}
 
 constexpr bool is_private(Addr addr) { return (addr >> 20) == 0xE00; }
 
@@ -98,9 +151,14 @@ void Cpu::reset(Cycle at) {
   process_stack_ = unprivileged_thread_ = primask_ = false;
   event_ = sleep_on_exit_ = send_event_on_pend_ = false;
   attention_ = yield_ = uncached_ready_ = false;
+  next_interrupt_ = kNever;
+  unmasked_at_ = 0;
+  sleeping_return_ = 0;
   vtor_ = config_.vector_table;
   nvic_.reset();
   systick_.reset(at);
+  mpu_.reset();
+  prefetched_ = kNotPrefetched;
   windows_.fill({});
   page_ = nullptr;
   begin(After::Reset, vtor_, 2, false);
@@ -108,15 +166,16 @@ void Cpu::reset(Cycle at) {
 
 // --- Inputs ---
 
-void Cpu::set_irq(unsigned irq, bool level) {
-  if (irq >= config_.irq_count || !nvic_.set_line(irq, level)) return;
+void Cpu::set_irq(unsigned irq, bool level, Cycle now) {
+  if (irq >= config_.irq_count) return;
+  if (!nvic_.set_line(irq, level, now + kRecognitionDelay)) return;
   attention_ = true;
   if (send_event_on_pend_) event_ = true;
   if (hooks_.wake) hooks_.wake();
 }
 
-void Cpu::set_nmi() {
-  nvic_.pend(exception::kNmi);
+void Cpu::set_nmi(Cycle now) {
+  nvic_.pend(exception::kNmi, now + kRecognitionDelay);
   attention_ = true;
   if (send_event_on_pend_) event_ = true;
   if (hooks_.wake) hooks_.wake();
@@ -236,9 +295,10 @@ void Cpu::write_special(std::uint32_t number, std::uint32_t value) {
       attention_ = true;
       break;
     case 20:
-      if (handler_mode()) break;
       unprivileged_thread_ = config_.unprivileged && (value & 1) != 0;
-      select_stack((value & 2) != 0);
+      // The word holding the next instruction was fetched with the old privilege.
+      prefetched_ = pc_ & ~3U;
+      if (!handler_mode()) select_stack((value & 2) != 0);
       break;
     default:
       break;
@@ -283,6 +343,7 @@ bool Cpu::direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data)
 // The whole of a single load or store. The register is written now if possible.
 void Cpu::access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsigned reg) {
   if ((addr & (size - 1)) != 0) {
+    ++t_;
     fault();
     return;
   }
@@ -299,6 +360,7 @@ void Cpu::access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsig
       return;
     }
     if (size != 4 || !system_access(addr, write, data)) {
+      ++t_;
       fault();
       return;
     }
@@ -306,7 +368,14 @@ void Cpu::access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsig
     if (!write) regs_[reg] = data;
     return;
   }
-  if (direct(addr, size, write, data)) {
+  if (mpu_.enabled() && !permitted(addr, write ? MpuV6::Access::Write : MpuV6::Access::Read)) {
+    ++t_;
+    fault();
+    return;
+  }
+  if (addr - config_.io_port_base < config_.io_port_size) {
+    --t_;  // The access happens in the instruction's first and only cycle.
+  } else if (direct(addr, size, write, data)) {
     if (write) return;
     if (sign)
       data = size == 1 ? static_cast<std::uint32_t>(static_cast<std::int8_t>(data))
@@ -329,7 +398,7 @@ void Cpu::begin(After after, Addr addr, unsigned count, bool write) {
   transfer_.after = after;
   transfer_.write = write;
   transfer_.sign = false;
-  transfer_.fault = false;
+  transfer_.fault = transfer_.stacking_fault = false;
   transfer_.extra = 0;
   phase_ = Phase::Transferring;
 }
@@ -337,7 +406,17 @@ void Cpu::begin(After after, Addr addr, unsigned count, bool write) {
 // Continues the current transfer. Returns false if the system must act first.
 bool Cpu::transfer(Cycle horizon, Action& action) {
   Transfer& x = transfer_;
+  const bool restartable =
+      x.after == After::LoadMultiple || x.after == After::StoreMultiple || x.after == After::Pop;
   while (x.index < x.count && !x.fault) {
+    if (restartable) {
+      if (attention_) update_next_interrupt();
+      if (t_ >= next_interrupt_) {
+        abandon_transfer();
+        return true;
+      }
+    }
+    if (x.after == After::Unstack && abandon_return(t_)) return true;
     if (t_ >= horizon) {
       action = Action::yield(horizon);
       return false;
@@ -346,8 +425,20 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
     const auto size = static_cast<std::uint32_t>(x.size);
     if ((addr & (size - 1)) != 0) {
       x.fault = true;
+      if (restartable && ++t_ > next_interrupt_) {
+        t_ = next_interrupt_;
+        abandon_transfer();
+        return true;
+      }
     } else if (is_private(addr) && x.after != After::Fetch) {
       x.fault = !system_access(addr, x.write, x.data[x.index]);
+      ++x.index;
+      ++t_;
+    } else if (mpu_.enabled() && x.after != After::Vector && x.after != After::Reset &&
+               !permitted(addr, x.write                   ? MpuV6::Access::Write
+                                : x.after == After::Fetch ? MpuV6::Access::Execute
+                                                          : MpuV6::Access::Read)) {
+      (x.after == After::Stack ? x.stacking_fault : x.fault) = true;
       ++x.index;
       ++t_;
     } else if (direct(addr, size, x.write, x.data[x.index])) {
@@ -364,10 +455,41 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
       return false;
     }
   }
-  t_ += x.extra;
+  if (restartable && !x.write && !x.fault) {
+    // The last word loaded needs one more cycle than the last word stored.
+    if (attention_) update_next_interrupt();
+    if (t_ >= next_interrupt_) {
+      abandon_transfer();
+      return true;
+    }
+  }
+  if (x.after == After::Unstack && !x.fault && abandon_return(t_ + x.extra - 1)) return true;
+  if (x.after == After::Pop &&
+      !((x.registers >> 15) != 0 && returns_from_exception(x.data[x.count - 1U]))) {
+    refill(x.extra);
+  } else {
+    t_ += x.extra;
+  }
   phase_ = Phase::Running;
   finish_transfer();
   return true;
+}
+
+// Gives up on a load or store of several registers, to run it again after an interrupt.
+// Stores already made will be made again. Registers already loaded keep their new values,
+// except for the base, and for a word that arrived only in the last cycle.
+void Cpu::abandon_transfer() {
+  const Transfer& x = transfer_;
+  if (!x.write) {
+    std::uint32_t list = x.registers & 0x7FFF;
+    for (unsigned i = 0; i + 1 < x.index && list != 0; ++i, list &= list - 1) {
+      const auto number = static_cast<unsigned>(std::countr_zero(list));
+      if (number != x.base) regs_[number] = x.data[i];
+    }
+  }
+  pc_ = instruction_;
+  --instructions_;
+  phase_ = Phase::Running;
 }
 
 void Cpu::complete(const BusResult& result) {
@@ -375,7 +497,11 @@ void Cpu::complete(const BusResult& result) {
   if (phase_ != Phase::Transferring) return;
   Transfer& x = transfer_;
   if (!x.write) x.data[x.index] = result.data;
-  x.fault = result.fault;
+  if (x.after == After::Stack) {
+    x.stacking_fault = x.stacking_fault || result.fault;
+  } else {
+    x.fault = result.fault;
+  }
   ++x.index;
 }
 
@@ -386,15 +512,6 @@ void Cpu::finish_transfer() {
       case After::Reset:
       case After::Vector:
         phase_ = Phase::LockedUp;
-        return;
-      case After::Stack:
-        // The fault is taken in place of the exception being entered.
-        if (nvic_.priority(entering_) < 0) {
-          phase_ = Phase::LockedUp;
-        } else {
-          nvic_.pend(exception::kHardFault);
-          fetch_vector();
-        }
         return;
       case After::Unstack:
         instruction_ = pc_;
@@ -459,17 +576,30 @@ void Cpu::finish_transfer() {
                    : process      ? kReturnThreadProcess
                                   : kReturnThreadMain;
       select_stack(false);
-      fetch_vector();
+      // HardFault is then usually taken first, and the original exception stays pending.
+      if (x.stacking_fault) nvic_.pend(exception::kHardFault, t_ - x.extra);
+      fetch_vector(t_ - x.extra);
       break;
     }
-    case After::Vector:
+    case After::Vector: {
+      sync_systick();
+      const unsigned late = nvic_.next(execution_priority(), t_ - 1);
+      if (late != 0 && nvic_.priority(late) < nvic_.priority(entering_)) {
+        entering_ = late;
+        t_ += kRefetchDelay;
+        begin(After::Vector, vtor_ + entering_ * 4, 1, false);
+        break;
+      }
       ipsr_ = entering_;
       nvic_.activate(entering_);
       event_ = true;
       pc_ = x.data[0] & ~1U;
       thumb_ = (x.data[0] & 1) != 0;
+      update_next_interrupt();
+      refill(kExceptionRefill);
       attention_ = true;
       break;
+    }
     case After::Unstack: {
       const std::uint32_t status = x.data[7];
       const bool to_handler = (x.registers & 8) == 0;
@@ -489,8 +619,10 @@ void Cpu::finish_transfer() {
         ipsr_ = 0;
         instruction_ = pc_;
         fault();
-      } else if (!to_handler && sleep_on_exit_) {
-        phase_ = Phase::Sleeping;
+      } else {
+        update_next_interrupt();
+        refill(kExceptionRefill);
+        attention_ = true;
       }
       break;
     }
@@ -504,16 +636,48 @@ int Cpu::execution_priority() const {
   return primask_ ? std::min(priority, 0) : priority;
 }
 
-void Cpu::sync_systick() {
-  if (!systick_.update(t_)) return;
-  nvic_.pend(exception::kSysTick);
+// Brings the timer up to date, and works out when the next interrupt will be taken.
+void Cpu::update_next_interrupt() {
+  attention_ = false;
+  sync_systick();
+  const int priority = execution_priority();
+  next_interrupt_ = nvic_.next_ready(priority);
+  if (nvic_.priority(exception::kSysTick) < priority) {
+    const Cycle timer = systick_.next_interrupt();
+    if (timer != kNever) {
+      next_interrupt_ = std::min(next_interrupt_, timer + kTimerRecognitionDelay);
+    }
+  }
+  next_interrupt_ = std::max(next_interrupt_, unmasked_at_);
+}
+
+// The second cycle of WFI and WFE. If an interrupt is already pending, the core does not
+// sleep, but it does wait until the interrupt is ready.
+bool Cpu::wait_for_pending() {
+  sync_systick();
+  ++t_;
+  const Cycle ready = nvic_.next_ready(nvic_.active_priority());
+  if (ready == kNever) return false;
+  const bool taken = nvic_.next(execution_priority()) != 0;
+  if (ready > t_) t_ = ready + (taken ? 0 : kMaskedWakeExtra - kWakeExtra);
+  attention_ = true;
+  return true;
+}
+
+// Spends cycles refilling the pipeline after a branch. An interrupt cuts this short.
+void Cpu::refill(Cycle cycles) { t_ = std::min(t_ + cycles, std::max(t_, next_interrupt_)); }
+
+void Cpu::sync_systick(Cycle now) {
+  const Cycle zero = systick_.next_interrupt();
+  if (!systick_.update(now)) return;
+  nvic_.pend(exception::kSysTick, zero + kTimerRecognitionDelay);
   attention_ = true;
   if (send_event_on_pend_) event_ = true;
 }
 
 // Starts handling the most urgent pending exception, if it can preempt.
 bool Cpu::take_pending() {
-  const unsigned number = nvic_.next(execution_priority());
+  const unsigned number = nvic_.next(execution_priority(), t_);
   if (number == 0) return false;
   entering_ = number;
   enter(pc_);
@@ -533,11 +697,38 @@ void Cpu::enter(std::uint32_t return_address) {
 }
 
 // Something more urgent may have arrived during stacking, so choose again.
-void Cpu::fetch_vector() {
+// Fetches the vector of the most urgent exception that is ready by the given cycle.
+void Cpu::fetch_vector(Cycle by) {
   sync_systick();
-  const unsigned number = nvic_.next(execution_priority());
+  const unsigned number = nvic_.next(execution_priority(), by);
   if (number != 0) entering_ = number;
   begin(After::Vector, vtor_ + entering_ * 4, 1, false);
+}
+
+// Goes straight to another handler. The frame stays where it is.
+void Cpu::tail_chain(unsigned number, std::uint32_t return_value, Cycle at) {
+  entering_ = number;
+  regs_[kLr] = return_value;
+  t_ = at;
+  begin(After::Vector, vtor_ + number * 4, 1, false);
+}
+
+// Gives up on restoring registers if an interrupt will be ready by the given cycle.
+bool Cpu::abandon_return(Cycle by) {
+  if (attention_) update_next_interrupt();
+  if (next_interrupt_ > by) return false;
+  const Cycle ready = next_interrupt_;
+  const Cycle now = t_;
+  t_ = std::max(t_, ready);
+  sync_systick();
+  const unsigned number = nvic_.next(execution_priority(), ready);
+  if (number == 0) {
+    t_ = now;
+    return false;
+  }
+  attention_ = true;
+  tail_chain(number, transfer_.registers, ready + kLateTailChainDelay);
+  return true;
 }
 
 void Cpu::exception_return(std::uint32_t value) {
@@ -547,16 +738,47 @@ void Cpu::exception_return(std::uint32_t value) {
     fault();
     return;
   }
-  nvic_.deactivate(ipsr_);
   sync_systick();
+  const Cycle urgent = nvic_.next_ready(execution_priority());
+  nvic_.deactivate(ipsr_);
   const unsigned next = nvic_.next(execution_priority());
   if (next != 0) {
-    // Tail-chain: the frame stays where it is for the next handler.
-    entering_ = next;
-    regs_[kLr] = value;
-    begin(After::Vector, vtor_ + next * 4, 1, false);
+    tail_chain(
+        next, value,
+        urgent == kNever ? t_ + kTailChainDelay : std::max(urgent, t_ + 1) + kLateTailChainDelay);
     return;
   }
+  attention_ = true;
+  if (sleep_on_exit_ && value != kReturnHandler) {
+    // Sleep without restoring the registers.
+    const Cycle returned = t_++;
+    sync_systick();
+    if (const unsigned number = nvic_.next(execution_priority()); number != 0) {
+      tail_chain(number, value, returned + kTailChainDelay);
+      return;
+    }
+    ++t_;
+    sleeping_return_ = value;
+    phase_ = Phase::Sleeping;
+    if (wait_for_pending()) wake_from_exit();
+    return;
+  }
+  restore(value);
+}
+
+// Leaves a sleep that began as a handler returned.
+void Cpu::wake_from_exit() {
+  const std::uint32_t value = std::exchange(sleeping_return_, 0);
+  const unsigned number = nvic_.next(execution_priority());
+  if (number != 0) {
+    tail_chain(number, value, t_ + kSleepingTailChainDelay);
+  } else {
+    restore(value);
+  }
+}
+
+// Starts restoring the registers that exception entry saved.
+void Cpu::restore(std::uint32_t value) {
   const bool process = value == kReturnThreadProcess;
   begin(After::Unstack, process ? other_sp_ : regs_[kSp], 8, false);
   transfer_.registers = value;
@@ -575,7 +797,7 @@ void Cpu::escalate() {
     phase_ = Phase::LockedUp;
     return;
   }
-  nvic_.pend(exception::kHardFault);
+  nvic_.pend(exception::kHardFault, t_);
   attention_ = true;
 }
 
@@ -611,6 +833,13 @@ Action Cpu::run(Cycle horizon) {
           if (phase_ == Phase::WaitingEvent) event_ = false;
           phase_ = Phase::Running;
           attention_ = true;
+          // If the interrupt can be taken, that happens before the next instruction.
+          const Cycle ready = nvic_.next_ready(nvic_.active_priority());
+          if (ready != kNever) {
+            const bool taken = nvic_.next(execution_priority()) != 0;
+            t_ = std::max(t_, ready + (taken ? kWakeExtra : kMaskedWakeExtra));
+          }
+          if (sleeping_return_ != 0) wake_from_exit();
           break;
         }
         const Cycle timer = systick_.next_zero();
@@ -623,20 +852,28 @@ Action Cpu::run(Cycle horizon) {
     }
 
     if (t_ >= horizon) return Action::yield(horizon);
-    sync_systick();
-    const Cycle limit = std::min(horizon, systick_.next_zero());
-    while (t_ < limit && phase_ == Phase::Running) {
-      if (attention_) {
-        attention_ = false;
+    while (t_ < horizon && phase_ == Phase::Running) {
+      if (attention_) update_next_interrupt();
+      if (t_ >= next_interrupt_) {
+        sync_systick();
+        next_interrupt_ = kNever;
+        attention_ = true;
         if (take_pending()) break;
-        if (!thumb_) {
-          instruction_ = pc_;
-          fault();
-          continue;
-        }
+        continue;
+      }
+      if (!thumb_) {
+        instruction_ = pc_;
+        ++t_;
+        fault();
+        continue;
       }
       const Op* op = fetch();
       if (op == nullptr) continue;
+      if (t_ + kRecognitionDelay > next_interrupt_ &&
+          t_ + abandonable_cycles(*op) > next_interrupt_) {
+        t_ = next_interrupt_;
+        continue;
+      }
       execute(*op);
       if (yield_) {
         yield_ = false;
@@ -647,13 +884,38 @@ Action Cpu::run(Cycle horizon) {
 }
 
 // Returns the instruction at `pc_`, or null if it is not ready or cannot be fetched.
+// Whether the MPU allows the next instruction to be fetched.
+bool Cpu::fetch_permitted() {
+  const auto allowed = [&](Addr addr) {
+    return addr - prefetched_ < 4 || permitted(addr, MpuV6::Access::Execute);
+  };
+  if (pc_ - prefetched_ >= 4) prefetched_ = kNotPrefetched;
+  if (!allowed(pc_)) return false;
+  if (pc_ % 4 == 0) return true;
+  // A wide instruction could end somewhere else.
+  const DirectWindow* w = window(pc_);
+  if (w == nullptr) return true;  // Fetched over the bus, which checks each half.
+  std::uint16_t first = 0;
+  std::memcpy(&first, w->data + (pc_ - w->base), 2);
+  if (!is_wide(first) || allowed(pc_ + 2)) return true;
+  ++t_;
+  return false;
+}
+
 const Op* Cpu::fetch() {
+  if (mpu_.enabled() && !fetch_permitted()) {
+    instruction_ = pc_;
+    ++t_;
+    fault();
+    return nullptr;
+  }
   constexpr std::uint32_t kPage = DirectWindow::kPageSize;
   const Addr number = pc_ / kPage;
   if (page_ == nullptr || page_->number != number) {
     page_ = nullptr;
     instruction_ = pc_;
     if (!is_executable(pc_)) {
+      ++t_;
       fault();
       return nullptr;
     }
@@ -707,7 +969,7 @@ const Op* Cpu::fetch() {
 }
 
 void Cpu::branch_exchange(std::uint32_t target) {
-  if (handler_mode() && (target >> 28) == 0xF) {
+  if (returns_from_exception(target)) {
     exception_return(target);
     return;
   }
@@ -747,7 +1009,7 @@ void Cpu::execute(const Op& op) {
   };
   const auto branch = [&](std::uint32_t target) {
     pc_ = target;
-    t_ += kBranchExtra;
+    refill(kBranchExtra);
   };
 
   if (op.kind == OpKind::Bkpt || op.kind == OpKind::Sev) {
@@ -760,6 +1022,7 @@ void Cpu::execute(const Op& op) {
   switch (op.kind) {
     case OpKind::NotDecoded:
     case OpKind::Undefined:
+      t_ += op.imm;
       fault();
       break;
 
@@ -875,13 +1138,22 @@ void Cpu::execute(const Op& op) {
       branch(read(op.c) & ~1U);
       break;
     case OpKind::Bx:
-      t_ += kBranchExtra;
+      if (returns_from_exception(read(op.c))) {
+        if (t_ >= next_interrupt_) {  // Too late to be preempted, except in this cycle.
+          pc_ = instruction_;
+          --instructions_;
+          break;
+        }
+        t_ += kBranchExtra;
+      } else {
+        refill(kBranchExtra);
+      }
       branch_exchange(read(op.c));
       break;
     case OpKind::Blx: {
       const std::uint32_t target = read(op.c);
       regs_[kLr] = pc_ | 1;
-      t_ += kBranchExtra;
+      refill(kBranchExtra);
       pc_ = target & ~1U;
       thumb_ = (target & 1) != 0;
       if (!thumb_) attention_ = true;
@@ -896,7 +1168,7 @@ void Cpu::execute(const Op& op) {
     case OpKind::Bl:
       regs_[kLr] = (pc_ + 2) | 1;
       pc_ = pc + op.imm;
-      t_ += kBranchLinkExtra;
+      refill(kBranchLinkExtra);
       break;
 
     case OpKind::LdrLiteral:
@@ -980,6 +1252,7 @@ void Cpu::execute(const Op& op) {
     case OpKind::Cps:
       if (privileged()) {
         primask_ = op.imm != 0;
+        unmasked_at_ = primask_ ? 0 : t_ + kUnmaskDelay;
         attention_ = true;
       }
       break;
@@ -989,7 +1262,7 @@ void Cpu::execute(const Op& op) {
       if (nvic_.priority(exception::kSvCall) >= execution_priority()) {
         escalate();
       } else {
-        nvic_.pend(exception::kSvCall);
+        nvic_.pend(exception::kSvCall, t_);
         attention_ = true;
       }
       break;
@@ -997,13 +1270,14 @@ void Cpu::execute(const Op& op) {
       break;
     case OpKind::Wfe:
       if (event_) {
+        ++t_;
         event_ = false;
-      } else {
+      } else if (!wait_for_pending()) {
         phase_ = Phase::WaitingEvent;
       }
       break;
     case OpKind::Wfi:
-      phase_ = Phase::Sleeping;
+      if (!wait_for_pending()) phase_ = Phase::Sleeping;
       break;
     case OpKind::Mrs:
       pc_ += 2;
@@ -1040,6 +1314,7 @@ bool Cpu::system_access(Addr addr, bool write, std::uint32_t& data) {
 
 // Registers that are not implemented read as zero.
 std::uint32_t Cpu::system_read(Addr addr) {
+  if (config_.mpu && addr - kMpu < kMpuSize) return mpu_.read(addr - kMpu);
   if (addr >= kIpr && addr < kIpr + 32) {
     std::uint32_t value = 0;
     for (unsigned i = 0; i < 4; ++i) {
@@ -1091,40 +1366,49 @@ std::uint32_t Cpu::system_read(Addr addr) {
 }
 
 void Cpu::system_write(Addr addr, std::uint32_t data) {
+  if (config_.mpu && addr - kMpu < kMpuSize) {
+    mpu_.write(addr - kMpu, data);
+    return;
+  }
   attention_ = true;
+  const Cycle written = t_ + 1;  // Writes take effect at the end of the access.
+  const Cycle ready = t_ + kRecognitionDelay;
   if (addr >= kIpr && addr < kIpr + 32) {
     for (unsigned i = 0; i < 4; ++i) {
-      nvic_.set_priority(exception::kFirstIrq + addr - kIpr + i, data >> (8 * i));
+      nvic_.set_priority(exception::kFirstIrq + addr - kIpr + i, data >> (8 * i), ready);
     }
     return;
   }
   switch (addr) {
     case kSystControl:
-      systick_.write_control(t_, data);
+      sync_systick(written);
+      systick_.write_control(written, data);
       break;
     case kSystReload:
-      systick_.write_reload(t_, data);
+      sync_systick(written);
+      systick_.write_reload(written, data);
       break;
     case kSystCurrent:
-      systick_.clear_current(t_);
+      sync_systick(written);
+      systick_.clear_current(written);
       break;
     case kIser:
-      nvic_.enable_irqs(data);
+      nvic_.enable_irqs(data, ready);
       break;
     case kIcer:
       nvic_.disable_irqs(data);
       break;
     case kIspr:
-      nvic_.pend_irqs(data);
+      nvic_.pend_irqs(data, ready);
       break;
     case kIcpr:
       nvic_.unpend_irqs(data);
       break;
     case kIcsr:
-      if ((data >> 31 & 1) != 0) nvic_.pend(exception::kNmi);
-      if ((data >> 28 & 1) != 0) nvic_.pend(exception::kPendSv);
+      if ((data >> 31 & 1) != 0) nvic_.pend(exception::kNmi, ready);
+      if ((data >> 28 & 1) != 0) nvic_.pend(exception::kPendSv, ready);
       if ((data >> 27 & 1) != 0) nvic_.unpend(exception::kPendSv);
-      if ((data >> 26 & 1) != 0) nvic_.pend(exception::kSysTick);
+      if ((data >> 26 & 1) != 0) nvic_.pend(exception::kSysTick, ready);
       if ((data >> 25 & 1) != 0) nvic_.unpend(exception::kSysTick);
       break;
     case kVtor:
@@ -1141,11 +1425,11 @@ void Cpu::system_write(Addr addr, std::uint32_t data) {
       send_event_on_pend_ = (data & 16) != 0;
       break;
     case kShpr2:
-      nvic_.set_priority(exception::kSvCall, data >> 24);
+      nvic_.set_priority(exception::kSvCall, data >> 24, ready);
       break;
     case kShpr3:
-      nvic_.set_priority(exception::kPendSv, data >> 16);
-      nvic_.set_priority(exception::kSysTick, data >> 24);
+      nvic_.set_priority(exception::kPendSv, data >> 16, ready);
+      nvic_.set_priority(exception::kSysTick, data >> 24, ready);
       break;
     default:
       break;

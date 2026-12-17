@@ -19,6 +19,7 @@ std::string_view validate(const CoreConfig& config) noexcept {
   if (!m0plus && !config.vtor) return "only Cortex-M0+ can omit VTOR";
   if (config.vector_table % 256 != 0) return "the vector table must be aligned to 256 bytes";
   if (!m0plus && config.slow_multiplier) return "the 32-cycle multiplier requires Cortex-M0+";
+  if (!m0plus && config.io_port_size != 0) return "the I/O port requires Cortex-M0+";
   return {};
 }
 
