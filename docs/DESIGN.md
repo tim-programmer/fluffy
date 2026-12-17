@@ -204,7 +204,38 @@ logging. It never polls, so idle devices cost nothing.
 - Accesses to unmodelled registers are configurable: fault, warn, or behave as
   plain storage.
 - Vendor models can be linked in, or loaded as shared libraries through a versioned
-  C interface.
+  C interface, described next.
+
+### 8.3 C interface
+
+Vendor models and host programs in other languages use a C interface. It has the same
+shape as Unicorn's, so that device models written in that style move over with a few lines
+of glue. It has its own names and header. Unicorn is licensed under GPL v2, so nothing is
+copied from it, and running Unicorn programs unchanged is not a goal.
+
+The simple level is enough for most devices:
+
+| Operation | Meaning |
+|---|---|
+| Map memory | Allocated by Fluffy, or owned by the host, with read, write and execute permissions |
+| Map callbacks | A read function and a write function, each given an offset, a size and user data |
+| Unmap and protect | Allowed during a run, from a callback |
+| Add and remove hooks | Memory accesses, unmapped or forbidden accesses, instructions, and exceptions |
+| Registers and memory | Read and write, without side effects or passing time |
+| Start and stop | With limits in cycles, instructions and host time |
+
+The full level adds what a pair of callbacks cannot express: interrupt lines, scheduled
+events, faults, wait states, and the core, privilege and security of each access. The simple
+level is built on the full one. In C++ the two are `CallbackDevice` and `Peripheral`.
+
+Rules:
+
+- Every structure passed in starts with its size, so that fields can be added later.
+- Callbacks see the system at the exact cycle of the access, in both execution modes.
+- A hook disables the fast memory path only for the addresses it covers. With no hooks, the
+  cost is nil.
+- Changing the map discards any cached pointers into it.
+- No C++ exception crosses the interface. Every function returns an error code.
 
 ## 9. Firmware testing
 

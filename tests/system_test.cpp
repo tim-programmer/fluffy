@@ -12,6 +12,7 @@
 
 #include "sample_timer.hpp"
 #include "scripted_master.hpp"
+#include "system/callback_device.hpp"
 
 namespace fluffy {
 namespace {
@@ -265,6 +266,31 @@ TEST(System, MasterThatResetsItselfNeverSeesTheResult) {
   EXPECT_EQ(m.resets, (std::vector<Cycle>{0, 2}));
   // One read, then after the reset the whole script again.
   EXPECT_EQ(grants(m), (std::vector<Cycle>{0, 2, 3, 4}));
+}
+
+TEST(CallbackDevice, PassesOffsetsSizesAndValues) {
+  ScriptedMaster m({read(kDevice + 4), read(kDevice + 6, AccessSize::Half),
+                    write(kDevice + 9, 0x1234, AccessSize::Byte), read(0x100), write(0x100, 1)});
+  std::vector<std::tuple<std::uint64_t, unsigned, std::uint64_t>> writes;
+  System system;
+  system.add_master(m);
+  auto& device = system.add_device<CallbackDevice>(
+      [](std::uint64_t offset, unsigned) { return 0xFFFF'FFFF'ABCD'0000U | offset; },
+      [&](std::uint64_t offset, unsigned size, std::uint64_t value) {
+        writes.emplace_back(offset, size, value);
+      },
+      3);
+  system.map_all(kDevice, 0x10, device);
+  system.map_all(0x100, 4, system.add_device<CallbackDevice>(nullptr, nullptr));
+  system.run();
+  ASSERT_EQ(m.results.size(), 5U);
+  EXPECT_EQ(m.results[0].data, 0xABCD'0004U);
+  EXPECT_EQ(m.results[0].done, 4U);
+  EXPECT_EQ(m.results[1].data, 0x0006U);  // Cut to the access size.
+  EXPECT_EQ(m.results[3].data, 0U);
+  EXPECT_FALSE(m.results[4].fault);
+  ASSERT_EQ(writes.size(), 1U);
+  EXPECT_EQ(writes[0], std::make_tuple(9U, 1U, 0x34U));
 }
 
 TEST(System, StopEndsTheRunAndCanResume) {

@@ -21,7 +21,8 @@ Last updated: 2026-12-18
 - `fluffy run`, which exits with the firmware's exit code.
 - `src/core/bus.hpp`: the contract between a bus master, such as a CPU, and the system.
 - `fluffy_system` library: deterministic scheduler, event queue, per-master memory
-  maps, arbitration, memory, interrupt signals, and the declarative peripheral API.
+  maps, arbitration, memory, interrupt signals, the declarative peripheral API, and
+  `CallbackDevice` for devices made of a read and a write function.
 - `Cpu` in `fluffy_core`: the Cortex-M0+ with NVIC, SysTick, faults and sleep modes.
 - `fluffy_board` library: a generic board with a UART, at MPS2 addresses.
 - `fluffy_host` library: ELF loader and semihosting. Firmware can print and exit, but
@@ -66,6 +67,7 @@ the same area of code:
 | 2026-12-18 | C++20, not C++23 | Works with compilers on current CI images |
 | 2026-12-18 | `cycle` and `fast` modes share one set of semantics | Meets both accuracy and performance goals |
 | 2026-12-18 | Masters return requests instead of calling the bus | Lets requests from the same cycle be arbitrated fairly |
+| 2026-12-18 | C interface shaped like Unicorn's, with its own names | Existing device models are easy to move over, with no licence conflict |
 | 2026-12-18 | Board probes run from RAM | Zero wait states, and flash is left alone |
 
 ## Timing status

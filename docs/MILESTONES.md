@@ -47,11 +47,13 @@ Two or more cores, inter-core events, reset control, arbitration, and the GDB se
 
 ## M5: Boards and vendor models
 
-Board description files, SVD import, loadable vendor models, and unmodelled register
-policies.
+Board description files, SVD import, loadable vendor models, unmodelled register
+policies, and the C interface: memory and callback mapping, hooks, host-owned memory,
+changes to the map during a run, and instruction limits.
 
 **Exit:** a vendor peripheral outside this source tree is generated from an SVD file,
-given behaviour, and used by firmware.
+given behaviour, and used by firmware. A C program maps callbacks and adds hooks, with no
+slowdown for addresses that are not hooked.
 
 ## M6: Cortex-M4 integer
 
