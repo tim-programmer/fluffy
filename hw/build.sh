@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# Builds hw/compare or hw/timing.
-# usage: build.sh <compare|timing> <output.elf> [extra compiler options]
+# Builds one of the programs in hw: compare, timing, dual or fetch.
+# usage: build.sh <compare|timing|dual|fetch> <output.elf> [extra compiler options]
 set -eu
 here=$(dirname "$0")
 program=$1

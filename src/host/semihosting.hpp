@@ -18,11 +18,11 @@ class Semihosting {
  public:
   using Output = std::function<void(std::string_view)>;
 
-  Semihosting(System& system, PortId port, Cpu& cpu, Output output)
-      : system_(system), port_(port), cpu_(cpu), output_(std::move(output)) {}
+  Semihosting(System& system, Output output) : system_(system), output_(std::move(output)) {}
 
-  // Returns false if this is not a semihosting call.
-  bool handle(std::uint32_t comment);
+  // Handles a BKPT by the core on the given port. Returns false if it is not a semihosting
+  // call.
+  bool handle(Cpu& cpu, PortId port, std::uint32_t comment);
 
   // Set once the firmware has exited, which also stops the system.
   [[nodiscard]] std::optional<std::uint32_t> exit_code() const { return exit_code_; }
@@ -36,8 +36,7 @@ class Semihosting {
   void exit(std::uint32_t code);
 
   System& system_;
-  PortId port_;
-  Cpu& cpu_;
+  PortId port_{};  // Of the core making the call.
   Output output_;
   std::optional<std::uint32_t> exit_code_;
   std::size_t features_position_ = 0;

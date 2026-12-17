@@ -25,6 +25,10 @@ struct BusRequest {
   bool instruction = false;
   bool privileged = true;
   bool secure = false;
+  // The master can go on in the last cycle of the access instead of after it, because it is
+  // only fetching ahead. The next call to advance() is then for cycle `done - 1`.
+  bool pipelined = false;
+  std::uint32_t master = 0;  // Which port the request came through. Set by the system.
 };
 
 struct BusResult {
@@ -40,6 +44,7 @@ struct Action {
     Yield,    // Nothing needed from the bus before `at`.
     Request,  // Present `request` to the bus in cycle `at`.
     Sleep,    // Stopped in cycle `at` until woken.
+    Halt,     // End the run now, in cycle `at`, for a debugger. `at` must be `now`.
   };
   Kind kind = Kind::Yield;
   Cycle at = 0;
@@ -47,12 +52,19 @@ struct Action {
 
   static Action yield(Cycle at) { return {Kind::Yield, at, {}}; }
   static Action sleep(Cycle at) { return {Kind::Sleep, at, {}}; }
+  static Action halt(Cycle at) { return {Kind::Halt, at, {}}; }
   static Action access(Cycle at, const BusRequest& request) { return {Kind::Request, at, request}; }
+};
+
+// Decides which master uses a memory, or one bank of it, in each cycle.
+struct Arbiter {
+  Cycle free_at = 0;
+  std::size_t last_granted = static_cast<std::size_t>(-1);  // So port 0 goes first.
 };
 
 // Memory that a master may access without making a request, to save time. An access in
 // cycle `t` is allowed only if both of these hold:
-//   - The memory is free, that is t >= *free_at.
+//   - The memory is free, that is t >= arbiter(offset).free_at.
 //   - It would complete strictly before the last cycle below the horizon, that is
 //     t + 1 + wait_states < horizon. No other master can want the memory that soon.
 // The result is then the same as for a request.
@@ -68,9 +80,13 @@ struct DirectWindow {
   bool writable = false;
   std::uint32_t wait_states = 0;
   std::uint32_t* versions = nullptr;  // One per page, changed by every write.
-  const Cycle* free_at = nullptr;
-  std::size_t* last_granted = nullptr;
+  Arbiter* arbiters = nullptr;        // One per bank. Banks take turns, a word at a time.
+  std::uint32_t bank_mask = 0;
   std::size_t port = 0;  // Value to store in `last_granted`.
+
+  [[nodiscard]] Arbiter& arbiter(std::uint32_t offset) const {
+    return arbiters[offset / 4 & bank_mask];
+  }
 };
 
 class DirectMemory {
@@ -78,6 +94,9 @@ class DirectMemory {
   virtual ~DirectMemory() = default;
   // The window holding `addr`. The memory map must not change once this is used.
   virtual DirectWindow window(Addr addr) = 0;
+  // Whether fetching instructions can take time: there is another master to compete with, or
+  // some memory has wait states. Like the map, this must not change once used.
+  virtual bool fetches_take_time() = 0;
 };
 
 class Master {
@@ -92,7 +111,7 @@ class Master {
   // so it should run as far as it can in one call. `horizon` is always above `now`.
   //
   // A Request or Sleep must fall in [now, horizon). A Yield must fall in
-  // (now, horizon].
+  // (now, horizon]. A Halt leaves everything as it was, and the next run calls again.
   virtual Action advance(Cycle now, Cycle horizon) = 0;
 
   // Delivers the result of the last request. The next call to advance() is for

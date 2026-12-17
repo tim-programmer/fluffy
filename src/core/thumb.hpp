@@ -80,6 +80,7 @@ enum class OpKind : std::uint8_t {
   Mrs,
   Msr,
   Barrier,
+  Breakpoint,  // Set by a debugger. Never decoded.
 };
 
 // A decoded instruction. The meaning of a, b, c and imm depends on the kind:

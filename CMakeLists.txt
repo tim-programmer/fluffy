@@ -33,10 +33,11 @@ add_library(fluffy_system STATIC
   src/system/event_queue.cpp src/system/memory.cpp src/system/peripheral.cpp src/system/system.cpp)
 target_link_libraries(fluffy_system PUBLIC fluffy_core PRIVATE fluffy_options)
 
-add_library(fluffy_board STATIC src/board/generic_board.cpp src/board/uart.cpp)
+add_library(fluffy_board STATIC src/board/core_control.cpp src/board/generic_board.cpp src/board/uart.cpp)
 target_link_libraries(fluffy_board PUBLIC fluffy_system PRIVATE fluffy_options)
 
-add_library(fluffy_host STATIC src/host/elf.cpp src/host/semihosting.cpp)
+add_library(fluffy_host STATIC 
+  src/host/elf.cpp src/host/gdb_server.cpp src/host/gdb_session.cpp src/host/semihosting.cpp)
 target_link_libraries(fluffy_host PUBLIC fluffy_system PRIVATE fluffy_options)
 
 add_executable(fluffy src/cli/main.cpp)

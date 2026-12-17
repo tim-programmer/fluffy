@@ -94,9 +94,13 @@ class Peripheral : public Device {
 
   virtual void on_reset() {}
 
+  // The access being handled, for handlers that need to know which master made it, or how.
+  [[nodiscard]] const BusRequest& request() const { return request_; }
+
  private:
   std::vector<std::unique_ptr<Register>> registers_;  // Sorted by offset.
   std::uint32_t wait_states_;
+  BusRequest request_{};
 };
 
 }  // namespace fluffy

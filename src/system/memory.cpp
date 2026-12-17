@@ -17,6 +17,10 @@ Memory::Memory(std::uint32_t size, Options options)
   if (size == 0 || size % 4 != 0) {
     throw std::invalid_argument("memory size must be a non-zero multiple of four");
   }
+  if (!std::has_single_bit(options.banks) || options.banks > DirectWindow::kPageSize / 4) {
+    throw std::invalid_argument("the number of banks must be a power of two, up to 256");
+  }
+  set_banks(options.banks);
 }
 
 DeviceResponse Memory::access(const BusRequest& request) {

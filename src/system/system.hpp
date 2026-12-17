@@ -20,7 +20,7 @@ enum class PortId : std::size_t {};
 
 enum class StopReason {
   Limit,    // Reached the requested cycle.
-  Stopped,  // Something called System::stop.
+  Stopped,  // Something called System::stop, or a master halted for a debugger.
   Asleep,   // Every master is asleep or held, and nothing is scheduled.
 };
 
@@ -93,6 +93,7 @@ class System {
    public:
     PortMemory(System& system, PortId port) : system_(system), port_(port) {}
     DirectWindow window(Addr addr) override;
+    bool fetches_take_time() override;
 
    private:
     System& system_;
@@ -117,6 +118,7 @@ class System {
     Cycle wake_at = 0;        // Latest wake, kept in case it races with falling asleep.
     BusRequest request{};
     Device* device = nullptr;       // Target of the request, or null if unmapped.
+    Arbiter* arbiter = nullptr;     // For the device, or the bank of it.
     std::vector<Region> regions{};  // Sorted by base.
     std::unique_ptr<PortMemory> memory{};
   };
@@ -124,10 +126,9 @@ class System {
   void attach(std::unique_ptr<Device> device);
   Port& port(PortId id);
   static const Region* find(const Port& port, Addr addr, std::uint64_t size);
-  void advance(std::size_t index);
   void arbitrate();
   [[nodiscard]] bool wins_over(std::size_t challenger, std::size_t holder,
-                               const Device& device) const;
+                               const Arbiter& arbiter) const;
   void grant(std::size_t index);
 
   EventQueue events_;  // Declared first: devices own events that refer to it.

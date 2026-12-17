@@ -9,28 +9,34 @@ Last updated: 2026-12-18
 
 | Milestone | State |
 |---|---|
-| M0 Foundations | Done locally. CI has not run: nothing has been pushed yet |
-| M1 System skeleton | Done locally. CI has not run |
-| M2 Cortex-M0+ behaviour | Done locally. CI has not run |
-| M3 Cortex-M0+ timing | Done locally. CI has not run |
-| M4 to M12 | Not started |
+| M0 Foundations | Done. CI passes on GitHub |
+| M1 System skeleton | Done |
+| M2 Cortex-M0+ behaviour | Done |
+| M3 Cortex-M0+ timing | Done. CI passed with GCC, Clang and the sanitizers |
+| M4 Multi-core and GDB | Done. One rare timing difference remains: see Known gaps |
+| M5 to M12 | Not started |
 
 ## What exists
 
 - CMake build with GCC, Clang and sanitizer presets.
 - `fluffy_core` library holding per-core configuration and its validation.
-- `fluffy run`, which exits with the firmware's exit code.
+- `fluffy run`, which exits with the firmware's exit code. `--cores` sets the number of
+  cores, and `--gdb` waits for GDB.
 - `src/core/bus.hpp`: the contract between a bus master, such as a CPU, and the system.
 - `fluffy_system` library: deterministic scheduler, event queue, per-master memory
   maps, arbitration, memory, interrupt signals, the declarative peripheral API, and
   `CallbackDevice` for devices made of a read and a write function.
 - `Cpu` in `fluffy_core`: the Cortex-M0+ with NVIC, SysTick, MPU, single-cycle I/O port,
   faults and sleep modes. `fluffy run` has the MPU but no I/O port.
-- `fluffy_board` library: a generic board with a UART, at MPS2 addresses.
-- `fluffy_host` library: ELF loader and semihosting. Firmware can print and exit, but
-  cannot open host files.
+- `fluffy_board` library: a generic board with a UART at MPS2 addresses, and from one to
+  eight cores. `CoreControl` at `0x4001F000` lets the cores identify, start, stop and
+  interrupt each other. Its layout is Fluffy's own, described in `core_control.hpp`.
+- `fluffy_host` library: ELF loader, semihosting and a GDB server. Firmware can print and
+  exit, but cannot open host files.
 - `hw/compare`: random instruction comparison against an RP2040. `hw/timing`: 489 timing
-  probes. Both run from RAM through `hw/capture.sh`, and the tests replay their captures.
+  probes. `hw/dual`: random code on both RP2040 cores at once. `hw/fetch`: a trace of which
+  core uses which RAM bank in each cycle. All run from RAM through `hw/capture.sh`, and the
+  tests replay the captures of the first three.
 - `bench`: a build target that measures speed.
 - Unit tests using GoogleTest. Firmware tests need the Arm toolchain. `tests/sample_timer.hpp` is an example vendor peripheral.
 - GitHub Actions workflow.
@@ -46,21 +52,24 @@ A request granted in cycle `t` completes in `t + 1` plus wait states, and the de
 busy until then. The highest priority wins a contended device, and equal priorities
 take turns. Losers compete again when the device is free.
 
+A device can be split into banks, each with its own arbiter. RAM striped by word address
+over four banks, as on the RP2040, is `ram_banks = 4` on the generic board.
+
+With one master and no wait states, instruction fetches take no time of their own. With
+more masters, or wait states, every fetch is a bus access and can lose arbitration.
+
 ## Differences from the design
 
 None intended. These parts of the design are not built yet, although they belong to
 the same area of code:
 
-- Instruction fetches from plain memory take no extra time and never contend for it. This
-  matches the RP2040 running from RAM on one core, but not slow flash or shared memory.
-  `Cpu::Direct::None` fetches over the bus instead, which costs extra cycles.
 - `cycle` and `fast` modes. There is one mode.
 - Decoding is cached per instruction within 1 KB pages, not as linked blocks.
 - SysTick has no external reference clock. `CLKSOURCE` always reads as one.
 - Vendor registers in the private peripheral space.
 - Reporting of unpredictable behaviour. Most such encodings are treated as undefined.
 - The NVIC holds 32 interrupts, which is enough for the M0+ only.
-- Striped memory, exclusive monitors and peripherals acting as bus masters.
+- Exclusive monitors and peripherals acting as bus masters.
 - Choosing what happens on access to an unmodelled register. It always faults.
 - The event queue can allocate if more events are pending than ever before.
 
@@ -73,6 +82,8 @@ the same area of code:
 | 2026-12-18 | Masters return requests instead of calling the bus | Lets requests from the same cycle be arbitrated fairly |
 | 2026-12-18 | C interface shaped like Unicorn's, with its own names | Existing device models are easy to move over, with no licence conflict |
 | 2026-12-18 | Board probes run from RAM | Zero wait states, and flash is left alone |
+| 2026-12-18 | GDB sees each core as a thread, and all cores stop and run together | Works with any GDB, and keeps the cores' relative timing exact |
+| 2026-12-18 | Core start and core interrupts through Fluffy's own `CoreControl` | There is no standard. Vendor boards add their own, as the RP2040's SIO would be |
 
 ## Timing status
 
@@ -91,6 +102,10 @@ Each rule is listed here as published, measured or estimated.
 | Cortex-M0+ | The slow multiplier (32 cycles) | Published. Interrupts wait for it: estimated |
 | Cortex-M0+ | NMI, faults while restoring registers, and three or more exceptions at once | Estimated |
 | Cortex-M0+ | Interrupts during accesses with wait states | Estimated |
+| Cortex-M0+ | Instruction fetches and their bus timing, from RAM | Measured with two cores |
+| Cortex-M0+ | Instruction fetches from memory with wait states | Estimated |
+| Bus | Round robin per bank, and each lost arbitration costs one cycle | Measured on the RP2040 |
+| Cortex-M0+ | Another core's `SEV` ends `WFE` 5 cycles later | Measured. The split into 3 cycles of delay and 2 of waking is estimated |
 
 ### How Cortex-M0+ interrupts are timed
 
@@ -105,6 +120,19 @@ Each rule is listed here as published, measured or estimated.
 
 The constants are at the top of `src/core/cpu.cpp`.
 
+### How Cortex-M0+ fetches are timed
+
+Measured with `hw/fetch` on the RP2040, by watching which RAM bank each core uses:
+
+- An instruction in the upper half of a word fetches the next word in its first cycle. `B`,
+  `BX`, `BLX`, `MOV PC`, `ADD PC` and `POP {PC}` do not, unless they are the first
+  instruction after a refill, which is fetched before it is decoded.
+- Branches, exception entry and return, and 32-bit `MRS`, `MSR` and barriers fetch the
+  target in their last cycle.
+- Exception entry is an idle cycle, eight ascending stores, the vector, another idle cycle
+  and the refill. Return loads xPSR, is idle for a cycle, loads the other seven words, and is
+  idle again before the refill.
+
 ## Verification against hardware
 
 `hw/compare` runs random sequences on an RP2040 and on Fluffy, hashing all registers,
@@ -113,6 +141,10 @@ a SysTick interrupt in a random cycle. Eight seeds agree exactly, which is 131,0
 sequences. Seeds 1 to 3 are replayed by the tests.
 
 `hw/timing` runs directed probes. All 489 agree exactly, and all are replayed by the tests.
+
+`hw/dual` runs random code on both cores at once, in the same RAM banks, for 64 chunks of 128
+pairs. The second half adds SysTick interrupts, `SEV` and `WFE`. Of 384 chunks from six seeds,
+381 agree exactly. Seeds 2 to 4 agree completely and are replayed by the tests.
 
 Both replays use `Cpu::Direct::Code` and `CodeAndData`, which must give the same results.
 Changing either program means capturing again with `hw/capture.sh`. A program that hangs is
@@ -124,13 +156,33 @@ Found this way:
 - A handler can change `CONTROL.nPRIV`, but not `CONTROL.SPSEL`.
 - A fault while stacking does not stop the entry. HardFault runs first, and the original
   exception stays pending.
+- An interrupt masked by PRIMASK ends `WFI`, but not `WFE`.
+- When another core's event ends `WFE`, the event register stays set.
+- The fetch rules above, and round robin arbitration per bank.
 
-Not compared with hardware: the RP2040's second core, device interrupts, and `SEVONPEND`.
+Not compared with hardware: device interrupts and `SEVONPEND`.
 
 ## Performance
 
-`cmake --build --preset gcc --target bench` runs about 150 million instructions per second
-on the development machine. Link-time optimisation accounts for about 40% of that.
+`cmake --build --preset gcc --target bench` runs about 135 million instructions per second
+on the development machine, down from about 145 at milestone 3. The cause is not yet found.
+A simple loop runs at about 145 million. Link-time optimisation accounts for about 40%.
+
+Two busy cores run at about 27 million instructions per second in total, five times slower
+than one. Each core can run ahead only to the other's next step, so they take turns about a
+cycle at a time.
+
+## Debugging with GDB
+
+`fluffy run --gdb 3333 firmware.elf` listens on the local machine only, and waits before the
+first instruction. Then `target remote localhost:3333` in `arm-none-eabi-gdb`. Each core is
+a thread. Breakpoints, hardware watchpoints, stepping, Ctrl-C, `monitor reset` and
+`monitor cycles` work on every core. After `detach`, the firmware runs on as without GDB.
+
+Stopping does not change timing. All cores stop in the same cycle, so a core stopped by
+another core's breakpoint may be part way through an instruction. Its registers can be read
+but not written until it is stepped with `stepi`. After `monitor reset`, run
+`maint flush register-cache`, as GDB does not know the registers have changed.
 
 ## Reference hardware observations
 
@@ -179,6 +231,13 @@ either would wipe the bootloader.
 
 ## Known gaps
 
+- Two-core timing differs from the RP2040 in about 1 in 16,000 random pairs. The three cases
+  found are all a `WFE` ended by the other core's `SEV` around a SysTick interrupt, and are
+  off by 1 to 3 cycles.
+- Two cores run five times slower than one. See Performance.
+- GDB cannot read peripheral registers, or system registers such as the NVIC and SysTick.
+- The sanitizer build skips the two-core replays with code-only direct memory, which take
+  over eight minutes each. `Firmware.SeveralCoresByEveryMemoryPath` covers that path.
 - The M4 board is not yet verified, and has no debugger attached.
 - QEMU is not installed on the development machine.
 - The licence of any third-party test suite must be checked before use.

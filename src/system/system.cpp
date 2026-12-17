@@ -78,10 +78,17 @@ DirectWindow System::PortMemory::window(Addr addr) {
   window.versions += region->offset / kPage;
   window.size = std::min(window.size - region->offset, region->size);
   window.base = region->base;
-  window.free_at = &region->device->free_at_;
-  window.last_granted = &region->device->last_granted_;
+  window.arbiters = region->device->arbiters_.data();
+  window.bank_mask = static_cast<std::uint32_t>(region->device->arbiters_.size() - 1);
   window.port = static_cast<std::size_t>(port_);
   return window;
+}
+
+bool System::PortMemory::fetches_take_time() {
+  if (system_.ports_.size() > 1) return true;
+  const auto& regions = system_.port(port_).regions;
+  return std::any_of(regions.begin(), regions.end(),
+                     [](const Region& region) { return region.device->direct().wait_states != 0; });
 }
 
 void System::schedule(Event& event, Cycle delay) {
@@ -160,10 +167,18 @@ StopReason System::run(Cycle until) {
         const auto size = static_cast<Addr>(p.request.size);
         const Region* region = p.request.addr % size == 0 ? find(p, p.request.addr, size) : nullptr;
         p.device = region == nullptr ? nullptr : region->device;
-        if (region != nullptr) p.request.addr = p.request.addr - region->base + region->offset;
+        if (region != nullptr) {
+          p.request.addr = p.request.addr - region->base + region->offset;
+          auto& arbiters = p.device->arbiters_;
+          p.arbiter = &arbiters[p.request.addr / 4 & (arbiters.size() - 1)];
+        }
+        p.request.master = static_cast<std::uint32_t>(index);
         if (size < 4) p.request.data &= (1U << (size * 8)) - 1;
         break;
       }
+      case Action::Kind::Halt:
+        assert(action.at == now_);
+        return StopReason::Stopped;
       case Action::Kind::Sleep:
         assert(action.at >= now_ && action.at < horizon);
         // A wake the master had no chance to see must not be lost.
@@ -186,36 +201,36 @@ void System::arbitrate() {
   for (std::size_t i = 0; i < ports_.size(); ++i) {
     // Granting may hold or release other ports, so check each one afresh.
     if (ports_[i].state != State::Requesting || ports_[i].at != now_) continue;
-    Device* device = ports_[i].device;
-    if (device == nullptr) {
+    if (ports_[i].device == nullptr) {
       grant(i);
       continue;
     }
-    if (device->free_at_ > now_) {
-      ports_[i].at = device->free_at_;
+    Arbiter* arbiter = ports_[i].arbiter;
+    if (arbiter->free_at > now_) {
+      ports_[i].at = arbiter->free_at;
       continue;
     }
     std::size_t winner = i;
     for (std::size_t j = i + 1; j < ports_.size(); ++j) {
       const Port& other = ports_[j];
-      if (other.state == State::Requesting && other.at == now_ && other.device == device &&
-          wins_over(j, winner, *device)) {
+      if (other.state == State::Requesting && other.at == now_ && other.device != nullptr &&
+          other.arbiter == arbiter && wins_over(j, winner, *arbiter)) {
         winner = j;
       }
     }
     grant(winner);
-    if (winner != i && ports_[i].state == State::Requesting) ports_[i].at = device->free_at_;
+    if (winner != i && ports_[i].state == State::Requesting) ports_[i].at = arbiter->free_at;
   }
 }
 
-bool System::wins_over(std::size_t challenger, std::size_t holder, const Device& device) const {
+bool System::wins_over(std::size_t challenger, std::size_t holder, const Arbiter& arbiter) const {
   if (ports_[challenger].priority != ports_[holder].priority) {
     return ports_[challenger].priority > ports_[holder].priority;
   }
   // Round robin: the first port after the one granted last time.
   const std::size_t count = ports_.size();
   const auto distance = [&](std::size_t port) {
-    return (port + count - device.last_granted_ - 1) % count;
+    return (port + count - arbiter.last_granted - 1) % count;
   };
   return distance(challenger) < distance(holder);
 }
@@ -227,16 +242,16 @@ void System::grant(std::size_t index) {
   p.state = State::Ready;
   const std::uint64_t holds = p.holds;
   if (p.device != nullptr) {
-    p.device->last_granted_ = index;
+    p.arbiter->last_granted = index;
     const DeviceResponse response = p.device->access(p.request);
     result.data = response.data;
     result.fault = response.fault;
     result.done = now_ + 1 + response.wait_states;
-    p.device->free_at_ = result.done;
+    p.arbiter->free_at = result.done;
   }
   // A master held by its own access never sees the result, even if already released.
   if (p.holds != holds) return;
-  p.at = result.done;
+  p.at = p.request.pipelined ? result.done - 1 : result.done;
   p.master->complete(result);
 }
 

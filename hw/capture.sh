@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Runs a program from RAM on an RP2040 in its USB bootloader, and saves the results. Flash
 # is not touched, and the board returns to its bootloader afterwards.
-# usage: capture.sh <compare|timing> <output.bin> [extra compiler options]
+# usage: capture.sh <compare|timing|dual|fetch> <output.bin> [extra compiler options]
 set -eu
 here=$(dirname "$0")
 program=$1
@@ -11,8 +11,8 @@ shift 2
 elf=$(mktemp --suffix=.elf)
 trap 'rm -f "$elf"' EXIT
 case "$program $*" in
-  *DETAIL*) end=0x20030000 ;;
-  compare*) end=0x2002010C ;;
+  *DETAIL*) end=0x20038000 ;;
+  compare*|dual*) end=0x2002010C ;;
   *) end=0x2002C008 ;;  # 512 probes.
 esac
 "$here/build.sh" "$program" "$elf" "$@"

@@ -37,9 +37,10 @@ constexpr std::uint32_t kApplicationExit = 0x20026;
 constexpr std::uint32_t kConsole = 1;
 constexpr std::uint32_t kFeatures = 2;
 
-// Tells the firmware that exit codes are supported.
+// Tells the firmware that exit codes are supported, and that it can open standard output and
+// standard error separately. Newlib needs the second, or it never opens standard output.
 constexpr std::string_view kFeaturesName = ":semihosting-features";
-constexpr std::array<std::uint8_t, 5> kFeatureBytes{'S', 'H', 'F', 'B', 0x01};
+constexpr std::array<std::uint8_t, 5> kFeatureBytes{'S', 'H', 'F', 'B', 0x03};
 
 // Time is measured in cycles at this nominal rate, so that runs are repeatable.
 constexpr Cycle kNominalFrequency = 25'000'000;
@@ -48,9 +49,10 @@ constexpr std::uint32_t kLongestString = 1U << 16;
 
 }  // namespace
 
-bool Semihosting::handle(std::uint32_t comment) {
+bool Semihosting::handle(Cpu& cpu, PortId port, std::uint32_t comment) {
   if (comment != kComment) return false;
-  cpu_.set_reg(0, call(cpu_.reg(0), cpu_.reg(1)));
+  port_ = port;
+  cpu.set_reg(0, call(cpu.reg(0), cpu.reg(1)));
   return true;
 }
 

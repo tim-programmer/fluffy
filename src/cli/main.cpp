@@ -13,6 +13,7 @@
 
 #include "board/generic_board.hpp"
 #include "host/elf.hpp"
+#include "host/gdb_session.hpp"
 #include "host/semihosting.hpp"
 
 namespace {
@@ -31,14 +32,24 @@ constexpr const char* kUsage =
     "\n"
     "Runs firmware on a generic Cortex-M0+ board and exits with its exit code.\n"
     "\n"
+    "  --cores <n>       number of cores, from 1 to 8. The first one starts the others\n"
+    "  --gdb <port>      wait for GDB on this local port, and let it control the run\n"
     "  --max-cycles <n>  stop after this many cycles, with exit code 124\n"
     "  --stats           print instruction and cycle counts to standard error\n";
 
 struct Options {
   std::string path;
   Cycle max_cycles = kNever;
+  unsigned cores = 1;
+  std::optional<std::uint16_t> gdb_port;
   bool stats = false;
 };
+
+template <typename T>
+bool parse_number(std::string_view text, T& value) {
+  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+  return error == std::errc{} && end == text.data() + text.size();
+}
 
 std::optional<Options> parse(const std::vector<std::string_view>& args) {
   Options options;
@@ -47,10 +58,11 @@ std::optional<Options> parse(const std::vector<std::string_view>& args) {
     if (arg == "--stats") {
       options.stats = true;
     } else if (arg == "--max-cycles" && i + 1 < args.size()) {
-      const std::string_view text = args[++i];
-      const auto [end, error] =
-          std::from_chars(text.data(), text.data() + text.size(), options.max_cycles);
-      if (error != std::errc{} || end != text.data() + text.size()) return std::nullopt;
+      if (!parse_number(args[++i], options.max_cycles)) return std::nullopt;
+    } else if (arg == "--cores" && i + 1 < args.size()) {
+      if (!parse_number(args[++i], options.cores)) return std::nullopt;
+    } else if (arg == "--gdb" && i + 1 < args.size()) {
+      if (!parse_number(args[++i], options.gdb_port.emplace())) return std::nullopt;
     } else if (!arg.starts_with('-') && options.path.empty()) {
       options.path = arg;
     } else {
@@ -74,15 +86,49 @@ int run(const Options& options) {
     return kCannotRun;
   }
 
-  GenericBoard board({.core = {.mpu = true}, .uart_output = [](char c) { std::fputc(c, stdout); }});
-  Semihosting semihosting(board.system(), board.port(), board.cpu(), [](std::string_view text) {
+  if (options.cores == 0 || options.cores > GenericBoard::kMaxCores) {
+    std::fprintf(stderr, "fluffy: --cores must be from 1 to %u\n", GenericBoard::kMaxCores);
+    return kCannotRun;
+  }
+  GenericBoard board({.core = {.mpu = true}, .cores = options.cores, .uart_output = [](char c) {
+                        std::fputc(c, stdout);
+                      }});
+  Semihosting semihosting(board.system(), [](std::string_view text) {
     std::fwrite(text.data(), 1, text.size(), stdout);
   });
-  board.on_breakpoint = [&](std::uint32_t comment) { return semihosting.handle(comment); };
+  board.on_breakpoint = [&](unsigned core, std::uint32_t comment) {
+    return semihosting.handle(board.cpu(core), board.port(core), comment);
+  };
   const std::string problem = load_elf(std::get<ElfImage>(parsed), board.system(), board.port());
   if (!problem.empty()) {
     std::fprintf(stderr, "fluffy: %s: %s\n", options.path.c_str(), problem.c_str());
     return kCannotRun;
+  }
+
+  if (options.gdb_port) {
+    GdbSession::Target target{.system = board.system(),
+                              .cores = {},
+                              .reset = [&] { board.reset(); },
+                              .exit_code = [&] { return semihosting.exit_code(); }};
+    for (unsigned i = 0; i < board.cores(); ++i)
+      target.cores.push_back({&board.cpu(i), board.port(i)});
+    GdbSession session(std::move(target));
+    session.reset();
+    std::string failure;
+    const bool served = serve_gdb(
+        session, *options.gdb_port,
+        [](std::uint16_t port) {
+          std::fprintf(stderr, "fluffy: waiting for GDB on localhost:%u\n", unsigned{port});
+        },
+        failure);
+    std::fflush(stdout);
+    if (!served) {
+      std::fprintf(stderr, "fluffy: %s\n", failure.c_str());
+      return kCannotRun;
+    }
+    const auto code = semihosting.exit_code();
+    if (code || !session.detached()) return code ? static_cast<int>(*code & 0xFF) : 0;
+    std::fprintf(stderr, "fluffy: GDB has detached, so the firmware runs on\n");
   }
 
   const auto started = std::chrono::steady_clock::now();
@@ -92,10 +138,12 @@ int run(const Options& options) {
 
   const Cpu& cpu = board.cpu();
   if (options.stats) {
+    std::uint64_t instructions = 0;
+    for (unsigned i = 0; i < board.cores(); ++i) instructions += board.cpu(i).instructions();
     std::fprintf(stderr, "%llu instructions, %llu cycles, %.1f million instructions per second\n",
-                 static_cast<unsigned long long>(cpu.instructions()),
-                 static_cast<unsigned long long>(cpu.cycle()),
-                 static_cast<double>(cpu.instructions()) / elapsed.count() / 1e6);
+                 static_cast<unsigned long long>(instructions),
+                 static_cast<unsigned long long>(board.system().now()),
+                 static_cast<double>(instructions) / elapsed.count() / 1e6);
   }
   if (const auto code = semihosting.exit_code()) return static_cast<int>(*code & 0xFF);
   if (reason == StopReason::Limit) {

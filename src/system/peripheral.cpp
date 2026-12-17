@@ -98,6 +98,7 @@ Register& Peripheral::add_register(RegisterSpec spec) {
 }
 
 DeviceResponse Peripheral::access(const BusRequest& request) {
+  request_ = request;
   DeviceResponse response{.wait_states = wait_states_};
   const auto next =
       std::upper_bound(registers_.begin(), registers_.end(), request.addr,

@@ -46,6 +46,9 @@ class Cpu final : public Master {
     direct_data_ = use == Direct::CodeAndData;
   }
 
+  // Where the vector table is after reset, in place of the configured address.
+  void set_reset_vectors(Addr table) { config_.vector_table = table; }
+
   void reset(Cycle at) override;
   Action advance(Cycle now, Cycle horizon) override;
   void complete(const BusResult& result) override;
@@ -54,7 +57,7 @@ class Cpu final : public Master {
   void set_irq(unsigned irq, bool level, Cycle now);
   void set_nmi(Cycle now);
   // An event from another core, for WFE.
-  void receive_event();
+  void receive_event(Cycle now);
 
   // State for debuggers, semihosting and tests. Register 13 is the current stack
   // pointer, and 15 is the address of the next instruction.
@@ -67,10 +70,43 @@ class Cpu final : public Master {
   [[nodiscard]] std::uint64_t instructions() const { return instructions_; }
   [[nodiscard]] Cycle cycle() const { return t_; }
 
+  // --- For a debugger ---
+
+  enum class HaltReason : std::uint8_t { None, Requested, Breakpoint, Watchpoint };
+  enum class Watch : std::uint8_t { Write = 1, Read = 2, Access = 3 };
+
+  // These do not change the timing.
+  void add_breakpoint(Addr addr);
+  void remove_breakpoint(Addr addr);
+  void add_watchpoint(Addr addr, std::uint32_t size, Watch kind);
+  void remove_watchpoint(Addr addr, std::uint32_t size, Watch kind);
+
+  // Ends the system's run before the next instruction starts.
+  void halt() { stop_next_ = attention_ = true; }
+  // Ends the run after one more instruction, or on entering an exception handler.
+  void step() { stepping_ = true; }
+  // Call before running on, so that a breakpoint on the next instruction does not stop it.
+  void resume();
+  // Why this core ended the run, or None if it did not.
+  [[nodiscard]] HaltReason halt_reason() const { return halt_reason_; }
+  [[nodiscard]] Addr watched_address() const { return watched_address_; }
+  [[nodiscard]] Watch watched_kind() const { return watched_kind_; }
+  // Whether the core is between instructions, so that its registers can be changed.
+  [[nodiscard]] bool between_instructions() const { return phase_ == Phase::Running; }
+  // The instruction being run if there is one, or else the next.
+  [[nodiscard]] Addr current_instruction() const {
+    return phase_ == Phase::Transferring ? instruction_ : pc_;
+  }
+  // Numbered as for MRS and MSR, but with no privilege needed.
+  [[nodiscard]] std::uint32_t special(std::uint32_t number) const;
+  void set_special(std::uint32_t number, std::uint32_t value);
+  void set_xpsr_flags(std::uint32_t value) { set_apsr(value); }
+
  private:
   enum class Phase : std::uint8_t {
     Running,
     Transferring,  // Part-way through `transfer_`.
+    Fetching,      // Waiting for the bus to fetch ahead.
     Sleeping,      // WFI.
     WaitingEvent,  // WFE.
     AwaitingReset,
@@ -107,13 +143,22 @@ class Cpu final : public Master {
     std::uint8_t base = 0;        // Register to write back to, for multiple transfers.
     std::uint8_t extra = 0;       // Extra cycles at the end.
     std::uint32_t registers = 0;  // Register to load, or register list.
+
+    // Which word is next. The last one of an exception frame, xPSR, is loaded first.
+    [[nodiscard]] std::uint32_t word() const {
+      if (after != After::Unstack) return index;
+      return index == 0 ? count - 1U : index - 1U;
+    }
   };
 
   struct CodePage;
 
   // Execution.
+  template <bool Careful>
   Action run(Cycle horizon);
   const Op* fetch();
+  const Op* at_breakpoint();
+  bool fetch_word(Addr addr, bool ahead, Action& action);
   void execute(const Op& op);
   bool condition(unsigned code) const;
   void host_call(const Op& op);
@@ -130,8 +175,11 @@ class Cpu final : public Master {
   }
   bool fetch_permitted();
   void access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsigned reg);
+  void watch(Addr addr, std::uint32_t size, bool write);
+  void forget_decoded();
   void begin(After after, Addr addr, unsigned count, bool write);
   bool transfer(Cycle horizon, Action& action);
+  void finish_word();
   void finish_transfer();
   void abandon_transfer();
 
@@ -145,11 +193,13 @@ class Cpu final : public Master {
   bool take_pending();
   void update_next_interrupt();
   void refill(Cycle cycles);
+  void refetch(Cycle cycles);
   void enter(std::uint32_t return_address);
   void fetch_vector(Cycle by);
   void tail_chain(unsigned number, std::uint32_t return_value, Cycle at);
   bool abandon_return(Cycle by);
-  bool wait_for_pending();
+  bool has_event();
+  bool wait_for_pending(int priority);
   void wake_from_exit();
   void restore(std::uint32_t value);
   [[nodiscard]] bool returns_from_exception(std::uint32_t target) const {
@@ -177,6 +227,8 @@ class Cpu final : public Master {
   Hooks hooks_;
   DirectMemory* memory_ = nullptr;
   bool direct_data_ = false;
+  bool fetch_timing_known_ = false;
+  bool fetches_take_time_ = false;
 
   // Hot state. `pc_` is the next instruction, and `instruction_` the current one.
   Cycle t_ = 0;
@@ -192,6 +244,11 @@ class Cpu final : public Master {
   bool thumb_ = true;
   bool attention_ = false;  // Something may need handling before the next instruction.
   bool yield_ = false;      // Return to the system after this instruction.
+  bool stepping_ = false;
+  bool watching_ = false;       // There are watchpoints.
+  bool refill_fetch_ = false;   // The instruction at `pc_` has yet to be fetched.
+  bool fetched_ahead_ = false;  // The word after this instruction has been fetched.
+  bool refilled_ = false;       // The last fetch refilled the pipeline, so nothing is decoded yet.
   Phase phase_ = Phase::Running;
   std::uint64_t instructions_ = 0;
 
@@ -206,6 +263,7 @@ class Cpu final : public Master {
   std::uint32_t vtor_ = 0;
   unsigned entering_ = 0;              // Exception being entered.
   std::uint32_t sleeping_return_ = 0;  // EXC_RETURN, if asleep with registers stacked.
+  Cycle event_at_ = kNever;            // When another core's event arrives.
   Cycle unmasked_at_ = 0;              // No interrupt is taken before this cycle.
   Cycle next_interrupt_ = kNever;      // When one will be, unless something changes.
 
@@ -215,6 +273,23 @@ class Cpu final : public Master {
   static constexpr Addr kNotPrefetched = 0xFFFF'FFF0;  // Never executable.
   Addr prefetched_ = kNotPrefetched;  // A word fetched before privilege last changed.
   Transfer transfer_;
+
+  // Debugging.
+  struct Watchpoint {
+    Addr addr;
+    std::uint32_t size;
+    Watch kind;
+    bool operator==(const Watchpoint&) const = default;
+  };
+  static constexpr Addr kNowhere = 1;
+  std::vector<Addr> breakpoints_;
+  std::vector<Watchpoint> watchpoints_;
+  bool stop_next_ = false;
+  Addr resume_at_ = kNowhere;  // A breakpoint to pass over once.
+  HaltReason halt_reason_ = HaltReason::None;
+  HaltReason stop_reason_ = HaltReason::Requested;  // For `stop_next_`.
+  Addr watched_address_ = 0;
+  Watch watched_kind_ = Watch::Access;
 
   // Caches.
   std::array<DirectWindow, 8> windows_{};  // By the top three address bits.

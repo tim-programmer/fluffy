@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "board/generic_board.hpp"
+#include "host/gdb_session.hpp"
+
+namespace fluffy {
+namespace {
+
+constexpr Addr kCounter = 0x2000'0100;
+
+// Core 0 starts core 1, then counts in r2 for ever. Core 1 counts in r3, and stores each
+// count at kCounter.
+const std::vector<std::uint16_t> kProgram = [] {
+  std::vector<std::uint16_t> code(0x68);
+  const auto words = [&](std::size_t at, std::uint32_t value) {
+    code[at / 2] = static_cast<std::uint16_t>(value);
+    code[at / 2 + 1] = static_cast<std::uint16_t>(value >> 16);
+  };
+  words(0x00, 0x2000'1000);  // Core 0's vector table.
+  words(0x04, 0x41);
+  const std::array<std::uint16_t, 8> core0{
+      0x4803,  // 40: ldr r0, =0x4001F000
+      0x4904,  // 42: ldr r1, =0x80
+      0x6281,  // 44: str r1, [r0, #0x28]   VECTORS 1
+      0x2101,  // 46: movs r1, #1
+      0x62C1,  // 48: str r1, [r0, #0x2C]   RUN 1
+      0x3201,  // 4a: adds r2, #1
+      0xE7FD,  // 4c: b 4a
+      0xBF00,  // 4e: nop
+  };
+  std::copy(core0.begin(), core0.end(), code.begin() + 0x40 / 2);
+  words(0x50, GenericBoard::kCoreControl);
+  words(0x54, 0x80);
+  words(0x80, 0x2000'2000);  // Core 1's vector table.
+  words(0x84, 0xC1);
+  const std::array<std::uint16_t, 6> core1{
+      0x4D02,  // c0: ldr r5, =kCounter
+      0x3301,  // c2: adds r3, #1
+      0x602B,  // c4: str r3, [r5]
+      0xE7FC,  // c6: b c2
+      0xBF00,  // c8: nop
+      0xBF00,  // ca: nop
+  };
+  std::copy(core1.begin(), core1.end(), code.begin() + 0xC0 / 2);
+  words(0xCC, kCounter);
+  return code;
+}();
+
+std::string hex_word(std::uint32_t value) {
+  std::string hex;
+  for (int i = 0; i < 4; ++i) {
+    constexpr std::string_view kDigits = "0123456789abcdef";
+    const auto byte = static_cast<std::uint8_t>(value >> (8 * i));
+    hex += kDigits[byte >> 4];
+    hex += kDigits[byte & 15];
+  }
+  return hex;
+}
+
+class Gdb : public testing::Test {
+ protected:
+  Gdb()
+      : board_({.cores = 2}),
+        session_({.system = board_.system(),
+                  .cores = {{&board_.cpu(0), board_.port(0)}, {&board_.cpu(1), board_.port(1)}},
+                  .reset = [this] { board_.reset(); },
+                  .exit_code = [] { return std::optional<std::uint32_t>(); }}) {
+    std::vector<std::uint8_t> bytes;
+    for (const std::uint16_t half : kProgram) {
+      bytes.push_back(static_cast<std::uint8_t>(half));
+      bytes.push_back(static_cast<std::uint8_t>(half >> 8));
+    }
+    EXPECT_TRUE(board_.system().debug_write(board_.port(), 0, bytes));
+    session_.reset();
+  }
+
+  std::string send(std::string_view packet, bool interrupt = false) {
+    return session_.handle(packet, [=] { return interrupt; });
+  }
+
+  GenericBoard board_;
+  GdbSession session_;
+};
+
+TEST_F(Gdb, DescribesTheTarget) {
+  EXPECT_NE(send("qSupported:multiprocess+").find("qXfer:features:read+"), std::string::npos);
+  EXPECT_EQ(send("qfThreadInfo"), "m1,2");
+  EXPECT_EQ(send("qsThreadInfo"), "l");
+  EXPECT_EQ(send("qC"), "QC1");
+  EXPECT_EQ(send("T2"), "OK");
+  EXPECT_EQ(send("T3"), "E01");
+  const std::string description = send("qXfer:features:read:target.xml:0,fff");
+  EXPECT_EQ(description.substr(0, 6), "l<?xml");
+  EXPECT_NE(description.find("org.gnu.gdb.arm.m-profile"), std::string::npos);
+  EXPECT_EQ(send("vCont?"), "vCont;c;C;s;S");
+  EXPECT_EQ(send("Xunknown"), "E01");
+  EXPECT_EQ(send("!"), "");  // Not supported.
+}
+
+TEST_F(Gdb, StopsAtTheFirstInstruction) {
+  EXPECT_EQ(send("?"), "T05thread:1;");
+  EXPECT_EQ(send("pf"), hex_word(0x40));
+  EXPECT_EQ(send("pd"), hex_word(0x2000'1000));
+  const std::string all = send("g");
+  EXPECT_EQ(all.size(), 21U * 8);
+  EXPECT_EQ(all.substr(15 * 8, 8), hex_word(0x40));
+}
+
+TEST_F(Gdb, BreakpointOnTheSecondCore) {
+  EXPECT_EQ(send("Z0,c4,2"), "OK");
+  EXPECT_EQ(send("c"), "T05thread:2;");
+  EXPECT_EQ(send("qC"), "QC2");
+  EXPECT_EQ(send("p3"), hex_word(1));
+  EXPECT_EQ(send("pf"), hex_word(0xC4));
+  EXPECT_EQ(send("c"), "T05thread:2;");  // Steps over the breakpoint, round the loop once.
+  EXPECT_EQ(send("p3"), hex_word(2));
+  EXPECT_EQ(send("m20000100,4"), hex_word(1));
+  // The other core has been running all along.
+  EXPECT_EQ(send("Hg1"), "OK");
+  EXPECT_NE(send("p2"), hex_word(0));
+}
+
+TEST_F(Gdb, StepsOneCore) {
+  EXPECT_EQ(send("Z0,c2,2"), "OK");
+  EXPECT_EQ(send("c"), "T05thread:2;");
+  EXPECT_EQ(send("z0,c2,2"), "OK");
+  EXPECT_EQ(send("vCont;s:2;c"), "T05thread:2;");
+  EXPECT_EQ(send("pf"), hex_word(0xC4));
+  EXPECT_EQ(send("p3"), hex_word(1));
+  EXPECT_EQ(send("Hc2"), "OK");
+  EXPECT_EQ(send("s"), "T05thread:2;");
+  EXPECT_EQ(send("pf"), hex_word(0xC6));
+  EXPECT_EQ(send("m20000100,4"), hex_word(1));
+}
+
+TEST_F(Gdb, Watchpoint) {
+  EXPECT_EQ(send("Z2,20000100,4"), "OK");
+  EXPECT_EQ(send("c"), "T05thread:2;watch:20000100;");
+  EXPECT_EQ(send("z2,20000100,4"), "OK");
+  EXPECT_EQ(send("Z3,20000100,4"), "OK");  // Nothing reads it.
+  EXPECT_EQ(send("c", true), "T02thread:2;");
+}
+
+TEST_F(Gdb, WritesRegistersAndMemory) {
+  EXPECT_EQ(send("P2=" + hex_word(0x1234)), "OK");
+  EXPECT_EQ(send("p2"), hex_word(0x1234));
+  EXPECT_EQ(send("M20000200,4:" + hex_word(0xCAFE)), "OK");
+  EXPECT_EQ(send("m20000200,4"), hex_word(0xCAFE));
+  EXPECT_EQ(send("X20000204,0:"), "OK");
+  EXPECT_EQ(send("X20000204,2:}]}#"), "OK");  // Escaped bytes: 0x7D and 0x03.
+  EXPECT_EQ(send("m20000204,2"), "7d03");
+  EXPECT_EQ(send("M20000200,4:12"), "E01");
+  EXPECT_EQ(send("mzz,4"), "E01");
+  EXPECT_EQ(send("m0,100000"), "E01");
+  EXPECT_EQ(send("P99=00000000"), "E01");
+}
+
+TEST_F(Gdb, MonitorCommands) {
+  EXPECT_EQ(send("M20000200,4:" + hex_word(0xCAFE)), "OK");
+  EXPECT_EQ(send("Z0,c4,2"), "OK");
+  EXPECT_EQ(send("c"), "T05thread:2;");
+  EXPECT_EQ(send("z0,c4,2"), "OK");
+  EXPECT_EQ(send("qRcmd,7265736574"), "OK");  // reset
+  EXPECT_EQ(send("?"), "T05thread:1;");
+  EXPECT_EQ(send("Hg1"), "OK");
+  EXPECT_EQ(send("pf"), hex_word(0x40));
+  EXPECT_EQ(send("m20000200,4"), hex_word(0xCAFE));  // Reset leaves memory alone.
+  EXPECT_FALSE(send("qRcmd,6379636c6573").empty());  // cycles
+}
+
+TEST_F(Gdb, DetachResumesEveryCore) {
+  EXPECT_EQ(send("Z0,c4,2"), "OK");
+  EXPECT_EQ(send("c"), "T05thread:2;");
+  EXPECT_EQ(send("z0,c4,2"), "OK");
+  EXPECT_EQ(send("D"), "OK");
+  EXPECT_TRUE(session_.finished());
+  EXPECT_TRUE(session_.detached());
+  board_.system().run(board_.system().now() + 1000);
+  EXPECT_GT(board_.cpu(1).reg(3), 10U);
+}
+
+}  // namespace
+}  // namespace fluffy

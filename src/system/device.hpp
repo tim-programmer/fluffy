@@ -46,13 +46,14 @@ class Device {
   // Called once, when the device is added to a system.
   virtual void attached() {}
   [[nodiscard]] System& system() const { return *system_; }
+  // Splits the device into banks that can be accessed at the same time. Consecutive words are
+  // in different banks. `count` must be a power of two, up to 256.
+  void set_banks(std::size_t count) { arbiters_.assign(count, {}); }
 
  private:
   friend class System;
   System* system_ = nullptr;
-  // Arbitration state, owned by the system.
-  Cycle free_at_ = 0;
-  std::size_t last_granted_ = static_cast<std::size_t>(-1);  // So port 0 goes first.
+  std::vector<Arbiter> arbiters_ = std::vector<Arbiter>(1);  // Owned by the system.
 };
 
 // RAM, or ROM and flash when not writable. Debug writes always succeed.
@@ -62,6 +63,7 @@ class Memory final : public Device {
     bool writable = true;
     std::uint32_t wait_states = 0;
     std::uint8_t fill = 0;
+    std::size_t banks = 1;  // See Device::set_banks.
   };
 
   // `size` must be a non-zero multiple of four.
