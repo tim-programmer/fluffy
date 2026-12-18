@@ -297,6 +297,31 @@ class Cpu final : public Master {
   void access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
                  unsigned writeback = kNoRegister, std::uint32_t written = 0);
   void loaded(unsigned reg, std::uint32_t data, std::uint32_t size, bool sign, unsigned flags);
+  // Cortex-M4 timing, as measured on an nRF52840: see "Cortex-M4 timing" in docs/AS-BUILT.md.
+  // Before each instruction, applies what the instruction before it allows, if anything.
+  void m4_before(const Op& op);
+  // Whether this load or store's address phase may be in the last one's data phase.
+  bool m4_pipelines(Addr addr) {
+    if ((m4_pending_ & kM4Pipelining) == 0) return false;
+    m4_pending_ &= static_cast<std::uint8_t>(~kM4Pipelining);
+    return ((addr >> 20) == 0xE00) == m4_access_private_;
+  }
+  // A single load or store has just finished. `reg` is the core register it loaded, if any.
+  void m4_accessed(bool write, Addr addr, unsigned reg) {
+    m4_access_end_ = t_;
+    m4_pending_ |= kM4Accessed;
+    m4_access_stored_ = write;
+    m4_access_private_ = (addr >> 20) == 0xE00;  // The private peripheral bus.
+    m4_access_loaded_ = static_cast<std::uint8_t>(reg);
+  }
+  // A branch decoded early fetches its target during the instruction before, unless that
+  // took only a cycle.
+  void m4_check_early_target() {
+    if (m4_previous_cycles_ <= 1) m4_pending_ |= kM4CheckTarget;
+  }
+  // Waits until the FPU can start `op`, as execute_fp's first step.
+  void m4_fp_issue(const Op& op);
+  void m4_fp_done(const Op& op, Cycle issue);
   void bit_band(Addr addr, std::uint32_t size, bool write, unsigned reg);
   void watch(Addr addr, std::uint32_t size, bool write);
   void forget_decoded();
@@ -399,6 +424,18 @@ class Cpu final : public Master {
   bool refilled_ = false;       // The last fetch refilled the pipeline, so nothing is decoded yet.
   Phase phase_ = Phase::Running;
   std::uint64_t instructions_ = 0;
+  // Cortex-M4 timing.
+  static constexpr std::uint8_t kM4Accessed = 1;  // The instruction just run was that one.
+  static constexpr std::uint8_t kM4Pipelining =
+      2;  // This load or store may start in its data phase.
+  static constexpr std::uint8_t kM4CheckTarget = 4;  // After a branch that refills.
+  std::uint8_t m4_pending_ = 0;                      // What m4_before has to do: kM4* bits.
+  bool m4_access_stored_ = false;
+  bool m4_access_private_ = false;        // To the private peripheral bus.
+  std::uint8_t m4_access_loaded_ = 0xFF;  // The core register it loaded, if any.
+  Cycle m4_access_end_ = 0;               // When the last single load or store finished.
+  Cycle m4_fold_it_at_ = kNever;          // An IT that starts in this cycle takes none.
+  Cycle m4_previous_cycles_ = 0;          // What the instruction before took.
 
   std::uint32_t ipsr_ = 0;
   std::uint32_t other_sp_ = 0;  // The stack pointer not in r13.
@@ -488,6 +525,11 @@ class Cpu final : public Master {
   CodePage* page_ = nullptr;  // The page being executed, if known to be current.
   Op uncached_op_;
   bool uncached_ready_ = false;
+
+  // The Cortex-M4's FPU, for timing.
+  Cycle m4_fpu_free_at_ = 0;               // When it can start another instruction.
+  Cycle m4_fpscr_ready_at_ = 0;            // When the last one's flags are in FPSCR.
+  std::array<Cycle, 32> m4_s_ready_at_{};  // When each S register's new value is ready.
 };
 
 }  // namespace fluffy

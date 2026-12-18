@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Generates random Armv7E-M instruction sequences, for comparison with QEMU. Every encoding
 // made here is one the architecture defines: none is UNPREDICTABLE, since two correct
-// emulators may then differ. Changing anything here means capturing again.
+// emulators may then differ. Changing anything here means capturing again. Built with
+// REAL_M4, for a real Cortex-M4, sequences also do what QEMU models differently.
 #pragma once
 
 #include <stdint.h>
@@ -273,8 +274,15 @@ static uint32_t control(void) {
   switch (pick(6)) {
     case 0:
       return wide(0xF3AF, 0x8000 | pick(2));  // NOP.W, YIELD.W
-    case 1:
-      return wide(0xF3BF, 0x8F0F | (pick(4) == 0 ? 2 : 4 + pick(3)) << 4);  // CLREX, barriers
+    case 1: {                                 // CLREX, barriers
+      uint32_t option = pick(4) == 0 ? 2 : 4 + pick(3);
+#ifndef REAL_M4
+      // In an IT block, an ISB that runs ends the block on a real Cortex-M4, but not on
+      // QEMU. For QEMU, a DSB instead.
+      if (option == 6 && it_left != 0) option = 4;
+#endif
+      return wide(0xF3BF, 0x8F0F | option << 4);
+    }
     case 2: {
       static const uint8_t readable[] = {0, 1, 2, 3, 5, 6, 7, 8, 16, 17, 18, 19, 20};
       return wide(0xF3EF, 0x8000 | target() << 8 | readable[pick(13)]);
@@ -291,8 +299,8 @@ static uint32_t control(void) {
 // Exclusive accesses, as a pair that should succeed, or alone.
 static uint32_t pending_store;  // STREX to follow the instruction returned, or zero.
 // A STREX alone would fail, but if r6 has become unaligned it faults first, unless (as QEMU
-// does) the failed check of the monitor comes first. So it always follows a LDREX, though
-// sometimes to another address.
+// does) the failed check of the monitor comes first. So it always follows a LDREX, and for
+// real hardware sometimes to another address.
 static uint32_t exclusive(void) {
   const uint32_t size = pick(3);  // Byte, halfword, word.
   const uint32_t offset = pick(16) * 4;
@@ -303,7 +311,15 @@ static uint32_t exclusive(void) {
   while (status == data) status = target();
   if (size == 2) {
     load = wide(0xE850 | DATA_BASE, rt << 12 | 0xF00 | offset / 4);
-    store = wide(0xE840 | DATA_BASE, data << 12 | status << 8 | (pick(4) ? offset / 4 : pick(16)));
+    // Another address only for a real Cortex-M4 (REAL_M4), which does not check it. QEMU
+    // does, so sequences for QEMU keep to the same one.
+    const uint32_t other = pick(4) ? offset / 4 : pick(16);
+#ifdef REAL_M4
+    store = wide(0xE840 | DATA_BASE, data << 12 | status << 8 | other);
+#else
+    (void)other;
+    store = wide(0xE840 | DATA_BASE, data << 12 | status << 8 | offset / 4);
+#endif
   } else {
     load = wide(0xE8D0 | DATA_BASE, rt << 12 | 0xF0F | (4 + size) << 4);
     store = wide(0xE8C0 | DATA_BASE, data << 12 | 0xF00 | (4 + size) << 4 | status);

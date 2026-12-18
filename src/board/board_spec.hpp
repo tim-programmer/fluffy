@@ -25,7 +25,8 @@ struct MemorySpec {
   std::uint8_t fill = 0;
   std::size_t banks = 1;
   std::uint8_t permissions = kPermitAll;
-  int line = 0;  // In the board file.
+  int line = 0;                    // In the board file.
+  std::vector<Addr> aliases = {};  // Further addresses where the same memory appears.
 };
 
 struct PeripheralSpec {

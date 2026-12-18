@@ -16,7 +16,7 @@ Last updated: 2026-12-18
 | M4 Multi-core and GDB | Done. CI passed. One rare timing difference remains: see Known gaps |
 | M5 Boards, SVD and the C interface | Done. Both exit tests pass |
 | M6 Cortex-M4 integer | Done. Random sequences agree with QEMU |
-| M7 Cortex-M4 FPU and timing | FPU done: random sequences and a system test agree with QEMU. Timing follows the published figures; measuring it needs an M4 board |
+| M7 Cortex-M4 FPU and timing | Done. Random sequences agree with an nRF52840 bit for bit, and all 242 timing probes agree cycle for cycle |
 | M8 to M12 | Not started |
 
 ## What exists
@@ -57,8 +57,12 @@ Last updated: 2026-12-18
   probes. `hw/dual`: random code on both RP2040 cores at once. `hw/fetch`: a trace of which
   core uses which RAM bank in each cycle. All run from RAM through `hw/capture.sh`, and the
   tests replay the captures of the first three.
-- `tests/firmware/compare_v7m.c`: random Armv7E-M sequences, compared with QEMU. See
-  Verification against QEMU. `tests/firmware/system_v7m.c` checks the M4's system registers,
+- `hw/nrf52`: programs run from RAM on a nice!nano's nRF52840 through its UF2 bootloader,
+  with no debugger, and on Fluffy with `hw/nrf52/board.toml`. `timing` holds 242 probes,
+  `itblock` directed `IT` block cases, and `compare` builds `compare_v7m.c` for the real
+  chip. `capture.sh` keeps their results in `hw/captures`, and the tests replay them all.
+- `tests/firmware/compare_v7m.c`: random Armv7E-M sequences, compared with QEMU and with the
+  nRF52840. See Verification against QEMU. `tests/firmware/system_v7m.c` checks the M4's system registers,
   and `tests/firmware/fp_v7m.c` the FPU's.
 - `bench`: a build target that measures speed.
 - Unit tests using GoogleTest. Firmware tests need the Arm toolchain. `tests/sample_timer.hpp` is an example vendor peripheral.
@@ -120,9 +124,12 @@ the same area of code:
 | 2026-12-18 | Everything is built as position-independent code, with `-fno-semantic-interposition` | Needed for the shared library. The flag keeps the speed |
 | 2026-12-18 | Setting a freshly reset core's PC from C skips its vector table | As Unicorn users expect. Firmware still starts from its vectors otherwise |
 | 2026-12-18 | Cortex-M4 timing uses the M0+ figures, with a few changes, until M7 | M6 is about behaviour. M7 measures and models the M4's timing |
-| 2026-12-18 | QEMU's `mps2-an386` is the reference for random Armv7E-M sequences | No Cortex-M4 board is attached yet. QEMU runs only as a separate program, and its outputs are kept as captures |
-| 2026-12-18 | Unaligned accesses go to the bus as single bytes | Simple, and right for devices. M7 will time them as the M4 does |
-| 2026-12-18 | `STREX` succeeds only at the address of the last `LDREX` | The architecture allows either. Real cores check, and so does QEMU |
+| 2026-12-18 | QEMU's `mps2-an386` is the reference for random Armv7E-M sequences | QEMU runs only as a separate program, and its outputs are kept as captures. The nRF52840 settles where QEMU and the Cortex-M4 differ |
+| 2026-12-18 | Unaligned accesses go to the bus as single bytes | Simple, and right for devices. Direct memory times them as the M4 does |
+| 2026-12-18 | `STREX` succeeds after any `LDREX`, whatever the address | Measured on an nRF52840. The architecture allows either. QEMU checks the address |
+| 2026-12-18 | The nRF52840 of a nice!nano is the Cortex-M4 reference | It is a Cortex-M4F r0p1. Programs go through its UF2 bootloader, so no debugger is needed, and the bootloader is never touched |
+| 2026-12-18 | Cortex-M4 timing is measured from RAM, through the Code RAM alias at `0x00800000` | Instructions are then fetched by the I-Code bus, as from flash, but with no wait states or cache to model |
+| 2026-12-18 | Board files can map a memory at further addresses (`aliases`) | The nRF52840's RAM appears at two addresses |
 | 2026-12-18 | Floating point is Fluffy's own software implementation, not the host's | Bit-exact on every host and compiler, with Arm's NaN, flush-to-zero and flag rules. Checked against the host on 800,000 random cases |
 | 2026-12-18 | A new floating-point context takes all of `FPSCR` from `FPDSCR`, so its flags start clear | As QEMU does. Not yet checked on hardware |
 | 2026-12-18 | A fault while saving late leaves `LSPACT` set, so the instruction starts the save again after the fault | As QEMU does, and as TI's Cortex-M4F documentation describes. Not yet checked on hardware |
@@ -150,9 +157,44 @@ Each rule is listed here as published, measured or estimated.
 | Cortex-M0+ | Instruction fetches from memory with wait states | Estimated |
 | Bus | Round robin per bank, and each lost arbitration costs one cycle | Measured on the RP2040 |
 | Cortex-M0+ | Another core's `SEV` ends `WFE` 5 cycles later | Measured. The split into 3 cycles of delay and 2 of waking is estimated |
-| Cortex-M4 | Everything: the M0+ figures, but multiply-accumulate takes one more cycle, division 2 to 12, `LDRD` and `STRD` 3, and loading the PC 2 more | Estimated. Measuring needs an M4 board |
-| Cortex-M4 | FPU instructions: 1 cycle, but `VMLA` to `VNMLS` and `VFMA` to `VFNMS` 3, `VDIV` and `VSQRT` 14, `VMOV` with two core registers 2, and loads and stores 1 plus 1 per word | Published (Cortex-M4 TRM r0p1, FPU instruction timing). How they overlap other instructions is not modelled |
-| Cortex-M4 | Saving floating-point state: 1 cycle per word, at entry or late | Estimated |
+| Cortex-M4 | Instructions from RAM through the Code RAM alias, as listed under Cortex-M4 timing | Measured on an nRF52840 |
+| Cortex-M4 | Exception entry, return and tail-chaining, with and without floating-point state, saved at once or late | Measured on an nRF52840 |
+| Cortex-M4 | Code fetched from the system bus (`0x20000000`), flash wait states and caches | Not modelled: fetches take no time |
+| Cortex-M4 | Late arrival, preemption, interrupts during long instructions, sleep, SysTick and device interrupts | The M0+ figures. Estimated |
+
+### Cortex-M4 timing
+
+As measured on an nRF52840, from RAM with no wait states:
+
+- Most instructions take 1 cycle, multiplies and multiply-accumulates included. `MRS`, `MSR`,
+  `DSB` and `DMB` take 1, and `ISB` 3.
+- A single load or store takes 2 cycles, an address phase and a data phase. The next one's
+  address phase is in that data phase if both use the same bus (the private peripheral bus
+  or not), and its address does not come from what the first loaded, so a run of them takes
+  one cycle each and one more. Any instruction that does not use memory can run in a store's
+  data phase, but after a load only `NOP` can. `LDRD`, `STRD`, `LDM`, `STM`, `PUSH` and `POP`
+  take 1 cycle and one per word, and do not overlap. Unaligned accesses are made of aligned
+  pieces: a word at an odd address is three, other unaligned words and halfwords two.
+- `B`, `B<cond>` and `BL` take 2 cycles. `CBZ` taken, `BX`, `BLX` and moves to the PC take 3,
+  loads of the PC 4 or more, `POP {PC}` 1 and one per word and 3, and `TBB` and `TBH` 6. A
+  branch takes a cycle more if it lands on a 32-bit instruction at an odd halfword, unless
+  it was decoded early (`B`, `B<cond>`, `BL`) and the instruction before took more than a
+  cycle.
+- `IT` takes no time after a 16-bit instruction that took its own single cycle outside an
+  `IT` block, except `MULS`. Otherwise it takes 1.
+- `SDIV` and `UDIV` take 2 cycles if the dividend is zero, 3 if the divisor has more
+  significant bits, and otherwise 5 and one for every 4 bits more that the dividend has.
+- The FPU runs beside the core, which waits only to start another floating-point
+  instruction or to use a result. `VDIV` and `VSQRT` keep the FPU busy for 14 cycles,
+  multiply-accumulates for 3, and the rest for 1. Results are ready a cycle after that,
+  except that moves, `VABS` and `VNEG` are ready at once, and so are `VCMP`'s flags. A
+  multiply-accumulate reads its accumulator a cycle late. `VSTR` needs its value at the
+  start, and `VPUSH` and `VSTM` each register as it is stored.
+- Returning from an exception takes no extra cycle for `BX LR` and no idle cycles while
+  restoring. Tail-chaining takes 4 cycles, and a store to the system registers is acted on a
+  cycle later. Saving floating-point state late takes a cycle more than its 17 stores.
+
+Interrupt entry already matched: the M0+ rules with the M4's frames.
 
 ### How Cortex-M0+ interrupts are timed
 
@@ -209,6 +251,32 @@ Found this way:
 
 Not compared with hardware: device interrupts and `SEVONPEND`.
 
+### nRF52840
+
+`hw/nrf52` runs programs from RAM on the nRF52840 of a nice!nano, a Cortex-M4F r0p1. A
+loader in flash after the SoftDevice copies the program to RAM and runs it. When the program
+returns, the loader writes its results to a flash page that `CURRENT.UF2` shows, and goes
+back to the bootloader. `run.sh` copies a UF2 file to the drive and reads the results back.
+On Fluffy the same ELF starts from its own vectors and writes its results with
+semihosting. The results must be identical.
+
+- `compare`: `compare_v7m.c` built with `REAL_M4`, which allows what QEMU gets wrong. Ten
+  seeds of 4,096 sequences agree exactly, with the FPU.
+- `itblock`: 13 cases of barriers in `IT` blocks.
+- `timing`: 242 probes of instruction and exception timing, read with the DWT cycle counter.
+
+All agree exactly and are replayed by the tests. Found this way:
+
+- Late saving needs both `LSPEN` and `ASPEN`. With `LSPEN` alone, floating-point state is
+  saved at entry. QEMU saves it late.
+- `STREX` succeeds after any `LDREX`: the local monitor does not check the address. QEMU
+  checks.
+- An `ISB` that runs inside an `IT` block ends the block, so the instructions left in it run
+  unconditionally. `DSB`, `DMB` and an `ISB` that is skipped do not. QEMU follows the
+  architecture.
+- All of the timing rules above. The published figures were wrong for `MLA` (1 cycle, not
+  2), and said nothing of overlap.
+
 ## Verification against QEMU
 
 `tests/firmware/compare_v7m.c` runs random Armv7E-M sequences: data processing, saturating,
@@ -236,6 +304,10 @@ Found this way:
 - A new floating-point context took only the modes from `FPDSCR`, leaving old flags.
 - A fault while saving late cleared `LSPACT`, so the save was not tried again.
 
+Where QEMU differs from the Cortex-M4, so the generator avoids it unless `REAL_M4` is set:
+`LSPEN` without `ASPEN`, `STREX` to another address than the `LDREX`, and `ISB` in an `IT`
+block. See nRF52840 above.
+
 Where QEMU differs from the architecture, so the generator avoids it:
 
 - When a division by zero traps, QEMU can lose earlier writes to the destination register.
@@ -254,7 +326,8 @@ Where QEMU differs from the architecture, so the generator avoids it:
 `cmake --build --preset gcc --target bench` runs about 135 to 139 million instructions per
 second on the development machine, down from about 145 at milestone 3. The cause is not yet
 found. Hooks, board files and the M4 changed nothing measurable. The same program built for
-the M4 runs at about 100 million.
+the M4 runs at about 83 million, down from about 98 before its timing was measured: noting
+each load, store and branch for the next instruction costs about 15%.
 A simple loop runs at about 145 million. Link-time optimisation accounts for about 40%.
 
 Two busy cores run at about 27 million instructions per second in total, five times slower
@@ -310,11 +383,18 @@ bootloader, so tests need no debugger. From the datasheet, section
 2.4.1.2: 26 interrupts, 8 MPU regions, `VTOR`, single-cycle multiplier and
 single-cycle I/O port.
 
-### Tenstar Pro Micro nRF52840
+### nice!nano nRF52840
 
-Candidate M4 reference board. Over USB it identifies as an Adafruit Feather nRF52840
-Express (`239a:8029`), which comes from its firmware and does not prove what the
-hardware is. The ID registers, core revision and bootloader have not been read yet.
+The Cortex-M4 reference board, a Pro Micro-style nice!nano. Its UF2 bootloader (Adafruit
+0.6.0, Board-ID `nRF52840-nicenano`, USB `239a:00b3`) sits with Nordic's S140 SoftDevice
+6.1.1, so applications start at `0x26000`. `CPUID` reads `0x410FC241` (Cortex-M4 r0p1) and
+`MVFR0` `0x10110021`. RAM is at `0x20000000`, and again at `0x00800000` for instruction
+fetches.
+
+`hw/nrf52` writes only the application area and the results page (`0xA8000` to `0xAC000`),
+and checks both ranges before erasing. Writing `0x57` to `GPREGRET` and resetting returns
+to the bootloader. The kernel caches `CURRENT.UF2`, so `run.sh` mounts the drive afresh for
+each read.
 
 The board has no built-in debugger. Do not use `nrfjprog --recover` or a mass erase:
 either would wipe the bootloader.
@@ -338,8 +418,11 @@ either would wipe the bootloader.
 - The board file's `irqs` key for a core-control peripheral holds one line for all cores.
 - The sanitizer build skips the two-core replays with code-only direct memory, which take
   over eight minutes each. `Firmware.SeveralCoresByEveryMemoryPath` covers that path.
-- No Cortex-M4 board is attached, so the M4 is compared with QEMU only, and its timing is
-  estimated.
+- Cortex-M4 timing is measured only from RAM through the Code RAM alias. Fetches from the
+  system bus, flash wait states and caches take no time. Late arrival, preemption, sleep and
+  device interrupts use the M0+ rules.
+- Unaligned accesses that go over the bus rather than to direct memory are made as single
+  bytes, so they take longer than on a Cortex-M4.
 - The Cortex-M33 (M8 onwards) is not built. Asking for one fails.
 - The M4's `ID_*` feature registers read as zero.
 - An exclusive monitor belongs to its core. A store by another core does not clear it.

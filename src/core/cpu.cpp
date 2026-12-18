@@ -15,6 +15,8 @@
 #include <string>
 #include <utility>
 
+#include "core/m4_timing.hpp"
+
 namespace fluffy {
 namespace {
 
@@ -30,6 +32,8 @@ constexpr std::uint32_t kReturnThreadProcess = 0xFFFF'FFFD;
 
 // Cycles beyond the first, and beyond any bus accesses.
 constexpr Cycle kBranchExtra = 1;
+// On the Cortex-M4, a branch to an address from a register takes 3 cycles, not 2.
+constexpr Cycle kRegisterBranchExtra = 2;
 constexpr Cycle kBranchLinkExtra = 2;
 constexpr Cycle kSpecialExtra = 2;
 constexpr std::uint8_t kPopPcExtra = 2;
@@ -86,6 +90,9 @@ constexpr Cycle kWakeExtra = 1;
 constexpr Cycle kMaskedWakeExtra = 2;
 // From a handler returning to the next handler's vector being fetched, with no stacking.
 constexpr Cycle kTailChainDelay = 6;
+// The Cortex-M4 differs, as measured on an nRF52840: BX LR returning takes no extra cycle,
+// restoring has no idle cycles, and tail-chaining takes 4.
+constexpr Cycle kM4TailChainDelay = 4;
 // The same, from an interrupt that arrives too late to preempt the handler, but before the
 // registers have been restored.
 constexpr Cycle kLateTailChainDelay = 3;
@@ -194,6 +201,13 @@ void Cpu::reset(Cycle at) {
   fpscr_ = cpacr_ = fpcar_ = fpdscr_ = 0;
   fpccr_ = config_.fpu ? kFpccrAspen | kFpccrLspen : 0;
   fpca_ = false;
+  m4_access_stored_ = m4_access_private_ = false;
+  m4_pending_ = 0;
+  m4_access_end_ = m4_fpu_free_at_ = m4_fpscr_ready_at_ = 0;
+  m4_access_loaded_ = kNoRegister;
+  m4_fold_it_at_ = kNever;
+  m4_previous_cycles_ = 0;
+  m4_s_ready_at_.fill(0);
   event_at_ = kNever;
   event_ = sleep_on_exit_ = send_event_on_pend_ = false;
   attention_ = yield_ = uncached_ready_ = false;
@@ -760,6 +774,7 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
   if (x.after == After::Pop &&
       !((x.registers >> 15) != 0 && returns_from_exception(x.data[x.count - 1U]))) {
     refill(x.extra);
+    if (v7_ && (x.registers >> 15) != 0) m4_pending_ |= kM4CheckTarget;
   } else {
     t_ += x.extra;
   }
@@ -813,7 +828,7 @@ void Cpu::complete(const BusResult& result) {
 
 // Moves on to the next word of the current transfer.
 void Cpu::finish_word() {
-  if (transfer_.index++ == 0 && transfer_.after == After::Unstack && !transfer_.fault) {
+  if (transfer_.index++ == 0 && transfer_.after == After::Unstack && !transfer_.fault && !v7_) {
     t_ += kFirstUnstackExtra;
   }
 }
@@ -856,6 +871,13 @@ void Cpu::finish_transfer() {
   }
 
   if (x.writeback != kNoRegister) regs_[x.writeback] = x.written;
+  if (v7_ && x.count == 1) {  // A single load or store that the next may overlap.
+    if (x.after == After::Store || x.after == After::FpLoad) {
+      m4_accessed(x.after == After::Store, x.addr, kNoRegister);
+    } else if (x.after == After::Load && x.registers != 15) {
+      m4_accessed(false, x.addr, x.registers);
+    }
+  }
   switch (x.after) {
     case After::Store:
     case After::StoreMultiple:
@@ -1106,9 +1128,11 @@ void Cpu::enter(std::uint32_t return_address) {
   // CCR.STKALIGN, always set on the M0+, pads the frame to 8 bytes.
   const bool align = (ccr_ & 0x200) != 0;
   // With floating-point state, the frame has room for S0 to S15 and FPSCR. They are saved
-  // now, or later if they are used, as FPCCR.LSPEN says.
+  // now, or later if they are used. The Cortex-M4 saves them later only if FPCCR has both
+  // LSPEN and ASPEN: measured on an nRF52840, where LSPEN alone saves them now.
   const bool fp_frame = fpca_;
-  const bool lazy = fp_frame && (fpccr_ & kFpccrLspen) != 0;
+  const bool lazy =
+      fp_frame && (fpccr_ & (kFpccrLspen | kFpccrAspen)) == (kFpccrLspen | kFpccrAspen);
   const Addr frame = (sp - (fp_frame ? 0x68 : 0x20)) & (align ? ~7U : ~3U);
   begin(After::Stack, frame, fp_frame && !lazy ? 25 : 8, true);
   std::copy_n(regs_.begin(), 4, transfer_.data.begin());
@@ -1197,9 +1221,9 @@ void Cpu::exception_return(std::uint32_t value) {
   nvic_.deactivate(ipsr_);
   const unsigned next = nvic_.next(execution_priority());
   if (next != 0) {
-    tail_chain(
-        next, value,
-        urgent == kNever ? t_ + kTailChainDelay : std::max(urgent, t_ + 1) + kLateTailChainDelay);
+    tail_chain(next, value,
+               urgent == kNever ? t_ + (v7_ ? kM4TailChainDelay : kTailChainDelay)
+                                : std::max(urgent, t_ + 1) + kLateTailChainDelay);
     return;
   }
   attention_ = true;
@@ -1238,7 +1262,7 @@ void Cpu::restore(std::uint32_t value) {
   const bool fp_state = (value & kReturnBasicFrame) == 0 && (fpccr_ & kFpccrLspact) == 0;
   begin(After::Unstack, process ? other_sp_ : regs_[kSp], fp_state ? 25 : 8, false);
   transfer_.registers = value;
-  transfer_.extra = kReturnExtra;
+  transfer_.extra = v7_ ? 0 : kReturnExtra;
 }
 
 // Raises a HardFault for the current instruction.
@@ -1274,6 +1298,37 @@ Action Cpu::advance(Cycle now, Cycle horizon) {
                        instruction_limit_ != kNever;
   if (v7_) return careful ? run<true, true>(horizon) : run<false, true>(horizon);
   return careful ? run<true, false>(horizon) : run<false, false>(horizon);
+}
+
+// What the Cortex-M4 overlaps, as measured on an nRF52840:
+// - A single load or store takes an address phase and a data phase. The next one's address
+//   phase can be in that data phase, if it uses the same bus (the private peripheral bus or
+//   not) and its address does not come from what was loaded.
+// - Any instruction that does not use memory can run in a store's data phase. After a load,
+//   only NOP can.
+// - A branch takes a cycle more if it lands on a 32-bit instruction at an odd halfword,
+//   which takes two fetches, unless it was decoded early and the instruction before it took
+//   long enough to fetch both.
+[[gnu::always_inline]] inline void Cpu::m4_before(const Op& op) {
+  const std::uint8_t pending = m4_pending_;
+  m4_pending_ = 0;
+  if ((pending & kM4CheckTarget) != 0 && (pc_ & 2) != 0 && is_wide_kind(op)) ++t_;
+  if ((pending & kM4Accessed) == 0 || t_ != m4_access_end_) return;
+  switch (m4::kind_of(op)) {
+    case m4::Kind::Single:
+      if (m4_access_loaded_ == kNoRegister || !m4::addresses_with(op, m4_access_loaded_)) {
+        m4_pending_ = kM4Pipelining;
+      }
+      break;
+    case m4::Kind::Nop:
+      --t_;  // Taken back as it starts.
+      break;
+    case m4::Kind::Other:
+      if (m4_access_stored_) --t_;
+      break;
+    case m4::Kind::Memory:
+      break;
+  }
 }
 
 // `Careful` adds the timing of fetches, and stopping for a debugger. It is left out when
@@ -1394,12 +1449,21 @@ Action Cpu::run(Cycle horizon) {
       const bool ahead = Careful && std::exchange(fetched_ahead_, false);
       const std::uint64_t count = instructions_;
       if constexpr (V7) {
+        const Cycle start = t_;  // Before any overlap with the instruction before.
+        if (m4_pending_ != 0) m4_before(*op);
         instruction_it_ = itstate_;
         if (itstate_ != 0) [[unlikely]] {
           execute_it(*op);
         } else {
           execute<true>(*op);
         }
+        // An IT after a 16-bit instruction that took a cycle of its own, outside an IT
+        // block, takes none, as measured on an nRF52840. MULS is the exception.
+        m4_previous_cycles_ = t_ - start;
+        m4_fold_it_at_ = m4_previous_cycles_ == 1 && instruction_it_ == 0 &&
+                                 m4::kFoldsIt[static_cast<unsigned>(op->kind)]
+                             ? t_
+                             : kNever;
       } else {
         execute<false>(*op);
       }
@@ -1593,6 +1657,18 @@ template <bool V7>
   const auto branch = [&](std::uint32_t target) {
     pc_ = target;
     refill(kBranchExtra);
+    // Decoded early, so the Cortex-M4 fetches its target during the instruction before,
+    // unless that takes only a cycle.
+    if constexpr (V7) m4_check_early_target();
+  };
+  const auto register_branch = [&](std::uint32_t target) {
+    pc_ = target;
+    if constexpr (V7) {
+      refill(kRegisterBranchExtra);
+      m4_pending_ |= kM4CheckTarget;
+    } else {
+      refill(kBranchExtra);
+    }
   };
 
   if (op.kind == OpKind::Bkpt || op.kind == OpKind::Sev) {
@@ -1715,10 +1791,10 @@ template <bool V7>
       set_reg(op.a, read(op.c));
       break;
     case OpKind::AddToPc:
-      branch((pc + read(op.c)) & ~1U);
+      register_branch((pc + read(op.c)) & ~1U);
       break;
     case OpKind::MovToPc:
-      branch(read(op.c) & ~1U);
+      register_branch(read(op.c) & ~1U);
       break;
     case OpKind::Bx:
       if (returns_from_exception(read(op.c))) {
@@ -1726,16 +1802,16 @@ template <bool V7>
           again();
           break;
         }
-        t_ += kBranchExtra;
+        if constexpr (!V7) t_ += kBranchExtra;
       } else {
-        refill(kBranchExtra);
+        register_branch(pc_);
       }
       branch_exchange(read(op.c));
       break;
     case OpKind::Blx: {
       const std::uint32_t target = read(op.c);
       regs_[kLr] = pc_ | 1;
-      refill(kBranchExtra);
+      register_branch(pc_);
       pc_ = target & ~1U;
       thumb_ = (target & 1) != 0;
       if (!thumb_) attention_ = true;
@@ -1750,7 +1826,8 @@ template <bool V7>
     case OpKind::Bl:
       regs_[kLr] = (pc_ + 2) | 1;
       pc_ = pc + op.imm;
-      refill(kBranchLinkExtra);
+      refill(V7 ? kBranchExtra : kBranchLinkExtra);  // 2 cycles on the Cortex-M4, as B.
+      if constexpr (V7) m4_check_early_target();
       break;
 
     case OpKind::LdrLiteral:
@@ -1826,7 +1903,8 @@ template <bool V7>
         transfer_.writeback = static_cast<std::uint8_t>(base);
         transfer_.written = transfer_.addr + count * 4;
       }
-      if (op.kind == OpKind::PopPc) transfer_.extra = kPopPcExtra;
+      // On the Cortex-M4, POP {PC} takes a cycle more, as measured on an nRF52840.
+      if (op.kind == OpKind::PopPc) transfer_.extra = kPopPcExtra + (V7 ? 1 : 0);
       break;
     }
 
@@ -1894,19 +1972,21 @@ template <bool V7>
     case OpKind::Wfi:
       if (!wait_for_pending(nvic_.active_priority())) phase_ = Phase::Sleeping;
       break;
+    // On the Cortex-M4, MRS, MSR, DSB and DMB take one cycle, as measured on an nRF52840,
+    // and ISB three. On the M0+, all take three.
     case OpKind::Mrs:
       pc_ += 2;
-      refetch(kSpecialExtra);
+      if (!V7) refetch(kSpecialExtra);
       set_reg(op.a, read_special(op.imm));
       break;
     case OpKind::Msr:
       pc_ += 2;
-      refetch(kSpecialExtra);
+      if (!V7) refetch(kSpecialExtra);
       write_special(op.imm, read(op.b), op.c);
       break;
     case OpKind::Barrier:
       pc_ += 2;
-      refetch(kSpecialExtra);
+      if (!V7 || op.imm == kIsb) refetch(kSpecialExtra);
       break;
     case OpKind::Breakpoint:
     case OpKind::Hooked:
@@ -1963,6 +2043,10 @@ void Cpu::execute_it(const Op& op) {
     ++instructions_;
     return;
   }
+  // On the Cortex-M4, an ISB that runs ends the IT block: the instructions left in it run
+  // whatever their conditions. Measured on an nRF52840. DSB and DMB do not, nor does an
+  // ISB that is skipped.
+  if (op.kind == OpKind::Barrier && op.imm == kIsb) itstate_ = 0;
   if (!sets_flags_outside_it(op.kind)) {
     execute<true>(op);
     return;

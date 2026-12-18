@@ -173,6 +173,9 @@ MemorySpec read_memory(const toml::Value& table) {
   reader.integer("wait-states", memory.wait_states, 0, 255);
   reader.integer("fill", memory.fill, 0, 255);
   reader.integer("banks", memory.banks, 1, 256);
+  std::vector<unsigned> aliases;
+  reader.integers("aliases", aliases, 0xFFFF'FFFFU);
+  memory.aliases.assign(aliases.begin(), aliases.end());
   if (const toml::Value* access = reader.get("access")) {
     memory.permissions = permissions(*access, "[[memory]]");
   }
@@ -279,9 +282,16 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
     Addr base;
     std::uint64_t size;
     int line;
+    bool alias = false;  // Shares its name with the memory it aliases.
   };
   std::vector<Placed> placed;
-  for (const MemorySpec& m : spec.memories) placed.push_back({&m.name, m.base, m.size, m.line});
+  for (const MemorySpec& m : spec.memories) {
+    placed.push_back({&m.name, m.base, m.size, m.line});
+    for (const Addr alias : m.aliases) {
+      placed.push_back(
+          {.name = &m.name, .base = alias, .size = m.size, .line = m.line, .alias = true});
+    }
+  }
   for (std::size_t i = 0; i < spec.peripherals.size(); ++i) {
     const PeripheralSpec& p = spec.peripherals[i];
     placed.push_back({&p.name, p.base, p.size, p.table.line});
@@ -307,7 +317,7 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
     }
     for (std::size_t j = 0; j < i; ++j) {
       const Placed& b = placed[j];
-      if (*a.name == *b.name)
+      if (*a.name == *b.name && !a.alias)
         throw BoardFileError(a.line, "the name " + *a.name + " is used twice");
       if (overlap(a.base, a.size, b.base, b.size)) {
         throw BoardFileError(a.line, *a.name + " overlaps " + *b.name);

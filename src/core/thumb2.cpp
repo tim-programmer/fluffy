@@ -561,7 +561,7 @@ Op branch_control(std::uint32_t hw1, std::uint32_t hw2) {
         case 4:
         case 5:
         case 6:
-          return {.kind = K::Barrier};
+          return {.kind = K::Barrier, .imm = bits(hw2, 7, 4)};  // DSB, DMB, ISB
         default:
           return undefined();
       }

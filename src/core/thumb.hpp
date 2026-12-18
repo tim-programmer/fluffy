@@ -79,7 +79,7 @@ enum class OpKind : std::uint8_t {
   Sev,
   Mrs,
   Msr,
-  Barrier,
+  Barrier,  // On Armv7-M, imm is the option's top bits: 4 DSB, 5 DMB, kIsb ISB.
 
   // --- Armv7-M ---
   // Operands are packed as listed. "Rd" etc. are register numbers; `S` sets flags.
@@ -211,6 +211,8 @@ struct Op {
   std::uint8_t c = 0;
   std::uint32_t imm = 0;
 };
+
+inline constexpr std::uint32_t kIsb = 6;  // Barrier's imm for ISB.
 
 // Flags in Op::c for Armv7-M kinds.
 inline constexpr std::uint8_t kS = 1;       // Sets flags.

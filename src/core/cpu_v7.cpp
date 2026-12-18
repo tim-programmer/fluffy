@@ -11,6 +11,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 #include "core/cpu.hpp"
 
@@ -21,7 +22,11 @@ constexpr unsigned kSp = 13;
 
 constexpr Cycle kBranchExtra = 1;
 constexpr std::uint8_t kLoadPcExtra = 2;
-constexpr Cycle kRecognitionDelay = 3;
+// A branch to an address from a register, or one not decoded early, such as CBZ: 3 cycles.
+constexpr Cycle kRefillExtra = 2;
+constexpr Cycle kTableExtra = 4;  // TBB and TBH, after the load: 6 cycles in all.
+// From a store to the system registers to the core acting on it, as measured on an nRF52840.
+constexpr Cycle kWriteRecognitionDelay = 1;
 constexpr Cycle kUnmaskDelay = 1;
 
 constexpr Addr kIctr = 0xE000'E004;
@@ -300,7 +305,8 @@ void Cpu::loaded(unsigned reg, std::uint32_t data, std::uint32_t size, bool sign
   if (sign && size < 4) data = sign_extend(data, size * 8);
   if ((flags & kTable) != 0) {
     pc_ = instruction_ + 4 + data * 2;
-    refill(kBranchExtra);
+    refill(kTableExtra);
+    m4_pending_ |= kM4CheckTarget;
     return;
   }
   if (reg != 15) {
@@ -311,6 +317,7 @@ void Cpu::loaded(unsigned reg, std::uint32_t data, std::uint32_t size, bool sign
     t_ += kBranchExtra;
   } else {
     refill(kLoadPcExtra);
+    m4_pending_ |= kM4CheckTarget;
   }
   branch_exchange(data);
 }
@@ -325,6 +332,11 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
     raise(Fault::Unaligned);
     return;
   }
+  // Its address phase is in the data phase of the load or store before it.
+  if (m4_pipelines(addr)) --t_;
+  // Whether the next load or store may overlap this one.
+  const bool overlappable = write || (reg != 15 && (flags & kTable) == 0);
+  const unsigned loaded_reg = write ? kNoRegister : reg;
   const bool privileged_access = privileged() && (flags & kUnprivileged) == 0;
   std::uint32_t data = 0;
   if (write) data = size == 4 ? regs_[reg] : regs_[reg] & ((1U << (size * 8)) - 1);
@@ -344,6 +356,7 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
       return;
     }
     if (writeback != kNoRegister) regs_[writeback] = written;
+    if (overlappable) m4_accessed(write, addr, loaded_reg);
     if (!write) loaded(reg, data, size, sign, flags);
     return;
   }
@@ -370,8 +383,11 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
     return;
   }
   if (direct(addr, size, write, data)) {
-    if (!aligned) ++t_;  // Made as two accesses.
+    // Made as aligned pieces: two halfwords, or a byte, a halfword and a byte, for a word;
+    // two bytes for a halfword.
+    if (!aligned) t_ += size == 4 && (addr & 1) != 0 ? 2 : 1;
     if (writeback != kNoRegister) regs_[writeback] = written;
+    if (overlappable) m4_accessed(write, addr, loaded_reg);
     if (!write) loaded(reg, data, size, sign, flags);
     return;
   }
@@ -431,9 +447,10 @@ void Cpu::execute_v7(const Op& op) {
   const auto write = [&](unsigned n, std::uint32_t value) {
     regs_[n] = n == kSp ? value & ~3U : value;
   };
-  const auto branch = [&](std::uint32_t target) {
+  const auto branch = [&](std::uint32_t target) {  // B.W and B<c>.W, decoded early.
     pc_ = target;
     refill(kBranchExtra);
+    m4_check_early_target();
   };
   const bool s = (op.c & kS) != 0;
   const auto logical = [&](std::uint32_t value, bool carry) {
@@ -506,10 +523,15 @@ void Cpu::execute_v7(const Op& op) {
   };
 
   switch (op.kind) {
-    case OpKind::Cbz:
-      if ((regs_[op.a] == 0) == (op.c == 0)) branch(pc + op.imm);
+    case OpKind::Cbz:  // Unlike B, it is not decoded early, so it refills: 3 cycles taken.
+      if ((regs_[op.a] == 0) == (op.c == 0)) {
+        pc_ = pc + op.imm;
+        refill(kRefillExtra);
+        m4_pending_ |= kM4CheckTarget;
+      }
       break;
     case OpKind::It:
+      if (t_ - 1 == m4_fold_it_at_) --t_;  // Folded into the instruction before.
       itstate_ = static_cast<std::uint8_t>(op.imm);
       break;
     case OpKind::CpsV7:
@@ -689,13 +711,11 @@ void Cpu::execute_v7(const Op& op) {
     case OpKind::MulW:
       regs_[op.a] = regs_[op.b] * regs_[op.c];
       break;
-    case OpKind::Mla:
+    case OpKind::Mla:  // One cycle, as measured on an nRF52840, though the TRM gives two.
       regs_[op.a] = regs_[op.b] * regs_[op.c] + regs_[op.imm];
-      ++t_;
       break;
     case OpKind::Mls:
       regs_[op.a] = regs_[op.imm] - regs_[op.b] * regs_[op.c];
-      ++t_;
       break;
     case OpKind::LongMul: {
       const unsigned high = op.imm & 0xFF;
@@ -767,8 +787,15 @@ void Cpu::execute_v7(const Op& op) {
             static_cast<std::uint32_t>(static_cast<std::int32_t>(n) / static_cast<std::int32_t>(m));
       }
       regs_[op.a] = result;
-      // From 2 to 12 cycles, ending early when the quotient is small.
-      t_ += 1 + std::min<Cycle>(10, static_cast<Cycle>(32 - std::countl_zero(result)) / 3);
+      // From 2 to 12 cycles, as measured on an nRF52840: 2 if the dividend is zero, 3 if
+      // the divisor is the longer, and otherwise 5 and one for every 4 bits the dividend is
+      // longer. Signed division goes by the magnitudes.
+      const bool sign = op.kind == OpKind::Sdiv;
+      const auto magnitude = [&](std::uint32_t v) {
+        return sign && static_cast<std::int32_t>(v) < 0 ? 0 - v : v;
+      };
+      const int longer = std::countl_zero(magnitude(m)) - std::countl_zero(magnitude(n));
+      t_ += n == 0 ? 1 : longer < 0 ? 2 : 4 + static_cast<Cycle>(longer) / 4;
       break;
     }
     case OpKind::Clz:
@@ -936,7 +963,9 @@ void Cpu::execute_v7(const Op& op) {
         raise(Fault::Unaligned);
         break;
       }
-      const bool pass = exclusive_ && exclusive_addr_ == addr;
+      // The Cortex-M4's local monitor does not check the address: a STREX passes after any
+      // LDREX. Measured on an nRF52840. QEMU checks.
+      const bool pass = exclusive_;
       exclusive_ = false;
       if (!pass) {
         regs_[op.a] = 1;
@@ -961,7 +990,7 @@ void Cpu::execute_v7(const Op& op) {
         const bool to_pc = (op.imm >> 15) != 0;
         begin(to_pc ? After::Pop : After::LoadMultiple, start, count, false);
         transfer_.registers = op.imm;
-        if (to_pc) transfer_.extra = kLoadPcExtra;
+        if (to_pc) transfer_.extra = kLoadPcExtra + 1;  // As POP {PC}.
       }
       transfer_.base = op.b;
       if ((op.c & kWriteback) != 0) {
@@ -1146,7 +1175,7 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
   }
   attention_ = true;
   const Cycle written = t_ + 1;  // Writes take effect at the end of the access.
-  const Cycle ready = t_ + kRecognitionDelay;
+  const Cycle ready = t_ + kWriteRecognitionDelay;
   const auto byte_written = [&](unsigned i) { return (lanes >> (8 * i) & 0xFF) != 0; };
   if (addr >= kIpr && addr < kIprEnd) {
     for (unsigned i = 0; i < 4; ++i) {

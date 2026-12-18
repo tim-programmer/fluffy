@@ -469,7 +469,8 @@ Cycle m4f_cycles(std::uint32_t instruction, unsigned count) {
   return stopped;
 }
 
-// The Cortex-M4 TRM's figures for FPU instructions, in sequences with nothing to wait for.
+// Cycles for FPU instructions in a row with nothing to wait for, as measured on an nRF52840.
+// A VDIV keeps the FPU busy for 14 cycles, so the next one waits that long.
 TEST(Cpu, FloatingPointTiming) {
   const struct {
     std::uint32_t op;
@@ -482,8 +483,8 @@ TEST(Cpu, FloatingPointTiming) {
       {0xEEB10AE0, 14},  // vsqrt.f32 s0, s1
       {0xEC521A12, 2},   // vmov r1, r2, s4, s5
       {0xEE001A10, 1},   // vmov s0, r1
-      {0xEDD61A00, 2},   // vldr s3, [r6]
-      {0xEDC61A00, 2},   // vstr s3, [r6]
+      {0xEDD61A00, 1},   // vldr s3, [r6]: each overlaps the last
+      {0xEDC61A00, 1},   // vstr s3, [r6]
       {0xED2D0A04, 5},   // vpush {s0-s3}
   };
   // One copy against five, so that what happens once, such as the first floating-point

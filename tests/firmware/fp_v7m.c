@@ -194,11 +194,14 @@ static void no_aspen_test(void) {
   __asm volatile("svc #0" ::: "memory");
   CHECK(entry_return == 0xFFFFFFF9);
   CHECK((entry_fpccr & LSPACT) == 0);
-  // Set by hand, FPCA gives a floating-point frame again.
+  // Set by hand, FPCA gives a floating-point frame again. A real Cortex-M4 saves the state at
+  // once, as LSPEN alone does not put it off; QEMU puts it off. Either way, the frame holds
+  // it once the handler has used the FPU.
   set_control(4);
-  __asm volatile("svc #0" ::: "memory");
+  call_svc(in, out);
   CHECK(entry_return == 0xFFFFFFE9);
-  CHECK((entry_fpccr & LSPACT) != 0);
+  CHECK(frame_holds_state());
+  CHECK(same_state());
   FPCCR = ASPEN | LSPEN;
 }
 

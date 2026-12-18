@@ -158,6 +158,32 @@ if(ARM_GCC)
   foreach(seed 1 2 3)
     add_hw_program(compare${seed} compare -DSEED=${seed})
   endforeach()
+
+  # Programs that have run on a real Cortex-M4F, the nRF52840 of a nice!nano, through
+  # hw/nrf52. Fluffy runs each from RAM as that board would, and must leave the same results.
+  set(nrf52 ${hw}/nrf52)
+  function(add_nrf52_program name program)
+    set(elf ${CMAKE_CURRENT_BINARY_DIR}/nrf52840_${name}.elf)
+    file(GLOB sources CONFIGURE_DEPENDS ${nrf52}/${program}/*.[cS])
+    add_custom_command(OUTPUT ${elf}
+      COMMAND ${CMAKE_COMMAND} -E env ARM_GCC=${ARM_GCC}
+              ${nrf52}/build.sh ${program} ${elf} ${elf}.uf2 ${ARGN}
+      DEPENDS ${sources} ${nrf52}/build.sh ${nrf52}/ram.ld ${nrf52}/start.S
+              ${nrf52}/loader.c ${nrf52}/payload.S ${nrf52}/flash.ld ${nrf52}/uf2.py
+              ${CMAKE_CURRENT_SOURCE_DIR}/firmware/compare_v7m.c ${common}/random_v7m.h
+      VERBATIM)
+    add_custom_target(firmware_nrf52840_${name} DEPENDS ${elf})
+    add_dependencies(test_firmware firmware_nrf52840_${name})
+    add_test(NAME nrf52840_${name} COMMAND ${CMAKE_COMMAND}
+      "-D COMMAND=$<TARGET_FILE:fluffy>;run;--board;${nrf52}/board.toml"
+      -D ELF=${elf} -D OUTPUT=${elf}.out -D EXPECTED_FILE=${hw}/captures/nrf52840-${name}.bin
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_binary.cmake)
+  endfunction()
+  add_nrf52_program(itblock itblock)
+  add_nrf52_program(timing timing)  # Cycle counts of 242 probes, which must match exactly.
+  foreach(seed 1 2 3 4 5 6 7 8 9 10)
+    add_nrf52_program(seed${seed} compare -DSEED=${seed})
+  endforeach()
   foreach(seed 2 3 4)
     add_hw_program(dual${seed} dual -DSEED=${seed})
   endforeach()

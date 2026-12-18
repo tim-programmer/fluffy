@@ -227,6 +227,22 @@ TEST(BoardFile, Builds) {
   EXPECT_FALSE(board.cpu().locked_up());
 }
 
+// The same memory at a second address, as the nRF52840's RAM appears for instruction fetches.
+TEST(BoardFile, Aliases) {
+  constexpr std::string_view kAliased =
+      "[[memory]]\nname = \"ram\"\nbase = 0x2000_0000\nsize = 0x1000\n"
+      "aliases = [0x0080_0000]\n";
+  Board board(parse_board(kAliased), {});
+  const std::array<std::uint8_t, 4> word{1, 2, 3, 4};
+  ASSERT_TRUE(board.system().debug_write(board.port(), 0x2000'0010, word));
+  std::array<std::uint8_t, 4> read{};
+  ASSERT_TRUE(board.system().debug_read(board.port(), 0x0080'0010, read));
+  EXPECT_EQ(read, word);
+  EXPECT_EQ(board_error(std::string(kAliased) + "[[memory]]\nname = \"b\"\nbase = 0x80_0800\n"
+                                                "size = 8\n"),
+            "board:6: b overlaps ram");
+}
+
 TEST(BoardFile, HostTypes) {
   int made = 0;
   Board::Options options;

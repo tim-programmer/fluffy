@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+# The parts of the nRF52840 that the programs in hw/nrf52 use: its Cortex-M4F, with an MPU
+# and 3 bits of priority, and its 256 KB of RAM. They run from RAM, so the core starts from
+# the small vector table at the start of each one.
+name = "nrf52840-ram-programs"
+
+[core]
+type = "cortex-m4"
+count = 1
+mpu = true
+fpu = true
+priority-bits = 3
+irqs = 48
+vector-table = 0x2000_0000
+
+# Also at 0x0080_0000, the Code RAM alias, where instructions are fetched by the I-Code bus.
+[[memory]]
+name = "ram"
+base = 0x2000_0000
+size = 0x4_0000
+aliases = [0x0080_0000]

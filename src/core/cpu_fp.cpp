@@ -3,6 +3,7 @@
 // The Cortex-M4's floating-point extension, FPv4-SP: its instructions, and saving its state
 // late. Exception entry and return are in cpu.cpp, and its registers in cpu_v7.cpp.
 #include <algorithm>
+#include <utility>
 
 #include "core/cpu.hpp"
 #include "core/fpu.hpp"
@@ -14,9 +15,13 @@ namespace {
 // Cycles beyond the first, from the Cortex-M4 TRM's table of FPU instruction timing (r0p1,
 // section 7.2.3). Loads and stores take one more per word, as integer ones do, which gives
 // its figures for them. Not yet measured: no Cortex-M4 board is attached.
-constexpr Cycle kMultiplyAccumulateExtra = 2;  // VMLA to VNMLS, and VFMA to VFNMS: 3
-constexpr Cycle kDivideExtra = 13;             // VDIV and VSQRT: 14
-constexpr Cycle kPairExtra = 1;                // VMOV with two core registers: 2
+// The FPU runs beside the core, which waits for it only to start another floating-point
+// instruction or to use a result. As measured on an nRF52840, an instruction keeps the FPU
+// busy for this many cycles, and its result is ready one cycle after that, except that moves,
+// VABS and VNEG are ready at once and so are the flags of VCMP.
+constexpr Cycle kMultiplyAccumulateBusy = 3;  // VMLA to VNMLS, and VFMA to VFNMS
+constexpr Cycle kDivideBusy = 14;             // VDIV and VSQRT
+constexpr Cycle kPairExtra = 1;               // VMOV with two core registers: 2 cycles
 
 }  // namespace
 
@@ -52,6 +57,7 @@ bool Cpu::fp_check() {
 void Cpu::lazy_stack() {
   again();
   begin(After::LazyStack, fpcar_, 17, true);
+  transfer_.extra = 1;  // As measured on an nRF52840.
   transfer_.user = (fpccr_ & kFpccrUser) != 0;
   std::copy_n(s_.begin(), 16, transfer_.data.begin());
   transfer_.data[16] = fpscr_;
@@ -64,12 +70,129 @@ void Cpu::fp_transfer(Addr addr, unsigned words, unsigned first, bool store, uns
     raise(Fault::Unaligned);
     return;
   }
+  if (m4_pipelines(addr)) --t_;
   begin(store ? After::Store : After::FpLoad, addr, words, store);
   if (watching_) watch(addr, words * 4, store);
   transfer_.registers = first;
   if (store) std::copy_n(s_.begin() + first, words, transfer_.data.begin());
   transfer_.writeback = static_cast<std::uint8_t>(writeback);
   transfer_.written = written;
+}
+
+namespace {
+
+// Registers an FP instruction reads at once, or 0xFF.
+struct FpSources {
+  unsigned a = 0xFF, b = 0xFF, c = 0xFF, late = 0xFF;  // `late` is read a cycle after it starts.
+};
+
+FpSources fp_sources(const Op& op) {
+  switch (op.kind) {
+    case OpKind::VArith:
+      switch (static_cast<FpOp>(op.imm)) {
+        case FpOp::Vmul:
+        case FpOp::Vnmul:
+        case FpOp::Vadd:
+        case FpOp::Vsub:
+        case FpOp::Vdiv:
+          return {.b = op.b, .c = op.c};
+        default:  // The accumulator is added after the product.
+          return {.b = op.b, .c = op.c, .late = op.a};
+      }
+    case OpKind::VUnary:
+    case OpKind::VCvt:
+      return {.c = op.c};
+    case OpKind::VCmp:
+      return {.a = op.a, .c = (op.imm & 2) != 0 ? 0xFFU : op.c};
+    case OpKind::VMovToCore:
+      return {.b = op.b};
+    case OpKind::VMovPair:
+      return op.imm != 0 ? FpSources{.b = op.c, .c = op.c + 1U} : FpSources{};
+    case OpKind::VStr:
+      return op.c == 2 ? FpSources{.a = op.a, .b = op.a + 1U} : FpSources{.a = op.a};
+    default:
+      return {};
+  }
+}
+
+}  // namespace
+
+void Cpu::m4_fp_issue(const Op& op) {
+  const Cycle wanted = t_ - 1;
+  Cycle start = std::max(wanted, m4_fpu_free_at_);
+  const FpSources sources = fp_sources(op);
+  for (const unsigned s : {sources.a, sources.b, sources.c}) {
+    if (s < 32) start = std::max(start, m4_s_ready_at_[s]);
+  }
+  if (sources.late < 32 && m4_s_ready_at_[sources.late] > 0) {
+    start = std::max(start, m4_s_ready_at_[sources.late] - 1);
+  }
+  if (op.kind == OpKind::VMrs) start = std::max(start, m4_fpscr_ready_at_);
+  if (op.kind == OpKind::VStm) {  // Each register is read as it is stored.
+    for (unsigned i = 0; i < op.imm && op.a + i < 32; ++i) {
+      const Cycle ready = m4_s_ready_at_[op.a + i];
+      if (ready > 1 + i) start = std::max(start, ready - 1 - i);
+    }
+  }
+  if (start != wanted) {
+    t_ = start + 1;
+    m4_pending_ &= static_cast<std::uint8_t>(~kM4Pipelining);
+  }
+}
+
+void Cpu::m4_fp_done(const Op& op, Cycle issue) {
+  Cycle busy = 1;
+  Cycle latency = 2;
+  switch (op.kind) {
+    case OpKind::VArith:
+      switch (static_cast<FpOp>(op.imm)) {
+        case FpOp::Vmul:
+        case FpOp::Vnmul:
+        case FpOp::Vadd:
+        case FpOp::Vsub:
+          break;
+        case FpOp::Vdiv:
+          busy = kDivideBusy;
+          latency = busy + 1;
+          break;
+        default:
+          busy = kMultiplyAccumulateBusy;
+          latency = busy + 1;
+          break;
+      }
+      break;
+    case OpKind::VUnary:
+      if (op.imm == 3) {
+        busy = kDivideBusy;
+        latency = busy + 1;
+      } else {
+        latency = 1;
+      }
+      break;
+    case OpKind::VCvt:
+      break;
+    case OpKind::VCmp:
+      m4_fpscr_ready_at_ = issue + 1;
+      return;
+    case OpKind::VMovImm:
+    case OpKind::VMovFromCore:
+      m4_s_ready_at_[op.a] = issue + 1;
+      return;
+    case OpKind::VMovPair:
+      if (op.imm == 0) m4_s_ready_at_[op.c] = m4_s_ready_at_[op.c + 1U] = issue + 1;
+      return;
+    case OpKind::VLdr:
+    case OpKind::VLdm:  // Ready when loaded, which the core waits for.
+      for (unsigned i = 0; i < (op.kind == OpKind::VLdr ? op.c : op.imm) && op.a + i < 32; ++i) {
+        m4_s_ready_at_[op.a + i] = 0;
+      }
+      return;
+    default:
+      return;
+  }
+  m4_fpu_free_at_ = issue + busy;
+  m4_s_ready_at_[op.a] = issue + latency;
+  m4_fpscr_ready_at_ = issue + latency;
 }
 
 void Cpu::execute_fp(const Op& op) {
@@ -79,6 +202,8 @@ void Cpu::execute_fp(const Op& op) {
     return;
   }
   if (!fp_check()) return;
+  m4_fp_issue(op);
+  const Cycle issue = t_ - 1;  // When the FPU starts it.
   std::uint32_t& f = fpscr_;
   switch (op.kind) {
     case OpKind::VArith: {
@@ -128,19 +253,6 @@ void Cpu::execute_fp(const Op& op) {
           break;
       }
       s_[op.a] = r;
-      switch (static_cast<FpOp>(op.imm)) {
-        case FpOp::Vmul:
-        case FpOp::Vnmul:
-        case FpOp::Vadd:
-        case FpOp::Vsub:
-          break;
-        case FpOp::Vdiv:
-          t_ += kDivideExtra;
-          break;
-        default:
-          t_ += kMultiplyAccumulateExtra;
-          break;
-      }
       break;
     }
     case OpKind::VUnary: {
@@ -157,7 +269,6 @@ void Cpu::execute_fp(const Op& op) {
           break;
         default:
           s_[op.a] = fpu::sqrt(m, f);
-          t_ += kDivideExtra;
           break;
       }
       break;
@@ -246,6 +357,7 @@ void Cpu::execute_fp(const Op& op) {
     default:
       break;
   }
+  m4_fp_done(op, issue);
 }
 
 }  // namespace fluffy

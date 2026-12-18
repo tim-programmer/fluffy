@@ -30,6 +30,7 @@ Board::Board(const BoardSpec& spec, Options options)
                                                            .fill = m.fill,
                                                            .banks = m.banks});
     system_.map_all(m.base, m.size, memory, 0, m.permissions);
+    for (const Addr alias : m.aliases) system_.map_all(alias, m.size, memory, 0, m.permissions);
     named_.push_back({m.name, m.base, m.size, &memory});
   }
 

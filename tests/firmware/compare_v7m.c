@@ -11,8 +11,13 @@
 // Built for hard floating point, the sequences use the FPU too. Each starts with random
 // floating-point registers, FPSCR, CPACR, FPCCR and CONTROL.FPCA, so exception frames with
 // floating-point state, saved at once or late, are compared as well.
+//
+// Built with -DHW_RESULTS, as hw/nrf52 does for a real Cortex-M4F, it prints nothing, and
+// leaves what it would have printed in `results` instead. DATA_BASE moves the buffers.
 #include <stdint.h>
+#ifndef HW_RESULTS
 #include <stdio.h>
+#endif
 
 #include "common/random_v7m.h"
 
@@ -40,9 +45,23 @@ uint32_t end_fp[END_FP_WORDS];
 #endif
 
 // At fixed addresses, which appear in the hashes, so that any toolchain gives the same.
-#define data ((uint32_t*)0x20200000)
-#define stack ((uint32_t*)0x20202000)
-#define code ((uint16_t*)0x20203000)
+#ifndef BUFFERS
+#define BUFFERS 0x20200000
+#endif
+#define data ((uint32_t*)BUFFERS)
+#define stack ((uint32_t*)(BUFFERS + 0x2000))
+#define code ((uint16_t*)(BUFFERS + 0x3000))
+
+#ifdef HW_RESULTS
+// The seed, the number of faults, each chunk's hash and, with DETAIL, the hash after each
+// test of that chunk.
+// With SHOW_TEST too, that test's state in `detail`: see record_detail.
+__attribute__((section(".results"))) volatile struct {
+  uint32_t seed, faults, chunks[CHUNKS], tests[TESTS_PER_CHUNK];
+  uint32_t detail[160];
+} results;
+#define printf(...) ((void)0)
+#endif
 
 __asm(
     ".syntax unified\n"
@@ -147,7 +166,12 @@ static void run_one(void) {
   start_fp[33] = pick(16) == 0 ? 0 : pick(16) == 0 ? 0x00500000 : 0x00F00000;
   start_fp[34] = start_fp[33] != 0 ? pick(2) << 2 : 0;
   conditional_fp = start_fp[34] != 0;
-  const uint32_t fpccr = (pick(4) != 0 ? 1u << 31 : 0) | (pick(4) != 0 ? 1u << 30 : 0);
+  uint32_t fpccr = (pick(4) != 0 ? 1u << 31 : 0) | (pick(4) != 0 ? 1u << 30 : 0);
+#ifndef REAL_M4
+  // A real Cortex-M4 saves state late only with ASPEN as well as LSPEN. QEMU needs LSPEN
+  // alone, so for QEMU LSPEN goes with ASPEN.
+  if ((fpccr & 1u << 31) == 0) fpccr = 0;
+#endif
 #endif
   generate(code);
   for (uint32_t i = 0; i < DATA_WORDS; ++i) data[i] = random32();
@@ -191,6 +215,25 @@ static void run_one(void) {
   for (uint32_t i = 0; i < STACK_WORDS; ++i) mix(stack[i]);
 }
 
+#if defined(HW_RESULTS) && defined(SHOW_TEST)
+// The code, the state at the start and end, and hashes of the data and the stack.
+static void record_detail(void) {
+  volatile uint32_t* out = results.detail;
+  for (uint32_t i = 0; i < CODE_HALFWORDS; i += 2) *out++ = code[i] | (uint32_t)code[i + 1] << 16;
+  for (uint32_t i = 0; i < 16; ++i) *out++ = start_state[i];
+  for (uint32_t i = 0; i < END_WORDS; ++i) *out++ = end_state[i];
+#ifdef __ARM_FP
+  for (uint32_t i = 0; i < 35; ++i) *out++ = start_fp[i];
+  for (uint32_t i = 0; i < END_FP_WORDS; ++i) *out++ = end_fp[i];
+#endif
+  uint32_t d = 0, s = 0;
+  for (uint32_t i = 0; i < DATA_WORDS; ++i) d = d * 31 + data[i];
+  for (uint32_t i = 0; i < STACK_WORDS; ++i) s = s * 31 + stack[i];
+  *out++ = d;
+  *out++ = s;
+}
+#endif
+
 int main(void) {
   vectors[3] = vectors[4] = vectors[5] = vectors[6] = vectors[11] = capture;
   REG(0xE000ED08) = (uint32_t)vectors;
@@ -202,14 +245,27 @@ int main(void) {
       run_one();
 #ifdef DETAIL
       if (chunk == DETAIL) show(i);
+#ifdef HW_RESULTS
+      if (chunk == DETAIL) results.tests[i] = hash;
+#ifdef SHOW_TEST
+      if (chunk == DETAIL && i == SHOW_TEST) record_detail();
+#endif
+#endif
 #endif
     }
 #ifdef DETAIL
     if (chunk == DETAIL) printf("\n");
 #endif
     printf("chunk %lu %08lx\n", (unsigned long)chunk, (unsigned long)hash);
+#ifdef HW_RESULTS
+    results.chunks[chunk] = hash;
+#endif
   }
   printf("faults %lu\n", (unsigned long)faults);
+#ifdef HW_RESULTS
+  results.seed = SEED;
+  results.faults = faults;
+#endif
   REG(0xE000ED14) = 0x200;
   REG(0xE000ED24) = 0;
   return 0;

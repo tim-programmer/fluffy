@@ -5,7 +5,7 @@ including multi-core ones. It is built for testing firmware on the bench and in 
 
 **Status:** early development. Fluffy runs Cortex-M0+ firmware with one or more cores, with
 cycle timing measured against an RP2040. Cortex-M4 firmware runs too, with or without the
-FPU, checked against QEMU, with timing still estimated. Boards are text files, vendor peripherals start from
+FPU, checked against QEMU and an nRF52840, with timing measured on the nRF52840. Boards are text files, vendor peripherals start from
 their SVD files, GDB can debug, and programs can drive it through a C interface. See [AS-BUILT.md](docs/AS-BUILT.md) for what exists today.
 
 ## Aims

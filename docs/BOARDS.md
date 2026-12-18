@@ -52,6 +52,9 @@ irqs = [0, 1]          # Interrupt lines for the peripheral's outputs, in order.
 cores = [0]            # Cores whose interrupt lines they drive. Default [0].
 ```
 
+A `[[memory]]` may also have `aliases`, a list of further addresses where the same memory
+appears, as the nRF52840's RAM does at `0x0080_0000` for instruction fetches.
+
 The other `[core]` keys are `fpu` (the Cortex-M4's FPv4-SP; the M0+ has none), `dsp`, `trustzone`, `slow-multiplier`, `unprivileged`,
 `vtor`, `io-port-base` and `io-port-size`, and for the Cortex-M4 `priority-bits` (3 to 8,
 default 4) and `bitband` (default false), which adds the bit-band aliases at `0x22000000`
