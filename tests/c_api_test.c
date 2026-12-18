@@ -177,6 +177,40 @@ static int ignore(fluffy_system* f, const fluffy_problem* problem, void* user) {
   return FLUFFY_RESOLVE_IGNORE;
 }
 
+/* Coprocessor 1: MRC reads 0x1234 and MCR keeps what it writes. Coprocessor 2's custom
+ * instruction CX2 gives n + imm, holding the core 3 cycles more. */
+typedef struct coprocessor_seen {
+  uint32_t calls;
+  uint32_t written;
+  uint32_t flags;
+} coprocessor_seen;
+
+static int coprocessor_one(void* user, fluffy_coprocessor_call* call) {
+  coprocessor_seen* seen = user;
+  ++seen->calls;
+  seen->flags = call->flags;
+  CHECK(call->size >= sizeof(fluffy_coprocessor_call) && call->coprocessor == 1);
+  if (call->kind == FLUFFY_CP_MCR) {
+    CHECK(call->opc1 == 2 && call->crn == 3 && call->crm == 4 && call->opc2 == 1);
+    seen->written = (uint32_t)call->n;
+    return FLUFFY_OK;
+  }
+  if (call->kind == FLUFFY_CP_MRC) {
+    call->d = 0x1234;
+    return FLUFFY_OK;
+  }
+  return 1; /* Anything else is undefined. */
+}
+
+static int coprocessor_two(void* user, fluffy_coprocessor_call* call) {
+  coprocessor_seen* seen = user;
+  ++seen->calls;
+  CHECK(call->kind == FLUFFY_CP_CX2 && call->coprocessor == 2);
+  call->d = call->n + call->imm;
+  call->stall = 3;
+  return FLUFFY_OK;
+}
+
 static int leave(fluffy_system* f, const fluffy_problem* problem, void* user) {
   (void)f;
   (void)problem;
@@ -189,7 +223,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "usage: c_api_test <board.toml>\n");
     return 2;
   }
-  CHECK(fluffy_version() >= 1);
+  CHECK(fluffy_version() >= 2);
 
   /* Errors are codes, with a message. */
   {
@@ -375,6 +409,72 @@ int main(int argc, char** argv) {
     CHECK(run(f, 100000, 0, 0) == FLUFFY_STOP_CYCLES);
     CHECK(c.problems == 1 && c.exceptions == 1 && c.last_exception == 3);
     CHECK(reg(f, FLUFFY_REG_PC) == kFault);
+    fluffy_close(f);
+  }
+
+  /* A Cortex-M33 with TrustZone, a coprocessor, custom instructions and an IDAU region. */
+  {
+    static const uint16_t program[] = {
+        0xF64E, 0x5088, 0xF2CE, 0x0000, /* movw r0, #0xED88; movt r0, #0xE000: CPACR */
+        0x213C, 0x6001,                 /* movs r1, #0x3C; str r1, [r0]: coprocessors 1, 2 */
+        0xF3BF, 0x8F4F, 0xF3BF, 0x8F6F, /* dsb; isb */
+        0x2205,                         /* movs r2, #5 */
+        0xEE43, 0x2134,                 /* mcr p1, 2, r2, c3, c4, 1 */
+        0xEE10, 0x3110,                 /* mrc p1, 0, r3, c0, c0, 0 */
+        0xEE42, 0x4209,                 /* cx2 p2, r4, r2, #9 */
+        0xF240, 0x0600, 0xF2C1, 0x0600, /* movw r6, #0; movt r6, #0x1000 */
+        0xE846, 0xF500,                 /* tt r5, r6 */
+        0xE7FE,                         /* b . */
+    };
+    const uint32_t end = 0x40 + sizeof program - 2;
+    const fluffy_idau_region idau = {.base = 0x10000000u,
+                                     .size = 0x10000000u,
+                                     .security = FLUFFY_SECURE,
+                                     .region = 5};
+    fluffy_options options;
+    memset(&options, 0, sizeof options);
+    options.size = sizeof options;
+    options.core_type = FLUFFY_CORTEX_M33;
+    options.coprocessors = 1u << 1;
+    options.custom_instructions = 1u << 2;
+    options.idau = &idau;
+    options.idau_count = 1;
+    fluffy_system* f = NULL;
+    /* An IDAU needs TrustZone. */
+    CHECK(fluffy_open(&options, &f) == FLUFFY_ERROR_ARGUMENT && f == NULL);
+    options.features = FLUFFY_FEATURE_TRUSTZONE;
+    OK(fluffy_open(&options, &f));
+    if (f == NULL) exit(1);
+    OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+    memset(ram, 0, sizeof ram);
+    OK(fluffy_mem_map_ptr(f, kRam, sizeof ram, FLUFFY_PERM_READ | FLUFFY_PERM_WRITE, ram));
+    OK(fluffy_mem_write(f, kFlash + 0x40, program, sizeof program));
+    const uint32_t vectors[2] = {kRam + sizeof ram, 0x41};
+    OK(fluffy_mem_write(f, kFlash, vectors, sizeof vectors));
+    coprocessor_seen one, two;
+    memset(&one, 0, sizeof one);
+    memset(&two, 0, sizeof two);
+    /* Coprocessor 3 is not the core's, and there is no core 1. */
+    CHECK(fluffy_coprocessor_attach(f, 0, 3, coprocessor_one, &one) == FLUFFY_ERROR_ARGUMENT);
+    CHECK(fluffy_coprocessor_attach(f, 1, 1, coprocessor_one, &one) == FLUFFY_ERROR_ARGUMENT);
+    OK(fluffy_coprocessor_attach(f, 0, 1, coprocessor_one, &one));
+    OK(fluffy_coprocessor_attach(f, 0, 2, coprocessor_two, &two));
+    OK(fluffy_reset(f));
+    fluffy_run_options run_options;
+    memset(&run_options, 0, sizeof run_options);
+    run_options.size = sizeof run_options;
+    run_options.max_cycles = 10000;
+    run_options.flags = FLUFFY_RUN_UNTIL;
+    run_options.until = end;
+    uint32_t reason = 99;
+    OK(fluffy_run(f, &run_options, &reason));
+    CHECK(reason == FLUFFY_STOP_UNTIL);
+    CHECK(one.calls == 2 && one.written == 5);
+    CHECK((one.flags & (FLUFFY_CP_SECURE | FLUFFY_CP_PRIVILEGED)) ==
+          (FLUFFY_CP_SECURE | FLUFFY_CP_PRIVILEGED));
+    CHECK(reg(f, 3) == 0x1234 && two.calls == 1 && reg(f, 4) == 14);
+    /* TT: IREGION 5, IRVALID and S. */
+    CHECK((reg(f, 5) >> 24) == 5 && (reg(f, 5) & (3u << 22)) == (3u << 22));
     fluffy_close(f);
   }
 

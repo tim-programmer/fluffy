@@ -1393,9 +1393,10 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
         return cpacr_;
       case kFpccr:
         // Non-secure code does not see S, SFRDY, TS, CLRONRETS or LSPENS, nor HFRDY and BFRDY
-        // unless AIRCR.BFHFNMINS. As on the MCXN947.
+        // unless AIRCR.BFHFNMINS, nor MONRDY: the debug monitor is Secure state's while Secure
+        // debug is allowed, as it is with a debugger attached. As on the MCXN947.
         return !ns_view ? fpccr_
-                        : fpccr_ & ~(kFpccrSecure | 0x80U | 0x2C00'0000U |
+                        : fpccr_ & ~(kFpccrSecure | 0x80U | kFpccrMonrdy | 0x2C00'0000U |
                                      (bfhfnmins_ ? 0U : kFpccrHfrdy | kFpccrBfrdy));
       case kFpcar:
         return fpcar_;
@@ -1599,12 +1600,18 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
   if (config_.fpu) {
     switch (addr) {
       case kFpccr:
-        // Armv8-M adds SPLIMVIOL and UFRDY, and in Secure state S, SFRDY, LSPENS, TS, CLRONRET
-        // and CLRONRETS. TS and the CLRONRET bits are kept but have no effect yet.
+        // Armv8-M adds SPLIMVIOL, UFRDY and CLRONRET, and in Secure state S, SFRDY, LSPENS, TS
+        // and CLRONRETS. Non-secure code may not write LSPEN if LSPENS is set, nor CLRONRET if
+        // CLRONRETS is, nor HFRDY and BFRDY unless AIRCR.BFHFNMINS, nor MONRDY. As on the
+        // MCXN947.
         fpccr_ = merge(fpccr_, !v8_      ? kFpccrWritable
                                : secure_ ? kFpccrWritable | 0x3C00'0684U
-                               : ns_view ? (kFpccrWritable | 0x600U) &
-                                               ~(bfhfnmins_ ? 0U : kFpccrHfrdy | kFpccrBfrdy)
+                               : ns_view ? (kFpccrWritable | 0x600U | kFpccrClronret) &
+                                               ~(bfhfnmins_ ? 0U : kFpccrHfrdy | kFpccrBfrdy) &
+                                               ~kFpccrMonrdy &
+                                               ~((fpccr_ & kFpccrLspens) != 0 ? kFpccrLspen : 0U) &
+                                               ~((fpccr_ & kFpccrClronrets) != 0 ? kFpccrClronret
+                                                                                 : 0U)
                                          : kFpccrWritable | 0x600U);
         break;
       case kFpcar:

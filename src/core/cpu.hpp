@@ -78,6 +78,7 @@ class Cpu final : public Master {
   void set_reg(unsigned number, std::uint32_t value);
   // Floating-point registers S0 to S31, and FPSCR. Kept even without an FPU.
   [[nodiscard]] bool has_fpu() const { return config_.fpu; }
+  [[nodiscard]] const CoreConfig& config() const { return config_; }
   [[nodiscard]] std::uint32_t fp_reg(unsigned number) const { return s_[number & 31]; }
   void set_fp_reg(unsigned number, std::uint32_t value) { s_[number & 31] = value; }
   [[nodiscard]] std::uint32_t fpscr() const { return fpscr_; }
@@ -227,11 +228,20 @@ class Cpu final : public Master {
   static constexpr std::uint32_t kFpccrMmrdy = 32U;
   static constexpr std::uint32_t kFpccrBfrdy = 64U;
   static constexpr std::uint32_t kFpccrSfrdy = 128U;  // The Security extension.
+  static constexpr std::uint32_t kFpccrMonrdy = 256U;
   static constexpr std::uint32_t kFpccrSplimviol = 1U << 9;  // Armv8-M: the state is below the limit.
   static constexpr std::uint32_t kFpccrUfrdy = 1U << 10;     // Armv8-M
+  static constexpr std::uint32_t kFpccrTs = 1U << 26;         // Secure frames hold S16 to S31.
+  static constexpr std::uint32_t kFpccrClronrets = 1U << 27;  // CLRONRET is Secure's only.
+  static constexpr std::uint32_t kFpccrClronret = 1U << 28;   // Clear S0 to S15 on return.
+  static constexpr std::uint32_t kFpccrLspens = 1U << 29;     // LSPEN is Secure's only.
   static constexpr std::uint32_t kFpccrLspen = 1U << 30;  // Save late.
   static constexpr std::uint32_t kFpccrAspen = 1U << 31;  // Set CONTROL.FPCA automatically.
   static constexpr std::uint32_t kFpccrWritable = 0xC000'017BU;
+  // With the Security extension, each state has its own of these, as on the MCXN947.
+  static constexpr std::uint32_t kFpccrBanked = kFpccrAspen | kFpccrLspact | kFpccrUser |
+                                                kFpccrThread | kFpccrMmrdy | kFpccrSplimviol |
+                                                kFpccrUfrdy;
   static constexpr std::uint32_t kFpscrModes = 0x07C0'0000U;  // AHP, DN, FZ and RMode.
   static constexpr std::uint32_t kFpscrWritable = 0xF7C0'009FU;
   static constexpr std::uint32_t kReturnBasicFrame = 0x10U;  // EXC_RETURN without FP state.
@@ -243,7 +253,6 @@ class Cpu final : public Master {
   // A run of bus accesses to rising addresses. Loads are held here until all have
   // finished, so an instruction that faults changes no registers.
   struct Transfer {
-    std::array<std::uint32_t, 40> data{};
     Addr addr = 0;
     std::uint8_t count = 0;
     std::uint8_t index = 0;
@@ -262,7 +271,10 @@ class Cpu final : public Master {
     std::uint8_t writeback = kNoRegister;  // Register to write `written` to once done.
     std::uint32_t written = 0;
     std::uint32_t registers = 0;  // Register to load, or register list.
-    std::uint8_t skip = 0xFF;     // A word not to store, in a frame.
+    std::uint64_t skip = 0;       // Words of a frame not to store, one bit each.
+    // Last, so that the fields used on every access stay together. Big enough for a frame with
+    // the additional state context and S0 to S31.
+    std::array<std::uint32_t, 52> data{};
 
     // Which word is next. An exception frame's xPSR, its eighth word, is loaded first.
     [[nodiscard]] std::uint32_t word() const {
@@ -295,11 +307,25 @@ class Cpu final : public Master {
   void execute_coprocessor(std::uint32_t instruction);
   void lazy_stack();
   // Armv8-M clears S0 to S15 and FPSCR once it has saved them.
-  void fp_saved() {
+  // Armv8-M clears the registers it has saved: S0 to S15 and FPSCR, and S16 to S31 with them
+  // if `high`.
+  void fp_saved(bool high = false) {
     if (!v8_) return;
-    std::fill_n(s_.begin(), 16, 0U);
+    std::fill_n(s_.begin(), high ? 32 : 16, 0U);
     fpscr_ = 0;
   }
+  // The FPCCR bits of the state whose floating-point context it is, FPCCR.S: LSPACT and USER
+  // for the state to save late.
+  std::uint32_t& lazy_fpccr() {
+    return security_ && ((fpccr_ & kFpccrSecure) != 0) != secure_ ? other_.fpccr : fpccr_;
+  }
+  // Whether the current state's frames and saves hold S16 to S31 too: FPCCR.TS, in Secure
+  // state.
+  [[nodiscard]] bool fp_high_saved() const {
+    return security_ && secure_ && (fpccr_ & kFpccrTs) != 0;
+  }
+  // Leaves the floating-point state to save late at `fpcar`, as exception entry and VLSTM do.
+  void save_late(Addr fpcar, bool below_limit);
   void fp_transfer(Addr addr, unsigned words, unsigned first, bool store, unsigned writeback,
                    std::uint32_t written);
   bool condition(unsigned code) const;
@@ -549,7 +575,10 @@ class Cpu final : public Master {
 
   std::uint32_t ipsr_ = 0;
   std::uint32_t other_sp_ = 0;  // The stack pointer not in r13.
-  bool process_stack_ = false;
+  bool process_stack_ = false;  // SP is PSP: SPSEL, in Thread mode.
+  // CONTROL.SPSEL of the current state. Armv8-M keeps what Handler mode writes, for when the
+  // state's Thread mode next runs, as measured on an MCXN947.
+  bool spsel_ = false;
   bool unprivileged_thread_ = false;
   bool primask_ = false;
   bool event_ = false;
@@ -615,6 +644,7 @@ class Cpu final : public Master {
     std::uint32_t cfsr = 0;  // MMFSR and UFSR. BFSR is not banked.
     std::uint32_t mmfar = 0;
     std::uint32_t fpdscr = 0;
+    std::uint32_t fpccr = 0;  // Only the bits in kFpccrBanked.
     bool sleep_on_exit = false;
     bool send_event_on_pend = false;
     Mpu mpu;

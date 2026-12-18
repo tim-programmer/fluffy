@@ -19,6 +19,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "coprocessor.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -31,8 +33,9 @@ extern "C" {
 #define FLUFFY_API __attribute__((visibility("default")))
 #endif
 
-/* Bumped when something is added. Older programs keep working. */
-#define FLUFFY_API_VERSION 1u
+/* Bumped when something is added. Older programs keep working. Version 2 adds coprocessors,
+ * custom instructions and the IDAU. */
+#define FLUFFY_API_VERSION 2u
 
 typedef struct fluffy_system fluffy_system;
 
@@ -69,6 +72,22 @@ typedef enum fluffy_core_type {
 #define FLUFFY_FEATURE_DSP 4u
 #define FLUFFY_FEATURE_TRUSTZONE 8u
 
+/* How the system's implementation-defined attribution unit marks a range of memory for a core
+ * with TrustZone. Memory no region covers is Non-secure, so the SAU decides. */
+typedef enum fluffy_security {
+  FLUFFY_NON_SECURE = 0,
+  FLUFFY_NON_SECURE_CALLABLE = 1,
+  FLUFFY_SECURE = 2,
+  FLUFFY_EXEMPT = 3, /* Neither the IDAU nor the SAU applies, as for the system space. */
+} fluffy_security;
+
+typedef struct fluffy_idau_region {
+  uint32_t base;
+  uint64_t size;
+  uint32_t security; /* fluffy_security */
+  int32_t region;    /* What TT reports as IREGION, or -1 for none. */
+} fluffy_idau_region;
+
 typedef struct fluffy_options {
   uint32_t size;
   /* A board file. Null for cores alone with nothing mapped, described by the rest. */
@@ -84,6 +103,15 @@ typedef struct fluffy_options {
   /* If fluffy_open fails, it writes why here, as a null-terminated string. May be null. */
   char* message;
   size_t message_size;
+  /* Version 2, for a Cortex-M33 described here rather than by a board file, which has its own
+   * keys for them. Bit n of `coprocessors` puts coprocessor n, 0 to 7, on the core's
+   * coprocessor interface: fluffy_coprocessor_attach gives it behaviour. Bit n of
+   * `custom_instructions` gives coprocessor n custom instructions (CDE) too. */
+  uint32_t coprocessors;
+  uint32_t custom_instructions;
+  /* With FLUFFY_FEATURE_TRUSTZONE: the IDAU's regions, `idau_count` of them, copied. */
+  const fluffy_idau_region* idau;
+  uint32_t idau_count;
 } fluffy_options;
 
 /* Builds a system. On failure *out is null. */
@@ -92,6 +120,13 @@ FLUFFY_API int fluffy_open(const fluffy_options* options, fluffy_system** out);
 FLUFFY_API void fluffy_close(fluffy_system* f);
 /* Resets the cores and peripherals, as a core can through AIRCR. Memory is left alone. */
 FLUFFY_API int fluffy_reset(fluffy_system* f);
+
+/* Makes `handler` coprocessor `number` of a core, which the core must have: see
+ * fluffy_options.coprocessors, or a board file's [core] coprocessors and custom-instructions.
+ * It replaces what was attached there before; a null handler leaves the number with nothing
+ * attached, so that its instructions are UNDEFINSTR UsageFaults. */
+FLUFFY_API int fluffy_coprocessor_attach(fluffy_system* f, uint32_t core, uint32_t number,
+                                         fluffy_coprocessor_fn handler, void* user);
 
 /* --- Memory map --- */
 

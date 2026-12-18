@@ -69,6 +69,8 @@ file, and a model library gives it behaviour. See [BOARDS.md](docs/BOARDS.md) an
 `libfluffy.so` and [include/fluffy/fluffy.h](include/fluffy/fluffy.h) let a program map
 memory and device callbacks, hook instructions, accesses, problems and exceptions, change the
 map during a run, and run with limits on cycles, instructions, wall-clock time or an address.
+A Cortex-M33 described through it can have TrustZone with an IDAU, and coprocessors and
+custom instructions that are C functions (`fluffy_coprocessor_attach`).
 Its shape follows Unicorn's, so device models written for it move over easily.
 [tests/c_api_test.c](tests/c_api_test.c) uses all of it.
 

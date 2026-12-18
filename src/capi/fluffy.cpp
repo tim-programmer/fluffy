@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "board/board.hpp"
+#include "board/callback_coprocessor.hpp"
 #include "system/callback_device.hpp"
 
 namespace {
@@ -69,6 +70,7 @@ struct fluffy_system {
   fluffy_options options{};
   std::string message;
   std::deque<Hook> hooks;
+  std::deque<fluffy::CallbackCoprocessor> coprocessors;
   fluffy_hook next_hook = 1;
   int dispatching = 0;  // Hooks are being called, so removed ones stay until it ends.
 
@@ -219,6 +221,10 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
   const int result = guarded(f.get(), [&]() -> int {
     fluffy::BoardSpec spec;
     if (given.board_file != nullptr) {
+      if (given.coprocessors != 0 || given.custom_instructions != 0 || given.idau_count != 0) {
+        return f->fail(FLUFFY_ERROR_ARGUMENT,
+                       "a board file describes its own coprocessors and IDAU");
+      }
       spec = fluffy::load_board(given.board_file);
     } else {
       switch (given.core_type) {
@@ -244,6 +250,27 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
       spec.core.trustzone = (given.features & FLUFFY_FEATURE_TRUSTZONE) != 0;
       if (given.irqs != 0) spec.core.irq_count = given.irqs;
       spec.core.vector_table = given.vector_table;
+      if (given.coprocessors > 0xFF || given.custom_instructions > 0xFF) {
+        return f->fail(FLUFFY_ERROR_ARGUMENT, "coprocessors are numbered 0 to 7");
+      }
+      spec.core.coprocessors = static_cast<std::uint8_t>(given.coprocessors | given.custom_instructions);
+      spec.core.custom_instructions = static_cast<std::uint8_t>(given.custom_instructions);
+      if (given.idau_count != 0) {
+        if (given.idau == nullptr) return f->fail(FLUFFY_ERROR_ARGUMENT, "idau is null");
+        if (!spec.core.trustzone) {
+          return f->fail(FLUFFY_ERROR_ARGUMENT, "an IDAU needs FLUFFY_FEATURE_TRUSTZONE");
+        }
+        for (std::uint32_t i = 0; i < given.idau_count; ++i) {
+          const fluffy_idau_region& r = given.idau[i];
+          if (r.security > FLUFFY_EXEMPT || r.size == 0 || r.base + r.size > 0x1'0000'0000ULL) {
+            return f->fail(FLUFFY_ERROR_ARGUMENT, "bad IDAU region");
+          }
+          spec.core.idau.push_back({.base = r.base,
+                                    .size = r.size,
+                                    .security = static_cast<fluffy::Security>(r.security),
+                                    .number = r.region});
+        }
+      }
       if (const std::string_view problem = fluffy::validate(spec.core); !problem.empty()) {
         return f->fail(FLUFFY_ERROR_UNSUPPORTED, std::string(problem).c_str());
       }
@@ -272,6 +299,23 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
 }
 
 void fluffy_close(fluffy_system* f) { delete f; }
+
+int fluffy_coprocessor_attach(fluffy_system* f, uint32_t core, uint32_t number,
+                              fluffy_coprocessor_fn handler, void* user) {
+  return guarded(f, [&]() -> int {
+    if (core >= f->board->cores() || number > 7) {
+      return f->fail(FLUFFY_ERROR_ARGUMENT, "no such core or coprocessor number");
+    }
+    fluffy::Cpu& cpu = f->board->cpu(core);
+    if ((cpu.config().coprocessors >> number & 1) == 0) {
+      return f->fail(FLUFFY_ERROR_ARGUMENT, "the core has no such coprocessor");
+    }
+    fluffy::Coprocessor* coprocessor = nullptr;
+    if (handler != nullptr) coprocessor = &f->coprocessors.emplace_back(handler, user);
+    cpu.attach(number, coprocessor);
+    return FLUFFY_OK;
+  });
+}
 
 int fluffy_reset(fluffy_system* f) {
   return guarded(f, [&]() -> int {

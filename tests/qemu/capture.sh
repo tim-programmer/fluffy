@@ -5,7 +5,8 @@
 # built twice: for software floating point (qemu-m4-seed<n>.txt), and for the FPU
 # (qemu-m4f-seed<n>.txt), when the sequences use it too. Then for the Cortex-M33 of the
 # mps2-an505 (qemu-m33-seed<n>.txt), in Secure state with the FPU, with what Armv8-M adds;
-# and tests/firmware/system_v8m.c for it (qemu-m33-system.txt).
+# and tests/firmware/system_v8m.c for it (qemu-m33-system.txt). With FREERTOS_KERNEL naming a
+# FreeRTOS-Kernel directory, also tests/firmware/freertos (qemu-m33-freertos.txt).
 # usage: capture.sh [seed...]   (default: 1 to 10)
 # QEMU is qemu-system-arm on the path unless QEMU names another.
 set -eu
@@ -50,4 +51,11 @@ ARM_GCC=$gcc "$here/firmware/common/build_m33.sh" an505 "$work/system.elf" \
   -semihosting-config enable=on,target=native -kernel "$work/system.elf" \
   > "$here/captures/qemu-m33-system.txt"
 echo "m33 system: $(tail -n 1 "$here/captures/qemu-m33-system.txt")"
+if [ -n "${FREERTOS_KERNEL:-}" ]; then
+  ARM_GCC=$gcc "$here/firmware/freertos/build.sh" "$FREERTOS_KERNEL" an505 "$work/freertos.elf"
+  "$qemu" -M mps2-an505 -nographic -monitor none -serial none \
+    -semihosting-config enable=on,target=native -kernel "$work/freertos.elf" \
+    > "$here/captures/qemu-m33-freertos.txt"
+  echo "m33 freertos: $(tail -n 1 "$here/captures/qemu-m33-freertos.txt")"
+fi
 "$qemu" --version | head -n 1

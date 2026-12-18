@@ -9,7 +9,13 @@
 #   security tests/firmware/security_v8m.c, Secure and Non-secure code, to
 #            mcxn947-security.txt
 #   coprocessor  tests/firmware/coprocessor_v8m.c, to mcxn947-coprocessor.txt
-# usage: capture.sh [n|system|security|coprocessor...]   (default: all of them)
+#   fpstate      tests/firmware/fpstate_v8m.c, the floating-point state and TrustZone, to
+#                mcxn947-fpstate.txt
+#   freertos     tests/firmware/freertos in Secure state, to mcxn947-freertos.txt
+#   freertos-tz  the same with the kernel in Non-secure state, to mcxn947-freertos-tz.txt
+# usage: capture.sh [n|system|security|fpstate|coprocessor|freertos|freertos-tz...]
+# The default is all of them, the FreeRTOS ones only if FREERTOS_KERNEL names a
+# FreeRTOS-Kernel directory.
 # LinkServer is LinkServer on the path unless LINKSERVER names another.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,11 +23,23 @@ tests=$here/../tests
 linkserver=${LINKSERVER:-LinkServer}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-for what in ${*:-system security coprocessor 1 2 3 4 5 6 7 8 9 10}; do
-  if [ "$what" = coprocessor ]; then
+all="system security fpstate coprocessor 1 2 3 4 5 6 7 8 9 10"
+[ -n "${FREERTOS_KERNEL:-}" ] && all="$all freertos freertos-tz"
+for what in ${*:-$all}; do
+  if [ "$what" = freertos ]; then
+    "$tests/firmware/freertos/build.sh" "$FREERTOS_KERNEL" mcxn947 "$work/program.elf"
+    out=$here/captures/mcxn947-freertos.txt
+  elif [ "$what" = freertos-tz ]; then
+    "$tests/firmware/freertos/build_tz.sh" "$FREERTOS_KERNEL" "$work/program.elf"
+    out=$here/captures/mcxn947-freertos-tz.txt
+  elif [ "$what" = coprocessor ]; then
     "$tests/firmware/common/build_m33.sh" mcxn947 "$work/program.elf" \
       "$tests/firmware/coprocessor_v8m.c" -DREAL_HW
     out=$here/captures/mcxn947-coprocessor.txt
+  elif [ "$what" = fpstate ]; then
+    "$tests/firmware/common/build_m33.sh" mcxn947_security "$work/program.elf" \
+      "$tests/firmware/fpstate_v8m.c"
+    out=$here/captures/mcxn947-fpstate.txt
   elif [ "$what" = security ]; then
     "$tests/firmware/common/build_m33.sh" mcxn947_security "$work/program.elf" \
       "$tests/firmware/security_v8m.c" -mcmse -DREAL_HW

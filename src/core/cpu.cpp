@@ -197,7 +197,7 @@ void Cpu::reset(Cycle at) {
   flag_c_ = flag_v_ = false;
   thumb_ = true;
   ipsr_ = 0;
-  process_stack_ = unprivileged_thread_ = primask_ = false;
+  process_stack_ = spsel_ = unprivileged_thread_ = primask_ = false;
   itstate_ = instruction_it_ = 0;
   flag_q_ = false;
   flag_ge_ = 0;
@@ -213,7 +213,7 @@ void Cpu::reset(Cycle at) {
   s_.fill(0);
   fpscr_ = cpacr_ = fpcar_ = fpdscr_ = 0;
   // FPCCR.S, set in Secure state, as on the MCXN947.
-  fpccr_ = config_.fpu ? kFpccrAspen | kFpccrLspen | (secure_ ? kFpccrSecure : 0) : 0;
+  fpccr_ = config_.fpu ? kFpccrAspen | kFpccrLspen | (security_ ? kFpccrSecure : 0) : 0;
   fpca_ = sfpa_ = false;
   m4_access_stored_ = m4_access_private_ = false;
   m4_pending_ = 0;
@@ -235,7 +235,7 @@ void Cpu::reset(Cycle at) {
   mpu_.reset();
   // The Security extension: Secure state, with the Non-secure registers at their reset values.
   secure_ = security_;
-  other_ = {.ccr = ccr_, .mpu = mpu_};
+  other_ = {.ccr = ccr_, .fpccr = config_.fpu ? kFpccrAspen : 0, .mpu = mpu_};
   sau_ctrl_ = sau_rnr_ = sfsr_ = sfar_ = nsacr_ = 0;
   sau_rbar_.fill(0);
   sau_rlar_.fill(0);
@@ -527,7 +527,7 @@ std::uint32_t Cpu::read_special(std::uint32_t number) const {
     case 19:
       return privileged() && faultmask_ ? 1 : 0;
     case 20:
-      return (unprivileged_thread_ ? 1U : 0U) | (process_stack_ ? 2U : 0U) | (fpca_ ? 4U : 0U) |
+      return (unprivileged_thread_ ? 1U : 0U) | (spsel_ ? 2U : 0U) | (fpca_ ? 4U : 0U) |
              (secure_ && sfpa_ ? 8U : 0U);
     default:
       return 0;
@@ -588,7 +588,9 @@ void Cpu::write_special(std::uint32_t number, std::uint32_t value, std::uint32_t
       if (secure_) sfpa_ = config_.fpu && (value & 8) != 0;
       // The word holding the next instruction was fetched with the old privilege.
       prefetched_ = pc_ & ~3U;
-      if (!handler_mode()) select_stack((value & 2) != 0);
+      // Armv7-M ignores SPSEL in Handler mode. Armv8-M keeps it, and SP stays MSP.
+      if (!handler_mode() || v8_) spsel_ = (value & 2) != 0;
+      select_stack(spsel_ && !handler_mode());
       break;
     default:
       break;
@@ -736,7 +738,7 @@ void Cpu::begin(After after, Addr addr, unsigned count, bool write) {
   transfer_.failure = transfer_.stacking_fault = Failure::None;
   transfer_.extra = 0;
   transfer_.writeback = kNoRegister;
-  transfer_.skip = 0xFF;
+  transfer_.skip = 0;
   phase_ = Phase::Transferring;
   if (watching_ &&
       (after == After::LoadMultiple || after == After::StoreMultiple || after == After::Pop)) {
@@ -766,7 +768,7 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
     const Addr addr = x.addr + x.word() * size;
     std::uint32_t& data = x.data[x.word()];
     const bool privileged_access = privileged() && !x.user;
-    if (x.index == x.skip) {  // A word of a frame that is left as it was.
+    if ((x.skip >> x.index & 1) != 0) {  // A word of a frame that is left as it was.
       ++x.index;
       continue;
     }
@@ -983,8 +985,8 @@ void Cpu::finish_transfer() {
       std::copy_n(x.data.begin(), x.count, s_.begin() + x.registers);
       break;
     case After::LazyStack:
-      fpccr_ &= ~kFpccrLspact;
-      fp_saved();
+      lazy_fpccr() &= ~kFpccrLspact;
+      fp_saved(x.count > 17);
       break;
     case After::BitBandLoad:
       loaded(x.registers, x.data[0] >> x.bit & 1, 4, false, 0);
@@ -1044,6 +1046,7 @@ void Cpu::finish_transfer() {
                                      : kReturnThreadMain) &
                      ~(fp_frame ? kReturnBasicFrame : 0);
       }
+      spsel_ = false;  // The state the exception is taken in.
       select_stack(false);
       // The fault is then usually taken first, and the original exception stays pending.
       if (x.stacking_fault != Failure::None) {
@@ -1090,14 +1093,16 @@ void Cpu::finish_transfer() {
       const std::uint32_t status = x.data[7];
       const bool to_handler = (x.registers & 8) == 0;
       const bool fp_frame = (x.registers & kReturnBasicFrame) == 0;
-      const std::uint32_t sp =
-          (x.addr + (fp_frame ? 0x68 : 0x20)) | ((status & kXpsrAligned) != 0 ? 4U : 0U);
+      // A Secure frame with FPCCR.TS has room for S16 to S31 after the reserved word.
+      const std::uint32_t fp_size = !fp_frame ? 0 : fp_high_saved() ? 0x88 : 0x48;
+      const std::uint32_t sp = (x.addr + 0x20 + fp_size) | ((status & kXpsrAligned) != 0 ? 4U : 0U);
       if (fp_frame) {
         if (x.count > 8) {
           std::copy_n(x.data.begin() + 8, 16, s_.begin());
           fpscr_ = x.data[24] & kFpscrWritable;
+          if (x.count > 25) std::copy_n(x.data.begin() + 26, 16, s_.begin() + 16);
         } else {
-          fpccr_ &= ~kFpccrLspact;  // Never saved, so still in the registers.
+          lazy_fpccr() &= ~kFpccrLspact;  // Never saved, so still in the registers.
         }
       }
       if (config_.fpu) fpca_ = fp_frame;
@@ -1107,7 +1112,8 @@ void Cpu::finish_transfer() {
       if (v7_) {
         itstate_ = static_cast<std::uint8_t>((status >> 25 & 3) | (status >> 10 & 0x3F) << 2);
       }
-      select_stack((x.registers & 4) != 0);
+      spsel_ = (x.registers & 4) != 0;
+      select_stack(spsel_);
       regs_[kSp] = sp;
       std::copy_n(x.data.begin(), 4, regs_.begin());
       regs_[12] = x.data[4];
@@ -1140,8 +1146,8 @@ void Cpu::finish_transfer() {
         break;
       }
       std::copy_n(x.data.begin() + 2, 8, regs_.begin() + 4);
-      const bool fp_state = (value & kReturnBasicFrame) == 0 && (fpccr_ & kFpccrLspact) == 0;
-      begin(After::Unstack, x.addr + 0x28, fp_state ? 25 : 8, false);
+      const bool fp_state = (value & kReturnBasicFrame) == 0 && (lazy_fpccr() & kFpccrLspact) == 0;
+      begin(After::Unstack, x.addr + 0x28, !fp_state ? 8 : fp_high_saved() ? 42 : 25, false);
       transfer_.registers = value;
       break;
     }
@@ -1185,8 +1191,9 @@ void Cpu::finish_transfer() {
       break;
     }
     case After::LazyLoad:
-      std::copy_n(x.data.begin(), 32, s_.begin());
-      fpscr_ = x.data[32] & kFpscrWritable;
+      std::copy_n(x.data.begin(), 16, s_.begin());
+      fpscr_ = x.data[16] & kFpscrWritable;
+      if (x.count > 17) std::copy_n(x.data.begin() + 18, 16, s_.begin() + 16);
       break;
   }
 }
@@ -1314,12 +1321,16 @@ void Cpu::enter(std::uint32_t return_address) {
   const bool fp_frame = fpca_;
   const std::uint32_t lazy_bits = v8_ ? kFpccrLspen : kFpccrLspen | kFpccrAspen;
   const bool lazy = fp_frame && (fpccr_ & lazy_bits) == lazy_bits;
+  // From Secure state with FPCCR.TS, S16 to S31 go after the reserved word, and are cleared
+  // too, as on the MCXN947: for a Secure handler as for a Non-secure one.
+  const bool high = fp_frame && fp_high_saved();
   // From Secure state to a Non-secure handler, the additional state context goes below the
   // frame: the integrity signature, a word left as it was, and R4 to R11.
   const bool additional = security_ && secure_ && !targets_secure(entering_);
   const unsigned extra = additional ? 10 : 0;
-  const Addr frame = (sp - (fp_frame ? 0x68 : 0x20) - extra * 4) & (align ? ~7U : ~3U);
-  begin(After::Stack, frame + extra * 4, fp_frame && !lazy ? 25 : 8, true);
+  const Addr frame =
+      (sp - (!fp_frame ? 0x20 : high ? 0xA8 : 0x68) - extra * 4) & (align ? ~7U : ~3U);
+  begin(After::Stack, frame + extra * 4, !fp_frame || lazy ? 8 : high ? 42 : 25, true);
   std::copy_n(regs_.begin(), 4, transfer_.data.begin());
   transfer_.data[4] = regs_[12];
   transfer_.data[5] = regs_[kLr];
@@ -1341,31 +1352,16 @@ void Cpu::enter(std::uint32_t return_address) {
   }
   transfer_.registers = fp_frame ? 1 : 0;
   if (lazy) {
-    const auto ready = [&](unsigned number) {
-      const unsigned instance = fault_instance(number);
-      return nvic_.enabled(instance) && nvic_.group_level(instance) < execution_priority();
-    };
-    fpcar_ = frame + extra * 4 + 0x20;
-    // Armv8-M adds S, the context's security state, readiness for SecureFault (SFRDY) and
-    // UsageFault, and SPLIMVIOL: the space for the state is below the stack limit, so it will
-    // not be saved. Measured on an MCXN947.
-    const std::uint32_t v8_bits =
-        !v8_ ? 0
-             : (ready(exception::kUsageFault) ? kFpccrUfrdy : 0) |
-                   (security_ && ready(exception::kSecureFault) ? kFpccrSfrdy : 0) |
-                   (fpcar_ < limit && !ignores_stack_limit() ? kFpccrSplimviol : 0);
-    fpccr_ = (fpccr_ & ~(kFpccrUser | kFpccrSecure | kFpccrThread | kFpccrHfrdy | kFpccrMmrdy |
-                         kFpccrBfrdy | (v8_ ? kFpccrUfrdy | kFpccrSplimviol | kFpccrSfrdy : 0))) |
-             v8_bits |
-             kFpccrLspact | (secure_ ? kFpccrSecure : 0) | (privileged() ? 0 : kFpccrUser) |
-             (handler_mode() ? 0 : kFpccrThread) |
-             (execution_priority() > -1 ? kFpccrHfrdy : 0) |
-             (ready(exception::kMemManage) ? kFpccrMmrdy : 0) |
-             (ready(exception::kBusFault) ? kFpccrBfrdy : 0);
+    const Addr fpcar = frame + extra * 4 + 0x20;
+    save_late(fpcar, fpcar < limit && !ignores_stack_limit());
   } else if (fp_frame) {
     std::copy_n(s_.begin(), 16, transfer_.data.begin() + 8);
     transfer_.data[24] = fpscr_;
-    fp_saved();
+    if (high && transfer_.stacking_fault == Failure::None) {
+      transfer_.skip = 1ULL << 25;  // The reserved word.
+      std::copy_n(s_.begin() + 16, 16, transfer_.data.begin() + 26);
+    }
+    fp_saved(high);
   }
   if (additional && transfer_.stacking_fault == Failure::None) {
     std::copy_backward(transfer_.data.begin(), transfer_.data.begin() + transfer_.count,
@@ -1374,12 +1370,35 @@ void Cpu::enter(std::uint32_t return_address) {
     std::copy_n(regs_.begin() + 4, 8, transfer_.data.begin() + 2);
     transfer_.addr = frame;
     transfer_.count = static_cast<std::uint8_t>(transfer_.count + extra);
-    transfer_.skip = 1;
+    transfer_.skip = transfer_.skip << extra | 2;  // And the word after the signature.
     transfer_.registers |= 2;
   }
   fpca_ = sfpa_ = false;
   itstate_ = 0;
   exclusive_ = false;
+}
+
+void Cpu::save_late(Addr fpcar, bool below_limit) {
+  const auto ready = [&](unsigned number) {
+    const unsigned instance = fault_instance(number);
+    return nvic_.enabled(instance) && nvic_.group_level(instance) < execution_priority();
+  };
+  fpcar_ = fpcar;
+  // Armv8-M adds S, the context's security state, readiness for SecureFault (SFRDY) and
+  // UsageFault, and SPLIMVIOL: the space for the state is below the stack limit, so it will
+  // not be saved. Measured on an MCXN947.
+  const std::uint32_t v8_bits =
+      !v8_ ? 0
+           : (ready(exception::kUsageFault) ? kFpccrUfrdy : 0) |
+                 (security_ && ready(exception::kSecureFault) ? kFpccrSfrdy : 0) |
+                 (below_limit ? kFpccrSplimviol : 0);
+  fpccr_ = (fpccr_ & ~(kFpccrUser | kFpccrSecure | kFpccrThread | kFpccrHfrdy | kFpccrMmrdy |
+                       kFpccrBfrdy | (v8_ ? kFpccrUfrdy | kFpccrSplimviol | kFpccrSfrdy : 0))) |
+           v8_bits | kFpccrLspact | (secure_ ? kFpccrSecure : 0) |
+           (privileged() ? 0 : kFpccrUser) | (handler_mode() ? 0 : kFpccrThread) |
+           (execution_priority() > -1 ? kFpccrHfrdy : 0) |
+           (ready(exception::kMemManage) ? kFpccrMmrdy : 0) |
+           (ready(exception::kBusFault) ? kFpccrBfrdy : 0);
 }
 
 // Fetches the vector of the most urgent exception that is ready by the given cycle. That may
@@ -1425,13 +1444,19 @@ void Cpu::exception_return(std::uint32_t value) {
   // Bit 4 clear means a frame with floating-point state. Without the Security extension,
   // Armv8-M's ES and S must be clear, and are set here to compare with Armv7-M's values.
   std::uint32_t kind = value | kReturnBasicFrame;
+  // The exception that returns. With the Security extension, ES says which state's it is.
+  unsigned returning = ipsr_;
   if (security_) {
-    // ES must name the state the handler runs in. S and DCRS say where the frame is and what it
-    // holds, which restore() follows.
-    if ((value >> 7) == 0x1FF'FFFF && (value & 2) == 0 && ((value & 1) != 0) != secure_) {
+    // Non-secure code cannot return from a Secure exception. Secure code can return from a
+    // Non-secure one, as FreeRTOS's TrustZone port does when a Non-secure SVC handler
+    // branches to a Secure function with EXC_RETURN in LR, on the MCXN947 too. S and DCRS say
+    // where the frame is and what it holds, which restore() follows.
+    const bool es = (value & 1) != 0;
+    if ((value >> 7) == 0x1FF'FFFF && (value & 2) == 0 && es && !secure_) {
       raise(Fault::InvalidReturn);
       return;
     }
+    returning = exception::instance(exception::visible(ipsr_), es);
     kind = value | kReturnBasicFrame | kReturnSecure | 0x20U;
   } else if (v8_) {
     kind ^= kReturnSecure;
@@ -1445,17 +1470,17 @@ void Cpu::exception_return(std::uint32_t value) {
   }
   if (v7_) {
     // Returning to Thread mode from a nested handler needs CCR.NONBASETHRDENA.
-    if (!nvic_.active(ipsr_) ||
+    if (!nvic_.active(returning) ||
         (kind != kReturnHandler && nvic_.active_count() != 1 && (ccr_ & 1) == 0)) {
       raise(Fault::InvalidPc);
       return;
     }
-    if (ipsr_ != exception::kNmi) faultmask_ = false;
+    if (returning != exception::kNmi) faultmask_ = false;
   }
   exclusive_ = false;
   sync_systick();
   const Cycle urgent = nvic_.next_ready(execution_priority());
-  nvic_.deactivate(ipsr_);
+  nvic_.deactivate(returning);
   const unsigned next = nvic_.next(execution_priority());
   if (next != 0) {
     tail_chain(next, value,
@@ -1498,6 +1523,12 @@ void Cpu::restore(std::uint32_t value) {
   // state context is there too if a Non-secure handler, or one that tail-chained from one,
   // returns to Secure state.
   bool additional = false;
+  // FPCCR.CLRONRET: a handler's own floating-point state is not left for code that had none,
+  // as measured on an MCXN947. S16 to S31 stay.
+  if (fpca_ && (fpccr_ & kFpccrClronret) != 0 && (value & kReturnBasicFrame) != 0) {
+    std::fill_n(s_.begin(), 16, 0U);
+    fpscr_ = 0;
+  }
   if (security_) {
     const bool to_secure = (value & 0x40) != 0;
     additional = to_secure && ((value & 1) == 0 || (value & 0x20) == 0);
@@ -1505,14 +1536,14 @@ void Cpu::restore(std::uint32_t value) {
   }
   const bool process = (value & 0xC) == 0xC;  // To Thread mode, on the process stack.
   // Floating-point state never saved is still in the registers.
-  const bool fp_state = (value & kReturnBasicFrame) == 0 && (fpccr_ & kFpccrLspact) == 0;
+  const bool fp_state = (value & kReturnBasicFrame) == 0 && (lazy_fpccr() & kFpccrLspact) == 0;
   const Addr sp = process ? other_sp_ : regs_[kSp];
   if (additional) {
     begin(After::UnstackExtra, sp, 10, false);
     transfer_.registers = value;
     return;
   }
-  begin(After::Unstack, sp, fp_state ? 25 : 8, false);
+  begin(After::Unstack, sp, !fp_state ? 8 : fp_high_saved() ? 42 : 25, false);
   transfer_.registers = value;
   transfer_.extra = v7_ ? 0 : kReturnExtra;
 }

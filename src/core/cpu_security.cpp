@@ -155,8 +155,9 @@ void Cpu::switch_state(bool secure) {
   Banked& b = other_;
   const std::uint32_t msp = process_stack_ ? other_sp_ : regs_[kSp];
   const std::uint32_t psp = process_stack_ ? regs_[kSp] : other_sp_;
-  const bool spsel = process_stack_;
-  process_stack_ = b.spsel && !handler_mode();
+  const bool spsel = spsel_;
+  spsel_ = b.spsel;
+  process_stack_ = spsel_ && !handler_mode();
   regs_[kSp] = process_stack_ ? b.psp : b.msp;
   other_sp_ = process_stack_ ? b.msp : b.psp;
   b.msp = msp;
@@ -173,6 +174,9 @@ void Cpu::switch_state(bool secure) {
   std::swap(cpacr_, b.cpacr);
   std::swap(mmfar_, b.mmfar);
   std::swap(fpdscr_, b.fpdscr);
+  const std::uint32_t fpccr = fpccr_ & kFpccrBanked;
+  fpccr_ = (fpccr_ & ~kFpccrBanked) | b.fpccr;
+  b.fpccr = fpccr;
   std::swap(sleep_on_exit_, b.sleep_on_exit);
   std::swap(send_event_on_pend_, b.send_event_on_pend);
   std::swap(mpu_, b.mpu);
@@ -198,6 +202,8 @@ unsigned Cpu::fault_instance(unsigned number) const {
 }
 
 std::uint32_t Cpu::exc_return(bool fp_frame, bool from_secure, bool to_secure, bool dcrs) const {
+  // Without the Security extension, ES and S are clear.
+  if (!security_) from_secure = to_secure = false;
   return 0xFFFF'FF80U | (from_secure ? 0x40U : 0U) | (dcrs ? 0x20U : 0U) |
          (fp_frame ? 0U : 0x10U) | (handler_mode() ? 0U : 8U) | (process_stack_ ? 4U : 0U) |
          (to_secure ? 1U : 0U);
@@ -235,7 +241,7 @@ bool Cpu::tail_chain_state(unsigned number, std::uint32_t& value) {
     begin(After::StackExtra, frame, 10, true);
     transfer_.data[0] = (value & 0x10) != 0 ? 0xFEFA'125BU : 0xFEFA'125AU;
     std::copy_n(regs_.begin() + 4, 8, transfer_.data.begin() + 2);
-    transfer_.skip = 1;
+    transfer_.skip = 2;  // The word after the signature.
     transfer_.registers = process ? 1 : 0;
     return true;
   }

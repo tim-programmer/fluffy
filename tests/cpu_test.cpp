@@ -575,6 +575,51 @@ TEST(Cpu, Coprocessors) {
   EXPECT_EQ(cpu.reg(4), 14U);
 }
 
+// Armv8-M keeps CONTROL.SPSEL written in Handler mode, as an MCXN947 does, while SP stays MSP
+// until the handler returns; the return then sets SPSEL from EXC_RETURN. Armv7-M ignores it.
+// The M33 here has no Security extension, so its EXC_RETURN has ES and S clear.
+TEST(Cpu, SpselWrittenInHandlerMode) {
+  for (const CoreType type : {CoreType::CortexM33, CoreType::CortexM4}) {
+    Cpu cpu({.type = type, .dsp = type == CoreType::CortexM4, .vector_table = kRam});
+    const std::vector<std::uint16_t> code{
+        0xDF00,                          // svc #0
+        0xF3EF, 0x8514,                  // mrs r5, control
+        0xBE00,                          // bkpt #0
+        0xF3EF, 0x8114,                  // handler: mrs r1, control
+        0xF041, 0x0102,                  // orr r1, r1, #2
+        0xF381, 0x8814,                  // msr control, r1
+        0xF3BF, 0x8F6F,                  // isb
+        0xF3EF, 0x8414,                  // mrs r4, control
+        0x466E,                          // mov r6, sp
+        0xF3EF, 0x8708,                  // mrs r7, msp
+        0x4770,                          // bx lr
+    };
+    std::array<std::uint32_t, 12> vectors{kRam + 0x1000, kRam + 0x101};
+    vectors[11] = kRam + 0x109;
+    std::vector<std::uint8_t> image(0x1000);
+    std::memcpy(image.data(), vectors.data(), sizeof vectors);
+    std::memcpy(image.data() + 0x100, code.data(), code.size() * 2);
+    System system;
+    const PortId port = system.add_master(cpu);
+    system.map(port, kRam, 0x1000, system.add_device<Memory>(0x1000));
+    ASSERT_TRUE(system.debug_write(port, kRam, image));
+    cpu.connect({.wake = {},
+                 .breakpoint =
+                     [&](std::uint32_t) {
+                       system.stop();
+                       return true;
+                     },
+                 .system_reset = {},
+                 .send_event = {}});
+    cpu.reset(0);
+    ASSERT_EQ(system.run(10'000), StopReason::Stopped) << static_cast<int>(type);
+    const bool v8 = type == CoreType::CortexM33;
+    EXPECT_EQ(cpu.reg(4) & 2, v8 ? 2U : 0U) << "SPSEL in the handler";
+    EXPECT_EQ(cpu.reg(6), cpu.reg(7)) << "SP is still MSP";
+    EXPECT_EQ(cpu.reg(5) & 2, 0U) << "SPSEL in Thread mode, from EXC_RETURN";
+  }
+}
+
 TEST(Cpu, DirectMemoryGivesTheSameResultsAsTheBus) {
   for (unsigned seed = 0; seed < 60; ++seed) {
     for (const std::size_t cores : {1U, 2U, 3U}) {

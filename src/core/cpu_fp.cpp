@@ -45,14 +45,15 @@ bool Cpu::fp_enabled() {
 // Before an instruction that uses the floating-point state. False if it cannot run now.
 bool Cpu::fp_check() {
   if (!fp_enabled()) return false;
-  if ((fpccr_ & kFpccrLspact) != 0) {
-    if ((fpccr_ & kFpccrSplimviol) == 0) {
+  // The state left to save late may be either security state's, whichever is running.
+  if (std::uint32_t& lazy = lazy_fpccr(); (lazy & kFpccrLspact) != 0) {
+    if ((lazy & kFpccrSplimviol) == 0) {
       lazy_stack();
       return false;
     }
     // Armv8-M: the space is below the stack limit, so nothing is saved.
-    fpccr_ &= ~kFpccrLspact;
-    fp_saved();
+    lazy &= ~kFpccrLspact;
+    fp_saved(security_ && (fpccr_ & (kFpccrSecure | kFpccrTs)) == (kFpccrSecure | kFpccrTs));
   }
   // A new floating-point context starts with FPSCR as FPDSCR says: default modes, with no
   // flags. QEMU sets all of FPSCR so. In Secure state, Armv8-M's context is also new if
@@ -62,19 +63,28 @@ bool Cpu::fp_check() {
     fpca_ = true;
     sfpa_ = sfpa_ || secure_;
   }
-  if (secure_) fpccr_ |= kFpccrSecure;  // The context is Secure state's.
+  // The context is now the running state's, as on the MCXN947.
+  if (security_) fpccr_ = secure_ ? fpccr_ | kFpccrSecure : fpccr_ & ~kFpccrSecure;
   return true;
 }
 
-// Saves S0 to S15 and FPSCR in the space exception entry left for them, with the privilege
-// of the code they belong to. Then the instruction runs again.
+// Saves S0 to S15 and FPSCR in the space exception entry or VLSTM left for them, with the
+// privilege of the code they belong to. Then the instruction runs again. Secure state's, with
+// FPCCR.TS, has S16 to S31 after a reserved word, as on the MCXN947.
 void Cpu::lazy_stack() {
   again();
-  begin(After::LazyStack, fpcar_, 17, true);
+  const bool high =
+      security_ && (fpccr_ & (kFpccrSecure | kFpccrTs)) == (kFpccrSecure | kFpccrTs);
+  const bool user = (lazy_fpccr() & kFpccrUser) != 0;
+  begin(After::LazyStack, fpcar_, high ? 34 : 17, true);
   transfer_.extra = 1;  // As measured on an nRF52840.
-  transfer_.user = (fpccr_ & kFpccrUser) != 0;
+  transfer_.user = user;
   std::copy_n(s_.begin(), 16, transfer_.data.begin());
   transfer_.data[16] = fpscr_;
+  if (high) {
+    transfer_.skip = 1ULL << 17;
+    std::copy_n(s_.begin() + 16, 16, transfer_.data.begin() + 18);
+  }
 }
 
 void Cpu::fp_transfer(Addr addr, unsigned words, unsigned first, bool store, unsigned writeback,
@@ -406,28 +416,44 @@ void Cpu::execute_fp(const Op& op) {
   m4_fp_done(op, issue);
 }
 
-// VLSTM and VLLDM, around a call from Secure to Non-secure code: if the floating-point state is
-// Secure state's, VLSTM saves S0 to S31 and FPSCR at the address, and clears them, and VLLDM
-// loads them back. The hardware saves them late, when Non-secure code first uses the FPU; this
-// saves them at once, which only differs in what the memory holds meanwhile.
+// VLSTM and VLLDM, around a call from Secure to Non-secure code, if the floating-point state is
+// Secure state's. VLSTM lays the state out as an exception frame does from S0: S0 to S15,
+// FPSCR, a reserved word, and S16 to S31 only with FPCCR.TS. With FPCCR.LSPEN it leaves the
+// state to save late at the address, as exception entry does; otherwise it saves it at once,
+// and clears what it saved. Either way CONTROL.FPCA is cleared. VLLDM loads the state back, or
+// if it was never saved just clears LSPACT, and sets FPCA. All as measured on an MCXN947.
 void Cpu::lazy_store(Addr addr) {
   if (!config_.fpu || !sfpa_) return;
   if (!fp_enabled()) return;
-  if ((fpccr_ & kFpccrLspact) != 0) {  // An exception's state is still to be saved first.
+  if ((lazy_fpccr() & kFpccrLspact) != 0) {  // An exception's state is still to be saved first.
     lazy_stack();
     return;
   }
-  begin(After::StoreMultiple, addr, 33, true);
-  std::copy_n(s_.begin(), 32, transfer_.data.begin());
-  transfer_.data[32] = fpscr_;
-  s_.fill(0);
-  fpscr_ = 0;
+  fpca_ = false;
+  if ((fpccr_ & kFpccrLspen) != 0) {
+    save_late(addr, false);
+    return;
+  }
+  const bool high = fp_high_saved();
+  begin(After::StoreMultiple, addr, high ? 34 : 17, true);
+  std::copy_n(s_.begin(), 16, transfer_.data.begin());
+  transfer_.data[16] = fpscr_;
+  if (high) {
+    transfer_.skip = 1ULL << 17;
+    std::copy_n(s_.begin() + 16, 16, transfer_.data.begin() + 18);
+  }
+  fp_saved(high);
 }
 
 void Cpu::lazy_load(Addr addr) {
   if (!config_.fpu || !sfpa_) return;
   if (!fp_enabled()) return;
-  begin(After::LazyLoad, addr, 33, false);
+  fpca_ = true;
+  if ((fpccr_ & kFpccrLspact) != 0) {
+    fpccr_ &= ~kFpccrLspact;  // Never saved, so still in the registers.
+    return;
+  }
+  begin(After::LazyLoad, addr, fp_high_saved() ? 34 : 17, false);
 }
 
 }  // namespace fluffy

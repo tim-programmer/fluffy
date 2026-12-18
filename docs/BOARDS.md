@@ -160,4 +160,6 @@ core for, and whether it accepts the instruction. Refused ones are UNDEFINSTR Us
 [examples/vendor-coprocessor](../examples/vendor-coprocessor) is a sample: a coprocessor
 with eight registers and two operations, and custom instructions on core and floating-point
 registers, in about 200 lines of C. From C++, a `Coprocessor` (`src/core/coprocessor.hpp`)
-can be attached to a core directly with `Cpu::attach`.
+can be attached to a core directly with `Cpu::attach`, and from a program using the C
+interface, a function can be attached with `fluffy_coprocessor_attach`. Both interfaces share
+the types in `include/fluffy/coprocessor.h`.

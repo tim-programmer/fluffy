@@ -197,6 +197,60 @@ if(ARM_GCC)
       -D ELF=${CMAKE_CURRENT_BINARY_DIR}/mcxn947_security.elf -D EXPECTED_FILE=${capture}
       -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
   endif()
+  # The floating-point state around TrustZone: FPCCR's banking, TS, CLRONRET, VLSTM and VLLDM.
+  build_m33(mcxn947_security mcxn947_fpstate ${CMAKE_CURRENT_SOURCE_DIR}/firmware/fpstate_v8m.c)
+  set(capture ${PROJECT_SOURCE_DIR}/hw/captures/mcxn947-fpstate.txt)
+  if(EXISTS ${capture})
+    add_test(NAME mcxn947_fpstate COMMAND ${CMAKE_COMMAND}
+      "-D COMMAND=$<TARGET_FILE:fluffy>;run;--board;${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml"
+      -D ELF=${CMAKE_CURRENT_BINARY_DIR}/mcxn947_fpstate.elf -D EXPECTED_FILE=${capture}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
+  endif()
+
+  # FreeRTOS, fetched at a fixed release, in Secure state alone on both boards, and with the
+  # kernel in Non-secure state calling Secure code on the MCXN947.
+  option(FLUFFY_FREERTOS "Fetch FreeRTOS and run it in the tests" ON)
+  if(FLUFFY_FREERTOS)
+    include(FetchContent)
+    FetchContent_Declare(freertos_kernel
+      GIT_REPOSITORY https://github.com/FreeRTOS/FreeRTOS-Kernel.git
+      GIT_TAG 89592801dd8b73329a7583719b7e3567b50910e5  # V11.3.3
+      SOURCE_SUBDIR no-cmake)  # Sources only: it is built for the firmware, not the host.
+    FetchContent_MakeAvailable(freertos_kernel)
+    set(rtos ${CMAKE_CURRENT_SOURCE_DIR}/firmware/freertos)
+    file(GLOB rtos_sources CONFIGURE_DEPENDS ${rtos}/*)
+    foreach(layout an505 mcxn947)
+      set(elf ${CMAKE_CURRENT_BINARY_DIR}/freertos_${layout}.elf)
+      add_custom_command(OUTPUT ${elf}
+        COMMAND ${CMAKE_COMMAND} -E env ARM_GCC=${ARM_GCC}
+                ${rtos}/build.sh ${freertos_kernel_SOURCE_DIR} ${layout} ${elf}
+        DEPENDS ${rtos_sources} ${common}/build_m33.sh ${common}/startup.S
+                ${common}/start_ram.S ${common}/${layout}.ld VERBATIM)
+      add_custom_target(firmware_freertos_${layout} DEPENDS ${elf})
+      add_dependencies(test_firmware firmware_freertos_${layout})
+    endforeach()
+    set(tz_elf ${CMAKE_CURRENT_BINARY_DIR}/freertos_tz_mcxn947.elf)
+    add_custom_command(OUTPUT ${tz_elf}
+      COMMAND ${CMAKE_COMMAND} -E env ARM_GCC=${ARM_GCC}
+              ${rtos}/build_tz.sh ${freertos_kernel_SOURCE_DIR} ${tz_elf}
+      DEPENDS ${rtos_sources} ${common}/startup.S ${common}/start_ram.S VERBATIM)
+    add_custom_target(firmware_freertos_tz DEPENDS ${tz_elf})
+    add_dependencies(test_firmware firmware_freertos_tz)
+    foreach(test IN ITEMS
+        "freertos_an505|freertos_an505|${PROJECT_SOURCE_DIR}/boards/mps2-an505.toml|${CMAKE_CURRENT_SOURCE_DIR}/captures/qemu-m33-freertos.txt"
+        "freertos_mcxn947|freertos_mcxn947|${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml|${PROJECT_SOURCE_DIR}/hw/captures/mcxn947-freertos.txt"
+        "freertos_tz_mcxn947|freertos_tz_mcxn947|${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml|${PROJECT_SOURCE_DIR}/hw/captures/mcxn947-freertos-tz.txt")
+      string(REPLACE "|" ";" parts "${test}")
+      list(GET parts 0 name)
+      list(GET parts 1 elf)
+      list(GET parts 2 board)
+      list(GET parts 3 capture)
+      add_test(NAME ${name} COMMAND ${CMAKE_COMMAND}
+        "-D COMMAND=$<TARGET_FILE:fluffy>;run;--board;${board}"
+        -D ELF=${CMAKE_CURRENT_BINARY_DIR}/${elf}.elf -D EXPECTED_FILE=${capture}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
+    endforeach()
+  endif()
 
   # The coprocessor interface: coprocessors that are absent or not enabled, as on the chip;
   # then, with the sample coprocessor of examples/vendor-coprocessor, instructions it runs.

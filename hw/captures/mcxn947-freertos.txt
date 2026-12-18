@@ -1,0 +1,8 @@
+parts done: 3f
+queue: sum 124750, floats 43a2e752 47cfc62c
+interrupt: 100 taken, sum 5050
+mutex: 400
+stream: 2000 bytes, hash cdbe1358
+timer: 10 runs
+delays: at least 30 ticks
+ok
