@@ -1,0 +1,17 @@
+# Runs an image and checks that it prints what it should: the contents of EXPECTED_FILE, or
+# what the image prints under REFERENCE, another emulator.
+execute_process(COMMAND ${COMMAND} ${ELF} OUTPUT_VARIABLE output RESULT_VARIABLE result)
+if(NOT result EQUAL 0)
+  message(FATAL_ERROR "exit code ${result}\n${output}")
+endif()
+if(DEFINED EXPECTED_FILE)
+  file(READ ${EXPECTED_FILE} expected)
+else()
+  execute_process(COMMAND ${REFERENCE} ${ELF} OUTPUT_VARIABLE expected RESULT_VARIABLE result)
+  if(NOT result EQUAL 0)
+    message(FATAL_ERROR "the reference exited with ${result}")
+  endif()
+endif()
+if(NOT output STREQUAL expected)
+  message(FATAL_ERROR "different output\n-- got:\n${output}-- expected:\n${expected}")
+endif()

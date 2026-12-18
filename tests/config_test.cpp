@@ -37,5 +37,22 @@ TEST(CoreConfig, RejectsOptionsTheCoreCannotHave) {
   EXPECT_NE(validate({.type = CoreType::CortexM33, .io_port_size = 0x1000}), "");
 }
 
+TEST(CoreConfig, PriorityBits) {
+  EXPECT_EQ(priority_bits({.type = CoreType::CortexM0Plus}), 2U);
+  EXPECT_EQ(priority_bits({.type = CoreType::CortexM4, .dsp = true}), 4U);
+  EXPECT_EQ(priority_bits({.type = CoreType::CortexM4, .dsp = true, .priority_bits = 3}), 3U);
+  EXPECT_EQ(validate({.type = CoreType::CortexM0Plus, .priority_bits = 2}), "");
+  EXPECT_NE(validate({.type = CoreType::CortexM0Plus, .priority_bits = 3}), "");
+  EXPECT_EQ(validate({.type = CoreType::CortexM4, .dsp = true, .priority_bits = 8}), "");
+  EXPECT_NE(validate({.type = CoreType::CortexM4, .dsp = true, .priority_bits = 2}), "");
+  EXPECT_NE(validate({.type = CoreType::CortexM33, .priority_bits = 9}), "");
+}
+
+TEST(CoreConfig, BitBandingIsForM4) {
+  EXPECT_EQ(validate({.type = CoreType::CortexM4, .dsp = true, .bitband = true}), "");
+  EXPECT_NE(validate({.type = CoreType::CortexM0Plus, .bitband = true}), "");
+  EXPECT_NE(validate({.type = CoreType::CortexM33, .bitband = true}), "");
+}
+
 }  // namespace
 }  // namespace fluffy

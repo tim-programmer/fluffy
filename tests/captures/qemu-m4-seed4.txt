@@ -1,0 +1,18 @@
+seed 4
+chunk 0 a74886c6
+chunk 1 e767d3f3
+chunk 2 9f839960
+chunk 3 f2b39ca8
+chunk 4 d20c3e5f
+chunk 5 61f82713
+chunk 6 7ca15748
+chunk 7 8c13e810
+chunk 8 40009aeb
+chunk 9 5c243361
+chunk 10 73cbb186
+chunk 11 88a12c99
+chunk 12 ab7b5781
+chunk 13 c74003fa
+chunk 14 187b09c7
+chunk 15 62caecad
+faults 1957

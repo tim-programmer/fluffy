@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Checks exceptions, interrupts, SysTick, the stack pointers, sleep and the UART. The exit
-// code is the line of the first failure, or zero.
+// Checks exceptions, interrupts, SysTick, the stack pointers, sleep and the UART, on any of
+// the cores. The exit code is the line of the first failure, or zero.
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -18,8 +18,8 @@
 #define UART_CTRL REG(0x40004008)
 #define UART_INT REG(0x4000400C)
 
-#define CHECK(condition)              \
-  do {                                \
+#define CHECK(condition)                                           \
+  do {                                                             \
     if (!(condition)) exit(__LINE__ & 0xFF ? __LINE__ & 0xFF : 1); \
   } while (0)
 
@@ -31,7 +31,7 @@ void systick_handler(void) { ++ticks; }
 void pendsv_handler(void) { order = order * 10 + 3; }
 void irq2_handler(void) {
   order = order * 10 + 2;
-  NVIC_ISPR = 1u << 3;        // More urgent, so it preempts at once.
+  NVIC_ISPR = 1u << 3;  // More urgent, so it preempts at once.
   __asm volatile("dsb; isb");
   order = order * 10 + 4;
 }
@@ -66,7 +66,9 @@ static uint32_t call_svc(uint32_t value) {
   return r0;
 }
 
-__attribute__((naked, noinline)) static void undefined_instruction(void) { __asm volatile("udf #0"); }
+__attribute__((naked, noinline)) static void undefined_instruction(void) {
+  __asm volatile("udf #0");
+}
 __attribute__((naked, noinline)) static void unaligned_load(void) {
   __asm volatile("movs r0, #1; ldr r0, [r0]; bx lr");
 }
@@ -81,12 +83,18 @@ __attribute__((naked, noinline)) static void masked_svc(void) {
 }
 
 int main(void) {
+#if __ARM_ARCH >= 7
+  // Armv7-M allows unaligned loads unless CCR.UNALIGN_TRP is set. Its other faults become
+  // HardFaults, as on Armv6-M, while their own handlers are disabled.
+  REG(0xE000ED14) |= 1u << 3;
+#endif
   // The first run ends in a system reset. RAM survives it, so mark that it happened.
   volatile uint32_t* marker = (uint32_t*)0x20300000;
   if (*marker != 0xC0FFEE) {
     *marker = 0xC0FFEE;
     SCB_AIRCR = 0x05FA0004;
-    for (;;) {}
+    for (;;) {
+    }
   }
 
   // Supervisor calls, from both stacks.
@@ -95,7 +103,10 @@ int main(void) {
   uint32_t result;
   __asm volatile(
       "movs r1, #2; msr control, r1; isb; movs r0, #20; svc #7; movs r1, #0; msr control, r1;"
-      "isb; mov %0, r0" : "=r"(result) : : "r0", "r1", "r2", "r3", "r12", "cc", "memory");
+      "isb; mov %0, r0"
+      : "=r"(result)
+      :
+      : "r0", "r1", "r2", "r3", "r12", "cc", "memory");
   CHECK(result == 21 && svc_argument == 7);
 
   // Priorities, preemption and tail-chaining. PendSV is least urgent.
@@ -132,7 +143,8 @@ int main(void) {
   CHECK(ticks == 5);
   uint32_t last = SYST_CVR;
   CHECK(last < 1000);
-  while ((SYST_CSR & (1u << 16)) == 0) {}
+  while ((SYST_CSR & (1u << 16)) == 0) {
+  }
   CHECK((SYST_CSR & (1u << 16)) == 0);  // Cleared by reading.
 
   // UART, with a transmit interrupt for each character.

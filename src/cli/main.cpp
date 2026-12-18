@@ -37,6 +37,8 @@ constexpr const char* kUsage =
     "one with Cortex-M0+ cores.\n"
     "\n"
     "  --board <file>    the board, described in a TOML file. See docs/BOARDS.md\n"
+    "  --core <type>     the generic board's cores: cortex-m0plus (the default) or\n"
+    "                    cortex-m4\n"
     "  --cores <n>       number of cores on the generic board, from 1 to 8. The first one\n"
     "                    starts the others\n"
     "  --gdb <port>      wait for GDB on this local port, and let it control the run\n"
@@ -51,6 +53,7 @@ struct Options {
   std::string path;
   Cycle max_cycles = kNever;
   std::optional<unsigned> cores;
+  std::optional<CoreType> core;
   std::string board;
   std::optional<std::uint16_t> gdb_port;
   bool stats = false;
@@ -72,6 +75,15 @@ std::optional<Options> parse(const std::vector<std::string_view>& args) {
       if (!parse_number(args[++i], options.max_cycles)) return std::nullopt;
     } else if (arg == "--cores" && i + 1 < args.size()) {
       if (!parse_number(args[++i], options.cores.emplace())) return std::nullopt;
+    } else if (arg == "--core" && i + 1 < args.size()) {
+      const std::string_view type = args[++i];
+      if (type == "cortex-m0plus") {
+        options.core = CoreType::CortexM0Plus;
+      } else if (type == "cortex-m4") {
+        options.core = CoreType::CortexM4;
+      } else {
+        return std::nullopt;
+      }
     } else if (arg == "--board" && i + 1 < args.size()) {
       options.board = args[++i];
     } else if (arg == "--gdb" && i + 1 < args.size()) {
@@ -82,7 +94,9 @@ std::optional<Options> parse(const std::vector<std::string_view>& args) {
       return std::nullopt;
     }
   }
-  if (options.path.empty() || (options.cores && !options.board.empty())) return std::nullopt;
+  if (options.path.empty() || ((options.cores || options.core) && !options.board.empty())) {
+    return std::nullopt;
+  }
   return options;
 }
 
@@ -119,9 +133,14 @@ int run(const Options& options) {
   std::unique_ptr<Board> created;
   try {
     if (options.board.empty()) {
-      created =
-          std::make_unique<Board>(GenericBoard::describe({.core = {.mpu = true}, .cores = cores}),
-                                  std::move(board_options));
+      // An M4 is like the one in QEMU's model of Arm's MPS2 AN386 board, which makes
+      // comparing the two easy.
+      const CoreType type = options.core.value_or(CoreType::CortexM0Plus);
+      const bool m4 = type == CoreType::CortexM4;
+      const CoreConfig core{
+          .type = type, .mpu = true, .dsp = m4, .priority_bits = m4 ? 8U : 0U, .bitband = m4};
+      created = std::make_unique<Board>(GenericBoard::describe({.core = core, .cores = cores}),
+                                        std::move(board_options));
     } else {
       created = std::make_unique<Board>(load_board(options.board), std::move(board_options));
     }

@@ -211,6 +211,30 @@ int main(int argc, char** argv) {
     CHECK(strcmp(fluffy_error_string(FLUFFY_ERROR_STATE), "not allowed now") == 0);
   }
 
+  /* A Cortex-M4, running Thumb-2. */
+  {
+    fluffy_options options;
+    memset(&options, 0, sizeof options);
+    options.size = sizeof options;
+    options.core_type = FLUFFY_CORTEX_M4;
+    options.features = FLUFFY_FEATURE_FPU;
+    fluffy_system* f = NULL;
+    CHECK(fluffy_open(&options, &f) == FLUFFY_ERROR_UNSUPPORTED);
+    options.features = FLUFFY_FEATURE_MPU;
+    OK(fluffy_open(&options, &f));
+    OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+    /* movw r0, #0x1234; movt r0, #0x5678; rbit r1, r0; b . */
+    const uint16_t program[] = {0xF241, 0x2034, 0xF2C5, 0x6078, 0xFA90, 0xF1A0, 0xE7FE};
+    OK(fluffy_mem_write(f, kFlash + 0x40, program, sizeof program));
+    const uint32_t vectors[2] = {kRam, 0x41};
+    OK(fluffy_mem_write(f, kFlash, vectors, sizeof vectors));
+    OK(fluffy_reset(f));
+    run(f, 0, 3, 0);
+    CHECK(reg(f, 0) == 0x56781234u);
+    CHECK(reg(f, 1) == 0x2C481E6Au);
+    fluffy_close(f);
+  }
+
   /* Memory, callbacks, and starting from the vector table. */
   {
     device d = {0};

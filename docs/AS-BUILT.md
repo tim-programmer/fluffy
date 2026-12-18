@@ -15,14 +15,16 @@ Last updated: 2026-12-18
 | M3 Cortex-M0+ timing | Done. CI passed with GCC, Clang and the sanitizers |
 | M4 Multi-core and GDB | Done. CI passed. One rare timing difference remains: see Known gaps |
 | M5 Boards, SVD and the C interface | Done. Both exit tests pass |
-| M6 to M12 | Not started |
+| M6 Cortex-M4 integer | Done. Random sequences agree with QEMU |
+| M7 to M12 | Not started |
 
 ## What exists
 
 - CMake build with GCC, Clang and sanitizer presets.
 - `fluffy_core` library holding per-core configuration and its validation.
 - `fluffy run`, which exits with the firmware's exit code. `--board` takes a board file,
-  `--cores` sets the number of cores on the generic board, and `--gdb` waits for GDB.
+  `--core` and `--cores` set the type and number of cores on the generic board, and
+  `--gdb` waits for GDB.
 - `fluffy svd`, which lists an SVD file's peripherals or writes a C header of one's
   registers. See [BOARDS.md](BOARDS.md).
 - `src/core/bus.hpp`: the contract between a bus master, such as a CPU, and the system.
@@ -31,6 +33,12 @@ Last updated: 2026-12-18
   `CallbackDevice` for devices made of a read and a write function.
 - `Cpu` in `fluffy_core`: the Cortex-M0+ with NVIC, SysTick, MPU, single-cycle I/O port,
   faults and sleep modes. `fluffy run` has the MPU but no I/O port.
+- The same `Cpu` as a Cortex-M4 without FPU: Armv7E-M with the DSP extension, decoded by
+  `thumb2.cpp` and run by `cpu_v7.cpp`. IT blocks, configurable faults with their status
+  and address registers, BASEPRI and FAULTMASK, priority grouping, the Armv7 MPU, bit-banding,
+  a local exclusive monitor, the system handler registers, STIR and the DWT cycle counter.
+  An Armv6-M build of the run loop is kept separate, so the M0+ pays nothing for it.
+  The generic board's M4 has 8 priority bits and bit-banding, like QEMU's `mps2-an386`.
 - `fluffy_board` library: `Board`, built from a `BoardSpec` that a board file or code
   describes; readers for board files (a TOML subset) and SVD files (a small XML reader);
   and the loader for vendor model libraries. `GenericBoard` is a built-in description: a
@@ -43,6 +51,8 @@ Last updated: 2026-12-18
   probes. `hw/dual`: random code on both RP2040 cores at once. `hw/fetch`: a trace of which
   core uses which RAM bank in each cycle. All run from RAM through `hw/capture.sh`, and the
   tests replay the captures of the first three.
+- `tests/firmware/compare_v7m.c`: random Armv7E-M sequences, compared with QEMU. See
+  Verification against QEMU. `tests/firmware/system_v7m.c` checks the M4's system registers.
 - `bench`: a build target that measures speed.
 - Unit tests using GoogleTest. Firmware tests need the Arm toolchain. `tests/sample_timer.hpp` is an example vendor peripheral.
 - `libfluffy.so`: the C interface in `include/fluffy/fluffy.h`. It exports only C
@@ -80,9 +90,9 @@ the same area of code:
 - Decoding is cached per instruction within 1 KB pages, not as linked blocks.
 - SysTick has no external reference clock. `CLKSOURCE` always reads as one.
 - Vendor registers in the private peripheral space.
-- Reporting of unpredictable behaviour. Most such encodings are treated as undefined.
-- The NVIC holds 32 interrupts, which is enough for the M0+ only.
-- Exclusive monitors and peripherals acting as bus masters.
+- Reporting of unpredictable behaviour. Most such encodings are treated as undefined. On
+  Armv7-M, SP in data processing is used as written, and the PC is undefined.
+- A global exclusive monitor, shared by cores, and peripherals acting as bus masters.
 - The event queue can allocate if more events are pending than ever before.
 
 ## Decisions
@@ -102,6 +112,10 @@ the same area of code:
 | 2026-12-18 | Hooks run with the system at the exact cycle, and a hook makes only the addresses it covers slow | Hooked code is marked in the decoded instruction cache, and hooked memory is left out of direct access windows |
 | 2026-12-18 | Everything is built as position-independent code, with `-fno-semantic-interposition` | Needed for the shared library. The flag keeps the speed |
 | 2026-12-18 | Setting a freshly reset core's PC from C skips its vector table | As Unicorn users expect. Firmware still starts from its vectors otherwise |
+| 2026-12-18 | Cortex-M4 timing uses the M0+ figures, with a few changes, until M7 | M6 is about behaviour. M7 measures and models the M4's timing |
+| 2026-12-18 | QEMU's `mps2-an386` is the reference for random Armv7E-M sequences | No Cortex-M4 board is attached yet. QEMU runs only as a separate program, and its outputs are kept as captures |
+| 2026-12-18 | Unaligned accesses go to the bus as single bytes | Simple, and right for devices. M7 will time them as the M4 does |
+| 2026-12-18 | `STREX` succeeds only at the address of the last `LDREX` | The architecture allows either. Real cores check, and so does QEMU |
 
 ## Timing status
 
@@ -124,6 +138,7 @@ Each rule is listed here as published, measured or estimated.
 | Cortex-M0+ | Instruction fetches from memory with wait states | Estimated |
 | Bus | Round robin per bank, and each lost arbitration costs one cycle | Measured on the RP2040 |
 | Cortex-M0+ | Another core's `SEV` ends `WFE` 5 cycles later | Measured. The split into 3 cycles of delay and 2 of waking is estimated |
+| Cortex-M4 | Everything: the M0+ figures, but multiply-accumulate takes one more cycle, division 2 to 12, `LDRD` and `STRD` 3, and loading the PC 2 more | Estimated, until M7 |
 
 ### How Cortex-M0+ interrupts are timed
 
@@ -180,11 +195,36 @@ Found this way:
 
 Not compared with hardware: device interrupts and `SEVONPEND`.
 
+## Verification against QEMU
+
+`tests/firmware/compare_v7m.c` runs random Armv7E-M sequences: data processing, saturating,
+parallel and DSP arithmetic, multiplies and divides, loads and stores of every form,
+exclusives, `IT` blocks, branches, special registers, and instructions that fault, with
+random traps and fault handlers enabled. It prints hashes of registers, memory, exception
+frames and fault status. Thirty-five seeds of 4,096 sequences agree with QEMU 11.1, and
+about 45% of sequences end in a fault. Seeds 1 to 10 are kept in `tests/captures`, made by
+`tests/qemu/capture.sh`, and replayed by the tests. With `qemu-system-arm` installed, the
+tests compare any seed without a capture with QEMU directly.
+
+`system_v7m.c` also passes on QEMU, except for the cycle counter, which QEMU lacks.
+
+Found this way:
+
+- After reset, priority grouping splits off bit 0 as subpriority. Fluffy had none.
+
+Where QEMU differs from the architecture, so the generator avoids it:
+
+- When a division by zero traps, QEMU can lose earlier writes to the destination register.
+  The random sequences leave `DIV_0_TRP` off, and `system_v7m.c` checks it instead.
+- QEMU checks the exclusive monitor before alignment, so an unaligned `STREX` without a
+  `LDREX` fails instead of faulting. Sequences only use `STREX` straight after `LDREX`.
+
 ## Performance
 
 `cmake --build --preset gcc --target bench` runs about 135 to 139 million instructions per
 second on the development machine, down from about 145 at milestone 3. The cause is not yet
-found. Hooks and board files changed nothing measurable.
+found. Hooks, board files and the M4 changed nothing measurable. The same program built for
+the M4 runs at about 100 million.
 A simple loop runs at about 145 million. Link-time optimisation accounts for about 40%.
 
 Two busy cores run at about 27 million instructions per second in total, five times slower
@@ -267,6 +307,14 @@ either would wipe the bootloader.
 - The board file's `irqs` key for a core-control peripheral holds one line for all cores.
 - The sanitizer build skips the two-core replays with code-only direct memory, which take
   over eight minutes each. `Firmware.SeveralCoresByEveryMemoryPath` covers that path.
-- The M4 board is not yet verified, and has no debugger attached.
-- QEMU is not installed on the development machine.
+- No Cortex-M4 board is attached, so the M4 is compared with QEMU only, and its timing is
+  estimated.
+- QEMU is not installed system-wide on the development machine. It was unpacked from the
+  distribution's signed packages to make the captures.
+- The M4's FPU (M7) and the Cortex-M33 (M8 onwards) are not built. Asking for either fails.
+- The M4's `ID_*` feature registers and `CPACR` read as zero. Exceptions do not stack
+  floating-point state, as there is none.
+- An exclusive monitor belongs to its core. A store by another core does not clear it.
+- Bit-band aliases are reached by single loads and stores, not `LDM` and `STM`.
+- The DWT has only the cycle counter. Its comparators, and the ITM, are not modelled.
 - The licence of any third-party test suite must be checked before use.

@@ -80,6 +80,103 @@ enum class OpKind : std::uint8_t {
   Mrs,
   Msr,
   Barrier,
+
+  // --- Armv7-M ---
+  // Operands are packed as listed. "Rd" etc. are register numbers; `S` sets flags.
+  Cbz,    // a Rn, c nonzero (CBNZ), imm offset
+  It,     // imm firstcond:mask
+  CpsV7,  // imm bit 0 disable, bit 1 PRIMASK, bit 2 FAULTMASK
+  Udf,    // Undefined: UsageFault. imm is the length in bytes.
+  // From here to SevW, all are 32-bit.
+  Clrex,
+  NoCoprocessor,  // Coprocessor space with no coprocessor: UsageFault.
+  // Data processing with a modified immediate: a Rd, b Rn, c flags (kS, kCarry), imm value.
+  // With kCarry, a flag-setting logical operation sets C to bit 31 of the value.
+  AndImm,
+  BicImm,
+  OrrImm,
+  OrnImm,
+  EorImm,
+  AddImmW,
+  AdcImm,
+  SbcImm,
+  SubImmW,
+  RsbImm,
+  MovImmW,
+  MvnImm,
+  TstImm,
+  TeqImm,
+  CmnImmW,
+  CmpImmW,
+  // The same with a shifted register: a Rd, b Rn, c flags, imm Rm | type << 8 | amount << 16.
+  // Types: 0 LSL, 1 LSR, 2 ASR, 3 ROR, 4 RRX.
+  AndShift,
+  BicShift,
+  OrrShift,
+  OrnShift,
+  EorShift,
+  AddShift,
+  AdcShift,
+  SbcShift,
+  SubShift,
+  RsbShift,
+  MovShift,
+  MvnShift,
+  TstShift,
+  TeqShift,
+  CmnShift,
+  CmpShift,
+  ShiftRegW,  // a Rd, b Rn, c flags, imm Rm | type << 8
+  AddWide,    // a Rd, b Rn, imm 12-bit value. ADDW, and ADR with Rn = PC.
+  SubWide,
+  Movw,  // a Rd, imm
+  Movt,  // a Rd, imm
+  Ssat,  // a Rd, b Rn, imm saturate-to | type << 8 | amount << 16. Bits, not bits - 1.
+  Usat,
+  Ssat16,  // a Rd, b Rn, imm bits
+  Usat16,
+  Sbfx,  // a Rd, b Rn, imm lsb | width << 8
+  Ubfx,
+  Bfi,     // a Rd, b Rn (15 for BFC), imm lsb | msb << 8
+  Pkh,     // a Rd, b Rn, c Rm, imm amount | top-bottom << 8
+  Extend,  // a Rd, b Rn (15 for none), c Rm, imm kind | rotation << 8. Kinds below.
+  Mla,     // a Rd, b Rn, c Rm, imm Ra
+  Mls,
+  MulW,     // a Rd, b Rn, c Rm
+  LongMul,  // a RdLo, b Rn, c Rm, imm RdHi | kind << 8. Kinds below.
+  Sdiv,     // a Rd, b Rn, c Rm
+  Udiv,
+  Clz,  // a Rd, c Rm
+  Rbit,
+  Sel,         // a Rd, b Rn, c Rm
+  Saturating,  // a Rd, b Rn, c Rm, imm 0 QADD, 1 QDADD, 2 QSUB, 3 QDSUB
+  Parallel,    // a Rd, b Rn, c Rm, imm operation | prefix << 4. See thumb2.cpp.
+  DspMul,      // a Rd, b Rn, c Rm, imm Ra (15 for none) | kind << 8 | options << 16
+  Usad8,       // a Rd, b Rn, c Rm, imm Ra (15 for none)
+  Tbb,         // b Rn, c Rm, imm 1 for halfwords
+  // Single loads and stores: a Rt, b Rn, c size | kSigned | kUser | kIndex | kWriteback |
+  // kAdd, imm offset. Rn = PC means a literal.
+  LoadW,
+  StoreW,
+  LoadRegW,  // a Rt, b Rn, c size | kSigned, imm Rm | shift << 8
+  StoreRegW,
+  LoadDual,  // a Rt, b Rn, c kIndex | kWriteback | kAdd, imm offset | Rt2 << 16
+  StoreDual,
+  Ldrex,  // a Rt, b Rn, c size, imm offset
+  Strex,  // a Rd, b Rn, c size | Rt << 4, imm offset
+  LdmW,   // b Rn, c kWriteback | kDecrement, imm register list
+  StmW,
+  Hint,  // A 32-bit hint with no effect, or PLD and PLI.
+  // 32-bit forms of 16-bit kinds, with the same operands.
+  BW,
+  BCondW,
+  RevW,
+  Rev16W,
+  RevshW,
+  WfeW,
+  WfiW,
+  SevW,
+
   // Never decoded, and kept last so that one comparison finds both.
   Breakpoint,  // Set by a debugger.
   Hooked,      // An instruction with a code hook, which runs first.
@@ -98,10 +195,57 @@ struct Op {
   std::uint32_t imm = 0;
 };
 
+// Flags in Op::c for Armv7-M kinds.
+inline constexpr std::uint8_t kS = 1;       // Sets flags.
+inline constexpr std::uint8_t kCarry = 2;   // Modified immediate sets C.
+inline constexpr std::uint8_t kSigned = 8;  // Loads: sign-extend.
+inline constexpr std::uint8_t kUser = 16;   // LDRT and STRT: unprivileged.
+inline constexpr std::uint8_t kIndex = 32;  // Pre-indexed: the offset applies before access.
+inline constexpr std::uint8_t kWriteback = 64;
+inline constexpr std::uint8_t kAdd = 128;      // The offset is added, not subtracted.
+inline constexpr std::uint8_t kDecrement = 1;  // LdmW and StmW: decrement before.
+
+// Extend kinds, for OpKind::Extend.
+enum class ExtendKind : std::uint8_t { Sxth, Uxth, Sxtb16, Uxtb16, Sxtb, Uxtb };
+
+// Long multiply kinds, for OpKind::LongMul.
+enum class LongKind : std::uint8_t {
+  Smull,
+  Umull,
+  Smlal,
+  Umlal,
+  Umaal,
+  SmlalXY,  // options in bits 16 and up: bit 0 N top, bit 1 M top
+  Smlald,   // option bit 0: exchange
+  Smlsld,
+};
+
+// DSP multiply kinds, for OpKind::DspMul. Options: bit 0 N top or exchange or round,
+// bit 1 M top.
+enum class DspKind : std::uint8_t { SmulXY, SmulwY, Smuad, Smusd, Smmul, Smmls };
+
 // True if this halfword is the first half of a 32-bit instruction.
 constexpr bool is_wide(std::uint32_t first) { return (first & 0xF800) >= 0xE800; }
 
+// Whether a decoded instruction is 32 bits long.
+[[nodiscard]] constexpr bool is_wide_kind(const Op& op) {
+  if (op.kind >= OpKind::Clrex && op.kind <= OpKind::SevW) return true;
+  switch (op.kind) {
+    case OpKind::Udf:
+      return op.imm == 4;
+    case OpKind::Bl:
+    case OpKind::Msr:
+    case OpKind::Mrs:
+    case OpKind::Barrier:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // Decodes an Armv6-M instruction. `second` is used only for 32-bit instructions.
 [[nodiscard]] Op decode_v6m(std::uint32_t first, std::uint32_t second);
+// Decodes an Armv7-M instruction, with the DSP extension if `dsp`.
+[[nodiscard]] Op decode_v7m(std::uint32_t first, std::uint32_t second, bool dsp);
 
 }  // namespace fluffy

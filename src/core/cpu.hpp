@@ -17,7 +17,8 @@
 
 namespace fluffy {
 
-// A CPU core with its private peripherals. Only the Cortex-M0+ exists so far.
+// A CPU core with its private peripherals: a Cortex-M0+ (Armv6-M) or a Cortex-M4 (Armv7E-M
+// without the FPU, so far).
 class Cpu final : public Master {
  public:
   // Connections to the rest of the system. All are optional.
@@ -154,23 +155,57 @@ class Cpu final : public Master {
     Stack,
     Vector,
     Unstack,
+    // Armv7-M only.
+    LoadDual,      // Into registers & 0xF and registers >> 4.
+    Table,         // TBB and TBH: branch by the value loaded.
+    BitBandLoad,   // Load the bit `bit` of the word.
+    BitBandStore,  // Read the word, then write it back with bit `bit` changed.
   };
+
+  // The causes of faults. The Cortex-M0+ makes all of them HardFaults.
+  enum class Fault : std::uint8_t {
+    Undefined,
+    InvalidState,
+    InvalidPc,
+    NoCoprocessor,
+    Unaligned,
+    DivideByZero,
+    InstructionAccess,  // The MPU, or execute-never memory.
+    DataAccess,
+    StackAccess,
+    UnstackAccess,
+    InstructionBus,
+    DataBus,
+    StackBus,
+    UnstackBus,
+    Breakpoint,  // BKPT with nothing to handle it.
+  };
+  // How a transfer failed.
+  enum class Failure : std::uint8_t { None, Bus, Mpu, Unaligned };
+
+  static constexpr std::uint8_t kNoRegister = 0xFF;
 
   // A run of bus accesses to rising addresses. Loads are held here until all have
   // finished, so an instruction that faults changes no registers.
   struct Transfer {
-    std::array<std::uint32_t, 9> data{};
+    std::array<std::uint32_t, 16> data{};
     Addr addr = 0;
     std::uint8_t count = 0;
     std::uint8_t index = 0;
-    AccessSize size = AccessSize::Word;
+    AccessSize size = AccessSize::Word;  // Also the distance between accesses.
     After after = After::Load;
     bool write = false;
     bool sign = false;
     bool fault = false;
-    bool stacking_fault = false;  // Entry carries on regardless, then takes HardFault.
-    std::uint8_t base = 0;        // Register to write back to, for multiple transfers.
-    std::uint8_t extra = 0;       // Extra cycles at the end.
+    bool user = false;  // LDRT and STRT: unprivileged.
+    Failure failure = Failure::None;
+    Failure stacking_fault = Failure::None;  // Entry carries on regardless, then faults.
+    Addr fault_addr = 0;
+    std::uint8_t base = 0;                 // Base register, for multiple transfers.
+    std::uint8_t extra = 0;                // Extra cycles at the end.
+    std::uint8_t bit = 0;                  // For bit-banding.
+    std::uint8_t writeback = kNoRegister;  // Register to write `written` to once done.
+    std::uint32_t written = 0;
     std::uint32_t registers = 0;  // Register to load, or register list.
 
     // Which word is next. The last one of an exception frame, xPSR, is loaded first.
@@ -183,14 +218,26 @@ class Cpu final : public Master {
   struct CodePage;
 
   // Execution.
-  template <bool Careful>
+  template <bool Careful, bool V7>
   Action run(Cycle horizon);
   const Op* fetch();
   const Op* at_breakpoint();
+  [[nodiscard]] Op decode(std::uint32_t first, std::uint32_t second) const {
+    return v7_ ? decode_v7m(first, second, config_.dsp) : decode_v6m(first, second);
+  }
   bool fetch_word(Addr addr, bool ahead, Action& action);
-  void execute(const Op& op);
+  template <bool V7>
+  [[gnu::always_inline]] inline void execute(const Op& op);
+  void execute_it(const Op& op);
+  void execute_v7(const Op& op);
   bool condition(unsigned code) const;
   void host_call(const Op& op);
+  // Undoes the start of the current instruction, to run it again.
+  void again() {
+    pc_ = instruction_;
+    itstate_ = instruction_it_;
+    --instructions_;
+  }
 
   // Memory.
   const DirectWindow* window(Addr addr);
@@ -199,13 +246,28 @@ class Cpu final : public Master {
   bool direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data);
   // Whether the MPU applies to what the core is doing now.
   [[nodiscard]] bool protection_on() const {
-    return mpu_.enabled() && (mpu_.covers_faults() || nvic_.active_priority() >= 0);
+    return mpu_.enabled() && (mpu_.covers_faults() || execution_priority() >= 0);
   }
   [[nodiscard]] bool permitted(Addr addr, MpuV6::Access access) {
-    return !mpu_.enabled() || !protection_on() || mpu_.permits(addr, access, privileged());
+    return permitted(addr, access, privileged());
+  }
+  [[nodiscard]] bool permitted(Addr addr, MpuV6::Access access, bool privileged) {
+    return !mpu_.enabled() || !protection_on() || mpu_.permits(addr, access, privileged);
   }
   bool fetch_permitted();
   void access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsigned reg);
+  // Flags for access_v7.
+  static constexpr unsigned kWrite = 1;
+  static constexpr unsigned kSignExtend = 2;
+  static constexpr unsigned kUnprivileged = 4;
+  static constexpr unsigned kAligned = 8;  // Must be aligned whatever CCR says.
+  static constexpr unsigned kTable = 16;   // TBB and TBH.
+  // A single load or store for Armv7-M, which may be unaligned, bit-banded, unprivileged or
+  // load the PC, and may write `written` back to `writeback` afterwards.
+  void access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
+                 unsigned writeback = kNoRegister, std::uint32_t written = 0);
+  void loaded(unsigned reg, std::uint32_t data, std::uint32_t size, bool sign, unsigned flags);
+  void bit_band(Addr addr, std::uint32_t size, bool write, unsigned reg);
   void watch(Addr addr, std::uint32_t size, bool write);
   void forget_decoded();
   void begin(After after, Addr addr, unsigned count, bool write);
@@ -218,6 +280,18 @@ class Cpu final : public Master {
   bool system_access(Addr addr, bool write, std::uint32_t& data);
   std::uint32_t system_read(Addr addr);
   void system_write(Addr addr, std::uint32_t data);
+  bool system_access_v7(Addr addr, std::uint32_t size, bool write, bool privileged,
+                        std::uint32_t& data);
+  std::uint32_t system_read_v7(Addr addr);
+  // Writes the bytes of `data` that `lanes` selects.
+  void system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes);
+  [[nodiscard]] bool counting_cycles() const {
+    return (demcr_ >> 24 & 1) != 0 && (dwt_control_ & 1) != 0;
+  }
+  [[nodiscard]] std::uint32_t cycle_count() const {
+    return counting_cycles() ? cycle_count_ + static_cast<std::uint32_t>(t_ - counted_from_)
+                             : cycle_count_;
+  }
 
   // Exceptions.
   [[nodiscard]] int execution_priority() const;
@@ -239,6 +313,13 @@ class Cpu final : public Master {
   void exception_return(std::uint32_t value);
   void fault();
   void escalate();
+  // Raises a fault for the current instruction. On the Cortex-M0+ that is a HardFault.
+  void raise(Fault cause, Addr addr = 0);
+  // Records the cause of a fault in the status registers, and returns its exception.
+  unsigned record(Fault cause, Addr addr);
+  // Pends a fault's exception, or HardFault if it cannot be taken now.
+  void take_fault(unsigned number);
+  [[nodiscard]] Fault transfer_fault() const;
   void sync_systick() { sync_systick(t_); }
   void sync_systick(Cycle now);
 
@@ -252,7 +333,8 @@ class Cpu final : public Master {
   [[nodiscard]] std::uint32_t apsr() const;
   void set_apsr(std::uint32_t value);
   std::uint32_t read_special(std::uint32_t number) const;
-  void write_special(std::uint32_t number, std::uint32_t value);
+  // `mask` is MSR's: bit 1 writes the flags and Q, bit 0 the GE bits. Zero is Armv6-M's.
+  void write_special(std::uint32_t number, std::uint32_t value, std::uint32_t mask = 0);
 
   CoreConfig config_;
   Hooks hooks_;
@@ -273,6 +355,11 @@ class Cpu final : public Master {
   bool flag_c_ = false;
   bool flag_v_ = false;
   bool thumb_ = true;
+  bool v7_ = false;
+  std::uint8_t itstate_ = 0;         // IT block state, as in EPSR.
+  std::uint8_t instruction_it_ = 0;  // The same at the start of the current instruction.
+  bool flag_q_ = false;
+  std::uint8_t flag_ge_ = 0;
   bool attention_ = false;  // Something may need handling before the next instruction.
   bool yield_ = false;      // Return to the system after this instruction.
   bool stepping_ = false;
@@ -292,6 +379,22 @@ class Cpu final : public Master {
   bool sleep_on_exit_ = false;
   bool send_event_on_pend_ = false;
   std::uint32_t vtor_ = 0;
+  // Armv7-M.
+  std::uint8_t basepri_ = 0;
+  bool faultmask_ = false;
+  bool exclusive_ = false;  // The local monitor is open for `exclusive_addr_`.
+  Addr exclusive_addr_ = 0;
+  std::uint32_t ccr_ = 0x200;
+  std::uint32_t cfsr_ = 0;
+  std::uint32_t hfsr_ = 0;
+  std::uint32_t dfsr_ = 0;
+  std::uint32_t mmfar_ = 0;
+  std::uint32_t bfar_ = 0;
+  std::uint32_t demcr_ = 0;
+  std::uint32_t dwt_control_ = 0;
+  std::uint32_t cycle_count_ = 0;  // DWT_CYCCNT when it last started or stopped counting.
+  Cycle counted_from_ = 0;
+  bool deep_sleep_ = false;
   unsigned entering_ = 0;              // Exception being entered.
   std::uint32_t sleeping_return_ = 0;  // EXC_RETURN, if asleep with registers stacked.
   Cycle event_at_ = kNever;            // When another core's event arrives.

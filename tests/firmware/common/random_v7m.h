@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: Apache-2.0
+// Generates random Armv7E-M instruction sequences, for comparison with QEMU. Every encoding
+// made here is one the architecture defines: none is UNPREDICTABLE, since two correct
+// emulators may then differ. Changing anything here means capturing again.
+#pragma once
+
+#include <stdint.h>
+
+#ifndef SEED
+#define SEED 1
+#endif
+#define INSTRUCTIONS 16
+// Each instruction is at most two halfwords, and an IT block or exclusive pair adds four
+// more instructions at most.
+#define CODE_HALFWORDS (2 * (INSTRUCTIONS + 5) + 2)
+
+static uint32_t state = SEED;
+static uint32_t random32(void) {
+  state ^= state << 13;
+  state ^= state >> 17;
+  state ^= state << 5;
+  return state;
+}
+static uint32_t pick(uint32_t count) { return ((random32() >> 16) * count) >> 16; }
+
+// Awkward values turn up often.
+static uint32_t value(void) {
+  static const uint32_t edges[] = {0,          1,          2,          31,         32,
+                                   33,         0xFF,       0x7FFF,     0x8000,     0xFFFF,
+                                   0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x80008000, 0x7F7F7F7F};
+  switch (pick(4)) {
+    case 0:
+      return edges[pick(sizeof edges / sizeof edges[0])];
+    case 1:
+      return pick(64);
+    default:
+      return random32();
+  }
+}
+
+// r5 is an offset and r6 points into the data, so that memory accesses stay in bounds.
+// Neither is ever written. SP and PC are written only as instructions that use them must.
+static uint32_t target(void) {
+  static const uint8_t registers[] = {0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 14};
+  return registers[pick(12)];
+}
+static uint32_t low_target(void) {
+  const uint32_t r = pick(6);
+  return r == 5 ? 7 : r;
+}
+static uint32_t source(void) {  // Anything but SP and PC.
+  const uint32_t r = pick(14);
+  return r == 13 ? 14 : r;
+}
+static uint32_t source_not_base(void) {  // Stores that write back cannot store the base.
+  const uint32_t r = source();
+  return r == 6 ? 7 : r;
+}
+static uint32_t low(void) { return pick(8); }
+#define DATA_BASE 6
+#define OFFSET 5
+
+static uint32_t wide(uint32_t first, uint32_t second) { return first | second << 16; }
+
+// A register list of at least two registers that a sequence may write.
+static uint32_t target_list(void) {
+  uint32_t list = 0;
+  while (__builtin_popcount(list) < 2) list |= 1u << target();
+  for (uint32_t extra = pick(6); extra != 0; --extra) list |= 1u << target();
+  return list;
+}
+static uint32_t source_list(void) {
+  uint32_t list = 0;
+  while (__builtin_popcount(list) < 2) list |= 1u << source();
+  return list;
+}
+
+// Data processing with a modified immediate or a shifted register (A5.3.1, A5.3.11).
+static uint32_t data_processing(uint32_t shifted) {
+  static const uint8_t ops[] = {0, 1, 2, 3, 4, 8, 10, 11, 13, 14};
+  const uint32_t op = ops[pick(10)];
+  uint32_t s = pick(2), rn = source(), rd = target();
+  if ((op == 0 || op == 4 || op == 8 || op == 13) && pick(4) == 0) {
+    rd = 15;  // TST, TEQ, CMN, CMP.
+    s = 1;
+  } else if ((op == 2 || op == 3) && pick(3) == 0) {
+    rn = 15;  // MOV, MVN.
+  }
+  if (!shifted) {
+    const uint32_t imm12 = pick(4096);
+    return wide(0xF000 | (imm12 >> 11) << 10 | op << 5 | s << 4 | rn,
+                (imm12 >> 8 & 7) << 12 | rd << 8 | (imm12 & 0xFF));
+  }
+  if (pick(8) == 0) {  // PKHBT or PKHTB.
+    const uint32_t amount = pick(32);
+    const uint32_t tb = amount == 0 ? 0 : pick(2);
+    return wide(0xEAC0 | source(),
+                (amount >> 2) << 12 | target() << 8 | (amount & 3) << 6 | tb << 5 | source());
+  }
+  const uint32_t amount = pick(32);
+  return wide(0xEA00 | op << 5 | s << 4 | rn,
+              (amount >> 2) << 12 | rd << 8 | (amount & 3) << 6 | pick(4) << 4 | source());
+}
+
+// Data processing with a plain binary immediate (A5.3.3).
+static uint32_t plain_immediate(void) {
+  const uint32_t rd = target(), rn = source();
+  const uint32_t imm12 = pick(4096);
+  const uint32_t i = imm12 >> 11, imm3 = imm12 >> 8 & 7, imm8 = imm12 & 0xFF;
+  switch (pick(9)) {
+    case 0:
+      return wide(0xF200 | i << 10 | (pick(4) == 0 ? 15 : rn), imm3 << 12 | rd << 8 | imm8);
+    case 1:
+      return wide(0xF2A0 | i << 10 | (pick(4) == 0 ? 15 : rn), imm3 << 12 | rd << 8 | imm8);
+    case 2:
+      return wide(0xF240 | i << 10 | pick(16), imm3 << 12 | rd << 8 | imm8);  // MOVW
+    case 3:
+      return wide(0xF2C0 | i << 10 | pick(16), imm3 << 12 | rd << 8 | imm8);  // MOVT
+    case 4: {  // SSAT and USAT, shifted left or right. A right shift of 0 is SSAT16.
+      const uint32_t sh = pick(2);
+      const uint32_t amount = sh ? 1 + pick(31) : pick(32);
+      return wide((pick(2) ? 0xF300 : 0xF380) | sh << 5 | rn,
+                  (amount >> 2) << 12 | rd << 8 | (amount & 3) << 6 | pick(32));
+    }
+    case 5:
+      return wide((pick(2) ? 0xF320 : 0xF3A0) | rn, rd << 8 | pick(16));  // xSAT16
+    case 6: {                                                             // SBFX and UBFX.
+      const uint32_t lsb = pick(32);
+      const uint32_t width = 1 + pick(32 - lsb);
+      return wide((pick(2) ? 0xF340 : 0xF3C0) | rn,
+                  (lsb >> 2) << 12 | rd << 8 | (lsb & 3) << 6 | (width - 1));
+    }
+    default: {  // BFI, and BFC with Rn = 15.
+      const uint32_t lsb = pick(32);
+      const uint32_t msb = lsb + pick(32 - lsb);
+      return wide(0xF360 | (pick(4) == 0 ? 15 : rn),
+                  (lsb >> 2) << 12 | rd << 8 | (lsb & 3) << 6 | msb);
+    }
+  }
+}
+
+// Data processing with registers (A5.3.12 to A5.3.15).
+static uint32_t data_register(void) {
+  const uint32_t rd = target(), rn = source(), rm = source();
+  switch (pick(8)) {
+    case 0:  // Shifts by a register.
+      return wide(0xFA00 | pick(4) << 5 | pick(2) << 4 | rn, 0xF000 | rd << 8 | rm);
+    case 1:  // Extends, with or without an addition.
+      return wide(0xFA00 | pick(6) << 4 | (pick(2) ? 15 : rn),
+                  0xF080 | rd << 8 | pick(4) << 4 | rm);
+    case 2:
+    case 3:
+    case 4: {  // Parallel addition and subtraction.
+      static const uint8_t ops[] = {0, 1, 2, 4, 5, 6};
+      return wide(0xFA80 | ops[pick(6)] << 4 | rn,
+                  0xF000 | rd << 8 | pick(2) << 6 | pick(3) << 4 | rm);
+    }
+    default:  // QADD, QDADD, QSUB, QDSUB, REV, REV16, RBIT, REVSH, SEL and CLZ.
+      switch (pick(4)) {
+        case 0:
+          return wide(0xFA80 | rn, 0xF080 | rd << 8 | pick(4) << 4 | rm);
+        case 1:
+          return wide(0xFA90 | rm, 0xF080 | rd << 8 | pick(4) << 4 | rm);
+        case 2:
+          return wide(0xFAA0 | rn, 0xF080 | rd << 8 | rm);
+        default:
+          return wide(0xFAB0 | rm, 0xF080 | rd << 8 | rm);
+      }
+  }
+}
+
+// Multiplies, divides and absolute differences (A5.3.16, A5.3.17).
+static uint32_t multiply(void) {
+  const uint32_t rd = target(), rn = source(), rm = source();
+  const uint32_t ra = pick(3) == 0 ? 15 : source();
+  switch (pick(12)) {
+    case 0:
+      return wide(0xFB00 | rn, ra << 12 | rd << 8 | rm);  // MUL, MLA
+    case 1:
+      return wide(0xFB00 | rn, source() << 12 | rd << 8 | 1 << 4 | rm);  // MLS
+    case 2:
+      return wide(0xFB10 | rn, ra << 12 | rd << 8 | pick(4) << 4 | rm);  // SMLAxy
+    case 3:
+      return wide(0xFB20 | rn, ra << 12 | rd << 8 | pick(2) << 4 | rm);  // SMLAD
+    case 4:
+      return wide(0xFB30 | rn, ra << 12 | rd << 8 | pick(2) << 4 | rm);  // SMLAWy
+    case 5:
+      return wide(0xFB40 | rn, ra << 12 | rd << 8 | pick(2) << 4 | rm);  // SMLSD
+    case 6:
+      return wide(0xFB50 | rn, ra << 12 | rd << 8 | pick(2) << 4 | rm);  // SMMLA
+    case 7:
+      return wide(0xFB60 | rn, source() << 12 | rd << 8 | pick(2) << 4 | rm);  // SMMLS
+    case 8:
+      return wide(0xFB70 | rn, ra << 12 | rd << 8 | rm);  // USADA8
+    case 9:                                               // SDIV and UDIV.
+      return wide(0xFB90 | (pick(2) ? 2 : 0) << 4 | rn, 0xF0F0 | rd << 8 | rm);
+    default: {  // Long multiplies, with distinct halves.
+      const uint32_t lo = target();
+      uint32_t hi = target();
+      while (hi == lo) hi = target();
+      static const uint16_t forms[] = {0x000, 0x200, 0x400, 0x600, 0x606, 0x408, 0x409,
+                                       0x40A, 0x40B, 0x40C, 0x40D, 0x50C, 0x50D};
+      const uint32_t form = forms[pick(13)];
+      return wide(0xFB80 | (form >> 8) << 4 | rn, lo << 12 | hi << 8 | (form & 0xF) << 4 | rm);
+    }
+  }
+}
+
+// Single loads and stores (A5.3.7 to A5.3.10), based on r6 except for literals.
+static uint32_t load_store(void) {
+  const uint32_t load = pick(3) != 0;
+  const uint32_t size = pick(3);  // Byte, halfword, word.
+  const uint32_t sign = load && size < 2 ? pick(2) : 0;
+  const uint32_t rt = load ? target() : source_not_base();
+  const uint32_t first = 0xF800 | sign << 8 | size << 5 | load << 4 | DATA_BASE;
+  switch (pick(5)) {
+    case 0:
+      return wide(first | 1 << 7, rt << 12 | pick(2048));
+    case 1: {  // Offset, pre-indexed or post-indexed, or unprivileged.
+      static const uint8_t forms[] = {4, 5, 7, 1, 3, 6};  // PUW: not 0 or 2.
+      const uint32_t puw = forms[pick(6)];
+      const uint32_t amount = (puw & 1) ? pick(64) : pick(256);
+      return wide(first, rt << 12 | 1 << 11 | puw << 8 | amount);
+    }
+    case 2:
+      return wide(first, rt << 12 | pick(4) << 4 | OFFSET);
+    case 3:
+      if (load) return wide((first & ~0xFu) | 15 | 1 << 7, rt << 12 | pick(1024));  // Literal.
+      return wide(first | 1 << 7, rt << 12 | pick(2048));
+    default:  // LDRD and STRD.
+    {
+      static const uint8_t forms[] = {4, 5, 1, 6, 7, 3};  // PUW with W or P.
+      const uint32_t puw = forms[pick(6)];
+      const uint32_t first_reg = target();
+      uint32_t second = target();
+      while (second == first_reg) second = target();
+      const uint32_t l = pick(2);
+      const uint32_t t = l ? first_reg : source_not_base();
+      const uint32_t t2 = l ? second : source_not_base();
+      return wide(
+          0xE840 | (puw >> 2) << 8 | (puw >> 1 & 1) << 7 | (puw & 1) << 5 | l << 4 | DATA_BASE,
+          t << 12 | t2 << 8 | ((puw & 1) ? pick(16) : pick(128)));
+    }
+  }
+}
+
+// Load and store multiple, based on r6 or the stack (A5.3.5).
+static uint32_t load_store_multiple(void) {
+  switch (pick(4)) {
+    case 0:
+      return wide(0xE92D, source_list());  // PUSH.W
+    case 1:
+      return wide(0xE8BD, target_list());  // POP.W
+    case 2: {  // STMIA, STMDB. With writeback, the base cannot be stored.
+      const uint32_t writeback = pick(2);
+      uint32_t list = source_list();
+      if (writeback) {
+        list &= ~(1u << DATA_BASE);
+        if (__builtin_popcount(list) < 2) list |= 1u << 0 | 1u << 1;
+      }
+      return wide((pick(2) ? 0xE880 : 0xE900) | writeback << 5 | DATA_BASE, list);
+    }
+    default: {
+      const uint32_t first = pick(2) ? 0xE890 : 0xE910;  // LDMIA, LDMDB
+      return wide(first | pick(2) << 5 | DATA_BASE, target_list());
+    }
+  }
+}
+
+// Hints, barriers and special registers (A5.3.4). CPS is not allowed in an IT block.
+static uint32_t it_left;  // Instructions still to come in an IT block.
+static uint32_t control(void) {
+  switch (pick(6)) {
+    case 0:
+      return wide(0xF3AF, 0x8000 | pick(2));  // NOP.W, YIELD.W
+    case 1:
+      return wide(0xF3BF, 0x8F0F | (pick(4) == 0 ? 2 : 4 + pick(3)) << 4);  // CLREX, barriers
+    case 2: {
+      static const uint8_t readable[] = {0, 1, 2, 3, 5, 6, 7, 8, 16, 17, 18, 19, 20};
+      return wide(0xF3EF, 0x8000 | target() << 8 | readable[pick(13)]);
+    }
+    case 3:
+      return wide(0xF380 | source(), 0x8000 | (1 + pick(3)) << 10);  // MSR APSR
+    case 4:
+      return wide(0xF380 | source(), 0x8800 | (16 + pick(3)));  // PRIMASK, BASEPRI
+    default:
+      return pick(2) && it_left == 0 ? 0xB662 | pick(2) << 4 : 0xBF00 | pick(2) << 4;
+  }
+}
+
+// Exclusive accesses, as a pair that should succeed, or alone.
+static uint32_t pending_store;  // STREX to follow the instruction returned, or zero.
+// A STREX alone would fail, but if r6 has become unaligned it faults first, unless (as QEMU
+// does) the failed check of the monitor comes first. So it always follows a LDREX, though
+// sometimes to another address.
+static uint32_t exclusive(void) {
+  const uint32_t size = pick(3);  // Byte, halfword, word.
+  const uint32_t offset = pick(16) * 4;
+  const uint32_t rt = target();
+  uint32_t load, store;
+  const uint32_t data = source();
+  uint32_t status = target();
+  while (status == data) status = target();
+  if (size == 2) {
+    load = wide(0xE850 | DATA_BASE, rt << 12 | 0xF00 | offset / 4);
+    store = wide(0xE840 | DATA_BASE, data << 12 | status << 8 | (pick(4) ? offset / 4 : pick(16)));
+  } else {
+    load = wide(0xE8D0 | DATA_BASE, rt << 12 | 0xF0F | (4 + size) << 4);
+    store = wide(0xE8C0 | DATA_BASE, data << 12 | 0xF00 | (4 + size) << 4 | status);
+  }
+  // A LDREX alone could leave the monitor open for a later STREX, after a store that QEMU
+  // would notice and a real monitor need not.
+  pending_store = store;
+  return load;
+}
+
+// One instruction that is neither a branch nor an IT, so that it may go in an IT block.
+static uint32_t plain_16(void);
+static uint32_t plain_instruction(void) {
+  switch (pick(16)) {
+    case 0:
+    case 1:
+      return data_processing(0);
+    case 2:
+    case 3:
+      return data_processing(1);
+    case 4:
+      return plain_immediate();
+    case 5:
+    case 6:
+      return data_register();
+    case 7:
+    case 8:
+      return multiply();
+    case 9:
+    case 10:
+      return load_store();
+    case 11:
+      return load_store_multiple();
+    case 12:
+      return control();
+    default:
+      return plain_16();
+  }
+}
+
+// 16-bit instructions, other than branches, IT and CBZ.
+static uint32_t plain_16(void) {
+  const uint32_t rd = low_target(), rn = low(), rm = low();
+  switch (pick(16)) {
+    case 0:
+      return pick(3) << 11 | pick(32) << 6 | rm << 3 | rd;
+    case 1:
+      return 0x1800 | pick(4) << 9 | rm << 6 | rn << 3 | rd;
+    case 2:
+      return 0x2000 | pick(4) << 11 | rd << 8 | pick(256);
+    case 3:
+    case 4:
+      return 0x4000 | pick(16) << 6 | rm << 3 | rd;
+    case 5: {  // ADD and MOV with high registers, from anything but SP and PC.
+      const uint32_t r = pick(2) ? low_target() : 8 + pick(5);
+      return 0x4400 | pick(2) << 9 | (r & 8) << 4 | source() << 3 | (r & 7);
+    }
+    case 6:
+      return 0x4500 | 1 << 7 | source() << 3 | pick(7);  // CMP with a high register.
+    case 7:
+      return 0x4800 | rd << 8 | pick(256);
+    case 8:
+      return 0x5000 | pick(8) << 9 | OFFSET << 6 | DATA_BASE << 3 | rd;
+    case 9:
+      return 0x6000 + (pick(6) << 11) + (pick(32) << 6) + (DATA_BASE << 3) + rd;
+    case 10:
+      return 0x9000 | pick(2) << 11 | rd << 8 | pick(256);
+    case 11:
+      return 0xA000 | pick(2) << 11 | rd << 8 | pick(256);
+    case 12:
+      switch (pick(5)) {
+        case 0:
+          return 0xB000 | pick(2) << 7 | pick(5);
+        case 1:
+          return 0xB400 | pick(2) << 8 | (1 + pick(255));
+        case 2:
+          return 0xBC00 | ((1 + pick(255)) & ~0x60u) | 1;
+        case 3:
+          return 0xC600 | ((1 + pick(255)) & ~0x40u) | 1;
+        default:
+          return 0xCE00 | ((1 + pick(255)) & ~0x60u) | 1;
+      }
+    case 13:
+      return 0xB200 | pick(4) << 6 | rm << 3 | rd;
+    case 14: {
+      static const uint8_t forms[] = {0, 1, 3};
+      return 0xBA00 | (uint32_t)forms[pick(3)] << 6 | rm << 3 | rd;
+    }
+    default:
+      return 0xDF01 + pick(255);  // SVC, ending the sequence early.
+  }
+}
+
+// Instructions that fault. Not in IT blocks.
+static uint32_t faulting(void) {
+  switch (pick(3)) {
+    case 0:
+      return 0xDE00 | pick(256);  // UDF
+    case 1:
+      return wide(0xF7F0 | pick(16), 0xA000 | pick(4096));  // UDF.W
+    default:
+      return wide(0xEE00 | pick(16), low() << 12 | 0x0A10);  // VMOV, no FPU
+  }
+}
+
+// Set when any_instruction returns a branch, which is given its offset later. A wide one
+// is B<c>.W, B.W or BL as the low bits of its first halfword are 0, 1 or 2.
+static uint32_t made_branch;
+
+static uint32_t any_instruction(void) {
+  if (pending_store != 0) {
+    const uint32_t store = pending_store;
+    pending_store = 0;
+    return store;
+  }
+  if (it_left != 0) {
+    const uint32_t word = plain_instruction();
+    --it_left;
+    return word;
+  }
+  switch (pick(25)) {
+    case 24:
+      return faulting();
+    case 0: {  // IT, with a firstcond of AL only for all-then blocks.
+      const uint32_t cond = pick(15);
+      const uint32_t count = 1 + pick(4);
+      uint32_t mask = 1u << (4 - count);
+      for (uint32_t i = 1; i < count; ++i) {
+        const uint32_t then = cond == 14 ? 1 : pick(2);
+        mask |= (then ? (cond & 1) : (~cond & 1)) << (4 - i);
+      }
+      it_left = count;
+      return 0xBF00 | cond << 4 | mask;
+    }
+    case 1:
+      made_branch = 1;
+      return 0xD000 | pick(14) << 8;  // B<c>
+    case 2:
+      made_branch = 1;
+      return 0xE000;  // B
+    case 3:
+      made_branch = 1;
+      return 0xB100 | pick(2) << 11 | low();  // CBZ, CBNZ
+    case 4:
+      made_branch = 1;
+      return wide(0xF000 | pick(3), 0x8000);  // B<c>.W, B.W, BL
+    case 5:
+      return exclusive();
+    default:
+      return plain_instruction();
+  }
+}
+
+static int is_wide_word(uint32_t word) { return (word & 0xF800) >= 0xE800; }
+
+// Gives a branch made above its offset, in halfwords beyond the next instruction.
+static uint32_t fix_branch(uint32_t word, int32_t offset) {
+  const uint32_t imm = (uint32_t)offset;
+  if (is_wide_word(word)) {
+    switch (word & 3) {
+      case 0:  // B<c>.W, with J1 = J2 = 0 for a small forward offset.
+        return wide(0xF000 | pick(14) << 6 | (imm >> 11 & 0x3F), 0x8000 | (imm & 0x7FF));
+      case 1:  // B.W, with J1 = J2 = 1.
+        return wide(0xF000 | (imm >> 11 & 0x3FF), 0xB800 | (imm & 0x7FF));
+      default:  // BL
+        return wide(0xF000 | (imm >> 11 & 0x3FF), 0xF800 | (imm & 0x7FF));
+    }
+  }
+  if ((word & 0xF500) == 0xB100) return (word & 0xFD07) | (imm & 0x20) << 4 | (imm & 0x1F) << 3;
+  if ((word & 0xF000) == 0xD000) return (word & 0xFF00) | (imm & 0xFF);
+  return 0xE000 | (imm & 0x7FF);
+}
+
+// Writes a sequence that ends in SVC. Branches only go forwards, so it always ends, and
+// never into an IT block.
+static void generate(volatile uint16_t* code) {
+  enum { MOST = INSTRUCTIONS + 6 };
+  uint32_t words[MOST];
+  uint32_t position[MOST + 1];
+  uint8_t in_block[MOST + 1];
+  uint8_t branch[MOST];
+  uint32_t count = 0, at = 0;
+  it_left = 0;
+  pending_store = 0;
+  while (count < INSTRUCTIONS || it_left != 0 || pending_store != 0) {
+    // Nothing branches into an IT block, or past a LDREX to its STREX.
+    in_block[count] = it_left != 0 || pending_store != 0;
+    made_branch = 0;
+    const uint32_t word = any_instruction();
+    branch[count] = (uint8_t)made_branch;
+    words[count] = word;
+    position[count] = at;
+    at += is_wide_word(word) ? 2 : 1;
+    ++count;
+  }
+  position[count] = at;
+  in_block[count] = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t word = words[i];
+    if (branch[i]) {
+      const int cbz = !is_wide_word(word) && (word & 0xF500) == 0xB100;
+      // CBZ cannot go to the very next instruction, so it skips at least one. Past the
+      // end, it lands among the SVCs that follow.
+      uint32_t to = i + 1 + (cbz ? 1 : 0) + pick(4);
+      if (to > count) to = count;
+      while (in_block[to]) ++to;
+      int32_t offset = (int32_t)(position[to] - position[i]) - 2;
+      if (cbz && offset < 0) offset = 0;
+      word = fix_branch(word, offset);
+    }
+    code[position[i]] = (uint16_t)word;
+    if (is_wide_word(word)) code[position[i] + 1] = (uint16_t)(word >> 16);
+  }
+  while (at < CODE_HALFWORDS) code[at++] = 0xDF00;
+}

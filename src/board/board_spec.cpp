@@ -145,12 +145,15 @@ void read_core(Reader& reader, BoardSpec& spec) {
   reader.integer("count", spec.cores, 1, 8);
   reader.boolean("mpu", core.mpu);
   reader.boolean("fpu", core.fpu);
+  core.dsp = core.type == CoreType::CortexM4;  // Which always has it.
   reader.boolean("dsp", core.dsp);
   reader.boolean("trustzone", core.trustzone);
   reader.boolean("slow-multiplier", core.slow_multiplier);
   reader.boolean("unprivileged", core.unprivileged);
   reader.boolean("vtor", core.vtor);
   reader.integer("irqs", core.irq_count, 0, 480);
+  reader.integer("priority-bits", core.priority_bits, 2, 8);
+  reader.boolean("bitband", core.bitband);
   reader.integer("vector-table", core.vector_table);
   reader.integer("io-port-base", core.io_port_base);
   reader.integer("io-port-size", core.io_port_size);

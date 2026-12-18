@@ -12,28 +12,51 @@ find_program(ARM_GCC arm-none-eabi-gcc)
 if(ARM_GCC)
   set(common ${CMAKE_CURRENT_SOURCE_DIR}/firmware/common)
   add_custom_target(test_firmware)
+  # The C runtime's start files, which differ between the cores.
+  foreach(core m0plus m4)
+    set(flags_${core} -mcpu=cortex-${core})
+  endforeach()
+  list(APPEND flags_m4 -mfloat-abi=soft)
+  foreach(core m0plus m4)
+    foreach(file rdimon-crt0.o crti.o crtbegin.o crtend.o crtn.o)
+      execute_process(COMMAND ${ARM_GCC} ${flags_${core}} -print-file-name=${file}
+        OUTPUT_VARIABLE path OUTPUT_STRIP_TRAILING_WHITESPACE)
+      list(APPEND crt_${core} ${path})
+    endforeach()
+  endforeach()
+  # Builds an image for the generic board with Cortex-<core> (m0plus or m4), named <name>.elf.
+  # Further arguments go to the compiler.
+  function(build_firmware core name source)
+    set(elf ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf)
+    add_custom_command(OUTPUT ${elf}
+      COMMAND ${ARM_GCC} ${flags_${core}} -O2 -g -Wall -Werror -masm-syntax-unified
+              --specs=rdimon.specs -nostartfiles -T ${common}/generic.ld
+              -Wl,--no-warn-rwx-segments ${ARGN} -o ${elf} ${common}/startup.S ${source}
+              ${crt_${core}}
+      DEPENDS ${source} ${common}/startup.S ${common}/generic.ld ${common}/random_v7m.h
+      VERBATIM)
+    add_custom_target(firmware_${name} DEPENDS ${elf})
+    add_dependencies(test_firmware firmware_${name})
+  endfunction()
   # Builds an image for the generic board and checks its exit code. Further arguments go to
   # fluffy run.
   function(add_firmware source exit_code)
     cmake_path(GET source STEM name)
-    set(elf ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf)
-    add_custom_command(OUTPUT ${elf}
-      COMMAND ${ARM_GCC} -mcpu=cortex-m0plus -O2 -g -Wall -Werror -masm-syntax-unified --specs=rdimon.specs
-              -nostartfiles -T ${common}/generic.ld -Wl,--no-warn-rwx-segments
-              -o ${elf} ${common}/startup.S ${source}
-              ${crt_files}
-      DEPENDS ${source} ${common}/startup.S ${common}/generic.ld VERBATIM)
-    add_custom_target(firmware_${name} DEPENDS ${elf})
-    add_dependencies(test_firmware firmware_${name})
+    build_firmware(m0plus ${name} ${source})
     add_test(NAME firmware_${name} COMMAND ${CMAKE_COMMAND}
-      -D COMMAND=$<TARGET_FILE:fluffy> -D ELF=${elf} -D EXPECTED=${exit_code} "-D OPTIONS=${ARGN}"
+      -D COMMAND=$<TARGET_FILE:fluffy> -D ELF=${CMAKE_CURRENT_BINARY_DIR}/${name}.elf
+      -D EXPECTED=${exit_code} "-D OPTIONS=${ARGN}"
       -P ${CMAKE_CURRENT_SOURCE_DIR}/run_firmware.cmake)
   endfunction()
-  foreach(file rdimon-crt0.o crti.o crtbegin.o crtend.o crtn.o)
-    execute_process(COMMAND ${ARM_GCC} -mcpu=cortex-m0plus -print-file-name=${file}
-      OUTPUT_VARIABLE path OUTPUT_STRIP_TRAILING_WHITESPACE)
-    list(APPEND crt_files ${path})
-  endforeach()
+  # The same, built for and run on a Cortex-M4, as <name>_m4.
+  function(add_firmware_m4 source exit_code)
+    cmake_path(GET source STEM name)
+    build_firmware(m4 ${name}_m4 ${source})
+    add_test(NAME firmware_${name}_m4 COMMAND ${CMAKE_COMMAND}
+      -D COMMAND=$<TARGET_FILE:fluffy> -D ELF=${CMAKE_CURRENT_BINARY_DIR}/${name}_m4.elf
+      -D EXPECTED=${exit_code} "-D OPTIONS=--core;cortex-m4;${ARGN}"
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/run_firmware.cmake)
+  endfunction()
 
   add_firmware(${CMAKE_CURRENT_SOURCE_DIR}/firmware/hello.c 42)
   # Output through newlib and semihosting. The exit code is checked above.
@@ -43,6 +66,33 @@ if(ARM_GCC)
   add_firmware(${CMAKE_CURRENT_SOURCE_DIR}/firmware/exceptions.c 0)
   add_firmware(${CMAKE_CURRENT_SOURCE_DIR}/firmware/cores.c 0 --cores 3)
   add_firmware(${PROJECT_SOURCE_DIR}/bench/firmware/mixed.c 0)
+  add_firmware_m4(${CMAKE_CURRENT_SOURCE_DIR}/firmware/hello.c 42)
+  add_firmware_m4(${CMAKE_CURRENT_SOURCE_DIR}/firmware/exceptions.c 0)
+  add_firmware_m4(${PROJECT_SOURCE_DIR}/bench/firmware/mixed.c 0)
+  add_firmware_m4(${CMAKE_CURRENT_SOURCE_DIR}/firmware/system_v7m.c 0)
+
+  # Random Armv7E-M sequences, which must give what QEMU gave. tests/qemu/capture.sh makes
+  # the captures. With QEMU installed, further seeds are compared with it directly.
+  find_program(QEMU_ARM qemu-system-arm)
+  set(QEMU_OPTIONS -M mps2-an386 -nographic -monitor none -serial none
+    -semihosting-config enable=on,target=native -kernel)
+  foreach(seed 1 2 3 4 5 6 7 8 9 10)
+    build_firmware(m4 compare_v7m_${seed} ${CMAKE_CURRENT_SOURCE_DIR}/firmware/compare_v7m.c
+      -DSEED=${seed})
+    set(capture ${CMAKE_CURRENT_SOURCE_DIR}/captures/qemu-m4-seed${seed}.txt)
+    if(EXISTS ${capture})
+      add_test(NAME compare_v7m_seed${seed} COMMAND ${CMAKE_COMMAND}
+        "-D COMMAND=$<TARGET_FILE:fluffy>;run;--core;cortex-m4"
+        -D ELF=${CMAKE_CURRENT_BINARY_DIR}/compare_v7m_${seed}.elf -D EXPECTED_FILE=${capture}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
+    elseif(QEMU_ARM)
+      add_test(NAME compare_v7m_seed${seed}_qemu COMMAND ${CMAKE_COMMAND}
+        "-D COMMAND=$<TARGET_FILE:fluffy>;run;--core;cortex-m4"
+        -D ELF=${CMAKE_CURRENT_BINARY_DIR}/compare_v7m_${seed}.elf
+        "-D REFERENCE=${QEMU_ARM};${QEMU_OPTIONS}"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
+    endif()
+  endforeach()
 
   # A vendor peripheral made outside Fluffy's source, from an SVD file and a model library.
   set(FLUFFY_INCLUDE ${PROJECT_SOURCE_DIR}/include)
@@ -119,3 +169,5 @@ set_tests_properties(cli_version PROPERTIES
   PASS_REGULAR_EXPRESSION "fluffy ${PROJECT_VERSION}")
 add_test(NAME cli_rejects_unknown_option COMMAND fluffy --bogus)
 set_tests_properties(cli_rejects_unknown_option PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli_rejects_unknown_core COMMAND fluffy run --core cortex-m7 none.elf)
+set_tests_properties(cli_rejects_unknown_core PROPERTIES WILL_FAIL TRUE)

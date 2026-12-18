@@ -23,7 +23,7 @@ unmapped = "fault"     # Or "warn": unmapped accesses read zero and print a warn
 unmodelled = "fault"   # Default for peripherals: "fault", "warn" or "storage".
 
 [core]
-type = "cortex-m0plus" # Only the Cortex-M0+ is implemented so far.
+type = "cortex-m0plus" # Or "cortex-m4", without FPU so far.
 count = 1              # 1 to 8. Only core 0 runs until a core-control peripheral starts the others.
 mpu = true
 irqs = 32
@@ -53,7 +53,9 @@ cores = [0]            # Cores whose interrupt lines they drive. Default [0].
 ```
 
 The other `[core]` keys are `fpu`, `dsp`, `trustzone`, `slow-multiplier`, `unprivileged`,
-`vtor`, `io-port-base` and `io-port-size`. Memories and peripherals may not overlap, and
+`vtor`, `io-port-base` and `io-port-size`, and for the Cortex-M4 `priority-bits` (3 to 8,
+default 4) and `bitband` (default false), which adds the bit-band aliases at `0x22000000`
+and `0x42000000`. The M4 always has `dsp`. Memories and peripherals may not overlap, and
 names must be unique.
 
 ### Peripheral types

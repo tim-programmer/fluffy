@@ -22,6 +22,8 @@ constexpr Addr kRam = 0x2000'0000;
 TEST(Cpu, RejectsUnsupportedConfigurations) {
   EXPECT_THROW(Cpu({.type = CoreType::CortexM33}), std::invalid_argument);
   EXPECT_THROW(Cpu({.type = CoreType::CortexM0Plus, .fpu = true}), std::invalid_argument);
+  EXPECT_THROW(Cpu({.type = CoreType::CortexM4, .fpu = true, .dsp = true}), std::invalid_argument);
+  EXPECT_NO_THROW(Cpu({.type = CoreType::CortexM4, .dsp = true}));
 }
 
 TEST(Decoder, UndefinedEncodings) {
@@ -30,6 +32,53 @@ TEST(Decoder, UndefinedEncodings) {
   }
   EXPECT_EQ(decode_v6m(0xF7F0, 0xA000).kind, OpKind::Undefined);  // UDF.W
   EXPECT_EQ(decode_v6m(0xF8D0, 0x0000).kind, OpKind::Undefined);  // LDR.W, Armv7-M only.
+}
+
+// Armv7-M runs every Armv6-M instruction the same way, but CPS, which can change FAULTMASK.
+TEST(Decoder, V7mExtendsV6m) {
+  for (std::uint32_t op = 0; op < 0xE800; ++op) {
+    const Op v6 = decode_v6m(op, 0);
+    if (v6.kind == OpKind::Undefined || (op & 0xFFE0) == 0xB660) continue;
+    const Op v7 = decode_v7m(op, 0, true);
+    EXPECT_EQ(std::memcmp(&v6, &v7, sizeof v6), 0) << std::hex << op;
+  }
+  for (const std::uint32_t op : {0xF000F800U, 0xF3EF8008U, 0xF3808808U, 0xF3BF8F4FU}) {
+    const Op v6 = decode_v6m(op >> 16, op & 0xFFFF);
+    const Op v7 = decode_v7m(op >> 16, op & 0xFFFF, true);
+    EXPECT_EQ(v6.kind, v7.kind) << std::hex << op;
+  }
+}
+
+TEST(Decoder, V7mEncodings) {
+  const auto kind = [](std::uint32_t op, bool dsp = true) {
+    return op > 0xFFFF ? decode_v7m(op >> 16, op & 0xFFFF, dsp).kind : decode_v7m(op, 0, dsp).kind;
+  };
+  EXPECT_EQ(kind(0xB100), OpKind::Cbz);
+  EXPECT_EQ(kind(0xBF08), OpKind::It);
+  EXPECT_EQ(kind(0xBFE4), OpKind::It);   // ITT AL
+  EXPECT_EQ(kind(0xBFEC), OpKind::Udf);  // ITE AL would make an instruction NV.
+  EXPECT_EQ(kind(0xBFF8), OpKind::Udf);  // IT NV
+  EXPECT_EQ(kind(0xB671), OpKind::CpsV7);
+  EXPECT_EQ(kind(0xF8D00000), OpKind::LoadW);     // ldr.w r0, [r0]
+  EXPECT_EQ(kind(0xE9D0E100), OpKind::LoadDual);  // ldrd lr, r1, [r0]
+  EXPECT_EQ(kind(0xE8D0F000), OpKind::Tbb);
+  EXPECT_EQ(kind(0xFB90F0F1), OpKind::Sdiv);
+  EXPECT_EQ(kind(0xEE000A10), OpKind::NoCoprocessor);  // vmov s0, r0
+  EXPECT_EQ(kind(0xF7F0A000), OpKind::Udf);
+  EXPECT_EQ(decode_v7m(0xF7F0, 0xA000, true).imm, 4U);
+  EXPECT_EQ(decode_v7m(0xDE00, 0, true).imm, 2U);
+  // DSP instructions need the DSP extension.
+  EXPECT_EQ(kind(0xFA90F000), OpKind::Parallel);  // sadd8 r0, r0, r0
+  EXPECT_EQ(kind(0xFA90F000, false), OpKind::Udf);
+  EXPECT_EQ(kind(0xFB10F000), OpKind::DspMul);  // smulbb r0, r0, r0
+  EXPECT_EQ(kind(0xFB10F000, false), OpKind::Udf);
+  // UNPREDICTABLE uses of the PC are undefined. LR is fine, and SP in data processing is
+  // used as written.
+  EXPECT_EQ(kind(0xFB00FF01), OpKind::Udf);       // mul pc, r0, r1
+  EXPECT_EQ(kind(0xFB00FE01), OpKind::MulW);      // mul lr, r0, r1
+  EXPECT_EQ(kind(0xEA4F0F00), OpKind::Udf);       // mov.w pc, r0
+  EXPECT_EQ(kind(0xEA4F0D00), OpKind::MovShift);  // mov.w sp, r0
+  EXPECT_EQ(kind(0xF1AD0D08), OpKind::SubImmW);   // sub.w sp, sp, #8
 }
 
 TEST(Decoder, BranchOffsets) {
@@ -103,7 +152,8 @@ struct Outcome {
 
 // Cores running random code from shared, contended RAM. They overwrite each other's data and
 // sometimes code, and take SysTick interrupts and faults.
-Outcome run_cores(unsigned seed, std::size_t count, bool direct, Cycle slice) {
+Outcome run_cores(unsigned seed, std::size_t count, bool direct, Cycle slice,
+                  CoreType type = CoreType::CortexM0Plus) {
   constexpr std::uint32_t kSize = 8192;
   std::mt19937 random(seed);
   std::vector<std::uint8_t> image(kSize);
@@ -172,8 +222,10 @@ Outcome run_cores(unsigned seed, std::size_t count, bool direct, Cycle slice) {
     // Back to the start, now and then through a different alignment.
     ops.push_back(static_cast<std::uint16_t>(0xE000 | ((0x800 - ops.size() - 2) & 0x7FF)));
     put(base + 0x100, ops);
-    cpus.push_back(std::make_unique<Cpu>(CoreConfig{.type = CoreType::CortexM0Plus,
-                                                    .slow_multiplier = i % 2 == 1,
+    const bool m0plus = type == CoreType::CortexM0Plus;
+    cpus.push_back(std::make_unique<Cpu>(CoreConfig{.type = type,
+                                                    .dsp = !m0plus,
+                                                    .slow_multiplier = m0plus && i % 2 == 1,
                                                     .vector_table = kRam + base}));
     const PortId port =
         system.add_master(*cpus.back(), {.priority = seed % 3 == 0 ? unsigned(i) : 0});
@@ -321,6 +373,18 @@ TEST(Cpu, DirectMemoryGivesTheSameResultsAsTheBus) {
       EXPECT_TRUE(run_cores(seed, cores, true, 0) == reference) << seed << " on " << cores;
       EXPECT_TRUE(run_cores(seed, cores, true, 13) == reference) << seed << " on " << cores;
       EXPECT_TRUE(run_cores(seed, cores, false, 13) == reference) << seed << " on " << cores;
+    }
+  }
+}
+
+TEST(Cpu, DirectMemoryGivesTheSameResultsAsTheBusOnM4) {
+  constexpr CoreType kM4 = CoreType::CortexM4;
+  for (unsigned seed = 0; seed < 30; ++seed) {
+    for (const std::size_t cores : {1U, 2U}) {
+      const Outcome reference = run_cores(seed, cores, false, 0, kM4);
+      EXPECT_GT(reference.cycles[0], 100U);
+      EXPECT_TRUE(run_cores(seed, cores, true, 0, kM4) == reference) << seed << " on " << cores;
+      EXPECT_TRUE(run_cores(seed, cores, true, 13, kM4) == reference) << seed << " on " << cores;
     }
   }
 }

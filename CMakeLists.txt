@@ -30,7 +30,8 @@ if(FLUFFY_SANITIZE)
   target_link_options(fluffy_options INTERFACE -fsanitize=address,undefined)
 endif()
 
-add_library(fluffy_core STATIC src/core/config.cpp src/core/cpu.cpp src/core/thumb.cpp)
+add_library(fluffy_core STATIC src/core/config.cpp src/core/cpu.cpp src/core/cpu_v7.cpp
+  src/core/thumb.cpp src/core/thumb2.cpp)
 target_include_directories(fluffy_core PUBLIC src)
 target_link_libraries(fluffy_core PRIVATE fluffy_options)
 

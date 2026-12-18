@@ -221,14 +221,18 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
     if (given.board_file != nullptr) {
       spec = fluffy::load_board(given.board_file);
     } else {
-      if (given.core_type != FLUFFY_CORTEX_M0PLUS) {
-        return f->fail(FLUFFY_ERROR_UNSUPPORTED, "only Cortex-M0+ cores are implemented");
+      if (given.core_type != FLUFFY_CORTEX_M0PLUS && given.core_type != FLUFFY_CORTEX_M4) {
+        return f->fail(FLUFFY_ERROR_UNSUPPORTED, "only Cortex-M0+ and M4 cores are implemented");
       }
+      spec.core.type = given.core_type == FLUFFY_CORTEX_M4 ? fluffy::CoreType::CortexM4
+                                                           : fluffy::CoreType::CortexM0Plus;
       spec.cores = given.cores == 0 ? 1 : given.cores;
       if (spec.cores > 8) return f->fail(FLUFFY_ERROR_ARGUMENT, "there can be 1 to 8 cores");
       spec.core.mpu = (given.features & FLUFFY_FEATURE_MPU) != 0;
       spec.core.fpu = (given.features & FLUFFY_FEATURE_FPU) != 0;
-      spec.core.dsp = (given.features & FLUFFY_FEATURE_DSP) != 0;
+      // The M4 always has the DSP extension.
+      spec.core.dsp = (given.features & FLUFFY_FEATURE_DSP) != 0 ||
+                      spec.core.type == fluffy::CoreType::CortexM4;
       spec.core.trustzone = (given.features & FLUFFY_FEATURE_TRUSTZONE) != 0;
       if (given.irqs != 0) spec.core.irq_count = given.irqs;
       spec.core.vector_table = given.vector_table;
@@ -236,6 +240,7 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
         return f->fail(FLUFFY_ERROR_UNSUPPORTED, std::string(problem).c_str());
       }
     }
+    if (spec.core.fpu) return f->fail(FLUFFY_ERROR_UNSUPPORTED, "the FPU is not implemented yet");
     fluffy_system* self = f.get();
     f->board = std::make_unique<fluffy::Board>(
         spec, fluffy::Board::Options{.uart_output = [self](char c) { self->output(&c, 1); },

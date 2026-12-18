@@ -4,7 +4,8 @@ A cycle-accurate emulator for Arm Cortex-M0+, Cortex-M4 and Cortex-M33 systems,
 including multi-core ones. It is built for testing firmware on the bench and in CI.
 
 **Status:** early development. Fluffy runs Cortex-M0+ firmware with one or more cores, with
-cycle timing measured against an RP2040. Boards are text files, vendor peripherals start from
+cycle timing measured against an RP2040. Cortex-M4 firmware without floating point runs too,
+checked against QEMU, with timing still estimated. Boards are text files, vendor peripherals start from
 their SVD files, GDB can debug, and programs can drive it through a C interface. See [AS-BUILT.md](docs/AS-BUILT.md) for what exists today.
 
 ## Aims
@@ -40,7 +41,8 @@ Output can use the UART or semihosting. The command exits with the firmware's ex
 124 if it reaches the cycle limit. `tests/firmware` has examples.
 
 `--cores 2` adds a second core, which waits until the first starts it through `CoreControl`
-at `0x4001F000`. `tests/firmware/cores.c` shows how.
+at `0x4001F000`. `tests/firmware/cores.c` shows how. `--core cortex-m4` makes the cores
+Cortex-M4s, without FPU so far; build firmware with `-mcpu=cortex-m4 -mfloat-abi=soft`.
 
 ```sh
 build/gcc/fluffy run --gdb 3333 firmware.elf

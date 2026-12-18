@@ -143,6 +143,14 @@ TEST(BoardFile, Reads) {
   EXPECT_EQ(spec.unmapped, Unmodelled::Warn);
 }
 
+TEST(BoardFile, CoreOptions) {
+  const BoardSpec spec =
+      parse_board("[core]\ntype = \"cortex-m4\"\npriority-bits = 3\nbitband = true\n");
+  EXPECT_EQ(spec.core.type, CoreType::CortexM4);
+  EXPECT_EQ(spec.core.priority_bits, 3U);
+  EXPECT_TRUE(spec.core.bitband);
+}
+
 std::string board_error(std::string_view text) {
   try {
     (void)parse_board(text);
@@ -173,6 +181,8 @@ TEST(BoardFile, Errors) {
       board_error("memory = 1\n"),
       "board:1: memory in the board file must be written as [[memory]] tables, not an integer");
   EXPECT_EQ(board_error("a = \n"), "board:1: expected a value");
+  EXPECT_EQ(board_error("[core]\ntype = \"cortex-m4\"\npriority-bits = 9\n"),
+            "board:3: priority-bits in [core] must be from 2 to 8");
 }
 
 TEST(BoardFile, Builds) {

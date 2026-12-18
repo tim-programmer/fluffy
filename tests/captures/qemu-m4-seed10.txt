@@ -1,0 +1,18 @@
+seed 10
+chunk 0 799f121e
+chunk 1 d8e41806
+chunk 2 70cb0e76
+chunk 3 cd482532
+chunk 4 ee66dac3
+chunk 5 6f55bde4
+chunk 6 553f8817
+chunk 7 7128e25e
+chunk 8 39ab2e68
+chunk 9 dd711830
+chunk 10 cf863770
+chunk 11 82a785ff
+chunk 12 dbfc823a
+chunk 13 621c3862
+chunk 14 e84a0506
+chunk 15 7146ce44
+faults 1925
