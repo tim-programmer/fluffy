@@ -9,24 +9,38 @@
 
 namespace fluffy {
 
-// The Armv6-M memory protection unit: eight regions of at least 256 bytes, each split into
-// eight subregions. It only answers questions. The core decides when to ask, since the
-// system registers, vector fetches and (usually) HardFault are exempt.
+// The memory protection unit, with eight regions. It only answers questions. The core
+// decides when to ask, since the system registers, vector fetches and (usually) HardFault
+// are exempt.
 //
-// The Armv7-M one differs only in allowing regions of 32 bytes (without subregions below
-// 256), in keeping the TEX bits, and in having aliases of RBAR and RASR.
-class MpuV6 {
+// Armv6-M's regions (PMSAv6) are powers of two of at least 256 bytes, each split into eight
+// subregions. Armv7-M's (PMSAv7) differ only in allowing regions of 32 bytes (without
+// subregions below 256), in keeping the TEX bits, and in having aliases of RBAR and RASR.
+// Armv8-M's (PMSAv8) run from a base to a limit, both multiples of 32 bytes, with memory
+// attributes in MAIR0 and MAIR1. An address in more than one of them is never allowed.
+class Mpu {
  public:
-  explicit MpuV6(bool armv7 = false) : armv7_(armv7) {}
+  enum class Pmsa : std::uint8_t { V6, V7, V8 };
+  explicit Mpu(Pmsa pmsa = Pmsa::V6) : pmsa_(pmsa) {}
 
   // Permissions never change within this many bytes, so one answer covers them all.
   static constexpr std::uint32_t kGranule = 32;
 
   enum class Access : std::uint8_t { Read, Write, Execute };
 
-  void reset() { *this = MpuV6{armv7_}; }
+  void reset() { *this = Mpu{pmsa_}; }
   // The size of the register block, from MPU_TYPE.
-  [[nodiscard]] std::uint32_t register_bytes() const { return armv7_ ? 0x2C : 0x14; }
+  [[nodiscard]] std::uint32_t register_bytes() const {
+    switch (pmsa_) {
+      case Pmsa::V6:
+        return 0x14;
+      case Pmsa::V7:
+        return 0x2C;
+      case Pmsa::V8:
+        return 0x38;
+    }
+    return 0;
+  }
 
   [[nodiscard]] bool enabled() const { return (control_ & 1) != 0; }
   // Whether it also applies to HardFault and NMI handlers.
@@ -43,9 +57,24 @@ class MpuV6 {
     return true;
   }
 
+  // For Armv8-M's TT: the one enabled region that holds `addr`, or -1 if there is none, or
+  // -2 if there is more than one.
+  [[nodiscard]] int region_of(Addr addr) const {
+    int found = -1;
+    for (unsigned i = 0; i < regions_.size(); ++i) {
+      if (holds_v8(regions_[i], addr)) found = found == -1 ? static_cast<int>(i) : -2;
+    }
+    return found;
+  }
+  // Whether an access is allowed, without remembering the answer. For TT.
+  [[nodiscard]] bool allows(Addr addr, Access access, bool privileged) const {
+    return check(addr, access, privileged);
+  }
+
   // Registers, by offset from MPU_TYPE.
   [[nodiscard]] std::uint32_t read(std::uint32_t offset) const {
-    if (armv7_ && offset >= 0x14) offset = 0xC + (offset & 4);  // The aliases.
+    if (pmsa_ == Pmsa::V8) return read_v8(offset);
+    if (pmsa_ == Pmsa::V7 && offset >= 0x14) offset = 0xC + (offset & 4);  // The aliases.
     switch (offset) {
       case 0x0:
         return 8U << 8;
@@ -63,7 +92,12 @@ class MpuV6 {
   }
   void write(std::uint32_t offset, std::uint32_t value) {
     allowed_.fill(kNothing);
-    if (armv7_ && offset >= 0x14) offset = 0xC + (offset & 4);
+    if (pmsa_ == Pmsa::V8) {
+      write_v8(offset, value);
+      return;
+    }
+    const bool v7 = pmsa_ == Pmsa::V7;
+    if (v7 && offset >= 0x14) offset = 0xC + (offset & 4);
     switch (offset) {
       case 0x4:
         control_ = value & 7;
@@ -73,10 +107,10 @@ class MpuV6 {
         break;
       case 0xC:
         if ((value & 0x10) != 0) number_ = value & 7;
-        regions_[number_].base = value & (armv7_ ? ~0x1FU : ~0xFFU);
+        regions_[number_].base = value & (v7 ? ~0x1FU : ~0xFFU);
         break;
       case 0x10:
-        regions_[number_].attributes = value & (armv7_ ? 0x173F'FF3F : 0x1707'FF3F);
+        regions_[number_].attributes = value & (v7 ? 0x173F'FF3F : 0x1707'FF3F);
         break;
       default:
         break;
@@ -86,18 +120,94 @@ class MpuV6 {
  private:
   static constexpr Addr kNothing = ~Addr{0};  // Not the number of any granule.
 
+  // For PMSAv8, `base` is RBAR and `attributes` is RLAR.
   struct Region {
     Addr base = 0;
     std::uint32_t attributes = 0;
   };
 
-  // The highest numbered region that matches decides.
+  static bool holds_v8(const Region& region, Addr addr) {
+    return (region.attributes & 1) != 0 && (addr & ~0x1FU) >= (region.base & ~0x1FU) &&
+           (addr & ~0x1FU) <= (region.attributes & ~0x1FU);
+  }
+
+  // The region RBAR_An or RLAR_An reaches, for n from 0 (RBAR and RLAR) to 3.
+  // RBAR and RLAR are region RNR's. Their aliases An are region n of RNR's group of four,
+  // as measured on an MCXN947.
+  [[nodiscard]] unsigned alias_v8(std::uint32_t offset) const {
+    const unsigned n = (offset - 0xC) / 8;
+    return n == 0 ? number_ : ((number_ & ~3U) + n) & 7;
+  }
+
+  [[nodiscard]] std::uint32_t read_v8(std::uint32_t offset) const {
+    switch (offset) {
+      case 0x0:
+        return 8U << 8;
+      case 0x4:
+        return control_;
+      case 0x8:
+        return number_;
+      case 0x30:
+        return mair_[0];
+      case 0x34:
+        return mair_[1];
+      default:
+        if (offset >= 0xC && offset < 0x2C) {
+          // RBAR and its aliases are at 0xC, 0x14, 0x1C and 0x24; RLAR and its at 0x10 to 0x28.
+          const Region& region = regions_[alias_v8(offset)];
+          return (offset & 4) != 0 ? region.base : region.attributes;
+        }
+        return 0;
+    }
+  }
+  void write_v8(std::uint32_t offset, std::uint32_t value) {
+    switch (offset) {
+      case 0x4:
+        control_ = value & 7;
+        break;
+      case 0x8:
+        number_ = value & 7;
+        break;
+      case 0x30:
+        mair_[0] = value;
+        break;
+      case 0x34:
+        mair_[1] = value;
+        break;
+      default:
+        if (offset >= 0xC && offset < 0x2C) {
+          Region& region = regions_[alias_v8(offset)];
+          if ((offset & 4) != 0) {
+            region.base = value;
+          } else {
+            region.attributes = value & 0xFFFF'FFEFU;
+          }
+        }
+        break;
+    }
+  }
+
+  // Whether permission bits AP allow an access, as PMSAv8 has them.
+  static bool allowed_v8(std::uint32_t ap, Access access, bool privileged) {
+    if ((ap & 1) == 0 && !privileged) return false;  // Privileged only.
+    return access != Access::Write || (ap & 2) == 0;  // Read-only.
+  }
+
   [[nodiscard]] bool check(Addr addr, Access access, bool privileged) const {
+    if (pmsa_ == Pmsa::V8) {
+      const int number = region_of(addr);
+      if (number == -2) return false;
+      if (number == -1) return privileged && (control_ & 4) != 0;
+      const std::uint32_t rbar = regions_[static_cast<unsigned>(number)].base;
+      if (access == Access::Execute && (rbar & 1) != 0) return false;
+      return allowed_v8(rbar >> 1 & 3, access, privileged);
+    }
+    // The highest numbered region that matches decides.
     for (auto region = regions_.rbegin(); region != regions_.rend(); ++region) {
       const std::uint32_t bits = region->attributes;
       if ((bits & 1) == 0) continue;
       // Smaller sizes than allowed are treated as the smallest.
-      const std::uint32_t log2 = std::max((bits >> 1 & 0x1F) + 1, armv7_ ? 5U : 8U);
+      const std::uint32_t log2 = std::max((bits >> 1 & 0x1F) + 1, pmsa_ == Pmsa::V7 ? 5U : 8U);
       if (((std::uint64_t{addr} ^ region->base) >> log2) != 0) continue;
       const std::uint32_t subregion = addr >> (log2 - 3) & 7;
       if (log2 >= 8 && (bits >> (8 + subregion) & 1) != 0) continue;
@@ -113,10 +223,11 @@ class MpuV6 {
     return privileged && (control_ & 4) != 0;
   }
 
-  bool armv7_ = false;
+  Pmsa pmsa_ = Pmsa::V6;
   std::uint32_t control_ = 0;
   std::uint32_t number_ = 0;
   std::array<Region, 8> regions_{};
+  std::array<std::uint32_t, 2> mair_{};
   std::array<Addr, 6> allowed_{kNothing, kNothing, kNothing, kNothing, kNothing, kNothing};
 };
 

@@ -14,6 +14,10 @@
 //
 // Built with -DHW_RESULTS, as hw/nrf52 does for a real Cortex-M4F, it prints nothing, and
 // leaves what it would have printed in `results` instead. DATA_BASE moves the buffers.
+//
+// Built for the Cortex-M33, the same image runs on QEMU's mps2-an505 and on Fluffy's board
+// for it, and on an MCXN947 (hw/mcxn947) and Fluffy's board for that. With REAL_HW, for real
+// hardware, MSPLIM is sometimes set just below the sequence's stack.
 #include <stdint.h>
 #ifndef HW_RESULTS
 #include <stdio.h>
@@ -36,6 +40,7 @@ uint32_t start_state[16];
 // r4-r11, the exception frame, MSP, IPSR, CFSR, HFSR, MMFAR and BFAR.
 uint32_t end_state[END_WORDS];
 uint32_t saved_sp;
+uint32_t start_limit;  // MSPLIM, on Armv8-M.
 #ifdef __ARM_FP
 // S0-S31, FPSCR, CPACR and CONTROL.
 uint32_t start_fp[35];
@@ -88,12 +93,21 @@ __asm(
     "  ldr r0, =start_state\n"
     "  ldr r1, [r0, #60]\n  msr apsr_nzcvqg, r1\n"
     "  ldr r1, [r0, #56]\n  mov lr, r1\n"
+#ifdef __ARM_ARCH_8M_MAIN__
+    "  ldr r1, =start_limit\n  ldr r1, [r1]\n  msr msplim, r1\n"
+#endif
     "  ldr r1, [r0, #52]\n  mov sp, r1\n"
     "  ldmia r0, {r0-r12}\n"  // The base is also loaded, so it is not written back.
     "  pop {pc}\n"            // The address of the sequence is on its own stack.
     ".global capture\n"
     ".thumb_func\n"
     "capture:\n"
+#ifdef __ARM_ARCH_8M_MAIN__
+    // No stack limit for what follows. A stack overflow on exception entry leaves that
+    // exception pending, to be taken after this returns: so nothing stays pending.
+    "  movs r1, #0\n  msr msplim, r1\n"
+    "  ldr r3, =0xE000ED24\n  ldr r1, [r3]\n  bic r1, r1, #0xF000\n  str r1, [r3]\n"
+#endif
     "  ldr r0, =end_state\n"
     "  stmia r0!, {r4-r11}\n"
     "  mrs r1, msp\n"
@@ -166,10 +180,21 @@ static void run_one(void) {
   start_fp[33] = pick(16) == 0 ? 0 : pick(16) == 0 ? 0x00500000 : 0x00F00000;
   start_fp[34] = start_fp[33] != 0 ? pick(2) << 2 : 0;
   conditional_fp = start_fp[34] != 0;
+#ifdef __ARM_ARCH_8M_MAIN__
+  // In Secure state, a new context also starts if CONTROL.SFPA is clear. With SFPA set and
+  // FPCA clear, an MCXN947 sets FPCA at the first floating-point instruction, and QEMU does
+  // not: so for QEMU, SFPA only with FPCA.
+#ifdef REAL_HW
+  if (start_fp[33] != 0) start_fp[34] |= pick(2) << 3;
+#else
+  if (start_fp[34] != 0) start_fp[34] |= pick(2) << 3;
+#endif
+  conditional_fp = start_fp[34] == 0xC;
+#endif
   uint32_t fpccr = (pick(4) != 0 ? 1u << 31 : 0) | (pick(4) != 0 ? 1u << 30 : 0);
-#ifndef REAL_M4
+#if !defined(REAL_HW) && !defined(__ARM_ARCH_8M_MAIN__)
   // A real Cortex-M4 saves state late only with ASPEN as well as LSPEN. QEMU needs LSPEN
-  // alone, so for QEMU LSPEN goes with ASPEN.
+  // alone, as a Cortex-M33 does, so for QEMU's Cortex-M4 LSPEN goes with ASPEN.
   if ((fpccr & 1u << 31) == 0) fpccr = 0;
 #endif
 #endif
@@ -182,6 +207,11 @@ static void run_one(void) {
   uint32_t* sp = stack + STACK_WORDS / 2 + pick(2);
   *sp = (uint32_t)code | 1;
   start_state[13] = (uint32_t)sp;
+#if defined(__ARM_ARCH_8M_MAIN__) && defined(REAL_HW)
+  // QEMU stacks none of a frame that would go below the limit, where an MCXN947 stacks the
+  // words above it. So only for real hardware.
+  start_limit = pick(4) == 0 ? (uint32_t)sp - 8 * pick(16) : 0;
+#endif
   start_state[14] = value();
   start_state[15] = random32() & 0xF80F0000u;  // NZCVQ and GE.
 #ifdef __ARM_FP
@@ -204,8 +234,13 @@ static void run_one(void) {
   for (uint32_t i = 0; i < END_WORDS; ++i) mix(end_state[i]);
 #ifdef __ARM_FP
   end_fp[0] &= ~0x400u;  // QEMU sets FPCCR bit 10, Armv8-M's UFRDY, which Armv7-M lacks.
-  // Once saved by exception entry, S0-S15 and FPSCR are UNKNOWN. QEMU clears them.
+  // Once saved by exception entry, S0-S15 and FPSCR are UNKNOWN. QEMU clears them. An
+  // MCXN947 clears them after a late save too, but QEMU does not.
+#if defined(__ARM_ARCH_8M_MAIN__) && !defined(REAL_HW)
+  if ((end_fp[2] & 0x10) == 0) {
+#else
   if ((end_fp[2] & 0x10) == 0 && (end_fp[0] & 1u << 30) == 0) {
+#endif
     for (uint32_t i = 3; i < 3 + 16; ++i) end_fp[i] = 0;
     end_fp[35] = 0;
   }

@@ -148,6 +148,15 @@ void read_core(Reader& reader, BoardSpec& spec) {
   core.dsp = core.type == CoreType::CortexM4;  // Which always has it.
   reader.boolean("dsp", core.dsp);
   reader.boolean("trustzone", core.trustzone);
+  // Coprocessor numbers, each from 0 to 7.
+  const auto numbers = [&](std::string_view key, std::uint8_t& mask) {
+    std::vector<unsigned> list;
+    reader.integers(key, list, 7);
+    for (const unsigned n : list) mask = static_cast<std::uint8_t>(mask | 1U << n);
+  };
+  numbers("coprocessors", core.coprocessors);
+  numbers("custom-instructions", core.custom_instructions);
+  core.coprocessors |= core.custom_instructions;
   reader.boolean("slow-multiplier", core.slow_multiplier);
   reader.boolean("unprivileged", core.unprivileged);
   reader.boolean("vtor", core.vtor);
@@ -266,6 +275,28 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
     };
     if (const toml::Array* memories = list("memory")) {
       for (const toml::Value& table : *memories) spec.memories.push_back(read_memory(table));
+    }
+    if (const toml::Array* regions = list("idau")) {
+      for (const toml::Value& table : *regions) {
+        Reader idau(table, "[[idau]]");
+        IdauRegion region;
+        idau.integer("base", region.base);
+        idau.integer("size", region.size, 1, std::int64_t{1} << 32);
+        idau.choice("security", region.security,
+                    {{"non-secure", Security::NonSecure},
+                     {"non-secure-callable", Security::NonSecureCallable},
+                     {"secure", Security::Secure},
+                     {"exempt", Security::Exempt}});
+        idau.integer("region", region.number, 0, 255);
+        if (table.find("base") == nullptr || table.find("size") == nullptr ||
+            table.find("security") == nullptr) {
+          throw BoardFileError(table.line, "[[idau]] needs base, size and security");
+        }
+        if (!spec.core.trustzone) {
+          throw BoardFileError(table.line, "[[idau]] needs a core with trustzone = true");
+        }
+        spec.core.idau.push_back(region);
+      }
     }
     if (const toml::Array* peripherals = list("peripheral")) {
       for (const toml::Value& table : *peripherals) {

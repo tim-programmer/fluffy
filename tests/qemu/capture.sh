@@ -3,7 +3,9 @@
 # Runs tests/firmware/compare_v7m.c on QEMU's model of a Cortex-M4 board, and keeps what it
 # prints in tests/captures, for the compare_v7m tests to check Fluffy against. Each seed is
 # built twice: for software floating point (qemu-m4-seed<n>.txt), and for the FPU
-# (qemu-m4f-seed<n>.txt), when the sequences use it too.
+# (qemu-m4f-seed<n>.txt), when the sequences use it too. Then for the Cortex-M33 of the
+# mps2-an505 (qemu-m33-seed<n>.txt), in Secure state with the FPU, with what Armv8-M adds;
+# and tests/firmware/system_v8m.c for it (qemu-m33-system.txt).
 # usage: capture.sh [seed...]   (default: 1 to 10)
 # QEMU is qemu-system-arm on the path unless QEMU names another.
 set -eu
@@ -34,4 +36,18 @@ for variant in m4 m4f; do
     echo "$variant seed $seed: $(tail -n 1 "$here/captures/qemu-$variant-seed$seed.txt")"
   done
 done
+for seed in ${*:-1 2 3 4 5 6 7 8 9 10}; do
+  ARM_GCC=$gcc "$here/firmware/common/build_m33.sh" an505 "$work/compare.elf" \
+    "$here/firmware/compare_v7m.c" -DSEED="$seed" -DBUFFERS=0x38100000
+  "$qemu" -M mps2-an505 -nographic -monitor none -serial none \
+    -semihosting-config enable=on,target=native -kernel "$work/compare.elf" \
+    > "$here/captures/qemu-m33-seed$seed.txt"
+  echo "m33 seed $seed: $(tail -n 1 "$here/captures/qemu-m33-seed$seed.txt")"
+done
+ARM_GCC=$gcc "$here/firmware/common/build_m33.sh" an505 "$work/system.elf" \
+  "$here/firmware/system_v8m.c"
+"$qemu" -M mps2-an505 -nographic -monitor none -serial none \
+  -semihosting-config enable=on,target=native -kernel "$work/system.elf" \
+  > "$here/captures/qemu-m33-system.txt"
+echo "m33 system: $(tail -n 1 "$here/captures/qemu-m33-system.txt")"
 "$qemu" --version | head -n 1

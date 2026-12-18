@@ -31,7 +31,8 @@ if(FLUFFY_SANITIZE)
 endif()
 
 add_library(fluffy_core STATIC src/core/config.cpp src/core/cpu.cpp src/core/cpu_v7.cpp
-  src/core/cpu_fp.cpp src/core/fpu.cpp src/core/thumb.cpp src/core/thumb2.cpp)
+  src/core/cpu_coprocessor.cpp src/core/cpu_fp.cpp src/core/cpu_security.cpp src/core/fpu.cpp
+  src/core/thumb.cpp src/core/thumb2.cpp)
 target_include_directories(fluffy_core PUBLIC src)
 target_link_libraries(fluffy_core PRIVATE fluffy_options)
 

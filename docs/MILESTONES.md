@@ -104,3 +104,13 @@ guide and packages.
 
 **Exit:** fuzzers run for an agreed period with no findings, performance is published
 with its method, and no milestone criteria remain open.
+
+## M13: nRF52840 register model
+
+A full model of the nRF52840's on-chip peripheral registers, built from Nordic's SVD
+file with Fluffy's SVD import and checked against the product specification
+(`~/Documents/IC data/Nordic/nRF52840_PS_v1.11.pdf`). It tests how well Fluffy supports
+a whole vendor device, and serves as the reference example of adding one.
+
+**Exit:** a worked example shows a complete device's registers integrated through the
+SVD import, and firmware for the nRF52840 that uses them runs on Fluffy.

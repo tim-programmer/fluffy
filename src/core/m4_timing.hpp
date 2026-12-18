@@ -26,6 +26,8 @@ constexpr Kind kind_of(const Op& op) {
     case OpKind::StoreRegW:
     case OpKind::Ldrex:
     case OpKind::Strex:
+    case OpKind::Lda:
+    case OpKind::Stl:
       return Kind::Single;
     case OpKind::LoadReg:
     case OpKind::LoadSignedReg:

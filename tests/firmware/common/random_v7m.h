@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// Generates random Armv7E-M instruction sequences, for comparison with QEMU. Every encoding
+// Generates random Armv7E-M instruction sequences, for comparison with QEMU. Built for
+// Armv8-M Mainline (the Cortex-M33), sequences also use what it adds: load-acquire and
+// store-release, FPv5 and the stack limits. Built for the Cortex-M4, they stay as they were. Every encoding
 // made here is one the architecture defines: none is UNPREDICTABLE, since two correct
 // emulators may then differ. Changing anything here means capturing again. Built with
-// REAL_M4, for a real Cortex-M4, sequences also do what QEMU models differently.
+// REAL_HW, for real hardware (an nRF52840 or an MCXN947), sequences also do what QEMU models
+// differently.
 #pragma once
 
 #include <stdint.h>
@@ -276,16 +279,21 @@ static uint32_t control(void) {
       return wide(0xF3AF, 0x8000 | pick(2));  // NOP.W, YIELD.W
     case 1: {                                 // CLREX, barriers
       uint32_t option = pick(4) == 0 ? 2 : 4 + pick(3);
-#ifndef REAL_M4
+#ifndef REAL_HW
       // In an IT block, an ISB that runs ends the block on a real Cortex-M4, but not on
-      // QEMU. For QEMU, a DSB instead.
+      // QEMU or a Cortex-M33. For QEMU, a DSB instead.
       if (option == 6 && it_left != 0) option = 4;
 #endif
       return wide(0xF3BF, 0x8F0F | option << 4);
     }
     case 2: {
+#ifdef __ARM_ARCH_8M_MAIN__  // MSPLIM and PSPLIM too.
+      static const uint8_t readable[] = {0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 16, 17, 18, 19, 20};
+#else
       static const uint8_t readable[] = {0, 1, 2, 3, 5, 6, 7, 8, 16, 17, 18, 19, 20};
-      return wide(0xF3EF, 0x8000 | target() << 8 | readable[pick(13)]);
+#endif
+      return wide(0xF3EF, 0x8000 | target() << 8 |
+                              readable[pick(sizeof readable / sizeof readable[0])]);
     }
     case 3:
       return wide(0xF380 | source(), 0x8000 | (1 + pick(3)) << 10);  // MSR APSR
@@ -309,12 +317,26 @@ static uint32_t exclusive(void) {
   const uint32_t data = source();
   uint32_t status = target();
   while (status == data) status = target();
+#ifdef __ARM_ARCH_8M_MAIN__
+  // LDAEX and STLEX, with no offset, either or both in place of LDREX and STREX.
+  if (pick(2)) {
+    const uint32_t release = pick(2);
+    load = pick(2) ? wide(0xE8D0 | DATA_BASE, rt << 12 | 0xF0F | (0xC + size) << 4)
+                   : size == 2 ? wide(0xE850 | DATA_BASE, rt << 12 | 0xF00)
+                               : wide(0xE8D0 | DATA_BASE, rt << 12 | 0xF0F | (4 + size) << 4);
+    store = wide(0xE8C0 | DATA_BASE, data << 12 | 0xF00 | (release ? 0xC : 4) << 4 |
+                                         size << 4 | status);
+    if (size == 2 && !release) store = wide(0xE840 | DATA_BASE, data << 12 | status << 8);
+    pending_store = store;
+    return load;
+  }
+#endif
   if (size == 2) {
     load = wide(0xE850 | DATA_BASE, rt << 12 | 0xF00 | offset / 4);
-    // Another address only for a real Cortex-M4 (REAL_M4), which does not check it. QEMU
+    // Another address only for real hardware (REAL_HW), which does not check it. QEMU
     // does, so sequences for QEMU keep to the same one.
     const uint32_t other = pick(4) ? offset / 4 : pick(16);
-#ifdef REAL_M4
+#ifdef REAL_HW
     store = wide(0xE840 | DATA_BASE, data << 12 | status << 8 | other);
 #else
     (void)other;
@@ -469,6 +491,27 @@ static uint32_t fp_memory(void) {
   }
 }
 
+#ifdef __ARM_ARCH_8M_MAIN__
+// FPv5 (Armv8-M): VSEL, VMAXNM, VMINNM, and VRINT and VCVT with a rounding mode given, may not
+// be conditional, so in IT blocks only VRINTR, VRINTZ and VRINTX.
+static uint32_t fp_v8(void) {
+  const uint32_t d = fp_d(fp_reg());
+  const uint32_t m = fp_m(fp_reg());
+  switch (it_left != 0 ? 4 : pick(5)) {
+    case 0:  // VSEL: EQ, VS, GE, GT
+      return split(0xFE000A00 | pick(4) << 20 | d | fp_n(fp_reg()) | m);
+    case 1:  // VMAXNM, VMINNM
+      return split(0xFE800A00 | d | fp_n(fp_reg()) | pick(2) << 6 | m);
+    case 2:  // VRINTA, VRINTN, VRINTP, VRINTM
+      return split(0xFEB80A40 | pick(4) << 16 | d | m);
+    case 3:  // VCVTA, VCVTN, VCVTP, VCVTM to an integer, signed or not
+      return split(0xFEBC0A40 | pick(4) << 16 | d | pick(2) << 7 | m);
+    default:  // VRINTR, VRINTZ, VRINTX
+      return pick(3) == 0 ? split(0xEEB70A40 | d | m) : split(0xEEB60A40 | d | pick(2) << 7 | m);
+  }
+}
+#endif
+
 static uint32_t floating_point(void) {
   switch (pick(8)) {
     case 0:
@@ -483,19 +526,41 @@ static uint32_t floating_point(void) {
       return fp_memory();
   }
 }
-#define PLAIN_KINDS 22
+#define PLAIN_KINDS_V7 22
 // Whether floating-point instructions may go in IT blocks. QEMU 11.1 checks once per
 // translated block whether a new floating-point context starts, at its first floating-point
 // instruction, so it misses the start if that one is skipped by its condition.
 static uint32_t conditional_fp = 1;
 #else
-#define PLAIN_KINDS 16
+#define PLAIN_KINDS_V7 16
+#endif
+#ifdef __ARM_ARCH_8M_MAIN__
+#define PLAIN_KINDS (PLAIN_KINDS_V7 + 2)
+// LDA and STL, of a byte, halfword or word, at r6.
+static uint32_t acquire_release(void) {
+  const uint32_t size = pick(3);
+  if (pick(2)) return wide(0xE8D0 | DATA_BASE, target() << 12 | 0xF0F | (8 + size) << 4);
+  return wide(0xE8C0 | DATA_BASE, source() << 12 | 0xF0F | (8 + size) << 4);
+}
+#else
+#define PLAIN_KINDS PLAIN_KINDS_V7
 #endif
 
 // One instruction that is neither a branch nor an IT, so that it may go in an IT block.
 static uint32_t plain_16(void);
 static uint32_t plain_instruction(void) {
   switch (pick(PLAIN_KINDS)) {
+#ifdef __ARM_ARCH_8M_MAIN__
+    case PLAIN_KINDS_V7:
+      return acquire_release();
+    case PLAIN_KINDS_V7 + 1:
+#ifdef __ARM_FP
+      if (it_left != 0 && !conditional_fp) return plain_16();
+      return fp_v8();
+#else
+      return acquire_release();
+#endif
+#endif
 #ifdef __ARM_FP
     case 16:
     case 17:

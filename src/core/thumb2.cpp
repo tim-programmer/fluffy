@@ -227,15 +227,35 @@ Op load_store_multiple(std::uint32_t hw1, std::uint32_t hw2) {
           .imm = list};
 }
 
-// Load and store dual or exclusive, and table branch (A5.3.6).
-Op dual_exclusive(std::uint32_t hw1, std::uint32_t hw2) {
+// Load and store dual or exclusive, and table branch (A5.3.6). Armv8-M adds TT, and loads
+// that acquire and stores that release.
+Op dual_exclusive(std::uint32_t hw1, std::uint32_t hw2, bool v8) {
   const std::uint32_t op1 = bits(hw1, 8, 7);
   const std::uint32_t op2 = bits(hw1, 5, 4);
   const std::uint32_t op3 = bits(hw2, 7, 4);
   const auto rn = u8(bits(hw1, 3, 0));
   const auto rt = u8(bits(hw2, 15, 12));
   const auto rt2 = u8(bits(hw2, 11, 8));
+  if (v8 && hw1 == 0xE97F && hw2 == 0xE97F) return {.kind = K::Sg};
+  // LDA, LDAB, LDAH, LDAEX, LDAEXB, LDAEXH and the stores, as op3 is 8 to 10 or 12 to 14.
+  if (v8 && op1 == 1 && (op3 & 8) != 0) {
+    const std::uint32_t size = op3 & 3;
+    if (size == 3 || rn == 15 || bad(rt)) return undefined();
+    const auto bytes = u8(1U << size);
+    const bool exclusive = (op3 & 4) != 0;
+    if (op2 == 1) {
+      return {.kind = exclusive ? K::Ldrex : K::Lda, .a = rt, .b = rn, .c = bytes};
+    }
+    if (!exclusive) return {.kind = K::Stl, .a = rt, .b = rn, .c = bytes};
+    const auto rd = u8(bits(hw2, 3, 0));
+    if (bad(rd) || rd == rn || rd == rt) return undefined();
+    return {.kind = K::Strex, .a = rd, .b = rn, .c = u8(bytes | (unsigned{rt} << 4))};
+  }
   if (op1 == 0 && op2 == 0) {
+    if (v8 && rt == 15) {  // TT, TTT, TTA and TTAT.
+      if (rn == 15 || bad(rt2) || bits(hw2, 5, 0) != 0) return undefined();
+      return {.kind = K::Tt, .a = rt2, .b = rn, .imm = bits(hw2, 7, 6)};
+    }
     if (rn == 15 || bad(rt) || bad(rt2) || rt2 == rn || rt2 == rt) return undefined();
     return {.kind = K::Strex,
             .a = rt2,
@@ -576,15 +596,54 @@ Op branch_control(std::uint32_t hw1, std::uint32_t hw2) {
   }
 }
 
-// Floating point (A6), for coprocessors 10 and 11.
-Op floating_point(std::uint32_t hw1, std::uint32_t hw2) {
+// FPv5's unconditional instructions, from 0xFE00: VSEL, VMAXNM, VMINNM, VRINTA, VRINTN,
+// VRINTP, VRINTM and VCVT with those roundings. Single precision only.
+Op floating_point_v8(std::uint32_t hw1, std::uint32_t hw2, std::uint8_t sd, std::uint8_t sn,
+                     std::uint8_t sm) {
   constexpr Op kUndefined{.kind = K::VUdf};
-  if (bit(hw1, 12) != 0) return kUndefined;  // There is no Advanced SIMD.
+  if ((hw1 & 0xFF00) != 0xFE00 || bit(hw2, 8) != 0 || bit(hw2, 4) != 0) {
+    return kUndefined;
+  }
+  if (bit(hw1, 7) == 0) {
+    if (bit(hw2, 6) != 0) return kUndefined;
+    static constexpr std::uint32_t kConditions[] = {0x0, 0x6, 0xA, 0xC};  // EQ, VS, GE, GT
+    return {.kind = K::VSel, .a = sd, .b = sn, .c = sm, .imm = kConditions[bits(hw1, 5, 4)]};
+  }
+  if (bits(hw1, 5, 4) == 0) {
+    return {.kind = K::VArith,
+            .a = sd,
+            .b = sn,
+            .c = sm,
+            .imm = static_cast<std::uint32_t>(bit(hw2, 6) != 0 ? FpOp::Vminnm : FpOp::Vmaxnm)};
+  }
+  if (bits(hw1, 5, 4) != 3 || bit(hw1, 3) == 0 || bit(hw2, 6) == 0) return kUndefined;
+  static constexpr fpu::Rounding kModes[] = {fpu::Rounding::TiesAway, fpu::Rounding::Nearest,
+                                             fpu::Rounding::PlusInfinity,
+                                             fpu::Rounding::MinusInfinity};
+  const auto mode = static_cast<std::uint32_t>(kModes[bits(hw1, 1, 0)]);
+  if (bit(hw1, 2) == 0) {
+    if (bit(hw2, 7) != 0) return kUndefined;
+    return {.kind = K::VRint, .a = sd, .c = sm, .imm = mode};
+  }
+  return {.kind = K::VCvt,
+          .a = sd,
+          .c = sm,
+          .imm = static_cast<std::uint32_t>(CvtKind::ToFixed) |
+                 (bit(hw2, 7) != 0 ? 0 : kCvtUnsigned) | kCvtGivenRounding |
+                 mode << kCvtRoundingShift};
+}
+
+// Floating point (A6), for coprocessors 10 and 11. FPv4-SP, or with `v8` FPv5-SP.
+Op floating_point(std::uint32_t hw1, std::uint32_t hw2, bool v8) {
+  constexpr Op kUndefined{.kind = K::VUdf};
   const std::uint32_t d_bit = bit(hw1, 6);
   const std::uint32_t vd = bits(hw2, 15, 12);
   const auto sd = u8(vd << 1 | d_bit);
   const auto sn = u8(bits(hw1, 3, 0) << 1 | bit(hw2, 7));
   const auto sm = u8(bits(hw2, 3, 0) << 1 | bit(hw2, 5));
+  if (bit(hw1, 12) != 0) {  // There is no Advanced SIMD.
+    return v8 ? floating_point_v8(hw1, hw2, sd, sn, sm) : kUndefined;
+  }
   const bool doubles = bit(hw2, 8) != 0;
   const auto convert = [](std::uint8_t to, std::uint8_t from, CvtKind kind, std::uint32_t flags) {
     return Op{.kind = K::VCvt, .a = to, .c = from, .imm = static_cast<std::uint32_t>(kind) | flags};
@@ -632,6 +691,15 @@ Op floating_point(std::uint32_t hw1, std::uint32_t hw2) {
         case 0x3:  // and to it
           return convert(sd, sm, opc2 == 3 ? CvtKind::ToHalf : CvtKind::FromHalf,
                          bit7 ? kCvtUnsigned : 0);
+        case 0x6:  // FPv5: VRINTR, VRINTZ
+          if (!v8) return kUndefined;
+          return {.kind = K::VRint,
+                  .a = sd,
+                  .c = sm,
+                  .imm = bit7 ? static_cast<std::uint32_t>(fpu::Rounding::Zero) : kRintFpscr};
+        case 0x7:  // FPv5: VRINTX. With bit 7, a conversion to double precision.
+          if (!v8 || bit7) return kUndefined;
+          return {.kind = K::VRint, .a = sd, .c = sm, .imm = kRintFpscr | kRintExact};
         case 0x4:  // VCMP, VCMPE
         case 0x5:  // with zero
           return {
@@ -719,10 +787,19 @@ Op floating_point(std::uint32_t hw1, std::uint32_t hw2) {
           .imm = imm8};
 }
 
-Op decode_wide(std::uint32_t hw1, std::uint32_t hw2, bool dsp, bool fpu) {
+Op decode_wide(std::uint32_t hw1, std::uint32_t hw2, bool dsp, bool fpu, bool v8) {
   // Coprocessor instructions, from 0xEC00 and 0xFC00.
   if ((hw1 & 0xEC00) == 0xEC00) {
-    if (fpu && (bits(hw2, 11, 8) & 0xE) == 0xA) return floating_point(hw1, hw2);
+    // VLSTM and VLLDM, which the Security extension has even without an FPU.
+    if (v8 && (hw1 & 0xFFE0) == 0xEC20 && hw2 == 0x0A00) {
+      const auto rn = u8(bits(hw1, 3, 0));
+      if (rn == 15) return undefined();
+      return {.kind = bit(hw1, 4) != 0 ? K::Vlldm : K::Vlstm, .b = rn};
+    }
+    if (fpu && (bits(hw2, 11, 8) & 0xE) == 0xA) return floating_point(hw1, hw2, v8);
+    // The coprocessor interface and custom instructions, which the core decodes as it runs
+    // them, as what each coprocessor number is decides what the instruction means.
+    if (v8 && bits(hw2, 11, 8) < 8) return {.kind = K::Coprocessor, .imm = hw1 << 16 | hw2};
     return {.kind = K::NoCoprocessor};
   }
   const std::uint32_t op1 = bits(hw1, 12, 11);
@@ -730,7 +807,7 @@ Op decode_wide(std::uint32_t hw1, std::uint32_t hw2, bool dsp, bool fpu) {
   switch (op1) {
     case 1:
       if ((op2 & 0x64) == 0x00) return load_store_multiple(hw1, hw2);
-      if ((op2 & 0x64) == 0x04) return dual_exclusive(hw1, hw2);
+      if ((op2 & 0x64) == 0x04) return dual_exclusive(hw1, hw2, v8);
       if ((op2 & 0x60) == 0x20) return shifted_register(hw1, hw2, dsp);
       return undefined();
     case 2:
@@ -751,9 +828,9 @@ Op decode_wide(std::uint32_t hw1, std::uint32_t hw2, bool dsp, bool fpu) {
 
 }  // namespace
 
-Op decode_v7m(std::uint32_t first, std::uint32_t second, bool dsp, bool fpu) {
+Op decode_v7m(std::uint32_t first, std::uint32_t second, bool dsp, bool fpu, bool v8) {
   if (is_wide(first)) {
-    Op op = decode_wide(first, second, dsp, fpu);
+    Op op = decode_wide(first, second, dsp, fpu, v8);
     if (op.kind == K::Udf) op.imm = 4;
     return op;
   }
@@ -775,6 +852,8 @@ Op decode_v7m(std::uint32_t first, std::uint32_t second, bool dsp, bool fpu) {
     return {.kind = K::CpsV7, .imm = bit(first, 4) | (bit(first, 1) << 1) | (bit(first, 0) << 2)};
   }
   if ((first & 0xFF00) == 0xDE00) return {.kind = K::Udf, .imm = 2};
+  if (v8 && (first & 0xFF87) == 0x4704) return {.kind = K::Bxns, .c = u8(bits(first, 6, 3))};
+  if (v8 && (first & 0xFF87) == 0x4784) return {.kind = K::Blxns, .c = u8(bits(first, 6, 3))};
   Op op = decode_v6m(first, 0);
   if (op.kind == K::Undefined) op = undefined();
   if (op.kind == K::Udf) op.imm = 2;

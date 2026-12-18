@@ -1,0 +1,18 @@
+seed 4
+chunk 0 64c4efce
+chunk 1 55f30af6
+chunk 2 d1af2020
+chunk 3 f9c9556b
+chunk 4 430097c4
+chunk 5 aeedea05
+chunk 6 38e873fe
+chunk 7 d2f7f8cc
+chunk 8 0e00f288
+chunk 9 c521a32d
+chunk 10 ee4d7744
+chunk 11 b42293c2
+chunk 12 604810ea
+chunk 13 c06aa8ee
+chunk 14 eb74c6fa
+chunk 15 e9407b4d
+faults 1727

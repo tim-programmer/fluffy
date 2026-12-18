@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -10,6 +11,7 @@
 
 #include "core/bus.hpp"
 #include "core/config.hpp"
+#include "core/coprocessor.hpp"
 #include "core/mpu.hpp"
 #include "core/nvic.hpp"
 #include "core/systick.hpp"
@@ -17,8 +19,10 @@
 
 namespace fluffy {
 
-// A CPU core with its private peripherals: a Cortex-M0+ (Armv6-M) or a Cortex-M4 (Armv7E-M,
-// with or without its single-precision FPU).
+// A CPU core with its private peripherals: a Cortex-M0+ (Armv6-M), a Cortex-M4 (Armv7E-M,
+// with or without its single-precision FPU) or a Cortex-M33 (Armv8-M Mainline, with or
+// without the DSP extension, FPv5 and the Security extension). A core with the Security
+// extension starts in Secure state.
 class Cpu final : public Master {
  public:
   // Connections to the rest of the system. All are optional.
@@ -39,6 +43,10 @@ class Cpu final : public Master {
   ~Cpu() override;
 
   void connect(Hooks hooks) { hooks_ = std::move(hooks); }
+  // Puts a coprocessor, or a set of custom instructions, at a number from 0 to 7 that the
+  // configuration gives the core, in place of any there. Null takes it away. The core does
+  // not own it, and resets it with itself.
+  void attach(unsigned number, Coprocessor* coprocessor);
   // How the core reaches plain memory. `Code` and `CodeAndData` give identical results and
   // timing. With `None`, instructions are fetched over the bus, which takes extra cycles
   // because fetch timing is not modelled properly yet.
@@ -168,6 +176,12 @@ class Cpu final : public Master {
     BitBandStore,  // Read the word, then write it back with bit `bit` changed.
     FpLoad,        // Into S registers from `registers` up.
     LazyStack,     // The floating-point state, saved late. Then the instruction runs again.
+    // The Security extension.
+    StackExtra,      // The additional state context, for a tail-chain to Non-secure state.
+    UnstackExtra,    // The additional state context, then the frame.
+    NonSecureCall,   // BLXNS: the return address and partial RETPSR, then the call.
+    FunctionReturn,  // A Non-secure branch to FNC_RETURN: those two words back.
+    LazyLoad,        // VLLDM: S0 to S31, then FPSCR.
   };
 
   // The causes of faults. The Cortex-M0+ makes all of them HardFaults.
@@ -188,31 +202,48 @@ class Cpu final : public Master {
     UnstackBus,
     LazyAccess,  // Saving the floating-point state late.
     LazyBus,
-    Breakpoint,  // BKPT with nothing to handle it.
+    Breakpoint,     // BKPT with nothing to handle it.
+    StackOverflow,  // Armv8-M: below the stack limit.
+    // The Security extension's SecureFaults.
+    InvalidEntry,         // INVEP: Non-secure code branched into Secure code, not to an SG.
+    InvalidIntegrity,     // INVIS: the integrity signature of a frame was wrong.
+    InvalidReturn,        // INVER: an EXC_RETURN with the wrong security state.
+    AttributionViolation, // AUVIOL: Non-secure code accessed Secure memory.
+    InvalidTransition,    // INVTRAN: Secure code branched to Non-secure code, not by BXNS.
+    LazyStateError,       // LSERR
+    SecureNoCoprocessor,  // NSACR refuses Non-secure code a coprocessor: Secure UsageFault.
   };
   // How a transfer failed.
-  enum class Failure : std::uint8_t { None, Bus, Mpu, Unaligned };
+  enum class Failure : std::uint8_t { None, Bus, Mpu, Unaligned, StackLimit, Security };
 
   static constexpr std::uint8_t kNoRegister = 0xFF;
 
   // The floating-point extension's registers.
   static constexpr std::uint32_t kFpccrLspact = 1U;  // State to save late, at FPCAR.
   static constexpr std::uint32_t kFpccrUser = 2U;
+  static constexpr std::uint32_t kFpccrSecure = 4U;  // Armv8-M: S.
   static constexpr std::uint32_t kFpccrThread = 8U;
   static constexpr std::uint32_t kFpccrHfrdy = 16U;
   static constexpr std::uint32_t kFpccrMmrdy = 32U;
   static constexpr std::uint32_t kFpccrBfrdy = 64U;
+  static constexpr std::uint32_t kFpccrSfrdy = 128U;  // The Security extension.
+  static constexpr std::uint32_t kFpccrSplimviol = 1U << 9;  // Armv8-M: the state is below the limit.
+  static constexpr std::uint32_t kFpccrUfrdy = 1U << 10;     // Armv8-M
   static constexpr std::uint32_t kFpccrLspen = 1U << 30;  // Save late.
   static constexpr std::uint32_t kFpccrAspen = 1U << 31;  // Set CONTROL.FPCA automatically.
   static constexpr std::uint32_t kFpccrWritable = 0xC000'017BU;
   static constexpr std::uint32_t kFpscrModes = 0x07C0'0000U;  // AHP, DN, FZ and RMode.
   static constexpr std::uint32_t kFpscrWritable = 0xF7C0'009FU;
   static constexpr std::uint32_t kReturnBasicFrame = 0x10U;  // EXC_RETURN without FP state.
+  static constexpr std::uint32_t kRetpsrSfpa = 1U << 20;  // Armv8-M: CONTROL.SFPA, in a frame.
+  // FNC_RETURN, what LR holds in Non-secure code that Secure code called, as the MCXN947 gives
+  // it.
+  static constexpr std::uint32_t kFunctionReturn = 0xFEFF'FFFF;
 
   // A run of bus accesses to rising addresses. Loads are held here until all have
   // finished, so an instruction that faults changes no registers.
   struct Transfer {
-    std::array<std::uint32_t, 32> data{};
+    std::array<std::uint32_t, 40> data{};
     Addr addr = 0;
     std::uint8_t count = 0;
     std::uint8_t index = 0;
@@ -231,6 +262,7 @@ class Cpu final : public Master {
     std::uint8_t writeback = kNoRegister;  // Register to write `written` to once done.
     std::uint32_t written = 0;
     std::uint32_t registers = 0;  // Register to load, or register list.
+    std::uint8_t skip = 0xFF;     // A word not to store, in a frame.
 
     // Which word is next. An exception frame's xPSR, its eighth word, is loaded first.
     [[nodiscard]] std::uint32_t word() const {
@@ -242,12 +274,14 @@ class Cpu final : public Master {
   struct CodePage;
 
   // Execution.
-  template <bool Careful, bool V7>
+  template <bool Careful, bool V7, bool Secure>
   Action run(Cycle horizon);
+  template <bool Secure>
   const Op* fetch();
   const Op* at_breakpoint();
   [[nodiscard]] Op decode(std::uint32_t first, std::uint32_t second) const {
-    return v7_ ? decode_v7m(first, second, config_.dsp, config_.fpu) : decode_v6m(first, second);
+    return v7_ ? decode_v7m(first, second, config_.dsp, config_.fpu, v8_)
+               : decode_v6m(first, second);
   }
   bool fetch_word(Addr addr, bool ahead, Action& action);
   template <bool V7>
@@ -257,7 +291,15 @@ class Cpu final : public Master {
   void execute_fp(const Op& op);
   bool fp_enabled();
   bool fp_check();
+  bool coprocessor_enabled(unsigned number);
+  void execute_coprocessor(std::uint32_t instruction);
   void lazy_stack();
+  // Armv8-M clears S0 to S15 and FPSCR once it has saved them.
+  void fp_saved() {
+    if (!v8_) return;
+    std::fill_n(s_.begin(), 16, 0U);
+    fpscr_ = 0;
+  }
   void fp_transfer(Addr addr, unsigned words, unsigned first, bool store, unsigned writeback,
                    std::uint32_t written);
   bool condition(unsigned code) const;
@@ -278,10 +320,10 @@ class Cpu final : public Master {
   [[nodiscard]] bool protection_on() const {
     return mpu_.enabled() && (mpu_.covers_faults() || execution_priority() >= 0);
   }
-  [[nodiscard]] bool permitted(Addr addr, MpuV6::Access access) {
+  [[nodiscard]] bool permitted(Addr addr, Mpu::Access access) {
     return permitted(addr, access, privileged());
   }
-  [[nodiscard]] bool permitted(Addr addr, MpuV6::Access access, bool privileged) {
+  [[nodiscard]] bool permitted(Addr addr, Mpu::Access access, bool privileged) {
     return !mpu_.enabled() || !protection_on() || mpu_.permits(addr, access, privileged);
   }
   bool fetch_permitted();
@@ -322,6 +364,14 @@ class Cpu final : public Master {
   // Waits until the FPU can start `op`, as execute_fp's first step.
   void m4_fp_issue(const Op& op);
   void m4_fp_done(const Op& op, Cycle issue);
+  // Armv8-M: whether moving the current stack pointer to `sp` takes it below its limit, in
+  // which case the instruction raises a UsageFault (STKOF) instead.
+  bool below_stack_limit(std::uint32_t sp) {
+    if (!v8_ || sp >= (process_stack_ ? psplim_ : msplim_)) return false;
+    return stack_overflow();
+  }
+  bool stack_overflow();
+  bool ignores_stack_limit();
   void bit_band(Addr addr, std::uint32_t size, bool write, unsigned reg);
   void watch(Addr addr, std::uint32_t size, bool write);
   void forget_decoded();
@@ -372,11 +422,69 @@ class Cpu final : public Master {
   void raise(Fault cause, Addr addr = 0);
   // Records the cause of a fault in the status registers, and returns its exception.
   unsigned record(Fault cause, Addr addr);
+  unsigned record_status(Fault cause, Addr addr);
   // Pends a fault's exception, or HardFault if it cannot be taken now.
   void take_fault(unsigned number);
   [[nodiscard]] Fault transfer_fault() const;
   void sync_systick() { sync_systick(t_); }
   void sync_systick(Cycle now);
+
+  // The Security extension (cpu_security.cpp).
+  struct Attribution {
+    Security security = Security::Secure;
+    int sau_region = -1;   // The one SAU region that matched, if any.
+    int idau_region = -1;  // The IDAU's region number, if any.
+    Addr low = 0;          // The same answer holds from low to high.
+    Addr high = 0xFFFF'FFFF;
+  };
+  [[nodiscard]] Attribution attribute(Addr addr) const;
+  // Whether a data access by the current state may go ahead. Raises the fault if not.
+  // Out of line and cold: kept out of the loop that runs instructions.
+  [[gnu::noinline, gnu::cold]] bool data_allowed(Addr addr);
+  [[nodiscard]] bool data_secure(Addr addr) const;  // Whether a bus access is Secure.
+  // Whether the instruction at pc_ may run in the current state, perhaps after SG changes it.
+  [[gnu::noinline, gnu::cold]] bool fetch_allowed();
+  // Whether the current state may run code at the PC, as fetch_allowed, but quick when the
+  // PC is where it last could.
+  bool fetch_secure() { return (pc_ >= fetch_low_ && pc_ <= fetch_high_) || fetch_allowed(); }
+  // Data accesses from data_low_ to data_low_ + data_span_ need no check: one comparison, in
+  // 64 bits so that the range can be empty.
+  [[nodiscard]] bool data_known(Addr addr) const {
+    return std::uint64_t{addr} - data_low_ <= data_span_;
+  }
+  void set_data_range(Addr low, Addr high) {
+    data_low_ = low;
+    data_span_ = high - low;
+  }
+  void forget_attribution() {
+    fetch_low_ = security_ ? 1 : 0;
+    fetch_high_ = security_ ? 0 : 0xFFFF'FFFF;
+    data_low_ = security_ ? std::uint64_t{1} << 32 : 0;
+    data_span_ = 0xFFFF'FFFF;
+    page_ = nullptr;  // Kept only while the current state may run all of it.
+  }
+  void switch_state(bool secure);
+  [[nodiscard]] bool targets_secure(unsigned number) const {
+    return !security_ || !nvic_.non_secure(number);
+  }
+  // The exception of a fault raised in the current security state.
+  [[nodiscard]] unsigned fault_instance(unsigned number) const;
+  [[nodiscard]] std::uint32_t ipsr_visible() const { return exception::visible(ipsr_); }
+  // The current state's instance of an exception.
+  [[nodiscard]] unsigned own(unsigned number) const {
+    return exception::instance(number, secure_ || !security_);
+  }
+  std::uint32_t exc_return(bool fp_frame, bool from_secure, bool to_secure, bool dcrs) const;
+  void non_secure_call(std::uint32_t target);
+  void function_return();
+  bool tail_chain_state(unsigned number, std::uint32_t& value);
+  std::uint32_t read_banked_special(std::uint32_t number) const;
+  void write_banked_special(std::uint32_t number, std::uint32_t value);
+  bool security_read(Addr addr, std::uint32_t& value);
+  bool security_write(Addr addr, std::uint32_t data, std::uint32_t lanes);
+  void lazy_store(Addr addr);
+  void lazy_load(Addr addr);
+  [[nodiscard]] SysTick& current_systick() { return secure_ || !security_ ? systick_ : systick_ns_; }
 
   // Registers.
   [[nodiscard]] bool handler_mode() const { return ipsr_ != 0; }
@@ -411,6 +519,8 @@ class Cpu final : public Master {
   bool flag_v_ = false;
   bool thumb_ = true;
   bool v7_ = false;
+  bool v8_ = false;      // Armv8-M Mainline.
+  bool secure_ = false;  // In Secure state, which is all there is with the Security extension.
   std::uint8_t itstate_ = 0;         // IT block state, as in EPSR.
   std::uint8_t instruction_it_ = 0;  // The same at the start of the current instruction.
   bool flag_q_ = false;
@@ -449,6 +559,9 @@ class Cpu final : public Master {
   // Armv7-M.
   std::uint8_t basepri_ = 0;
   bool faultmask_ = false;
+  // Armv8-M: MSPLIM and PSPLIM.
+  std::uint32_t msplim_ = 0;
+  std::uint32_t psplim_ = 0;
   bool exclusive_ = false;  // The local monitor is open for `exclusive_addr_`.
   Addr exclusive_addr_ = 0;
   std::uint32_t ccr_ = 0x200;
@@ -466,10 +579,12 @@ class Cpu final : public Master {
   std::array<std::uint32_t, 32> s_{};
   std::uint32_t fpscr_ = 0;
   std::uint32_t cpacr_ = 0;
+  std::array<Coprocessor*, 8> coprocessors_{};  // Not owned.
   std::uint32_t fpccr_ = 0;
   std::uint32_t fpcar_ = 0;
   std::uint32_t fpdscr_ = 0;
   bool fpca_ = false;      // CONTROL.FPCA: the floating-point state belongs to this context.
+  bool sfpa_ = false;      // Armv8-M's CONTROL.SFPA: and it is Secure state's.
   unsigned entering_ = 0;  // Exception being entered.
   std::uint32_t sleeping_return_ = 0;  // EXC_RETURN, if asleep with registers stacked.
   Cycle event_at_ = kNever;            // When another core's event arrives.
@@ -477,8 +592,51 @@ class Cpu final : public Master {
   Cycle next_interrupt_ = kNever;      // When one will be, unless something changes.
 
   Nvic nvic_;
-  SysTick systick_;
-  MpuV6 mpu_;
+  SysTick systick_;  // Secure state's, with the Security extension.
+  Mpu mpu_;          // The current security state's.
+
+  // The Security extension.
+  bool security_ = false;  // There is one.
+  // The registers of the security state that is not current. Those of the current state are
+  // the plain members above, so that nothing else needs to know about banking.
+  struct Banked {
+    std::uint32_t msp = 0;
+    std::uint32_t psp = 0;
+    bool spsel = false;  // CONTROL.SPSEL
+    bool unprivileged_thread = false;
+    bool primask = false;
+    std::uint8_t basepri = 0;
+    bool faultmask = false;
+    std::uint32_t msplim = 0;
+    std::uint32_t psplim = 0;
+    std::uint32_t vtor = 0;
+    std::uint32_t ccr = 0;
+    std::uint32_t cpacr = 0;
+    std::uint32_t cfsr = 0;  // MMFSR and UFSR. BFSR is not banked.
+    std::uint32_t mmfar = 0;
+    std::uint32_t fpdscr = 0;
+    bool sleep_on_exit = false;
+    bool send_event_on_pend = false;
+    Mpu mpu;
+  };
+  Banked other_;
+  SysTick systick_ns_;  // Non-secure state's.
+  std::uint32_t sau_ctrl_ = 0;
+  std::uint32_t sau_rnr_ = 0;
+  std::array<std::uint32_t, 8> sau_rbar_{};
+  std::array<std::uint32_t, 8> sau_rlar_{};
+  std::uint32_t sfsr_ = 0;
+  std::uint32_t sfar_ = 0;
+  std::uint32_t nsacr_ = 0;
+  bool bfhfnmins_ = false;     // AIRCR.BFHFNMINS: NMI, BusFault and HardFault are Non-secure.
+  bool sysresetreqs_ = false;  // AIRCR.SYSRESETREQS
+  bool sleep_deep_s_ = false;  // SCR.SLEEPDEEPS
+  // Addresses from which the current state may fetch, and to which it may make data accesses,
+  // without asking the SAU and IDAU: one stretch each, remembered from the last time.
+  Addr fetch_low_ = 0;
+  Addr fetch_high_ = 0xFFFF'FFFF;
+  std::uint64_t data_low_ = 0;
+  std::uint64_t data_span_ = 0xFFFF'FFFF;
   static constexpr Addr kNotPrefetched = 0xFFFF'FFF0;  // Never executable.
   Addr prefetched_ = kNotPrefetched;  // A word fetched before privilege last changed.
   Transfer transfer_;

@@ -151,6 +151,23 @@ TEST(BoardFile, CoreOptions) {
   EXPECT_TRUE(spec.core.bitband);
 }
 
+TEST(BoardFile, SecurityAndCoprocessors) {
+  const BoardSpec spec = parse_board(
+      "[core]\ntype = \"cortex-m33\"\ntrustzone = true\ncoprocessors = [0, 3]\n"
+      "custom-instructions = [4]\n"
+      "[[idau]]\nbase = 0x1000_0000\nsize = 0x1000_0000\nsecurity = \"secure\"\nregion = 1\n"
+      "[[idau]]\nbase = 0xE000_0000\nsize = 0x1000_0000\nsecurity = \"exempt\"\n");
+  EXPECT_EQ(spec.core.coprocessors, 0x19);
+  EXPECT_EQ(spec.core.custom_instructions, 0x10);
+  ASSERT_EQ(spec.core.idau.size(), 2U);
+  EXPECT_EQ(spec.core.idau[0].base, 0x1000'0000U);
+  EXPECT_EQ(spec.core.idau[0].size, 0x1000'0000U);
+  EXPECT_EQ(spec.core.idau[0].security, Security::Secure);
+  EXPECT_EQ(spec.core.idau[0].number, 1);
+  EXPECT_EQ(spec.core.idau[1].security, Security::Exempt);
+  EXPECT_EQ(spec.core.idau[1].number, -1);
+}
+
 std::string board_error(std::string_view text) {
   try {
     (void)parse_board(text);
@@ -183,6 +200,15 @@ TEST(BoardFile, Errors) {
   EXPECT_EQ(board_error("a = \n"), "board:1: expected a value");
   EXPECT_EQ(board_error("[core]\ntype = \"cortex-m4\"\npriority-bits = 9\n"),
             "board:3: priority-bits in [core] must be from 2 to 8");
+  EXPECT_EQ(board_error("[[idau]]\nbase = 0\nsize = 16\nsecurity = \"secure\"\n"),
+            "board:1: [[idau]] needs a core with trustzone = true");
+  EXPECT_EQ(board_error("[core]\ntype = \"cortex-m33\"\ntrustzone = true\n"
+                        "[[idau]]\nbase = 0\nsize = 16\n"),
+            "board:4: [[idau]] needs base, size and security");
+  EXPECT_EQ(board_error("[core]\ntype = \"cortex-m33\"\ncoprocessors = [8]\n"),
+            "board:3: coprocessors in [core] must hold integers from 0 to 7");
+  EXPECT_EQ(board_error("[core]\ntype = \"cortex-m4\"\ncoprocessors = [1]\n"),
+            "board:1: [core]: the coprocessor interface requires Cortex-M33");
 }
 
 TEST(BoardFile, Builds) {

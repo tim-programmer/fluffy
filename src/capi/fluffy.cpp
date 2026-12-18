@@ -221,11 +221,19 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
     if (given.board_file != nullptr) {
       spec = fluffy::load_board(given.board_file);
     } else {
-      if (given.core_type != FLUFFY_CORTEX_M0PLUS && given.core_type != FLUFFY_CORTEX_M4) {
-        return f->fail(FLUFFY_ERROR_UNSUPPORTED, "only Cortex-M0+ and M4 cores are implemented");
+      switch (given.core_type) {
+        case FLUFFY_CORTEX_M0PLUS:
+          spec.core.type = fluffy::CoreType::CortexM0Plus;
+          break;
+        case FLUFFY_CORTEX_M4:
+          spec.core.type = fluffy::CoreType::CortexM4;
+          break;
+        case FLUFFY_CORTEX_M33:
+          spec.core.type = fluffy::CoreType::CortexM33;
+          break;
+        default:
+          return f->fail(FLUFFY_ERROR_ARGUMENT, "unknown core type");
       }
-      spec.core.type = given.core_type == FLUFFY_CORTEX_M4 ? fluffy::CoreType::CortexM4
-                                                           : fluffy::CoreType::CortexM0Plus;
       spec.cores = given.cores == 0 ? 1 : given.cores;
       if (spec.cores > 8) return f->fail(FLUFFY_ERROR_ARGUMENT, "there can be 1 to 8 cores");
       spec.core.mpu = (given.features & FLUFFY_FEATURE_MPU) != 0;

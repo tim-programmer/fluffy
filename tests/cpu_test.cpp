@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/systick.hpp"
+#include "core/coprocessor.hpp"
 #include "system/system.hpp"
 
 namespace fluffy {
@@ -20,7 +21,9 @@ namespace {
 constexpr Addr kRam = 0x2000'0000;
 
 TEST(Cpu, RejectsUnsupportedConfigurations) {
-  EXPECT_THROW(Cpu({.type = CoreType::CortexM33}), std::invalid_argument);
+  EXPECT_THROW(Cpu({.type = CoreType::CortexM4, .dsp = true, .coprocessors = 1}),
+               std::invalid_argument);
+  EXPECT_NO_THROW(Cpu({.type = CoreType::CortexM33, .mpu = true, .fpu = true, .dsp = true}));
   EXPECT_THROW(Cpu({.type = CoreType::CortexM0Plus, .fpu = true}), std::invalid_argument);
   EXPECT_NO_THROW(Cpu({.type = CoreType::CortexM4, .fpu = true, .dsp = true}));
   EXPECT_NO_THROW(Cpu({.type = CoreType::CortexM4, .dsp = true}));
@@ -494,6 +497,82 @@ TEST(Cpu, FloatingPointTiming) {
   }
   // What happens once.
   EXPECT_EQ(m4f_cycles(0xEE300A81, 1) - m4f_cycles(0, 0), 1U);
+}
+
+// A coprocessor that notes what it is given. MRC reads 0x1234; CX2 gives n + imm and holds
+// the core for 4 more cycles.
+struct NotingCoprocessor final : Coprocessor {
+  bool execute(CoprocessorCall& call) override {
+    calls.push_back(call);
+    if (call.kind == CoprocessorCall::Kind::Mrc) call.d = 0x1234;
+    if (call.kind == CoprocessorCall::Kind::Cx2) {
+      call.d = call.n + call.imm;
+      call.stall = 4;
+    }
+    return call.kind != CoprocessorCall::Kind::Cdp;
+  }
+  void reset() override { ++resets; }
+  std::vector<CoprocessorCall> calls;
+  unsigned resets = 0;
+};
+
+TEST(Cpu, Coprocessors) {
+  // Coprocessor 1 on the interface, and coprocessor 2 for custom instructions.
+  Cpu cpu({.type = CoreType::CortexM33, .coprocessors = 6, .custom_instructions = 4,
+           .vector_table = kRam});
+  EXPECT_THROW(cpu.attach(3, nullptr), std::invalid_argument);
+  NotingCoprocessor one;
+  NotingCoprocessor two;
+  cpu.attach(1, &one);
+  cpu.attach(2, &two);
+  const std::vector<std::uint16_t> code{
+      0xF64E, 0x5088, 0xF2CE, 0x0000,  // movw r0, #0xED88; movt r0, #0xE000: CPACR
+      0x213C, 0x6001,                  // movs r1, #0x3C; str r1, [r0]: coprocessors 1 and 2
+      0xF3BF, 0x8F4F, 0xF3BF, 0x8F6F,  // dsb; isb
+      0x2205,                          // movs r2, #5
+      0xEE43, 0x2134,                  // mcr p1, 2, r2, c3, c4, 1
+      0xEE10, 0x3110,                  // mrc p1, 0, r3, c0, c0, 0
+      0xEE42, 0x4209,                  // cx2 p2, r4, r2, #9
+      0xBE00,                          // bkpt #0
+  };
+  std::array<std::uint32_t, 2> vectors{kRam + 0x1000, kRam + 0x101};
+  std::vector<std::uint8_t> image(0x1000);
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 0x100, code.data(), code.size() * 2);
+  System system;
+  const PortId port = system.add_master(cpu);
+  system.map(port, kRam, 0x1000, system.add_device<Memory>(0x1000));
+  ASSERT_TRUE(system.debug_write(port, kRam, image));
+  cpu.connect({.wake = {},
+               .breakpoint =
+                   [&](std::uint32_t) {
+                     system.stop();
+                     return true;
+                   },
+               .system_reset = {},
+               .send_event = {}});
+  const unsigned resets = one.resets;
+  cpu.reset(0);
+  EXPECT_EQ(one.resets, resets + 1);
+  ASSERT_EQ(system.run(10'000), StopReason::Stopped);
+
+  ASSERT_EQ(one.calls.size(), 2U);
+  const CoprocessorCall& mcr = one.calls[0];
+  EXPECT_EQ(mcr.kind, CoprocessorCall::Kind::Mcr);
+  EXPECT_EQ(mcr.number, 1);
+  EXPECT_EQ(mcr.opc1, 2);
+  EXPECT_EQ(mcr.crn, 3);
+  EXPECT_EQ(mcr.crm, 4);
+  EXPECT_EQ(mcr.opc2, 1);
+  EXPECT_EQ(mcr.n, 5U);
+  EXPECT_TRUE(mcr.secure);
+  EXPECT_TRUE(mcr.privileged);
+  EXPECT_EQ(one.calls[1].kind, CoprocessorCall::Kind::Mrc);
+  EXPECT_EQ(cpu.reg(3), 0x1234U);
+  ASSERT_EQ(two.calls.size(), 1U);
+  EXPECT_EQ(two.calls[0].kind, CoprocessorCall::Kind::Cx2);
+  EXPECT_EQ(two.calls[0].imm, 9U);
+  EXPECT_EQ(cpu.reg(4), 14U);
 }
 
 TEST(Cpu, DirectMemoryGivesTheSameResultsAsTheBus) {

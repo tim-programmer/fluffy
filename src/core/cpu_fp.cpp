@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The Cortex-M4's floating-point extension, FPv4-SP: its instructions, and saving its state
-// late. Exception entry and return are in cpu.cpp, and its registers in cpu_v7.cpp.
+// The Cortex-M4's floating-point extension, FPv4-SP, and the Cortex-M33's, FPv5-SP: their
+// instructions, and saving their state late. Exception entry and return are in cpu.cpp, and its registers in cpu_v7.cpp.
 #include <algorithm>
 #include <utility>
 
@@ -29,7 +29,13 @@ void Cpu::set_fpscr(std::uint32_t value) { fpscr_ = value & kFpscrWritable; }
 
 // CPACR allows coprocessors 10 and 11 to all, to privileged code, or to none. Anything else
 // is a NOCP UsageFault.
+// With the Security extension, Non-secure code also needs NSACR to allow coprocessor 10, or the
+// fault goes to Secure state.
 bool Cpu::fp_enabled() {
+  if (security_ && !secure_ && (nsacr_ & 0x400) == 0) {
+    raise(Fault::SecureNoCoprocessor);
+    return false;
+  }
   const std::uint32_t access = cpacr_ >> 20 & 3;
   if (access == 3 || (access == 1 && privileged())) return true;
   raise(Fault::NoCoprocessor);
@@ -40,15 +46,23 @@ bool Cpu::fp_enabled() {
 bool Cpu::fp_check() {
   if (!fp_enabled()) return false;
   if ((fpccr_ & kFpccrLspact) != 0) {
-    lazy_stack();
-    return false;
+    if ((fpccr_ & kFpccrSplimviol) == 0) {
+      lazy_stack();
+      return false;
+    }
+    // Armv8-M: the space is below the stack limit, so nothing is saved.
+    fpccr_ &= ~kFpccrLspact;
+    fp_saved();
   }
   // A new floating-point context starts with FPSCR as FPDSCR says: default modes, with no
-  // flags. QEMU sets all of FPSCR so. Not yet checked on hardware.
-  if ((fpccr_ & kFpccrAspen) != 0 && !fpca_) {
+  // flags. QEMU sets all of FPSCR so. In Secure state, Armv8-M's context is also new if
+  // CONTROL.SFPA is clear, as measured on an MCXN947.
+  if ((fpccr_ & kFpccrAspen) != 0 && (!fpca_ || (secure_ && !sfpa_))) {
     fpscr_ = fpdscr_ & kFpscrModes;
     fpca_ = true;
+    sfpa_ = sfpa_ || secure_;
   }
+  if (secure_) fpccr_ |= kFpccrSecure;  // The context is Secure state's.
   return true;
 }
 
@@ -95,13 +109,18 @@ FpSources fp_sources(const Op& op) {
         case FpOp::Vadd:
         case FpOp::Vsub:
         case FpOp::Vdiv:
+        case FpOp::Vmaxnm:
+        case FpOp::Vminnm:
           return {.b = op.b, .c = op.c};
         default:  // The accumulator is added after the product.
           return {.b = op.b, .c = op.c, .late = op.a};
       }
     case OpKind::VUnary:
     case OpKind::VCvt:
+    case OpKind::VRint:
       return {.c = op.c};
+    case OpKind::VSel:
+      return {.b = op.b, .c = op.c};
     case OpKind::VCmp:
       return {.a = op.a, .c = (op.imm & 2) != 0 ? 0xFFU : op.c};
     case OpKind::VMovToCore:
@@ -150,6 +169,8 @@ void Cpu::m4_fp_done(const Op& op, Cycle issue) {
         case FpOp::Vnmul:
         case FpOp::Vadd:
         case FpOp::Vsub:
+        case FpOp::Vmaxnm:  // FPv5, on the Cortex-M33: estimated.
+        case FpOp::Vminnm:
           break;
         case FpOp::Vdiv:
           busy = kDivideBusy;
@@ -170,6 +191,8 @@ void Cpu::m4_fp_done(const Op& op, Cycle issue) {
       }
       break;
     case OpKind::VCvt:
+    case OpKind::VRint:  // FPv5, on the Cortex-M33: estimated.
+    case OpKind::VSel:
       break;
     case OpKind::VCmp:
       m4_fpscr_ready_at_ = issue + 1;
@@ -251,6 +274,12 @@ void Cpu::execute_fp(const Op& op) {
         case FpOp::Vfnms:
           r = fpu::fused_mul_add(d ^ kSign, n, m, f);
           break;
+        case FpOp::Vmaxnm:
+          r = fpu::max_number(n, m, f);
+          break;
+        case FpOp::Vminnm:
+          r = fpu::min_number(n, m, f);
+          break;
       }
       s_[op.a] = r;
       break;
@@ -276,6 +305,15 @@ void Cpu::execute_fp(const Op& op) {
     case OpKind::VMovImm:
       s_[op.a] = op.imm;
       break;
+    case OpKind::VSel:
+      s_[op.a] = condition(op.imm) ? s_[op.b] : s_[op.c];
+      break;
+    case OpKind::VRint: {
+      const auto mode = (op.imm & kRintFpscr) != 0 ? fpu::rounding(f)
+                                                    : static_cast<fpu::Rounding>(op.imm & 7);
+      s_[op.a] = fpu::round_to_integral(s_[op.c], mode, (op.imm & kRintExact) != 0, f);
+      break;
+    }
     case OpKind::VCmp: {
       const std::uint32_t m = (op.imm & 2) != 0 ? 0 : s_[op.c];
       const std::uint32_t flags = fpu::compare(s_[op.a], m, (op.imm & 1) != 0, f);
@@ -288,10 +326,14 @@ void Cpu::execute_fp(const Op& op) {
       const unsigned size = (op.imm & kCvt16) != 0 ? 16 : 32;
       const unsigned fraction = op.imm >> kCvtFractionShift & 0xFF;
       switch (static_cast<CvtKind>(op.imm & 0xF)) {
-        case CvtKind::ToFixed:
-          s_[op.a] = fpu::to_fixed(s_[op.c], flag, size, fraction,
-                                   by_fpscr ? fpu::rounding(f) : fpu::Rounding::Zero, f);
+        case CvtKind::ToFixed: {
+          auto mode = by_fpscr ? fpu::rounding(f) : fpu::Rounding::Zero;
+          if ((op.imm & kCvtGivenRounding) != 0) {
+            mode = static_cast<fpu::Rounding>(op.imm >> kCvtRoundingShift & 7);
+          }
+          s_[op.a] = fpu::to_fixed(s_[op.c], flag, size, fraction, mode, f);
           break;
+        }
         case CvtKind::FromFixed:
           s_[op.a] = fpu::from_fixed(s_[op.c], flag, size, fraction,
                                      by_fpscr ? fpu::rounding(f) : fpu::Rounding::Nearest, f);
@@ -349,6 +391,10 @@ void Cpu::execute_fp(const Op& op) {
       const std::uint32_t base = regs_[op.b];
       const std::uint32_t bytes = op.imm * 4;
       const bool decrement = (op.c & kDecrement) != 0;
+      if (op.b == 13 && (op.c & kWriteback) != 0 &&  // SP
+          below_stack_limit(decrement ? base - bytes : base + bytes)) {
+        break;
+      }
       fp_transfer(decrement ? base - bytes : base, op.imm, op.a, op.kind == OpKind::VStm,
                   (op.c & kWriteback) != 0 ? op.b : kNoRegister,
                   decrement ? base - bytes : base + bytes);
@@ -358,6 +404,30 @@ void Cpu::execute_fp(const Op& op) {
       break;
   }
   m4_fp_done(op, issue);
+}
+
+// VLSTM and VLLDM, around a call from Secure to Non-secure code: if the floating-point state is
+// Secure state's, VLSTM saves S0 to S31 and FPSCR at the address, and clears them, and VLLDM
+// loads them back. The hardware saves them late, when Non-secure code first uses the FPU; this
+// saves them at once, which only differs in what the memory holds meanwhile.
+void Cpu::lazy_store(Addr addr) {
+  if (!config_.fpu || !sfpa_) return;
+  if (!fp_enabled()) return;
+  if ((fpccr_ & kFpccrLspact) != 0) {  // An exception's state is still to be saved first.
+    lazy_stack();
+    return;
+  }
+  begin(After::StoreMultiple, addr, 33, true);
+  std::copy_n(s_.begin(), 32, transfer_.data.begin());
+  transfer_.data[32] = fpscr_;
+  s_.fill(0);
+  fpscr_ = 0;
+}
+
+void Cpu::lazy_load(Addr addr) {
+  if (!config_.fpu || !sfpa_) return;
+  if (!fp_enabled()) return;
+  begin(After::LazyLoad, addr, 33, false);
 }
 
 }  // namespace fluffy

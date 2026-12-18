@@ -19,6 +19,7 @@ namespace fluffy {
 namespace {
 
 constexpr unsigned kSp = 13;
+constexpr unsigned kLr = 14;
 
 constexpr Cycle kBranchExtra = 1;
 constexpr std::uint8_t kLoadPcExtra = 2;
@@ -39,7 +40,8 @@ constexpr Addr kIspr = 0xE000'E200;
 constexpr Addr kIcpr = 0xE000'E280;
 constexpr Addr kIabr = 0xE000'E300;
 constexpr Addr kIpr = 0xE000'E400;
-constexpr Addr kIprEnd = 0xE000'E4F0;
+constexpr Addr kIprEnd = 0xE000'E4F0;    // 240 interrupts.
+constexpr Addr kIprEndV8 = 0xE000'E5F0;  // Armv8-M: 480.
 constexpr Addr kCpuid = 0xE000'ED00;
 constexpr Addr kIcsr = 0xE000'ED04;
 constexpr Addr kVtor = 0xE000'ED08;
@@ -65,12 +67,19 @@ constexpr Addr kFpcar = 0xE000'EF38;
 constexpr Addr kFpdscr = 0xE000'EF3C;
 constexpr Addr kMvfr0 = 0xE000'EF40;
 constexpr Addr kMvfr1 = 0xE000'EF44;
+constexpr Addr kMvfr2 = 0xE000'EF48;
+// Armv8-M's ID_PFR0 to ID_ISAR5.
+constexpr Addr kIdRegisters = 0xE000'ED40;
+constexpr Addr kIdRegistersEnd = 0xE000'ED78;
 
 constexpr std::uint32_t kAircrKey = 0x05FA;
 constexpr std::uint32_t kCcrWritable = 0x31B;
+// Armv8-M has STKOFHFNMIGN but not NONBASETHRDENA, whose bit is always set.
+constexpr std::uint32_t kCcrWritableV8 = 0x51A;
 constexpr std::uint32_t kCcrUserPend = 1U << 1;
 constexpr std::uint32_t kCcrUnalignTrap = 1U << 3;
 constexpr std::uint32_t kCcrDivideTrap = 1U << 4;
+constexpr std::uint32_t kCcrStackLimitIgnore = 1U << 10;
 constexpr std::uint32_t kHfsrForced = 1U << 30;
 
 constexpr bool is_private(Addr addr) { return (addr >> 20) == 0xE00; }
@@ -197,7 +206,14 @@ std::uint32_t parallel(unsigned operation, unsigned prefix, std::uint32_t n, std
 
 // --- Faults ---
 
+// Records the cause, and returns the exception: for a banked one, the instance for the state
+// the fault happened in.
 unsigned Cpu::record(Fault cause, Addr addr) {
+  const unsigned number = record_status(cause, addr);
+  return cause == Fault::SecureNoCoprocessor ? number : fault_instance(number);
+}
+
+unsigned Cpu::record_status(Fault cause, Addr addr) {
   switch (cause) {
     case Fault::Undefined:
       cfsr_ |= 1U << 16;
@@ -249,10 +265,35 @@ unsigned Cpu::record(Fault cause, Addr addr) {
     case Fault::LazyBus:
       cfsr_ |= 1U << 13;  // LSPERR
       return exception::kBusFault;
+    case Fault::StackOverflow:
+      cfsr_ |= 1U << 20;  // STKOF
+      return exception::kUsageFault;
     case Fault::Breakpoint:
       hfsr_ |= 1U << 31;  // DEBUGEVT
       dfsr_ |= 1U << 1;   // BKPT
       return exception::kHardFault;
+    case Fault::InvalidEntry:
+      sfsr_ |= 1U << 0;
+      return exception::kSecureFault;
+    case Fault::InvalidIntegrity:
+      sfsr_ |= 1U << 1;
+      return exception::kSecureFault;
+    case Fault::InvalidReturn:
+      sfsr_ |= 1U << 2;
+      return exception::kSecureFault;
+    case Fault::AttributionViolation:
+      sfsr_ |= 1U << 3 | 1U << 6;  // With SFAR valid.
+      sfar_ = addr;
+      return exception::kSecureFault;
+    case Fault::InvalidTransition:
+      sfsr_ |= 1U << 4;
+      return exception::kSecureFault;
+    case Fault::LazyStateError:
+      sfsr_ |= 1U << 7;
+      return exception::kSecureFault;
+    case Fault::SecureNoCoprocessor:  // In Secure state's UFSR, as on the MCXN947.
+      (secure_ ? cfsr_ : other_.cfsr) |= 1U << 19;
+      return exception::kUsageFault;
   }
   return exception::kHardFault;
 }
@@ -260,7 +301,7 @@ unsigned Cpu::record(Fault cause, Addr addr) {
 // A fault that is disabled, or that cannot preempt what is running, becomes a HardFault.
 void Cpu::take_fault(unsigned number) {
   if (number != exception::kHardFault &&
-      (!nvic_.enabled(number) || nvic_.group(nvic_.priority(number)) >= execution_priority())) {
+      (!nvic_.enabled(number) || nvic_.group_level(number) >= execution_priority())) {
     hfsr_ |= kHfsrForced;
     number = exception::kHardFault;
   }
@@ -285,6 +326,7 @@ void Cpu::raise(Fault cause, Addr addr) {
 
 Cpu::Fault Cpu::transfer_fault() const {
   const Transfer& x = transfer_;
+  if (x.failure == Failure::Security) return Fault::AttributionViolation;
   const bool mpu = x.failure == Failure::Mpu;
   switch (x.after) {
     case After::Fetch:
@@ -332,6 +374,12 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
     raise(Fault::Unaligned);
     return;
   }
+  if (writeback == kSp && below_stack_limit(written)) [[unlikely]] return;
+  if (!data_known(addr) && !data_allowed(addr)) [[unlikely]] {
+    ++t_;
+    raise(Fault::AttributionViolation, addr);
+    return;
+  }
   // Its address phase is in the data phase of the load or store before it.
   if (m4_pipelines(addr)) --t_;
   // Whether the next load or store may overlap this one.
@@ -362,7 +410,7 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
   }
   if (watching_) watch(addr, size, write);
   if (mpu_.enabled() &&
-      !permitted(addr, write ? MpuV6::Access::Write : MpuV6::Access::Read, privileged_access)) {
+      !permitted(addr, write ? Mpu::Access::Write : Mpu::Access::Read, privileged_access)) {
     ++t_;
     raise(Fault::DataAccess, addr);
     return;
@@ -434,18 +482,39 @@ void Cpu::bit_band(Addr addr, std::uint32_t size, bool write, unsigned reg) {
   transfer_.registers = write ? value : reg;
 }
 
+// --- Stack limits (Armv8-M) ---
+
+// CCR.STKOFHFNMIGN lets HardFault and NMI handlers, and code with FAULTMASK set, go below
+// the limits.
+bool Cpu::ignores_stack_limit() {
+  return (ccr_ & kCcrStackLimitIgnore) != 0 && execution_priority() < 0;
+}
+
+// Raises the UsageFault for a stack pointer write below its limit, unless the limit is
+// ignored. Returns whether the instruction must stop.
+bool Cpu::stack_overflow() {
+  if (ignores_stack_limit()) return false;
+  raise(Fault::StackOverflow);
+  return true;
+}
+
 // --- Instructions ---
 
 void Cpu::execute_v7(const Op& op) {
   const std::uint32_t pc = instruction_ + 4;  // As seen by the instruction.
   if (is_wide_kind(op)) pc_ = instruction_ + 4;
-  if (op.kind >= OpKind::VUdf && op.kind <= OpKind::VStm) {
+  if (op.kind >= OpKind::VUdf && op.kind <= OpKind::VRint) {
     execute_fp(op);
     return;
   }
   const auto read = [&](unsigned n) { return n == 15 ? pc : regs_[n]; };
+  // Writes a register. A stack pointer write below its limit raises a UsageFault instead.
   const auto write = [&](unsigned n, std::uint32_t value) {
-    regs_[n] = n == kSp ? value & ~3U : value;
+    if (n == kSp) [[unlikely]] {
+      if (below_stack_limit(value & ~3U)) return;
+      value &= ~3U;
+    }
+    regs_[n] = value;
   };
   const auto branch = [&](std::uint32_t target) {  // B.W and B<c>.W, decoded early.
     pc_ = target;
@@ -466,6 +535,11 @@ void Cpu::execute_v7(const Op& op) {
   // The 16 data processing operations, in OpKind order from AND to CMP. Comparisons and
   // tests write no register.
   const auto data_processing = [&](unsigned index, std::uint32_t n, std::uint32_t m, bool carry) {
+    // Only ADD, SUB and MOV can write SP. Below its limit, nothing changes, flags included.
+    if (op.a == kSp) [[unlikely]] {
+      const std::uint32_t sp = index == 5 ? n + m : index == 8 ? n - m : m;
+      if (below_stack_limit(sp & ~3U)) return;
+    }
     std::uint32_t result = 0;
     switch (index) {
       case 0:
@@ -519,7 +593,7 @@ void Cpu::execute_v7(const Op& op) {
         add(n, ~m, 1);
         return;
     }
-    write(op.a, result);
+    regs_[op.a] = op.a == kSp ? result & ~3U : result;
   };
 
   switch (op.kind) {
@@ -553,6 +627,9 @@ void Cpu::execute_v7(const Op& op) {
       break;
     case OpKind::NoCoprocessor:
       raise(Fault::NoCoprocessor);
+      break;
+    case OpKind::Coprocessor:
+      execute_coprocessor(op.imm);
       break;
     case OpKind::Clrex:
       exclusive_ = false;
@@ -937,6 +1014,7 @@ void Cpu::execute_v7(const Op& op) {
         raise(Fault::Unaligned);
         break;
       }
+      if (op.b == kSp && (op.c & kWriteback) != 0 && below_stack_limit(offset)) break;
       begin(store ? After::Store : After::LoadDual, addr, 2, store);
       if (watching_) watch(addr, 8, store);
       transfer_.registers = op.a | second << 4;
@@ -963,8 +1041,8 @@ void Cpu::execute_v7(const Op& op) {
         raise(Fault::Unaligned);
         break;
       }
-      // The Cortex-M4's local monitor does not check the address: a STREX passes after any
-      // LDREX. Measured on an nRF52840. QEMU checks.
+      // The local monitor does not check the address: a STREX passes after any LDREX.
+      // Measured on an nRF52840 (Cortex-M4) and an MCXN947 (Cortex-M33). QEMU checks.
       const bool pass = exclusive_;
       exclusive_ = false;
       if (!pass) {
@@ -974,12 +1052,111 @@ void Cpu::execute_v7(const Op& op) {
       access_v7(addr, size, kWrite | kAligned, op.c >> 4, op.a, 0);
       break;
     }
+    case OpKind::Lda:
+      access_v7(regs_[op.b], op.c, kAligned, op.a);
+      break;
+    case OpKind::Stl:
+      access_v7(regs_[op.b], op.c, kWrite | kAligned, op.a);
+      break;
+    case OpKind::Tt: {
+      // TTA and TTAT ask about the Non-secure MPU, from Secure state only.
+      const bool alternate = (op.imm & 2) != 0;
+      if (alternate && (!security_ || !secure_)) {
+        raise(Fault::Undefined);
+        break;
+      }
+      const Addr addr = regs_[op.b];
+      std::uint32_t response = 0;
+      bool secure_address = secure_;
+      if (security_ && secure_) {  // Only Secure code learns about attribution.
+        const Attribution a = attribute(addr);
+        if (a.security != Security::Exempt) {
+          secure_address = a.security != Security::NonSecure;
+          if (a.sau_region >= 0) {
+            response |= 1U << 17 | static_cast<std::uint32_t>(a.sau_region) << 8;  // SRVALID
+          }
+          if (a.idau_region >= 0) {
+            response |= 1U << 23 | static_cast<std::uint32_t>(a.idau_region) << 24;  // IRVALID
+          }
+        }
+      }
+      if (secure_address) response |= 1U << 22;  // S
+      // Unprivileged code learns only the security state.
+      if (privileged()) {
+        const bool as_privileged = (op.imm & 1) == 0;  // TTT and TTAT ask as unprivileged code.
+        const Mpu& mpu = alternate ? other_.mpu : mpu_;
+        bool readable = true;
+        bool writable = true;
+        if (mpu.enabled() && (mpu.covers_faults() || execution_priority() >= 0) &&
+            !is_private(addr)) {
+          if (const int region = mpu.region_of(addr); region >= 0) {
+            response |= 1U << 16 | static_cast<std::uint32_t>(region);  // MRVALID, MREGION
+          }
+          readable = mpu.allows(addr, Mpu::Access::Read, as_privileged);
+          writable = readable && mpu.allows(addr, Mpu::Access::Write, as_privileged);
+        }
+        response |= (readable ? 1U << 18 : 0U) | (writable ? 1U << 19 : 0U);
+        // NSR and NSRW: the same, for Non-secure code.
+        if (security_ && secure_ && !secure_address) {
+          response |= (readable ? 1U << 20 : 0U) | (writable ? 1U << 21 : 0U);
+        }
+      }
+      regs_[op.a] = response;
+      break;
+    }
+    case OpKind::Sg:  // In Secure state, or in Non-secure memory, SG does nothing.
+      break;
+    case OpKind::Bxns:
+    case OpKind::Blxns: {
+      if (!security_ || !secure_) {
+        raise(Fault::Undefined);
+        break;
+      }
+      const std::uint32_t target = read(op.c);
+      constexpr Cycle kExtra = kRefillExtra;  // As a register branch. Not measured.
+      if (op.kind == OpKind::Blxns) {
+        if ((target & 1) == 0) {
+          non_secure_call(target);
+          break;
+        }
+        regs_[kLr] = pc_ | 1;
+        pc_ = target & ~1U;
+        refill(kExtra);
+        break;
+      }
+      // To Secure code, or an exception return, as BX. To Non-secure code if bit 0 is clear.
+      if ((target & 1) != 0 || returns_from_exception(target)) {
+        if (!returns_from_exception(target)) refill(kExtra);
+        branch_exchange(target);
+        break;
+      }
+      switch_state(false);
+      pc_ = target;
+      refill(kExtra);
+      break;
+    }
+    case OpKind::Vlstm:
+    case OpKind::Vlldm:
+      if (!security_ || !secure_) {
+        raise(Fault::Undefined);
+        break;
+      }
+      if (op.kind == OpKind::Vlstm) {
+        lazy_store(regs_[op.b]);
+      } else {
+        lazy_load(regs_[op.b]);
+      }
+      break;
     case OpKind::LdmW:
     case OpKind::StmW: {
       const auto count = static_cast<unsigned>(std::popcount(op.imm));
       const std::uint32_t base = regs_[op.b];
       const bool down = (op.c & kDecrement) != 0;
       const Addr start = down ? base - count * 4 : base;
+      if (op.b == kSp && (op.c & kWriteback) != 0 &&
+          below_stack_limit(down ? start : base + count * 4)) {
+        break;
+      }
       if (op.kind == OpKind::StmW) {
         begin(After::StoreMultiple, start, count, true);
         unsigned i = 0;
@@ -1043,6 +1220,18 @@ bool Cpu::system_access_v7(Addr addr, std::uint32_t size, bool write, bool privi
   if (!privileged_access && !(write && (addr & ~3U) == kStir && (ccr_ & kCcrUserPend) != 0)) {
     return false;
   }
+  // The Non-secure view of the system control space, for Secure code. Non-secure code reads
+  // it as zero, as on the MCXN947.
+  if (security_ && (addr & ~0xFFFU) == 0xE002'E000) {
+    if (!secure_) {
+      if (!write) data = 0;
+      return true;
+    }
+    switch_state(false);
+    const bool done = system_access_v7(addr - 0x2'0000, size, write, privileged_access, data);
+    switch_state(true);
+    return done;
+  }
   sync_systick();
   const std::uint32_t shift = (addr & 3) * 8;
   const std::uint32_t lanes = size == 4 ? ~0U : ((1U << (size * 8)) - 1) << shift;
@@ -1057,25 +1246,34 @@ bool Cpu::system_access_v7(Addr addr, std::uint32_t size, bool write, bool privi
 // Registers that are not implemented read as zero.
 std::uint32_t Cpu::system_read_v7(Addr addr) {
   if (config_.mpu && addr - kMpu < mpu_.register_bytes()) return mpu_.read(addr - kMpu);
-  if (addr >= kIpr && addr < kIprEnd) {
+  // With the Security extension, Non-secure code sees only what is its own.
+  const bool ns_view = security_ && !secure_;
+  if (security_) {
+    std::uint32_t value = 0;
+    if (security_read(addr, value)) return value;
+  }
+  if (addr >= kIpr && addr < (v8_ ? kIprEndV8 : kIprEnd)) {
     std::uint32_t value = 0;
     for (unsigned i = 0; i < 4; ++i) {
-      const int priority = nvic_.priority(exception::kFirstIrq + addr - kIpr + i);
-      value |= static_cast<std::uint32_t>(priority) << (8 * i);
+      const unsigned number = exception::kFirstIrq + addr - kIpr + i;
+      if (ns_view && !nvic_.non_secure(number)) continue;
+      value |= static_cast<std::uint32_t>(nvic_.priority(number)) << (8 * i);
     }
     return value;
   }
-  if (addr >= kIser && addr < kIabr + 0x20) {
-    const unsigned n = (addr & 0x1F) / 4;
-    switch (addr & ~0x1FU) {
+  // Each bank has room for 16 words, of which Armv7-M uses 8.
+  if (addr >= kIser && addr < kIabr + 0x40) {
+    const unsigned n = (addr & 0x3F) / 4;
+    const std::uint32_t visible = ns_view ? nvic_.irqs_non_secure(n) : ~0U;
+    switch (addr & ~0x3FU) {
       case kIser:
       case kIcer:
-        return nvic_.irqs_enabled(n);
+        return nvic_.irqs_enabled(n) & visible;
       case kIspr:
       case kIcpr:
-        return nvic_.irqs_pending(n);
+        return nvic_.irqs_pending(n) & visible;
       case kIabr:
-        return nvic_.irqs_active(n);
+        return nvic_.irqs_active(n) & visible;
       default:
         return 0;
     }
@@ -1084,52 +1282,94 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
     std::uint32_t value = 0;
     for (unsigned i = 0; i < 4; ++i) {
       const unsigned number = 4 + (addr - kShpr1) + i;
-      value |= static_cast<std::uint32_t>(nvic_.priority(number)) << (8 * i);
+      if (ns_view && !exception::banked(number) &&
+          !(number == exception::kBusFault && bfhfnmins_)) {
+        continue;
+      }
+      value |= static_cast<std::uint32_t>(nvic_.priority(own(number))) << (8 * i);
     }
     return value;
+  }
+  if (v8_ && addr >= kIdRegisters && addr < kIdRegistersEnd) {
+    // As the MCXN947's primary Cortex-M33 reads, less the options this core may lack.
+    switch (addr - kIdRegisters) {
+      case 0x00:  // ID_PFR0
+        return 0x30;
+      case 0x04:  // ID_PFR1: M-profile programmers' model, and the Security extension.
+        return secure_ ? 0x210U : 0x200U;
+      case 0x08:  // ID_DFR0
+        return 0x0020'0000;
+      case 0x10:  // ID_MMFR0
+        return 0x0010'1F40;
+      case 0x18:  // ID_MMFR2
+        return 0x0100'0000;
+      case 0x20:  // ID_ISAR0
+        return 0x0114'1110;
+      case 0x24:  // ID_ISAR1
+        return 0x0221'2000;
+      case 0x28:  // ID_ISAR2: with the DSP extension, its multiplies.
+        return config_.dsp ? 0x2023'2232U : 0x2021'2232U;
+      case 0x2C:  // ID_ISAR3: and its SIMD instructions.
+        return config_.dsp ? 0x0111'1131U : 0x0111'1111U;
+      case 0x30:  // ID_ISAR4
+        return 0x0131'0132;
+      default:
+        return 0;
+    }
   }
   switch (addr) {
     case kIctr:
       return config_.irq_count == 0 ? 0 : (config_.irq_count - 1) / 32;
     case kSystControl:
-      return systick_.read_control();
+      return current_systick().read_control();
     case kSystReload:
-      return systick_.reload();
+      return current_systick().reload();
     case kSystCurrent:
-      return systick_.current(t_);
+      return current_systick().current(t_);
     case kCpuid:
-      return 0x410F'C241;  // Cortex-M4 r0p1.
+      return v8_ ? 0x410F'D214 : 0x410F'C241;  // Cortex-M33 r0p4, or Cortex-M4 r0p1.
     case kIcsr: {
-      const unsigned next = nvic_.next(Nvic::kThreadPriority);
+      const unsigned next = exception::visible(nvic_.next(Nvic::kThreadPriority));
       const bool to_base = handler_mode() && nvic_.active_count() <= 1;
-      return ipsr_ | (to_base ? 1U << 11 : 0U) | (next << 12) |
+      return ipsr_visible() | (to_base ? 1U << 11 : 0U) | (next << 12) |
              (nvic_.any_irq_pending() ? 1U << 22 : 0U) |
-             (nvic_.pending(exception::kSysTick) ? 1U << 26 : 0U) |
-             (nvic_.pending(exception::kPendSv) ? 1U << 28 : 0U) |
-             (nvic_.pending(exception::kNmi) ? 1U << 31 : 0U);
+             (nvic_.pending(own(exception::kSysTick)) ? 1U << 26 : 0U) |
+             (nvic_.pending(own(exception::kPendSv)) ? 1U << 28 : 0U) |
+             (nvic_.pending(exception::kNmi) && (!ns_view || bfhfnmins_) ? 1U << 31 : 0U);
     }
     case kVtor:
       return vtor_;
     case kAircr:
-      return 0xFA05'0000U | nvic_.priority_group() << 8;
+      return 0xFA05'0000U | nvic_.priority_group(ns_view) << 8 |
+             (bfhfnmins_ ? 1U << 13 : 0U) |
+             (secure_ ? (nvic_.pris() ? 1U << 14 : 0U) | (sysresetreqs_ ? 8U : 0U) : 0U);
     case kScr:
       return (sleep_on_exit_ ? 2U : 0U) | (deep_sleep_ ? 4U : 0U) |
-             (send_event_on_pend_ ? 16U : 0U);
+             (secure_ && sleep_deep_s_ ? 8U : 0U) | (send_event_on_pend_ ? 16U : 0U);
     case kCcr:
       return ccr_;
     case kShcsr: {
       const auto bit = [](bool on, unsigned n) { return on ? 1U << n : 0U; };
       using namespace exception;
-      return bit(nvic_.active(kMemManage), 0) | bit(nvic_.active(kBusFault), 1) |
-             bit(nvic_.active(kUsageFault), 3) | bit(nvic_.active(kSvCall), 7) |
-             bit(nvic_.active(kDebugMonitor), 8) | bit(nvic_.active(kPendSv), 10) |
-             bit(nvic_.active(kSysTick), 11) | bit(nvic_.pending(kUsageFault), 12) |
-             bit(nvic_.pending(kMemManage), 13) | bit(nvic_.pending(kBusFault), 14) |
-             bit(nvic_.pending(kSvCall), 15) | bit(nvic_.enabled(kMemManage), 16) |
-             bit(nvic_.enabled(kBusFault), 17) | bit(nvic_.enabled(kUsageFault), 18);
+      // Non-secure code sees BusFault and NMI only if they are Non-secure, and no SecureFault.
+      const bool bus = !ns_view || bfhfnmins_;
+      const bool secure = security_ && !ns_view;
+      return bit(nvic_.active(own(kMemManage)), 0) | bit(bus && nvic_.active(kBusFault), 1) |
+             bit(nvic_.active(own(kUsageFault)), 3) | bit(nvic_.active(own(kSvCall)), 7) |
+             bit(nvic_.active(kDebugMonitor), 8) | bit(nvic_.active(own(kPendSv)), 10) |
+             bit(nvic_.active(own(kSysTick)), 11) | bit(nvic_.pending(own(kUsageFault)), 12) |
+             bit(nvic_.pending(own(kMemManage)), 13) | bit(bus && nvic_.pending(kBusFault), 14) |
+             bit(nvic_.pending(own(kSvCall)), 15) | bit(nvic_.enabled(own(kMemManage)), 16) |
+             bit(bus && nvic_.enabled(kBusFault), 17) | bit(nvic_.enabled(own(kUsageFault)), 18) |
+             bit(secure && nvic_.active(kSecureFault), 4) |
+             bit(secure && nvic_.enabled(kSecureFault), 19) |
+             bit(secure && nvic_.pending(kSecureFault), 20) |
+             (v8_ ? bit(nvic_.active(own(kHardFault)), 2) | bit(bus && nvic_.active(kNmi), 5) |
+                        bit(nvic_.pending(own(kHardFault)), 21)
+                  : 0U);
     }
     case kCfsr:
-      return cfsr_;
+      return ns_view && !bfhfnmins_ ? cfsr_ & ~0xFF00U : cfsr_;
     case kHfsr:
       return hfsr_;
     case kDfsr:
@@ -1137,7 +1377,7 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
     case kMmfar:
       return mmfar_;
     case kBfar:
-      return bfar_;
+      return ns_view && !bfhfnmins_ ? 0 : bfar_;
     case kDemcr:
       return demcr_;
     case kDwtControl:
@@ -1152,7 +1392,11 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
       case kCpacr:
         return cpacr_;
       case kFpccr:
-        return fpccr_;
+        // Non-secure code does not see S, SFRDY, TS, CLRONRETS or LSPENS, nor HFRDY and BFRDY
+        // unless AIRCR.BFHFNMINS. As on the MCXN947.
+        return !ns_view ? fpccr_
+                        : fpccr_ & ~(kFpccrSecure | 0x80U | 0x2C00'0000U |
+                                     (bfhfnmins_ ? 0U : kFpccrHfrdy | kFpccrBfrdy));
       case kFpcar:
         return fpcar_;
       case kFpdscr:
@@ -1161,6 +1405,8 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
         return 0x1011'0021;  // Single precision, with division and square root.
       case kMvfr1:
         return 0x1100'0011;  // Fused multiply-add, half precision, denormals and NaNs.
+      case kMvfr2:
+        return v8_ ? 0x40U : 0U;  // FPv5's VRINT, VSEL, VMAXNM and so on.
       default:
         break;
     }
@@ -1177,17 +1423,21 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
   const Cycle written = t_ + 1;  // Writes take effect at the end of the access.
   const Cycle ready = t_ + kWriteRecognitionDelay;
   const auto byte_written = [&](unsigned i) { return (lanes >> (8 * i) & 0xFF) != 0; };
-  if (addr >= kIpr && addr < kIprEnd) {
+  const bool ns_view = security_ && !secure_;
+  if (security_ && security_write(addr, data, lanes)) return;
+  if (addr >= kIpr && addr < (v8_ ? kIprEndV8 : kIprEnd)) {
     for (unsigned i = 0; i < 4; ++i) {
-      if (byte_written(i)) {
-        nvic_.set_priority(exception::kFirstIrq + addr - kIpr + i, data >> (8 * i) & 0xFF, ready);
+      const unsigned number = exception::kFirstIrq + addr - kIpr + i;
+      if (byte_written(i) && (!ns_view || nvic_.non_secure(number))) {
+        nvic_.set_priority(number, data >> (8 * i) & 0xFF, ready);
       }
     }
     return;
   }
   if (addr >= kIser && addr < kIabr) {
-    const unsigned n = (addr & 0x1F) / 4;
-    switch (addr & ~0x1FU) {
+    const unsigned n = (addr & 0x3F) / 4;
+    if (ns_view) data &= nvic_.irqs_non_secure(n);
+    switch (addr & ~0x3FU) {
       case kIser:
         nvic_.enable_irqs(data, ready, n);
         break;
@@ -1208,8 +1458,14 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
   if (addr >= kShpr1 && addr <= kShpr3) {
     for (unsigned i = 0; i < 4; ++i) {
       const unsigned number = 4 + (addr - kShpr1) + i;
-      const bool exists = number <= 6 || number == 11 || number == 12 || number >= 14;
-      if (exists && byte_written(i)) nvic_.set_priority(number, data >> (8 * i) & 0xFF, ready);
+      bool exists = number <= 6 || number == 11 || number == 12 || number >= 14 ||
+                    (number == exception::kSecureFault && security_);
+      if (ns_view && !exception::banked(number)) {
+        exists = number == exception::kBusFault && bfhfnmins_;
+      }
+      if (exists && byte_written(i)) {
+        nvic_.set_priority(own(number), data >> (8 * i) & 0xFF, ready);
+      }
     }
     return;
   }
@@ -1224,56 +1480,69 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
   switch (addr) {
     case kSystControl:
       sync_systick(written);
-      systick_.write_control(written, data);
+      current_systick().write_control(written, data);
       break;
     case kSystReload:
       sync_systick(written);
-      systick_.write_reload(written, data);
+      current_systick().write_reload(written, data);
       break;
     case kSystCurrent:
       sync_systick(written);
-      systick_.clear_current(written);
+      current_systick().clear_current(written);
       break;
     case kIcsr:
-      if ((data >> 31 & 1) != 0) nvic_.pend(exception::kNmi, ready);
-      if ((data >> 28 & 1) != 0) nvic_.pend(exception::kPendSv, ready);
-      if ((data >> 27 & 1) != 0) nvic_.unpend(exception::kPendSv);
-      if ((data >> 26 & 1) != 0) nvic_.pend(exception::kSysTick, ready);
-      if ((data >> 25 & 1) != 0) nvic_.unpend(exception::kSysTick);
+      if ((data >> 31 & 1) != 0 && (!ns_view || bfhfnmins_)) nvic_.pend(exception::kNmi, ready);
+      if ((data >> 28 & 1) != 0) nvic_.pend(own(exception::kPendSv), ready);
+      if ((data >> 27 & 1) != 0) nvic_.unpend(own(exception::kPendSv));
+      if ((data >> 26 & 1) != 0) nvic_.pend(own(exception::kSysTick), ready);
+      if ((data >> 25 & 1) != 0) nvic_.unpend(own(exception::kSysTick));
       break;
     case kVtor:
       vtor_ = merge(vtor_, ~0x7FU);
       break;
     case kAircr:
       if (lanes != ~0U || (data >> 16) != kAircrKey) break;
-      nvic_.set_priority_group(data >> 8 & 7);
-      if ((data & 4) != 0) {  // SYSRESETREQ
+      nvic_.set_priority_group(data >> 8 & 7, ns_view);
+      if (security_ && secure_) {
+        sysresetreqs_ = (data & 8) != 0;
+        bfhfnmins_ = (data >> 13 & 1) != 0;
+        nvic_.set_pris((data >> 14 & 1) != 0);
+        nvic_.set_non_secure(exception::kNmi, bfhfnmins_);
+        nvic_.set_non_secure(exception::kBusFault, bfhfnmins_);
+      }
+      if ((data & 4) != 0 && !(ns_view && sysresetreqs_)) {  // SYSRESETREQ
         phase_ = Phase::AwaitingReset;
         if (hooks_.system_reset) hooks_.system_reset();
       }
       break;
     case kScr: {
-      const std::uint32_t value = merge(
-          (sleep_on_exit_ ? 2U : 0U) | (deep_sleep_ ? 4U : 0U) | (send_event_on_pend_ ? 16U : 0U),
-          0x16);
+      const std::uint32_t value =
+          merge((sleep_on_exit_ ? 2U : 0U) | (deep_sleep_ ? 4U : 0U) |
+                    (sleep_deep_s_ ? 8U : 0U) | (send_event_on_pend_ ? 16U : 0U),
+                security_ && secure_ ? 0x1EU : 0x16U);
       sleep_on_exit_ = (value & 2) != 0;
       deep_sleep_ = (value & 4) != 0;
+      sleep_deep_s_ = (value & 8) != 0;
       send_event_on_pend_ = (value & 16) != 0;
       break;
     }
     case kCcr:
-      ccr_ = merge(ccr_, kCcrWritable);
+      ccr_ = merge(ccr_, v8_ ? kCcrWritableV8 : kCcrWritable);
       break;
     case kShcsr: {
       using namespace exception;
+      const bool bus = !ns_view || bfhfnmins_;
       if (byte_written(2)) {
-        nvic_.set_enabled(kMemManage, (data >> 16 & 1) != 0);
-        nvic_.set_enabled(kBusFault, (data >> 17 & 1) != 0);
-        nvic_.set_enabled(kUsageFault, (data >> 18 & 1) != 0);
+        nvic_.set_enabled(own(kMemManage), (data >> 16 & 1) != 0);
+        if (bus) nvic_.set_enabled(kBusFault, (data >> 17 & 1) != 0);
+        nvic_.set_enabled(own(kUsageFault), (data >> 18 & 1) != 0);
+        if (security_ && secure_) nvic_.set_enabled(kSecureFault, (data >> 19 & 1) != 0);
+        if (security_ && secure_ && (data >> 20 & 1) != 0) nvic_.pend(kSecureFault, ready);
       }
       if (byte_written(1)) {
-        const unsigned numbers[] = {kUsageFault, kMemManage, kBusFault, kSvCall};
+        const unsigned numbers[] = {own(kUsageFault), own(kMemManage), kBusFault, own(kSvCall)};
         for (unsigned i = 0; i < 4; ++i) {
+          if (numbers[i] == kBusFault && !bus) continue;
           if ((data >> (12 + i) & 1) != 0) {
             nvic_.pend(numbers[i], ready);
           } else {
@@ -1284,7 +1553,7 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
       break;
     }
     case kCfsr:
-      cfsr_ &= ~(data & lanes);
+      cfsr_ &= ~(data & lanes & (ns_view && !bfhfnmins_ ? ~0xFF00U : ~0U));
       break;
     case kHfsr:
       hfsr_ &= ~(data & lanes);
@@ -1296,7 +1565,7 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
       mmfar_ = merge(mmfar_, ~0U);
       break;
     case kBfar:
-      bfar_ = merge(bfar_, ~0U);
+      if (!ns_view || bfhfnmins_) bfar_ = merge(bfar_, ~0U);
       break;
     case kDemcr:
       hold_count();
@@ -1311,19 +1580,32 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
       counted_from_ = written;
       break;
     case kStir:
-      if ((data & 0x1FF) < config_.irq_count)
+      if ((data & 0x1FF) < config_.irq_count &&
+          (!ns_view || nvic_.non_secure(exception::kFirstIrq + (data & 0x1FF)))) {
         nvic_.pend(exception::kFirstIrq + (data & 0x1FF), ready);
+      }
       break;
     default:
       break;
   }
+  if (addr == kCpacr && (config_.fpu || config_.coprocessors != 0)) {
+    // Coprocessors 10 and 11 for the FPU, and the coprocessor interface's.
+    std::uint32_t writable = config_.fpu ? 0x00F0'0000 : 0;
+    for (unsigned n = 0; n < 8; ++n) {
+      if ((config_.coprocessors >> n & 1) != 0) writable |= 3U << (2 * n);
+    }
+    cpacr_ = merge(cpacr_, writable);
+  }
   if (config_.fpu) {
     switch (addr) {
-      case kCpacr:
-        cpacr_ = merge(cpacr_, 0x00F0'0000);  // Coprocessors 10 and 11.
-        break;
       case kFpccr:
-        fpccr_ = merge(fpccr_, kFpccrWritable);
+        // Armv8-M adds SPLIMVIOL and UFRDY, and in Secure state S, SFRDY, LSPENS, TS, CLRONRET
+        // and CLRONRETS. TS and the CLRONRET bits are kept but have no effect yet.
+        fpccr_ = merge(fpccr_, !v8_      ? kFpccrWritable
+                               : secure_ ? kFpccrWritable | 0x3C00'0684U
+                               : ns_view ? (kFpccrWritable | 0x600U) &
+                                               ~(bfhfnmins_ ? 0U : kFpccrHfrdy | kFpccrBfrdy)
+                                         : kFpccrWritable | 0x600U);
         break;
       case kFpcar:
         fpcar_ = merge(fpcar_, ~7U);

@@ -1,0 +1,61 @@
+MPU_TYPE 00000800
+RNR 00000007
+RBAR ffffffff RLAR ffffffef
+region 3 RBAR 00000000 region 4 RLAR 00000000
+A1 12345678 A3 00000000
+MAIR0 ffffffff MAIR1 12345678
+CTRL 00000007
+privileged only privileged load: ok
+privileged only privileged store: ok
+privileged only unprivileged load: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +16]
+privileged only unprivileged store: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +16]
+anyone privileged load: ok
+anyone privileged store: ok
+anyone unprivileged load: ok
+anyone unprivileged store: ok
+read only privileged privileged load: ok
+read only privileged privileged store: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +528]
+read only privileged unprivileged load: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +528]
+read only privileged unprivileged store: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +528]
+read only privileged load: ok
+read only privileged store: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +784]
+read only unprivileged load: ok
+read only unprivileged store: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +784]
+device privileged load: ok
+device privileged store: ok
+device unprivileged load: ok
+device unprivileged store: ok
+overlap privileged load: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +1168]
+overlap privileged store: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +1168]
+overlap unprivileged load: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +1168]
+overlap unprivileged store: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +1168]
+no region privileged load: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +1552]
+no region privileged store: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +1552]
+no region unprivileged load: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +1552]
+no region unprivileged store: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +1552]
+execute anyone: ok
+execute never: [exc 4 cfsr 00000001 hfsr 00000000 mmfar +0]
+execute device: ok
+execute overlap: [exc 4 cfsr 00000001 hfsr 00000000 mmfar +0]
+default map privileged load: ok
+default map privileged store: ok
+default map unprivileged load: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +1552]
+default map unprivileged store: [exc 4 cfsr 00000082 hfsr 00000000 mmfar +1552]
+execute default map: ok
+store with FAULTMASK: ok
+PSPLIM 30001237 reads 30001230
+push16           psp  +32 apsr 00000000 written +0 +4 +8 +12 +16 +20 +24 +28 |: [exc 6 cfsr 00100000 hfsr 00000000 mmfar +0]
+push32           psp  +32 apsr 00000000 written +0 +4 +8 +12 +16 +20 +24 +28 |: [exc 6 cfsr 00100000 hfsr 00000000 mmfar +0]
+sub16            psp  +32 apsr 00000000 written +0 +4 +8 +12 +16 +20 +24 +28 |: [exc 6 cfsr 00100000 hfsr 00000000 mmfar +0]
+sub32            psp  +32 apsr 00000000 written +0 +4 +8 +12 +16 +20 +24 +28 |: [exc 6 cfsr 00100000 hfsr 00000000 mmfar +0]
+subs32           psp  +32 apsr 00000000 written +0 +4 +8 +12 +16 +20 +24 +28 |: [exc 6 cfsr 00100000 hfsr 00000000 mmfar +0]
+str writeback    psp  +32 apsr 00000000 written +0 +4 +8 +12 +16 +20 +24 +28 |: [exc 6 cfsr 00100000 hfsr 00000000 mmfar +0]
+strd writeback   psp  +32 apsr 00000000 written +0 +4 +8 +12 +16 +20 +24 +28 |: [exc 6 cfsr 00100000 hfsr 00000000 mmfar +0]
+msr psp          psp  -64 apsr 00000000 written |: ok
+mov sp           psp  +32 apsr 00000000 written +0 +4 +8 +12 +16 +20 +24 +28 |: [exc 6 cfsr 00100000 hfsr 00000000 mmfar +0]
+ldr post         psp  +32 apsr 00000000 written +0 +4 +8 +12 +16 +20 +24 +28 |: [exc 6 cfsr 00100000 hfsr 00000000 mmfar +0]
+stmdb            psp  +32 apsr 00000000 written +0 +4 +8 +12 +16 +20 +24 +28 |: [exc 6 cfsr 00100000 hfsr 00000000 mmfar +0]
+push fits        psp   +0 apsr 00000000 written +0 +4 +8 +12 +16 +20 +24 +28 |: ok
+push faultmask   psp   -4 apsr 00000000 written -4 +0 +4 +8 +12 +16 +20 +24 +28 |: ok
+vpush            psp +400 apsr 00000000 written |: [exc 6 cfsr 00100000 hfsr 00000000 mmfar +0]
+svc entry        psp +328 apsr 00000000 written +8 +12 |: [exc 6 cfsr 00100000 hfsr 00000000 mmfar +0]

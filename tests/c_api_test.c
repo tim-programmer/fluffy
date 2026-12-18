@@ -199,12 +199,13 @@ int main(int argc, char** argv) {
     fluffy_options options;
     memset(&options, 0, sizeof options);
     options.size = sizeof options;
-    options.core_type = FLUFFY_CORTEX_M33;
+    options.core_type = FLUFFY_CORTEX_M0PLUS;
+    options.features = FLUFFY_FEATURE_FPU;
     options.message = message;
     options.message_size = sizeof message;
     CHECK(fluffy_open(&options, &f) == FLUFFY_ERROR_UNSUPPORTED);
     CHECK(strstr(message, "Cortex-M0+") != NULL);
-    options.core_type = FLUFFY_CORTEX_M0PLUS;
+    options.features = 0;
     options.board_file = "/nonexistent/board.toml";
     CHECK(fluffy_open(&options, &f) == FLUFFY_ERROR_BOARD);
     CHECK(strstr(message, "cannot read") != NULL);

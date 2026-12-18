@@ -18,11 +18,29 @@ inline constexpr unsigned kHardFault = 3;
 inline constexpr unsigned kMemManage = 4;  // Armv7-M and later, as are the next three.
 inline constexpr unsigned kBusFault = 5;
 inline constexpr unsigned kUsageFault = 6;
+inline constexpr unsigned kSecureFault = 7;  // Armv8-M with the Security extension.
 inline constexpr unsigned kDebugMonitor = 12;
 inline constexpr unsigned kSvCall = 11;
 inline constexpr unsigned kPendSv = 14;
 inline constexpr unsigned kSysTick = 15;
 inline constexpr unsigned kFirstIrq = 16;
+// With the Security extension, HardFault, MemManage, UsageFault, SVCall, PendSV and SysTick
+// have a Non-secure instance as well, numbered here kNonSecure above the Secure one. Software
+// sees both as the same number.
+inline constexpr unsigned kNonSecure = 496;
+inline constexpr unsigned kMaxIrqsWithSecurity = kNonSecure - kFirstIrq;
+[[nodiscard]] constexpr bool banked(unsigned number) {
+  return number == kHardFault || number == kMemManage || number == kUsageFault ||
+         number == kSvCall || number == kPendSv || number == kSysTick;
+}
+// The instance of exception `number` for a security state.
+[[nodiscard]] constexpr unsigned instance(unsigned number, bool secure) {
+  return !secure && banked(number) ? number + kNonSecure : number;
+}
+// The number software sees.
+[[nodiscard]] constexpr unsigned visible(unsigned number) {
+  return number >= kNonSecure ? number - kNonSecure : number;
+}
 }  // namespace exception
 
 // Exception state: pending, active, enabled and priority. Exceptions are identified by
@@ -33,16 +51,21 @@ inline constexpr unsigned kFirstIrq = 16;
 // preempt another goes by group priority, which leaves out the subpriority bits that
 // AIRCR.PRIGROUP chooses. Among those that can, the lowest priority value, then the lowest
 // number, goes first.
+//
+// With the Security extension each exception targets a security state, and each state has its
+// own PRIGROUP. AIRCR.PRIS moves the priorities of those that target Non-secure state into the
+// lower half of the range: p becomes 0x80 + p / 2. So each exception has a level, its priority
+// after that, and a group level, its level without the subpriority bits.
 class Nvic {
  public:
   static constexpr unsigned kMaxExceptions = 512;
   // Lower runs first. Thread code with nothing masked has the lowest urgency.
   static constexpr int kThreadPriority = 256;
 
-  Nvic(unsigned irq_count, unsigned priority_bits)
-      : words_((exception::kFirstIrq + irq_count + 63) / 64),
+  Nvic(unsigned irq_count, unsigned priority_bits, bool security = false)
+      : words_(security ? kMaxExceptions / 64 : (exception::kFirstIrq + irq_count + 63) / 64),
         priority_mask_((0xFF00U >> priority_bits) & 0xFF),
-        group_mask_(0xFE) {
+        security_(security) {
     for (unsigned i = 0; i < irq_count; ++i) set_bit(irqs_, exception::kFirstIrq + i);
     reset();
   }
@@ -51,15 +74,25 @@ class Nvic {
     pending_ = lines_;
     active_ = {};
     enabled_ = {};
+    non_secure_ = {};
     for (const unsigned number : {exception::kNmi, exception::kHardFault, exception::kSvCall,
                                   exception::kPendSv, exception::kSysTick}) {
       set_bit(enabled_, number);
+      if (security_ && exception::banked(number)) {
+        set_bit(enabled_, number + exception::kNonSecure);
+      }
+    }
+    if (security_) {
+      for (unsigned n = exception::kNonSecure; n < kMaxExceptions; ++n) set_bit(non_secure_, n);
     }
     ready_.fill(0);
     priority_.fill(0);
     priority_[exception::kNmi] = -2;
     priority_[exception::kHardFault] = -1;
-    group_mask_ = 0xFE;  // PRIGROUP 0: bit 0 is subpriority.
+    priority_[exception::kHardFault + exception::kNonSecure] = -1;
+    group_masks_ = {0xFE, 0xFE};  // PRIGROUP 0: bit 0 is subpriority.
+    pris_ = false;
+    for (unsigned n = 0; n < kMaxExceptions; ++n) update(n);
   }
 
   void pend(unsigned number, Cycle ready) {
@@ -113,7 +146,7 @@ class Nvic {
     int lowest = kThreadPriority;
     for (unsigned w = 0; w < words_; ++w) {
       for (std::uint64_t set = active_[w]; set != 0; set &= set - 1) {
-        lowest = std::min(lowest, group(priority_[w * 64 + index(set)]));
+        lowest = std::min(lowest, group_level_[w * 64 + index(set)]);
       }
     }
     return lowest;
@@ -128,8 +161,8 @@ class Nvic {
     for (unsigned w = 0; w < words_; ++w) {
       for (std::uint64_t set = pending_[w] & enabled_[w]; set != 0; set &= set - 1) {
         const unsigned number = w * 64 + index(set);
-        const int p = priority_[number];
-        if (group(p) < priority && p < best_priority && ready_[number] <= by) {
+        const int p = level_[number];
+        if (group_level_[number] < priority && p < best_priority && ready_[number] <= by) {
           best_priority = p;
           best = number;
         }
@@ -144,7 +177,7 @@ class Nvic {
     for (unsigned w = 0; w < words_; ++w) {
       for (std::uint64_t set = pending_[w] & enabled_[w]; set != 0; set &= set - 1) {
         const unsigned number = w * 64 + index(set);
-        if (group(priority_[number]) < priority) first = std::min(first, ready_[number]);
+        if (group_level_[number] < priority) first = std::min(first, ready_[number]);
       }
     }
     return first;
@@ -154,30 +187,63 @@ class Nvic {
   [[nodiscard]] std::uint32_t priority_mask() const { return priority_mask_; }
   // The priority as written, without unimplemented bits.
   [[nodiscard]] int priority(unsigned number) const { return priority_[number]; }
-  // The part of a priority that decides preemption.
-  [[nodiscard]] int group(int priority) const {
-    return priority < 0 ? priority : priority & static_cast<int>(group_mask_);
+  // The priority that orders exceptions, and the part of it that decides preemption.
+  [[nodiscard]] int level(unsigned number) const { return level_[number]; }
+  [[nodiscard]] int group_level(unsigned number) const { return group_level_[number]; }
+  // The group level of a value written to BASEPRI, or of a mask (PRIMASK as 0, FAULTMASK as
+  // -1), in a security state.
+  [[nodiscard]] int mask_level(int value, bool non_secure) const {
+    if (value < 0) return value;
+    if (non_secure && pris_) value = 0x80 + value / 2;
+    return value & static_cast<int>(group_masks_[non_secure ? 1 : 0]);
   }
   // Reset, NMI and HardFault cannot be changed.
   void set_priority(unsigned number, std::uint32_t value, Cycle ready) {
-    if (number <= exception::kHardFault || number >= kMaxExceptions) return;
-    if (number >= exception::kFirstIrq && !test(irqs_, number)) return;
+    if (exception::visible(number) <= exception::kHardFault || number >= kMaxExceptions) return;
+    if (number >= exception::kFirstIrq && number < exception::kNonSecure &&
+        !test(irqs_, number)) {
+      return;
+    }
     const int p = static_cast<int>(value & priority_mask_);
     if (p != priority_[number] && test(pending_, number)) {
       ready_[number] = std::max(ready_[number], ready);
     }
     priority_[number] = p;
+    update(number);
   }
-  // AIRCR.PRIGROUP: the low `group + 1` bits of each priority are subpriority.
-  void set_priority_group(unsigned value) { group_mask_ = (0xFF00U >> (7 - value)) & 0xFF; }
-  [[nodiscard]] unsigned priority_group() const {
-    return 7 - static_cast<unsigned>(std::popcount(group_mask_));
+  // AIRCR.PRIGROUP, of a security state: the low `group + 1` bits of each priority are
+  // subpriority.
+  void set_priority_group(unsigned value, bool non_secure = false) {
+    group_masks_[non_secure ? 1 : 0] = (0xFF00U >> (7 - value)) & 0xFF;
+    for (unsigned n = 0; n < kMaxExceptions; ++n) update(n);
   }
+  [[nodiscard]] unsigned priority_group(bool non_secure = false) const {
+    return 7 - static_cast<unsigned>(std::popcount(group_masks_[non_secure ? 1 : 0]));
+  }
+  // The security state an exception targets: ITNS for interrupts, AIRCR.BFHFNMINS for NMI and
+  // BusFault, and fixed for the rest.
+  [[nodiscard]] bool non_secure(unsigned number) const { return test(non_secure_, number); }
+  void set_non_secure(unsigned number, bool on) {
+    if (on) {
+      set_bit(non_secure_, number);
+    } else {
+      clear_bit(non_secure_, number);
+    }
+    update(number);
+  }
+  void set_pris(bool on) {
+    pris_ = on;
+    for (unsigned n = 0; n < kMaxExceptions; ++n) update(n);
+  }
+  [[nodiscard]] bool pris() const { return pris_; }
 
   // Register views of 32 interrupts each: word n holds interrupts 32n to 32n + 31.
   [[nodiscard]] std::uint32_t irqs_enabled(unsigned n = 0) const { return view(enabled_, n); }
   [[nodiscard]] std::uint32_t irqs_pending(unsigned n = 0) const { return view(pending_, n); }
   [[nodiscard]] std::uint32_t irqs_active(unsigned n = 0) const { return view(active_, n); }
+  [[nodiscard]] std::uint32_t irqs_non_secure(unsigned n = 0) const {
+    return view(non_secure_, n);
+  }
   void enable_irqs(std::uint32_t mask, Cycle ready, unsigned n = 0) {
     for_each(mask, n, [&](unsigned number) {
       if (!test(enabled_, number) && test(pending_, number)) {
@@ -236,15 +302,28 @@ class Nvic {
     }
   }
 
+  void update(unsigned number) {
+    int p = priority_[number];
+    const bool ns = test(non_secure_, number);
+    if (p >= 0 && ns && pris_) p = 0x80 + p / 2;
+    level_[number] = p;
+    group_level_[number] = p < 0 ? p : p & static_cast<int>(group_masks_[ns ? 1 : 0]);
+  }
+
   unsigned words_;
   std::uint32_t priority_mask_;
-  std::uint32_t group_mask_;
+  bool security_;
+  bool pris_ = false;
+  std::array<std::uint32_t, 2> group_masks_{0xFE, 0xFE};  // Secure, then Non-secure.
   Set irqs_{};
   Set pending_{};
   Set active_{};
   Set enabled_{};
   Set lines_{};
+  Set non_secure_{};
   std::array<int, kMaxExceptions> priority_{};
+  std::array<int, kMaxExceptions> level_{};
+  std::array<int, kMaxExceptions> group_level_{};
   std::array<Cycle, kMaxExceptions> ready_{};
 };
 

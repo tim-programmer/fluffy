@@ -14,7 +14,7 @@ flags="-mcpu=cortex-m4 -mfloat-abi=hard -mfpu=fpv4-sp-d16 -O2 -Wall -Werror -ffr
   -nostdlib -masm-syntax-unified"
 case $program in
   compare) sources="$here/../../tests/firmware/compare_v7m.c"
-    extra="-DHW_RESULTS -DREAL_M4 -DBUFFERS=0x20010000 -I$here/../../tests/firmware" ;;
+    extra="-DHW_RESULTS -DREAL_HW -DBUFFERS=0x20010000 -I$here/../../tests/firmware" ;;
   *) sources="$here/$program"/*.[cS]; extra="" ;;
 esac
 work=$(mktemp -d)

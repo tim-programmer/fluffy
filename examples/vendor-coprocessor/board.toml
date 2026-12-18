@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# The MCXN947 of hw/mcxn947/board.toml, in Secure state only, with the sample coprocessor of
+# sample.c as coprocessor 3 and custom instructions as coprocessor 4. Paths are relative to
+# this file, so keep it next to the model library.
+name = "mcxn947 with the sample coprocessor"
+
+[core]
+type = "cortex-m33"
+mpu = true
+fpu = true
+dsp = true
+trustzone = true
+coprocessors = [0, 3]
+custom-instructions = [4]
+priority-bits = 3
+irqs = 156
+vector-table = 0x3000_8000
+
+[[memory]]
+name = "ram"
+base = 0x3000_0000
+size = 0x6_8000
+aliases = [0x2000_0000]
+
+[[peripheral]]
+name = "sample"
+type = "model"
+library = "libsample_coprocessor.so"
+base = 0x4010_0000
+size = 0x4

@@ -1,0 +1,26 @@
+cpacr 00f00003 nsacr 00000c01
+cpacr cp7 on
+mcr p7: [exc 6 cfsr 00080000]
+mrc p7: [exc 6 cfsr 00080000]
+mcr2 p7: [exc 6 cfsr 00080000]
+mcrr p7: [exc 6 cfsr 00080000]
+mrrc p7: [exc 6 cfsr 00080000]
+cdp p7: [exc 6 cfsr 00080000]
+cdp2 p7: [exc 6 cfsr 00080000]
+ldc p7: [exc 6 cfsr 00080000]
+stc p7: [exc 6 cfsr 00080000]
+mrc p0: [exc 6 cfsr 00080000]
+cdp p0: [exc 6 cfsr 00080000]
+cpacr cp0 and cp7 off
+mcr p7: [exc 6 cfsr 00080000]
+mrc p7: [exc 6 cfsr 00080000]
+mcr2 p7: [exc 6 cfsr 00080000]
+mcrr p7: [exc 6 cfsr 00080000]
+mrrc p7: [exc 6 cfsr 00080000]
+cdp p7: [exc 6 cfsr 00080000]
+cdp2 p7: [exc 6 cfsr 00080000]
+ldc p7: [exc 6 cfsr 00080000]
+stc p7: [exc 6 cfsr 00080000]
+mrc p0: [exc 6 cfsr 00080000]
+cdp p0: [exc 6 cfsr 00080000]
+done

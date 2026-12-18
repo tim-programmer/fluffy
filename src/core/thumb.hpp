@@ -87,9 +87,12 @@ enum class OpKind : std::uint8_t {
   It,     // imm firstcond:mask
   CpsV7,  // imm bit 0 disable, bit 1 PRIMASK, bit 2 FAULTMASK
   Udf,    // Undefined: UsageFault. imm is the length in bytes.
+  Bxns,   // c Rm. Armv8-M with the Security extension, as is BLXNS.
+  Blxns,
   // From here to SevW, all are 32-bit.
   Clrex,
   NoCoprocessor,  // Coprocessor space with no coprocessor: UsageFault.
+  Coprocessor,    // Coprocessors 0 to 7 on Armv8-M: imm is the instruction, first halfword high.
   // Data processing with a modified immediate: a Rd, b Rn, c flags (kS, kCarry), imm value.
   // With kCarry, a flag-setting logical operation sets C to bit 31 of the value.
   AndImm,
@@ -184,6 +187,17 @@ enum class OpKind : std::uint8_t {
   VStr,
   VLdm,  // a first S, b Rn, c kWriteback | kDecrement, imm words
   VStm,
+  // FPv5 (Armv8-M).
+  VSel,   // a Sd, b Sn, c Sm, imm condition: Sn if it passes, else Sm
+  VRint,  // a Sd, c Sm, imm Rounding | kRintFpscr | kRintExact
+  // Armv8-M Mainline.
+  Lda,  // a Rt, b Rn, c size: load-acquire, which must be aligned
+  Stl,  // a Rt, b Rn, c size: store-release
+  Tt,   // a Rd, b Rn, imm bit 0 T (unprivileged), bit 1 A (Non-secure)
+  // The Security extension.
+  Sg,
+  Vlstm,  // b Rn
+  Vlldm,
   // 32-bit forms of 16-bit kinds, with the same operands.
   BW,
   BCondW,
@@ -239,7 +253,14 @@ enum class FpOp : std::uint8_t {
   Vfms,
   Vfnma,
   Vfnms,
+  Vmaxnm,  // FPv5
+  Vminnm,
 };
+
+// For OpKind::VRint: round as FPSCR says, not as the mode in bits 0 to 2, and set the inexact
+// flag (VRINTX).
+inline constexpr std::uint32_t kRintFpscr = 8;
+inline constexpr std::uint32_t kRintExact = 16;
 
 // Conversions, for OpKind::VCvt: the kind in bits 0 to 3, then flags, and fraction bits.
 enum class CvtKind : std::uint8_t { ToFixed, FromFixed, ToHalf, FromHalf };
@@ -247,6 +268,9 @@ inline constexpr std::uint32_t kCvtUnsigned = 1U << 4;       // Or for half prec
 inline constexpr std::uint32_t kCvtFpscrRounding = 1U << 5;  // Else to zero, or to nearest.
 inline constexpr std::uint32_t kCvt16 = 1U << 6;             // A 16-bit fixed-point value.
 inline constexpr unsigned kCvtFractionShift = 8;
+// FPv5's VCVTA, VCVTN, VCVTP and VCVTM: to an integer with this rounding, in bits 16 to 18.
+inline constexpr std::uint32_t kCvtGivenRounding = 1U << 7;
+inline constexpr unsigned kCvtRoundingShift = 16;
 
 // Extend kinds, for OpKind::Extend.
 enum class ExtendKind : std::uint8_t { Sxth, Uxth, Sxtb16, Uxtb16, Sxtb, Uxtb };
@@ -289,7 +313,8 @@ constexpr bool is_wide(std::uint32_t first) { return (first & 0xF800) >= 0xE800;
 // Decodes an Armv6-M instruction. `second` is used only for 32-bit instructions.
 [[nodiscard]] Op decode_v6m(std::uint32_t first, std::uint32_t second);
 // Decodes an Armv7-M instruction, with the DSP extension if `dsp`, and single-precision
-// floating point if `fpu`.
-[[nodiscard]] Op decode_v7m(std::uint32_t first, std::uint32_t second, bool dsp, bool fpu = false);
+// floating point if `fpu`. With `v8`, Armv8-M Mainline, whose floating point is FPv5.
+[[nodiscard]] Op decode_v7m(std::uint32_t first, std::uint32_t second, bool dsp, bool fpu = false,
+                            bool v8 = false);
 
 }  // namespace fluffy

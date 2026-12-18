@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+# The parts of NXP's MCXN947 that programs loaded into its RAM use: its primary Cortex-M33
+# (r0p4), with the MPU, FPU, DSP extension, Security extension and coprocessor interface,
+# 3 bits of priority and 156 interrupts, in Secure state; its 416 KB of RAM and 96 KB of RAMX,
+# each with a Non-secure and a Secure alias; and its IDAU. Programs built with
+# tests/firmware/common/mcxn947.ld start from their own vectors.
+name = "mcxn947-ram-programs"
+
+[core]
+type = "cortex-m33"
+count = 1
+mpu = true
+fpu = true
+dsp = true
+trustzone = true
+# Coprocessor 0 is on the coprocessor interface (CPACR keeps its bits), but is not modelled:
+# its instructions are UNDEFINSTR UsageFaults here.
+coprocessors = [0]
+priority-bits = 3
+irqs = 156
+vector-table = 0x3000_8000
+
+[[memory]]
+name = "ram"
+base = 0x3000_0000
+size = 0x6_8000
+aliases = [0x2000_0000]
+
+[[memory]]
+name = "ramx"
+base = 0x1400_0000
+size = 0x1_8000
+aliases = [0x0400_0000]
+
+# The IDAU, as TT reports it on the chip: each 256 MB is a region numbered by its top four
+# bits, and the odd ones are Secure, except 0x1000_0000. 0xE000_0000 is exempt.
+
+[[idau]]
+base = 0x0000_0000
+size = 0x1000_0000
+security = "non-secure"
+region = 0
+
+[[idau]]
+base = 0x1000_0000
+size = 0x1000_0000
+security = "non-secure"
+region = 1
+
+[[idau]]
+base = 0x2000_0000
+size = 0x1000_0000
+security = "non-secure"
+region = 2
+
+[[idau]]
+base = 0x3000_0000
+size = 0x1000_0000
+security = "secure"
+region = 3
+
+[[idau]]
+base = 0x4000_0000
+size = 0x1000_0000
+security = "non-secure"
+region = 4
+
+[[idau]]
+base = 0x5000_0000
+size = 0x1000_0000
+security = "secure"
+region = 5
+
+[[idau]]
+base = 0x6000_0000
+size = 0x1000_0000
+security = "non-secure"
+region = 6
+
+[[idau]]
+base = 0x7000_0000
+size = 0x1000_0000
+security = "secure"
+region = 7
+
+[[idau]]
+base = 0x8000_0000
+size = 0x1000_0000
+security = "non-secure"
+region = 8
+
+[[idau]]
+base = 0x9000_0000
+size = 0x1000_0000
+security = "secure"
+region = 9
+
+[[idau]]
+base = 0xA000_0000
+size = 0x1000_0000
+security = "non-secure"
+region = 10
+
+[[idau]]
+base = 0xB000_0000
+size = 0x1000_0000
+security = "secure"
+region = 11
+
+[[idau]]
+base = 0xC000_0000
+size = 0x1000_0000
+security = "non-secure"
+region = 12
+
+[[idau]]
+base = 0xD000_0000
+size = 0x1000_0000
+security = "secure"
+region = 13
+
+[[idau]]
+base = 0xE000_0000
+size = 0x1000_0000
+security = "exempt"
+
+[[idau]]
+base = 0xF000_0000
+size = 0x1000_0000
+security = "secure"
+region = 15

@@ -16,15 +16,16 @@ if(ARM_GCC)
   set(flags_m0plus -mcpu=cortex-m0plus)
   set(flags_m4 -mcpu=cortex-m4 -mfloat-abi=soft)
   set(flags_m4f -mcpu=cortex-m4 -mfloat-abi=hard -mfpu=fpv4-sp-d16)
-  foreach(core m0plus m4 m4f)
+  set(flags_m33 -mcpu=cortex-m33 -mfloat-abi=hard -mfpu=fpv5-sp-d16)
+  foreach(core m0plus m4 m4f m33)
     foreach(file rdimon-crt0.o crti.o crtbegin.o crtend.o crtn.o)
       execute_process(COMMAND ${ARM_GCC} ${flags_${core}} -print-file-name=${file}
         OUTPUT_VARIABLE path OUTPUT_STRIP_TRAILING_WHITESPACE)
       list(APPEND crt_${core} ${path})
     endforeach()
   endforeach()
-  # Builds an image for the generic board with Cortex-<core> (m0plus, m4, or m4f with hard
-  # floating point), named <name>.elf.
+  # Builds an image for the generic board with Cortex-<core> (m0plus, m4, or m4f and m33 with
+  # hard floating point), named <name>.elf.
   # Further arguments go to the compiler.
   function(build_firmware core name source)
     set(elf ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf)
@@ -48,13 +49,18 @@ if(ARM_GCC)
       -D EXPECTED=${exit_code} "-D OPTIONS=${ARGN}"
       -P ${CMAKE_CURRENT_SOURCE_DIR}/run_firmware.cmake)
   endfunction()
-  # The same, built for and run on a Cortex-M4, as <name>_<core> (m4 or m4f).
+  # The same, built for and run on a Cortex-M4 or M33, as <name>_<core> (m4, m4f or m33).
   function(add_firmware_for core source exit_code)
     cmake_path(GET source STEM name)
     build_firmware(${core} ${name}_${core} ${source})
+    if(core STREQUAL m33)
+      set(cpu cortex-m33)
+    else()
+      set(cpu cortex-m4)
+    endif()
     add_test(NAME firmware_${name}_${core} COMMAND ${CMAKE_COMMAND}
       -D COMMAND=$<TARGET_FILE:fluffy> -D ELF=${CMAKE_CURRENT_BINARY_DIR}/${name}_${core}.elf
-      -D EXPECTED=${exit_code} "-D OPTIONS=--core;cortex-m4;${ARGN}"
+      -D EXPECTED=${exit_code} "-D OPTIONS=--core;${cpu};${ARGN}"
       -P ${CMAKE_CURRENT_SOURCE_DIR}/run_firmware.cmake)
   endfunction()
 
@@ -72,6 +78,9 @@ if(ARM_GCC)
     add_firmware_for(${core} ${PROJECT_SOURCE_DIR}/bench/firmware/mixed.c 0)
     add_firmware_for(${core} ${CMAKE_CURRENT_SOURCE_DIR}/firmware/system_v7m.c 0)
   endforeach()
+  add_firmware_for(m33 ${CMAKE_CURRENT_SOURCE_DIR}/firmware/hello.c 42)
+  add_firmware_for(m33 ${CMAKE_CURRENT_SOURCE_DIR}/firmware/exceptions.c 0)
+  add_firmware_for(m33 ${PROJECT_SOURCE_DIR}/bench/firmware/mixed.c 0)
   add_test(NAME firmware_hello_m4f_prints COMMAND fluffy run --core cortex-m4
     ${CMAKE_CURRENT_BINARY_DIR}/hello_m4f.elf)
   set_tests_properties(firmware_hello_m4f_prints PROPERTIES
@@ -116,6 +125,101 @@ if(ARM_GCC)
       endif()
     endforeach()
   endforeach()
+
+  # The Cortex-M33, in Secure state with the FPU, running from RAM. Random sequences, with
+  # what Armv8-M adds, must give what QEMU's mps2-an505 gave (tests/qemu/capture.sh) on
+  # Fluffy's board for it; and built for real hardware, what an MCXN947 gave
+  # (hw/mcxn947/capture.sh) on Fluffy's board for that.
+  function(build_m33 layout name source)
+    set(elf ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf)
+    add_custom_command(OUTPUT ${elf}
+      COMMAND ${CMAKE_COMMAND} -E env ARM_GCC=${ARM_GCC}
+              ${common}/build_m33.sh ${layout} ${elf} ${source} ${ARGN}
+      DEPENDS ${source} ${common}/build_m33.sh ${common}/startup.S ${common}/start_ram.S
+              ${common}/${layout}.ld ${common}/random_v7m.h
+      VERBATIM)
+    add_custom_target(firmware_${name} DEPENDS ${elf})
+    add_dependencies(test_firmware firmware_${name})
+  endfunction()
+  set(QEMU_AN505 -M mps2-an505 -nographic -monitor none -serial none
+    -semihosting-config enable=on,target=native -kernel)
+  foreach(seed 1 2 3 4 5 6 7 8 9 10)
+    set(name compare_v8m_${seed})
+    build_m33(an505 ${name} ${CMAKE_CURRENT_SOURCE_DIR}/firmware/compare_v7m.c
+      -DSEED=${seed} -DBUFFERS=0x38100000)
+    set(capture ${CMAKE_CURRENT_SOURCE_DIR}/captures/qemu-m33-seed${seed}.txt)
+    set(run "$<TARGET_FILE:fluffy>;run;--board;${PROJECT_SOURCE_DIR}/boards/mps2-an505.toml")
+    if(EXISTS ${capture})
+      add_test(NAME compare_v8m_seed${seed} COMMAND ${CMAKE_COMMAND} "-D COMMAND=${run}"
+        -D ELF=${CMAKE_CURRENT_BINARY_DIR}/${name}.elf -D EXPECTED_FILE=${capture}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
+    elseif(QEMU_ARM)
+      add_test(NAME compare_v8m_seed${seed}_qemu COMMAND ${CMAKE_COMMAND} "-D COMMAND=${run}"
+        -D ELF=${CMAKE_CURRENT_BINARY_DIR}/${name}.elf "-D REFERENCE=${QEMU_ARM};${QEMU_AN505}"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
+    endif()
+    set(name mcxn947_seed${seed})
+    build_m33(mcxn947 ${name} ${CMAKE_CURRENT_SOURCE_DIR}/firmware/compare_v7m.c
+      -DSEED=${seed} -DBUFFERS=0x30050000 -DREAL_HW)
+    set(capture ${PROJECT_SOURCE_DIR}/hw/captures/mcxn947-seed${seed}.txt)
+    if(EXISTS ${capture})
+      add_test(NAME mcxn947_seed${seed} COMMAND ${CMAKE_COMMAND}
+        "-D COMMAND=$<TARGET_FILE:fluffy>;run;--board;${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml"
+        -D ELF=${CMAKE_CURRENT_BINARY_DIR}/${name}.elf -D EXPECTED_FILE=${capture}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
+    endif()
+  endforeach()
+
+  # The Armv8-M MPU and stack limits, which print what they see: on QEMU, and on an MCXN947.
+  build_m33(an505 system_v8m ${CMAKE_CURRENT_SOURCE_DIR}/firmware/system_v8m.c)
+  set(capture ${CMAKE_CURRENT_SOURCE_DIR}/captures/qemu-m33-system.txt)
+  set(run "$<TARGET_FILE:fluffy>;run;--board;${PROJECT_SOURCE_DIR}/boards/mps2-an505.toml")
+  if(EXISTS ${capture})
+    add_test(NAME system_v8m COMMAND ${CMAKE_COMMAND} "-D COMMAND=${run}"
+      -D ELF=${CMAKE_CURRENT_BINARY_DIR}/system_v8m.elf -D EXPECTED_FILE=${capture}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
+  endif()
+  build_m33(mcxn947 mcxn947_system ${CMAKE_CURRENT_SOURCE_DIR}/firmware/system_v8m.c -DREAL_HW)
+  set(capture ${PROJECT_SOURCE_DIR}/hw/captures/mcxn947-system.txt)
+  if(EXISTS ${capture})
+    add_test(NAME mcxn947_system COMMAND ${CMAKE_COMMAND}
+      "-D COMMAND=$<TARGET_FILE:fluffy>;run;--board;${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml"
+      -D ELF=${CMAKE_CURRENT_BINARY_DIR}/mcxn947_system.elf -D EXPECTED_FILE=${capture}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
+  endif()
+  # TrustZone: Secure and Non-secure code calling each other and faulting, as on the chip.
+  build_m33(mcxn947_security mcxn947_security ${CMAKE_CURRENT_SOURCE_DIR}/firmware/security_v8m.c
+    -mcmse -DREAL_HW)
+  set(capture ${PROJECT_SOURCE_DIR}/hw/captures/mcxn947-security.txt)
+  if(EXISTS ${capture})
+    add_test(NAME mcxn947_security COMMAND ${CMAKE_COMMAND}
+      "-D COMMAND=$<TARGET_FILE:fluffy>;run;--board;${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml"
+      -D ELF=${CMAKE_CURRENT_BINARY_DIR}/mcxn947_security.elf -D EXPECTED_FILE=${capture}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
+  endif()
+
+  # The coprocessor interface: coprocessors that are absent or not enabled, as on the chip;
+  # then, with the sample coprocessor of examples/vendor-coprocessor, instructions it runs.
+  build_m33(mcxn947 mcxn947_coprocessor ${CMAKE_CURRENT_SOURCE_DIR}/firmware/coprocessor_v8m.c
+    -DREAL_HW)
+  set(capture ${PROJECT_SOURCE_DIR}/hw/captures/mcxn947-coprocessor.txt)
+  if(EXISTS ${capture})
+    add_test(NAME mcxn947_coprocessor COMMAND ${CMAKE_COMMAND}
+      "-D COMMAND=$<TARGET_FILE:fluffy>;run;--board;${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml"
+      -D ELF=${CMAKE_CURRENT_BINARY_DIR}/mcxn947_coprocessor.elf -D EXPECTED_FILE=${capture}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
+  endif()
+  set(FLUFFY_INCLUDE ${PROJECT_SOURCE_DIR}/include)
+  set(sample ${PROJECT_BINARY_DIR}/examples/vendor-coprocessor)
+  add_subdirectory(${PROJECT_SOURCE_DIR}/examples/vendor-coprocessor ${sample})
+  add_dependencies(test_firmware sample_coprocessor)
+  build_m33(mcxn947 sample_coprocessor_firmware
+    ${CMAKE_CURRENT_SOURCE_DIR}/firmware/coprocessor_v8m.c -DREAL_HW -DSAMPLE)
+  add_test(NAME sample_coprocessor COMMAND ${CMAKE_COMMAND}
+    "-D COMMAND=$<TARGET_FILE:fluffy>;run;--board;${sample}/board.toml"
+    -D ELF=${CMAKE_CURRENT_BINARY_DIR}/sample_coprocessor_firmware.elf
+    -D EXPECTED_FILE=${PROJECT_SOURCE_DIR}/examples/vendor-coprocessor/expected.txt
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
 
   # A vendor peripheral made outside Fluffy's source, from an SVD file and a model library.
   set(FLUFFY_INCLUDE ${PROJECT_SOURCE_DIR}/include)

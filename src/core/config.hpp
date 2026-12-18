@@ -3,10 +3,21 @@
 
 #include <cstdint>
 #include <string_view>
+#include <vector>
 
 namespace fluffy {
 
 enum class CoreType : std::uint8_t { CortexM0Plus, CortexM4, CortexM33 };
+
+// How a system's implementation-defined attribution unit (IDAU) marks memory for a core with
+// the Security extension. The core's SAU can make an address more secure, never less.
+enum class Security : std::uint8_t { NonSecure, NonSecureCallable, Secure, Exempt };
+struct IdauRegion {
+  std::uint32_t base = 0;
+  std::uint64_t size = 0;
+  Security security = Security::NonSecure;
+  int number = -1;  // Reported by TT as IREGION, or -1 for none.
+};
 
 // Implementation options for one core. Cores in the same system may differ.
 struct CoreConfig {
@@ -15,8 +26,11 @@ struct CoreConfig {
   bool fpu = false;
   bool dsp = false;  // Always present on the M4, so must be set there.
   bool trustzone = false;
-  bool coprocessors = false;
-  bool custom_instructions = false;
+  // M33 only: coprocessors 0 to 7 on the coprocessor interface, one bit each, and those of
+  // them whose instructions are custom instructions (CDE) instead. CPACR and NSACR keep the
+  // bits of these alone. One without a Coprocessor attached is present but not modelled.
+  std::uint8_t coprocessors = 0;
+  std::uint8_t custom_instructions = 0;
   bool slow_multiplier = false;  // M0+ only: 32 cycles instead of 1.
   bool unprivileged = true;      // M0+ only: optional there, always present elsewhere.
   bool vtor = true;              // M0+ only: optional there, always present elsewhere.
@@ -32,6 +46,9 @@ struct CoreConfig {
   // two. A size of zero means there is none.
   std::uint32_t io_port_base = 0;
   std::uint32_t io_port_size = 0;
+  // With the Security extension: the IDAU. Addresses in no region are Non-secure, and in no
+  // IDAU region. 0xE0000000 to 0xEFFFFFFF is always exempt from attribution.
+  std::vector<IdauRegion> idau{};
 };
 
 // Returns an empty string if the core can be built with these options, otherwise

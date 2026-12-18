@@ -20,7 +20,8 @@ inline constexpr std::uint32_t kAlternativeHalf = 1U << 26;  // AHP
 inline constexpr std::uint32_t kDefaultNan = 1U << 25;       // DN
 inline constexpr std::uint32_t kFlushToZero = 1U << 24;      // FZ
 
-enum class Rounding : unsigned { Nearest, PlusInfinity, MinusInfinity, Zero };
+// FPSCR's four modes, then ties away from zero, which only FPv5's VRINTA and VCVTA use.
+enum class Rounding : unsigned { Nearest, PlusInfinity, MinusInfinity, Zero, TiesAway };
 
 [[nodiscard]] constexpr Rounding rounding(std::uint32_t fpscr) {
   return static_cast<Rounding>(fpscr >> 22 & 3);
@@ -47,6 +48,13 @@ std::uint32_t to_fixed(std::uint32_t a, bool is_unsigned, unsigned size, unsigne
 // From the low `size` bits of `value`.
 std::uint32_t from_fixed(std::uint32_t value, bool is_unsigned, unsigned size, unsigned fraction,
                          Rounding mode, std::uint32_t& fpscr);
+// FPv5: to an integral value, still in floating point. Inexact only if `exact`, as for
+// VRINTX.
+std::uint32_t round_to_integral(std::uint32_t a, Rounding mode, bool exact, std::uint32_t& fpscr);
+// FPv5: IEEE 754-2008's maxNum and minNum, which prefer a number to a quiet NaN.
+std::uint32_t max_number(std::uint32_t a, std::uint32_t b, std::uint32_t& fpscr);
+std::uint32_t min_number(std::uint32_t a, std::uint32_t b, std::uint32_t& fpscr);
+
 // To and from half precision, IEEE or Arm's alternative format as AHP says.
 std::uint16_t to_half(std::uint32_t a, std::uint32_t& fpscr);
 std::uint32_t from_half(std::uint16_t h, std::uint32_t& fpscr);

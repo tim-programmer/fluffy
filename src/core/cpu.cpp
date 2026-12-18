@@ -29,6 +29,11 @@ constexpr std::uint32_t kXpsrAligned = 1U << 9;  // The frame was padded to 8 by
 constexpr std::uint32_t kReturnHandler = 0xFFFF'FFF1;
 constexpr std::uint32_t kReturnThreadMain = 0xFFFF'FFF9;
 constexpr std::uint32_t kReturnThreadProcess = 0xFFFF'FFFD;
+// Armv8-M's EXC_RETURN has two more bits, both set in Secure state: ES, for an exception
+// taken to Secure state, and S, for a frame on a Secure stack. Without the Security
+// extension, both are clear, so the values above become 0xFFFFFFB0, 0xFFFFFFB8 and
+// 0xFFFFFFBC.
+constexpr std::uint32_t kReturnSecure = 0x41;
 
 // Cycles beyond the first, and beyond any bus accesses.
 constexpr Cycle kBranchExtra = 1;
@@ -165,19 +170,24 @@ constexpr std::size_t kCachedPages = 1024;
 Cpu::Cpu(const CoreConfig& config)
     : config_(config),
       v7_(config.type != CoreType::CortexM0Plus),
-      nvic_(config.irq_count, priority_bits(config)),
-      mpu_(config.type != CoreType::CortexM0Plus),
+      v8_(config.type == CoreType::CortexM33),
+      secure_(config.trustzone),
+      nvic_(config.irq_count, priority_bits(config), config.trustzone),
+      mpu_(config.type == CoreType::CortexM0Plus ? Mpu::Pmsa::V6
+           : config.type == CoreType::CortexM4   ? Mpu::Pmsa::V7
+                                                 : Mpu::Pmsa::V8),
+      security_(config.trustzone),
       pages_(kCachedPages) {
   const std::string_view problem = validate(config);
   if (!problem.empty()) throw std::invalid_argument(std::string(problem));
-  if (config.type == CoreType::CortexM33) {
-    throw std::invalid_argument("Cortex-M33 is not implemented yet");
-  }
 }
 
 Cpu::~Cpu() = default;
 
 void Cpu::reset(Cycle at) {
+  for (Coprocessor* coprocessor : coprocessors_) {
+    if (coprocessor != nullptr) coprocessor->reset();
+  }
   t_ = at;
   regs_.fill(0);
   regs_[kLr] = 0xFFFF'FFFF;
@@ -193,14 +203,18 @@ void Cpu::reset(Cycle at) {
   flag_ge_ = 0;
   basepri_ = 0;
   faultmask_ = exclusive_ = deep_sleep_ = false;
-  ccr_ = 0x200;
+  msplim_ = psplim_ = 0;
+  // Armv8-M has CCR bit 0 always set: returning to Thread mode with exceptions still active
+  // is allowed.
+  ccr_ = v8_ ? 0x201 : 0x200;
   cfsr_ = hfsr_ = dfsr_ = mmfar_ = bfar_ = 0;
   demcr_ = dwt_control_ = cycle_count_ = 0;
   counted_from_ = at;
   s_.fill(0);
   fpscr_ = cpacr_ = fpcar_ = fpdscr_ = 0;
-  fpccr_ = config_.fpu ? kFpccrAspen | kFpccrLspen : 0;
-  fpca_ = false;
+  // FPCCR.S, set in Secure state, as on the MCXN947.
+  fpccr_ = config_.fpu ? kFpccrAspen | kFpccrLspen | (secure_ ? kFpccrSecure : 0) : 0;
+  fpca_ = sfpa_ = false;
   m4_access_stored_ = m4_access_private_ = false;
   m4_pending_ = 0;
   m4_access_end_ = m4_fpu_free_at_ = m4_fpscr_ready_at_ = 0;
@@ -217,7 +231,19 @@ void Cpu::reset(Cycle at) {
   vtor_ = config_.vector_table;
   nvic_.reset();
   systick_.reset(at);
+  systick_ns_.reset(at);
   mpu_.reset();
+  // The Security extension: Secure state, with the Non-secure registers at their reset values.
+  secure_ = security_;
+  other_ = {.ccr = ccr_, .mpu = mpu_};
+  sau_ctrl_ = sau_rnr_ = sfsr_ = sfar_ = nsacr_ = 0;
+  sau_rbar_.fill(0);
+  sau_rlar_.fill(0);
+  bfhfnmins_ = sysresetreqs_ = sleep_deep_s_ = false;
+  forget_attribution();
+  if (secure_) {
+    set_data_range(0, 0xFFFF'FFFF);
+  }
   prefetched_ = kNotPrefetched;
   fetch_timing_known_ = refill_fetch_ = fetched_ahead_ = refilled_ = false;
   windows_.fill({});
@@ -369,6 +395,10 @@ std::uint32_t Cpu::special(std::uint32_t number) const {
       return basepri_;
     case 19:
       return faultmask_ ? 1 : 0;
+    case 10:
+      return msplim_;
+    case 11:
+      return psplim_;
     default:
       return read_special(number);
   }
@@ -423,7 +453,7 @@ void Cpu::set_apsr(std::uint32_t value) {
 // The IT state is split between bits 26:25 and 15:10.
 std::uint32_t Cpu::xpsr() const {
   const std::uint32_t it = itstate_;
-  return apsr() | (thumb_ ? kXpsrThumb : 0) | ipsr_ | (it & 3U) << 25 | (it >> 2) << 10;
+  return apsr() | (thumb_ ? kXpsrThumb : 0) | ipsr_visible() | (it & 3U) << 25 | (it >> 2) << 10;
 }
 
 void Cpu::select_stack(bool process) {
@@ -473,9 +503,10 @@ bool Cpu::condition(unsigned code) const {
 }
 
 std::uint32_t Cpu::read_special(std::uint32_t number) const {
+  if ((number & 0x80) != 0) return read_banked_special(number);
   std::uint32_t value = 0;
   if (number < 8) {  // Views of the program status register.
-    if ((number & 1) != 0 && (v7_ || privileged())) value |= ipsr_;
+    if ((number & 1) != 0 && (v7_ || privileged())) value |= ipsr_visible();
     if ((number & 4) == 0) value |= apsr();
     return value;  // The Thumb bit always reads as zero here.
   }
@@ -484,6 +515,10 @@ std::uint32_t Cpu::read_special(std::uint32_t number) const {
       return !privileged() ? 0 : process_stack_ ? other_sp_ : regs_[kSp];
     case 9:
       return !privileged() ? 0 : process_stack_ ? regs_[kSp] : other_sp_;
+    case 10:
+      return v8_ && privileged() ? msplim_ : 0;
+    case 11:
+      return v8_ && privileged() ? psplim_ : 0;
     case 16:
       return privileged() && primask_ ? 1 : 0;
     case 17:
@@ -492,7 +527,8 @@ std::uint32_t Cpu::read_special(std::uint32_t number) const {
     case 19:
       return privileged() && faultmask_ ? 1 : 0;
     case 20:
-      return (unprivileged_thread_ ? 1U : 0U) | (process_stack_ ? 2U : 0U) | (fpca_ ? 4U : 0U);
+      return (unprivileged_thread_ ? 1U : 0U) | (process_stack_ ? 2U : 0U) | (fpca_ ? 4U : 0U) |
+             (secure_ && sfpa_ ? 8U : 0U);
     default:
       return 0;
   }
@@ -509,12 +545,22 @@ void Cpu::write_special(std::uint32_t number, std::uint32_t value, std::uint32_t
     return;
   }
   if (!privileged()) return;
+  if ((number & 0x80) != 0) {
+    write_banked_special(number, value);
+    return;
+  }
   switch (number) {
     case 8:
       (process_stack_ ? other_sp_ : regs_[kSp]) = value & ~3U;
       break;
     case 9:
       (process_stack_ ? regs_[kSp] : other_sp_) = value & ~3U;
+      break;
+    case 10:
+      if (v8_) msplim_ = value & ~7U;
+      break;
+    case 11:
+      if (v8_) psplim_ = value & ~7U;
       break;
     case 16:
       primask_ = (value & 1) != 0;
@@ -539,6 +585,7 @@ void Cpu::write_special(std::uint32_t number, std::uint32_t value, std::uint32_t
     case 20:
       unprivileged_thread_ = config_.unprivileged && (value & 1) != 0;
       fpca_ = config_.fpu && (value & 4) != 0;
+      if (secure_) sfpa_ = config_.fpu && (value & 8) != 0;
       // The word holding the next instruction was fetched with the old privilege.
       prefetched_ = pc_ & ~3U;
       if (!handler_mode()) select_stack((value & 2) != 0);
@@ -607,8 +654,11 @@ bool Cpu::fetch_word(Addr addr, bool ahead, Action& action) {
     Arbiter& arbiter = w->arbiter(addr - w->base);
     if (!direct_data_ || t_ + 1 + w->wait_states >= horizon_ || t_ < arbiter.free_at) {
       phase_ = Phase::Fetching;
-      action = Action::access(
-          t_, {.addr = addr, .instruction = true, .privileged = privileged(), .pipelined = ahead});
+      action = Action::access(t_, {.addr = addr,
+                                   .instruction = true,
+                                   .privileged = privileged(),
+                                   .secure = secure_,
+                                   .pipelined = ahead});
       return false;
     }
     arbiter.last_granted = w->port;
@@ -653,7 +703,7 @@ void Cpu::access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsig
     return;
   }
   if (watching_) watch(addr, size, write);
-  if (mpu_.enabled() && !permitted(addr, write ? MpuV6::Access::Write : MpuV6::Access::Read)) {
+  if (mpu_.enabled() && !permitted(addr, write ? Mpu::Access::Write : Mpu::Access::Read)) {
     ++t_;
     fault();
     return;
@@ -686,6 +736,7 @@ void Cpu::begin(After after, Addr addr, unsigned count, bool write) {
   transfer_.failure = transfer_.stacking_fault = Failure::None;
   transfer_.extra = 0;
   transfer_.writeback = kNoRegister;
+  transfer_.skip = 0xFF;
   phase_ = Phase::Transferring;
   if (watching_ &&
       (after == After::LoadMultiple || after == After::StoreMultiple || after == After::Pop)) {
@@ -715,6 +766,26 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
     const Addr addr = x.addr + x.word() * size;
     std::uint32_t& data = x.data[x.word()];
     const bool privileged_access = privileged() && !x.user;
+    if (x.index == x.skip) {  // A word of a frame that is left as it was.
+      ++x.index;
+      continue;
+    }
+    // Non-secure code may not touch Secure memory. Saving Secure floating-point state late is
+    // done for Secure state, whichever is running.
+    const bool checked = !data_known(addr) && x.after != After::Fetch &&
+                         !(x.after == After::LazyStack && (fpccr_ & kFpccrSecure) != 0);
+    if (checked && !data_allowed(addr)) [[unlikely]] {
+      if (x.after == After::Stack) {
+        x.stacking_fault = Failure::Security;
+      } else {
+        x.fault = true;
+        x.failure = Failure::Security;
+        x.fault_addr = addr;
+      }
+      ++t_;
+      finish_word();
+      continue;
+    }
     if ((addr & (size - 1)) != 0) {
       x.fault = true;
       x.failure = Failure::Unaligned;
@@ -735,9 +806,9 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
       finish_word();
     } else if (mpu_.enabled() && x.after != After::Vector && x.after != After::Reset &&
                !permitted(addr,
-                          x.write                   ? MpuV6::Access::Write
-                          : x.after == After::Fetch ? MpuV6::Access::Execute
-                                                    : MpuV6::Access::Read,
+                          x.write                   ? Mpu::Access::Write
+                          : x.after == After::Fetch ? Mpu::Access::Execute
+                                                    : Mpu::Access::Read,
                           privileged_access)) {
       if (x.after == After::Stack) {
         x.stacking_fault = Failure::Mpu;
@@ -758,7 +829,8 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
                                    .size = x.size,
                                    .write = x.write,
                                    .instruction = code,
-                                   .privileged = privileged_access});
+                                   .privileged = privileged_access,
+                                   .secure = secure_ && (!security_ || data_secure(addr))});
       return false;
     }
   }
@@ -844,6 +916,7 @@ void Cpu::finish_transfer() {
         // Armv7-M takes a HardFault instead, unless that is what failed.
         if (v7_ && entering_ != exception::kHardFault && entering_ != exception::kNmi) {
           hfsr_ |= 2;  // VECTTBL
+          switch_state(true);
           nvic_.pend(exception::kHardFault, t_);
           entering_ = exception::kHardFault;
           begin(After::Vector, vtor_ + exception::kHardFault * 4, 1, false);
@@ -852,6 +925,8 @@ void Cpu::finish_transfer() {
         phase_ = Phase::LockedUp;
         return;
       case After::Unstack:
+      case After::UnstackExtra:
+      case After::FunctionReturn:
         instruction_ = pc_;
         instruction_it_ = itstate_;
         break;
@@ -909,6 +984,7 @@ void Cpu::finish_transfer() {
       break;
     case After::LazyStack:
       fpccr_ &= ~kFpccrLspact;
+      fp_saved();
       break;
     case After::BitBandLoad:
       loaded(x.registers, x.data[0] >> x.bit & 1, 4, false, 0);
@@ -950,32 +1026,52 @@ void Cpu::finish_transfer() {
       attention_ = true;
       break;
     case After::Stack: {
-      regs_[kSp] = x.addr;
-      const bool process = process_stack_;
-      regs_[kLr] = (handler_mode() ? kReturnHandler
-                    : process      ? kReturnThreadProcess
-                                   : kReturnThreadMain) &
-                   ~(x.registers != 0 ? kReturnBasicFrame : 0);
+      regs_[kSp] = x.stacking_fault == Failure::StackLimit ? x.written : x.addr;
+      const bool fp_frame = (x.registers & 1) != 0;
+      if (v8_) {
+        const bool to_secure = targets_secure(entering_);
+        regs_[kLr] = exc_return(fp_frame, secure_, to_secure, true);
+        if ((x.registers & 2) != 0) {
+          // The additional state context is on the Secure stack: Non-secure code sees none of
+          // the registers, as on the MCXN947.
+          std::fill_n(regs_.begin(), 13, 0U);
+        }
+        switch_state(to_secure);
+      } else {
+        const bool process = process_stack_;
+        regs_[kLr] = (handler_mode() ? kReturnHandler
+                      : process      ? kReturnThreadProcess
+                                     : kReturnThreadMain) &
+                     ~(fp_frame ? kReturnBasicFrame : 0);
+      }
       select_stack(false);
       // The fault is then usually taken first, and the original exception stays pending.
       if (x.stacking_fault != Failure::None) {
         if (v7_) {
-          take_fault(
-              record(x.stacking_fault == Failure::Mpu ? Fault::StackAccess : Fault::StackBus, 0));
+          const unsigned fault =
+              record(x.stacking_fault == Failure::Mpu          ? Fault::StackAccess
+                     : x.stacking_fault == Failure::StackLimit ? Fault::StackOverflow
+                     : x.stacking_fault == Failure::Security   ? Fault::AttributionViolation
+                                                               : Fault::StackBus,
+                     0);
+          take_fault(fault);
         } else {
           nvic_.pend(exception::kHardFault, t_ - 1);
         }
       }
-      fetch_vector(t_ - 1);
+      // On the Cortex-M33, the vector fetched is chosen with the fault pending, so at the same
+      // priority the fault's lower number wins, as measured on an MCXN947.
+      fetch_vector(v8_ && x.stacking_fault != Failure::None ? t_ : t_ - 1);
       break;
     }
     case After::Vector: {
       sync_systick();
       const unsigned late = nvic_.next(execution_priority(), t_);
-      if (late != 0 && nvic_.priority(late) < nvic_.priority(entering_)) {
+      if (late != 0 && nvic_.level(late) < nvic_.level(entering_) &&
+          targets_secure(late) == targets_secure(entering_)) {
         entering_ = late;
         t_ += kRefetchDelay;
-        begin(After::Vector, vtor_ + entering_ * 4, 1, false);
+        begin(After::Vector, vtor_ + exception::visible(entering_) * 4, 1, false);
         break;
       }
       ipsr_ = entering_;
@@ -1005,7 +1101,9 @@ void Cpu::finish_transfer() {
         }
       }
       if (config_.fpu) fpca_ = fp_frame;
+      sfpa_ = config_.fpu && secure_ && (status & kRetpsrSfpa) != 0;
       ipsr_ = status & (v7_ ? 0x1FFU : 0x3FU);
+      if (security_) ipsr_ = exception::instance(ipsr_, secure_);
       if (v7_) {
         itstate_ = static_cast<std::uint8_t>((status >> 25 & 3) | (status >> 10 & 0x3F) << 2);
       }
@@ -1031,16 +1129,83 @@ void Cpu::finish_transfer() {
       }
       break;
     }
+    case After::UnstackExtra: {
+      // The integrity signature, then R4 to R11. The second word is not used.
+      const std::uint32_t value = x.registers;
+      const std::uint32_t signature = (value & kReturnBasicFrame) != 0 ? 0xFEFA'125BU : 0xFEFA'125AU;
+      if (x.data[0] != signature) {
+        instruction_ = pc_;
+        instruction_it_ = itstate_;
+        raise(Fault::InvalidIntegrity);
+        break;
+      }
+      std::copy_n(x.data.begin() + 2, 8, regs_.begin() + 4);
+      const bool fp_state = (value & kReturnBasicFrame) == 0 && (fpccr_ & kFpccrLspact) == 0;
+      begin(After::Unstack, x.addr + 0x28, fp_state ? 25 : 8, false);
+      transfer_.registers = value;
+      break;
+    }
+    case After::StackExtra: {
+      // Before a tail-chain from a Secure handler to a Non-secure one.
+      (x.registers != 0 ? other_sp_ : regs_[kSp]) = x.addr;
+      std::fill_n(regs_.begin(), 13, 0U);
+      switch_state(false);
+      begin(After::Vector, vtor_ + exception::visible(entering_) * 4, 1, false);
+      break;
+    }
+    case After::NonSecureCall:
+      regs_[kSp] = x.addr;
+      regs_[kLr] = kFunctionReturn;
+      if (handler_mode()) ipsr_ = 1;
+      sfpa_ = false;
+      switch_state(false);
+      pc_ = x.registers & ~1U;
+      thumb_ = true;
+      refill(kBranchExtra);
+      break;
+    case After::FunctionReturn: {
+      // A call from Thread mode returns to Thread mode, and one from Handler mode, which left
+      // IPSR at 1, to Handler mode.
+      const std::uint32_t target = x.data[0];
+      const std::uint32_t status = x.data[1];
+      const unsigned number = status & 0x1FF;
+      if ((ipsr_ == 0) != (number == 0) || (ipsr_ != 0 && ipsr_ != 1)) {
+        instruction_ = pc_;
+        instruction_it_ = itstate_;
+        raise(Fault::InvalidPc);
+        break;
+      }
+      regs_[kSp] = x.addr + 8;
+      ipsr_ = number;
+      sfpa_ = config_.fpu && (status & kRetpsrSfpa) != 0;
+      pc_ = target & ~1U;
+      thumb_ = (target & 1) != 0;
+      attention_ = true;
+      refill(kBranchExtra);
+      break;
+    }
+    case After::LazyLoad:
+      std::copy_n(x.data.begin(), 32, s_.begin());
+      fpscr_ = x.data[32] & kFpscrWritable;
+      break;
   }
 }
 
 // --- Exceptions ---
 
+// With the Security extension, the masks of both states apply. Non-secure FAULTMASK raises the
+// priority only as far as Non-secure exceptions can go, unless AIRCR.BFHFNMINS.
 int Cpu::execution_priority() const {
   int priority = nvic_.active_priority();
-  if (basepri_ != 0) priority = std::min(priority, nvic_.group(basepri_));
-  if (primask_) priority = std::min(priority, 0);
-  if (faultmask_) priority = std::min(priority, -1);
+  const auto mask = [&](bool primask, std::uint8_t basepri, bool faultmask, bool non_secure) {
+    if (basepri != 0) priority = std::min(priority, nvic_.mask_level(basepri, non_secure));
+    if (primask) priority = std::min(priority, nvic_.mask_level(0, non_secure));
+    if (faultmask) {
+      priority = std::min(priority, non_secure && !bfhfnmins_ ? nvic_.mask_level(0, true) : -1);
+    }
+  };
+  mask(primask_, basepri_, faultmask_, security_ && !secure_);
+  if (security_) mask(other_.primask, other_.basepri, other_.faultmask, secure_);
   return priority;
 }
 
@@ -1050,8 +1215,15 @@ void Cpu::update_next_interrupt() {
   sync_systick();
   const int priority = execution_priority();
   next_interrupt_ = nvic_.next_ready(priority);
-  if (nvic_.priority(exception::kSysTick) < priority) {
+  if (nvic_.group_level(exception::kSysTick) < priority) {
     const Cycle timer = systick_.next_interrupt();
+    if (timer != kNever) {
+      next_interrupt_ = std::min(next_interrupt_, timer + kTimerRecognitionDelay);
+    }
+  }
+  if (security_ &&
+      nvic_.group_level(exception::kSysTick + exception::kNonSecure) < priority) {
+    const Cycle timer = systick_ns_.next_interrupt();
     if (timer != kNever) {
       next_interrupt_ = std::min(next_interrupt_, timer + kTimerRecognitionDelay);
     }
@@ -1104,10 +1276,18 @@ void Cpu::refetch(Cycle cycles) {
 
 void Cpu::sync_systick(Cycle now) {
   const Cycle zero = systick_.next_interrupt();
-  if (!systick_.update(now)) return;
-  nvic_.pend(exception::kSysTick, zero + kTimerRecognitionDelay);
-  attention_ = true;
-  if (send_event_on_pend_) event_ = true;
+  if (systick_.update(now)) {
+    nvic_.pend(exception::kSysTick, zero + kTimerRecognitionDelay);
+    attention_ = true;
+    if (send_event_on_pend_) event_ = true;
+  }
+  if (!security_) return;
+  const Cycle ns_zero = systick_ns_.next_interrupt();
+  if (systick_ns_.update(now)) {
+    nvic_.pend(exception::kSysTick + exception::kNonSecure, ns_zero + kTimerRecognitionDelay);
+    attention_ = true;
+    if (send_event_on_pend_) event_ = true;
+  }
 }
 
 // Starts handling the most urgent pending exception, if it can preempt.
@@ -1129,33 +1309,75 @@ void Cpu::enter(std::uint32_t return_address) {
   const bool align = (ccr_ & 0x200) != 0;
   // With floating-point state, the frame has room for S0 to S15 and FPSCR. They are saved
   // now, or later if they are used. The Cortex-M4 saves them later only if FPCCR has both
-  // LSPEN and ASPEN: measured on an nRF52840, where LSPEN alone saves them now.
+  // LSPEN and ASPEN: measured on an nRF52840, where LSPEN alone saves them now. The
+  // Cortex-M33 needs only LSPEN, as measured on an MCXN947.
   const bool fp_frame = fpca_;
-  const bool lazy =
-      fp_frame && (fpccr_ & (kFpccrLspen | kFpccrAspen)) == (kFpccrLspen | kFpccrAspen);
-  const Addr frame = (sp - (fp_frame ? 0x68 : 0x20)) & (align ? ~7U : ~3U);
-  begin(After::Stack, frame, fp_frame && !lazy ? 25 : 8, true);
+  const std::uint32_t lazy_bits = v8_ ? kFpccrLspen : kFpccrLspen | kFpccrAspen;
+  const bool lazy = fp_frame && (fpccr_ & lazy_bits) == lazy_bits;
+  // From Secure state to a Non-secure handler, the additional state context goes below the
+  // frame: the integrity signature, a word left as it was, and R4 to R11.
+  const bool additional = security_ && secure_ && !targets_secure(entering_);
+  const unsigned extra = additional ? 10 : 0;
+  const Addr frame = (sp - (fp_frame ? 0x68 : 0x20) - extra * 4) & (align ? ~7U : ~3U);
+  begin(After::Stack, frame + extra * 4, fp_frame && !lazy ? 25 : 8, true);
   std::copy_n(regs_.begin(), 4, transfer_.data.begin());
   transfer_.data[4] = regs_[12];
   transfer_.data[5] = regs_[kLr];
   transfer_.data[6] = return_address;
-  transfer_.data[7] = xpsr() | (align && (sp & 4) != 0 ? kXpsrAligned : 0);
+  transfer_.data[7] = xpsr() | (align && (sp & 4) != 0 ? kXpsrAligned : 0) |
+                      (secure_ && sfpa_ ? kRetpsrSfpa : 0);
+  // Armv8-M stacks nothing below the stack limit. The MCXN947 writes xPSR, then the return
+  // address, then R0, stopping at the first word below the limit: so only those two can be
+  // written. The stack pointer goes to the limit, and a UsageFault (STKOF) follows.
+  const std::uint32_t limit = process_stack_ ? psplim_ : msplim_;
+  if (v8_ && frame < limit && !ignores_stack_limit()) {
+    const Addr basic = frame + extra * 4;
+    const unsigned first = basic + 24 >= limit ? 6 : basic + 28 >= limit ? 7 : 8;
+    std::copy_n(transfer_.data.begin() + first, 8 - first, transfer_.data.begin());
+    transfer_.addr = basic + first * 4;
+    transfer_.count = static_cast<std::uint8_t>(8 - first);
+    transfer_.stacking_fault = Failure::StackLimit;
+    transfer_.written = limit;
+  }
   transfer_.registers = fp_frame ? 1 : 0;
   if (lazy) {
     const auto ready = [&](unsigned number) {
-      return nvic_.enabled(number) && nvic_.group(nvic_.priority(number)) < execution_priority();
+      const unsigned instance = fault_instance(number);
+      return nvic_.enabled(instance) && nvic_.group_level(instance) < execution_priority();
     };
-    fpcar_ = frame + 0x20;
-    fpccr_ = (fpccr_ & ~(kFpccrUser | kFpccrThread | kFpccrHfrdy | kFpccrMmrdy | kFpccrBfrdy)) |
-             kFpccrLspact | (privileged() ? 0 : kFpccrUser) | (handler_mode() ? 0 : kFpccrThread) |
+    fpcar_ = frame + extra * 4 + 0x20;
+    // Armv8-M adds S, the context's security state, readiness for SecureFault (SFRDY) and
+    // UsageFault, and SPLIMVIOL: the space for the state is below the stack limit, so it will
+    // not be saved. Measured on an MCXN947.
+    const std::uint32_t v8_bits =
+        !v8_ ? 0
+             : (ready(exception::kUsageFault) ? kFpccrUfrdy : 0) |
+                   (security_ && ready(exception::kSecureFault) ? kFpccrSfrdy : 0) |
+                   (fpcar_ < limit && !ignores_stack_limit() ? kFpccrSplimviol : 0);
+    fpccr_ = (fpccr_ & ~(kFpccrUser | kFpccrSecure | kFpccrThread | kFpccrHfrdy | kFpccrMmrdy |
+                         kFpccrBfrdy | (v8_ ? kFpccrUfrdy | kFpccrSplimviol | kFpccrSfrdy : 0))) |
+             v8_bits |
+             kFpccrLspact | (secure_ ? kFpccrSecure : 0) | (privileged() ? 0 : kFpccrUser) |
+             (handler_mode() ? 0 : kFpccrThread) |
              (execution_priority() > -1 ? kFpccrHfrdy : 0) |
              (ready(exception::kMemManage) ? kFpccrMmrdy : 0) |
              (ready(exception::kBusFault) ? kFpccrBfrdy : 0);
   } else if (fp_frame) {
     std::copy_n(s_.begin(), 16, transfer_.data.begin() + 8);
     transfer_.data[24] = fpscr_;
+    fp_saved();
   }
-  fpca_ = false;
+  if (additional && transfer_.stacking_fault == Failure::None) {
+    std::copy_backward(transfer_.data.begin(), transfer_.data.begin() + transfer_.count,
+                       transfer_.data.begin() + transfer_.count + extra);
+    transfer_.data[0] = fp_frame ? 0xFEFA'125AU : 0xFEFA'125BU;
+    std::copy_n(regs_.begin() + 4, 8, transfer_.data.begin() + 2);
+    transfer_.addr = frame;
+    transfer_.count = static_cast<std::uint8_t>(transfer_.count + extra);
+    transfer_.skip = 1;
+    transfer_.registers |= 2;
+  }
+  fpca_ = sfpa_ = false;
   itstate_ = 0;
   exclusive_ = false;
 }
@@ -1165,17 +1387,20 @@ void Cpu::enter(std::uint32_t return_address) {
 void Cpu::fetch_vector(Cycle by) {
   sync_systick();
   const unsigned number = nvic_.next(execution_priority(), by);
-  if (number != 0) entering_ = number;
-  begin(After::Vector, vtor_ + entering_ * 4, 1, false);
+  // The state is chosen by now: one targeting the other state waits.
+  if (number != 0 && targets_secure(number) == targets_secure(entering_)) entering_ = number;
+  begin(After::Vector, vtor_ + exception::visible(entering_) * 4, 1, false);
 }
 
 // Goes straight to another handler. The frame stays where it is.
 void Cpu::tail_chain(unsigned number, std::uint32_t return_value, Cycle at) {
   entering_ = number;
-  fpca_ = false;
-  regs_[kLr] = return_value;
+  fpca_ = sfpa_ = false;
   t_ = at;
-  begin(After::Vector, vtor_ + number * 4, 1, false);
+  const bool stacking = tail_chain_state(number, return_value);
+  regs_[kLr] = return_value;
+  if (stacking) return;
+  begin(After::Vector, vtor_ + exception::visible(number) * 4, 1, false);
 }
 
 // Gives up on restoring registers if an interrupt will be ready by the given cycle.
@@ -1197,11 +1422,23 @@ bool Cpu::abandon_return(Cycle by) {
 }
 
 void Cpu::exception_return(std::uint32_t value) {
-  // Bit 4 clear means a frame with floating-point state.
-  const std::uint32_t kind = value | kReturnBasicFrame;
+  // Bit 4 clear means a frame with floating-point state. Without the Security extension,
+  // Armv8-M's ES and S must be clear, and are set here to compare with Armv7-M's values.
+  std::uint32_t kind = value | kReturnBasicFrame;
+  if (security_) {
+    // ES must name the state the handler runs in. S and DCRS say where the frame is and what it
+    // holds, which restore() follows.
+    if ((value >> 7) == 0x1FF'FFFF && (value & 2) == 0 && ((value & 1) != 0) != secure_) {
+      raise(Fault::InvalidReturn);
+      return;
+    }
+    kind = value | kReturnBasicFrame | kReturnSecure | 0x20U;
+  } else if (v8_) {
+    kind ^= kReturnSecure;
+  }
   const bool known =
       (kind == kReturnHandler || kind == kReturnThreadMain || kind == kReturnThreadProcess) &&
-      (kind == value || config_.fpu);
+      ((value & kReturnBasicFrame) != 0 || config_.fpu);
   if (!known) {
     raise(Fault::InvalidPc);
     return;
@@ -1257,10 +1494,25 @@ void Cpu::wake_from_exit() {
 
 // Starts restoring the registers that exception entry saved.
 void Cpu::restore(std::uint32_t value) {
-  const bool process = (value | kReturnBasicFrame) == kReturnThreadProcess;
+  // With the Security extension, to the state whose stack the frame is on. The additional
+  // state context is there too if a Non-secure handler, or one that tail-chained from one,
+  // returns to Secure state.
+  bool additional = false;
+  if (security_) {
+    const bool to_secure = (value & 0x40) != 0;
+    additional = to_secure && ((value & 1) == 0 || (value & 0x20) == 0);
+    switch_state(to_secure);
+  }
+  const bool process = (value & 0xC) == 0xC;  // To Thread mode, on the process stack.
   // Floating-point state never saved is still in the registers.
   const bool fp_state = (value & kReturnBasicFrame) == 0 && (fpccr_ & kFpccrLspact) == 0;
-  begin(After::Unstack, process ? other_sp_ : regs_[kSp], fp_state ? 25 : 8, false);
+  const Addr sp = process ? other_sp_ : regs_[kSp];
+  if (additional) {
+    begin(After::UnstackExtra, sp, 10, false);
+    transfer_.registers = value;
+    return;
+  }
+  begin(After::Unstack, sp, fp_state ? 25 : 8, false);
   transfer_.registers = value;
   transfer_.extra = v7_ ? 0 : kReturnExtra;
 }
@@ -1296,8 +1548,9 @@ Action Cpu::advance(Cycle now, Cycle horizon) {
   }
   const bool careful = fetches_take_time_ || stepping_ || stop_next_ || !breakpoints_.empty() ||
                        instruction_limit_ != kNever;
-  if (v7_) return careful ? run<true, true>(horizon) : run<false, true>(horizon);
-  return careful ? run<true, false>(horizon) : run<false, false>(horizon);
+  if (security_) return careful ? run<true, true, true>(horizon) : run<false, true, true>(horizon);
+  if (v7_) return careful ? run<true, true, false>(horizon) : run<false, true, false>(horizon);
+  return careful ? run<true, false, false>(horizon) : run<false, false, false>(horizon);
 }
 
 // What the Cortex-M4 overlaps, as measured on an nRF52840:
@@ -1332,8 +1585,9 @@ Action Cpu::advance(Cycle now, Cycle horizon) {
 }
 
 // `Careful` adds the timing of fetches, and stopping for a debugger. It is left out when
-// neither is needed, because checking would slow every instruction. `V7` adds IT blocks.
-template <bool Careful, bool V7>
+// neither is needed, because checking would slow every instruction. `V7` adds IT blocks, and
+// `Secure` the Security extension's checks on where code may run.
+template <bool Careful, bool V7, bool Secure>
 Action Cpu::run(Cycle horizon) {
   Action action;
   for (;;) {
@@ -1401,13 +1655,16 @@ Action Cpu::run(Cycle horizon) {
         continue;
       }
       if (!thumb_) {
+        // A branch to the other security state's code faults for that first, as on the
+        // MCXN947: INVTRAN before INVSTATE.
+        if (Secure && !fetch_secure()) continue;
         instruction_ = pc_;
         instruction_it_ = itstate_;
         ++t_;
         raise(Fault::InvalidState);
         continue;
       }
-      const Op* op = fetch();
+      const Op* op = fetch<Secure>();
       if (op == nullptr) continue;
       bool at_stop = false;
       bool hooked = false;
@@ -1500,7 +1757,7 @@ Action Cpu::run(Cycle horizon) {
 // Whether the MPU allows the next instruction to be fetched.
 bool Cpu::fetch_permitted() {
   const auto allowed = [&](Addr addr) {
-    return addr - prefetched_ < 4 || permitted(addr, MpuV6::Access::Execute);
+    return addr - prefetched_ < 4 || permitted(addr, Mpu::Access::Execute);
   };
   if (pc_ - prefetched_ >= 4) prefetched_ = kNotPrefetched;
   if (!allowed(pc_)) return false;
@@ -1516,18 +1773,26 @@ bool Cpu::fetch_permitted() {
 }
 
 // Returns the instruction at `pc_`, or null if it is not ready or cannot be fetched.
+template <bool Secure>
 [[gnu::always_inline]] inline const Op* Cpu::fetch() {
-  if (mpu_.enabled() && !fetch_permitted()) {
-    instruction_ = pc_;
-    instruction_it_ = itstate_;
-    ++t_;
-    raise(Fault::InstructionAccess);
-    return nullptr;
+  // With the Security extension, whether the current state may run code from here is checked
+  // before the MPU, and otherwise only when the page changes: page_ is kept only while all of
+  // it may be run, so the check costs nothing until then.
+  if (mpu_.enabled()) {
+    if (Secure && !fetch_secure()) return nullptr;
+    if (!fetch_permitted()) {
+      instruction_ = pc_;
+      instruction_it_ = itstate_;
+      ++t_;
+      raise(Fault::InstructionAccess);
+      return nullptr;
+    }
   }
   constexpr std::uint32_t kPage = DirectWindow::kPageSize;
   const Addr number = pc_ / kPage;
   if (page_ == nullptr || page_->number != number) {
     page_ = nullptr;
+    if (Secure && !fetch_secure()) return nullptr;
     instruction_ = pc_;
     if (!is_executable(pc_)) {
       instruction_it_ = itstate_;
@@ -1549,7 +1814,12 @@ bool Cpu::fetch_permitted() {
         slot->bytes = static_cast<std::uint32_t>(std::min<std::uint64_t>(kPage, w->size - start));
         slot->ops.fill({});
       }
-      page_ = slot.get();
+      // A page the current state may run only some of is not cached, and is fetched as
+      // memory without a direct window is.
+      const std::uint64_t first = std::uint64_t{number} * kPage;
+      if (!Secure || (first >= fetch_low_ && first + kPage - 1 <= fetch_high_)) {
+        page_ = slot.get();
+      }
     }
   }
 
@@ -1614,6 +1884,10 @@ const Op* Cpu::at_breakpoint() {
 }
 
 void Cpu::branch_exchange(std::uint32_t target) {
+  if (security_ && !secure_ && (target >> 24) == 0xFE) [[unlikely]] {
+    function_return();
+    return;
+  }
   if (returns_from_exception(target)) {
     exception_return(target);
     return;
@@ -1785,9 +2059,15 @@ template <bool V7>
       break;
 
     case OpKind::AddHigh:
+      if constexpr (V7) {
+        if (op.a == kSp && below_stack_limit((regs_[op.b] + read(op.c)) & ~3U)) break;
+      }
       set_reg(op.a, regs_[op.b] + read(op.c));
       break;
     case OpKind::MovHigh:
+      if constexpr (V7) {
+        if (op.a == kSp && below_stack_limit(read(op.c) & ~3U)) break;
+      }
       set_reg(op.a, read(op.c));
       break;
     case OpKind::AddToPc:
@@ -1877,6 +2157,9 @@ template <bool V7>
     case OpKind::Stm: {
       const auto count = static_cast<unsigned>(std::popcount(op.imm));
       const bool push = op.kind == OpKind::Push;
+      if constexpr (V7) {
+        if (push && below_stack_limit(regs_[kSp] - count * 4)) break;
+      }
       const unsigned base = push ? kSp : op.b;
       begin(After::StoreMultiple, push ? regs_[kSp] - count * 4 : regs_[base], count, true);
       transfer_.base = static_cast<std::uint8_t>(base);
@@ -1895,6 +2178,9 @@ template <bool V7>
       const bool pop = op.kind != OpKind::Ldm;
       const unsigned base = pop ? kSp : op.b;
       const auto count = static_cast<unsigned>(std::popcount(op.imm));
+      if constexpr (V7) {
+        if (pop && below_stack_limit(regs_[kSp] + count * 4)) break;
+      }
       begin(pop ? After::Pop : After::LoadMultiple, regs_[base], count, false);
       transfer_.base = static_cast<std::uint8_t>(base);
       transfer_.registers = op.imm;
@@ -1915,6 +2201,9 @@ template <bool V7>
       regs_[op.a] = regs_[kSp] + op.imm;
       break;
     case OpKind::AdjustSp:
+      if constexpr (V7) {
+        if (below_stack_limit(regs_[kSp] + op.imm)) break;
+      }
       regs_[kSp] += op.imm;
       break;
 
@@ -1951,11 +2240,12 @@ template <bool V7>
     case OpKind::Svc:
       // Escalates if it cannot be taken now. The return address is still the next
       // instruction, as measured on an RP2040.
-      if (nvic_.group(nvic_.priority(exception::kSvCall)) >= execution_priority()) {
+      if (const unsigned svc = exception::instance(exception::kSvCall, secure_ || !security_);
+          nvic_.group_level(svc) >= execution_priority()) {
         hfsr_ |= 1U << 30;  // FORCED, which only Armv7-M can read.
         escalate();
       } else {
-        nvic_.pend(exception::kSvCall, t_);
+        nvic_.pend(svc, t_);
         attention_ = true;
       }
       break;
@@ -2045,8 +2335,9 @@ void Cpu::execute_it(const Op& op) {
   }
   // On the Cortex-M4, an ISB that runs ends the IT block: the instructions left in it run
   // whatever their conditions. Measured on an nRF52840. DSB and DMB do not, nor does an
-  // ISB that is skipped.
-  if (op.kind == OpKind::Barrier && op.imm == kIsb) itstate_ = 0;
+  // ISB that is skipped. The Cortex-M33 carries on with the block, as measured on an
+  // MCXN947.
+  if (op.kind == OpKind::Barrier && op.imm == kIsb && !v8_) itstate_ = 0;
   if (!sets_flags_outside_it(op.kind)) {
     execute<true>(op);
     return;

@@ -61,6 +61,26 @@ default 4) and `bitband` (default false), which adds the bit-band aliases at `0x
 and `0x42000000`. The M4 always has `dsp`. Memories and peripherals may not overlap, and
 names must be unique.
 
+A Cortex-M33 may also have `coprocessors`, the numbers from 0 to 7 its coprocessor interface
+has, and `custom-instructions`, the numbers whose instructions are custom instructions
+(CDE) instead. `CPACR` and `NSACR` keep the bits of these alone. A number with nothing
+attached to it is present but not modelled: its instructions are UNDEFINSTR UsageFaults.
+
+With `trustzone`, `[[idau]]` tables describe the implementation-defined attribution unit,
+which marks memory as `secure`, `non-secure`, `non-secure-callable` or `exempt`. A `region`
+number makes `TT` report it. Memory no region covers is left to the SAU, as if the IDAU
+marked it Non-secure. `0xE0000000` to `0xEFFFFFFF` is always exempt.
+
+```toml
+[[idau]]
+base = 0x1000_0000
+size = 0x1000_0000
+security = "secure"
+region = 1
+```
+
+[hw/mcxn947/board.toml](../hw/mcxn947/board.toml) has the MCXN947's.
+
 ### Peripheral types
 
 | Type | What it is | Keys of its own |
@@ -128,3 +148,16 @@ uses the peripheral. Its CMake file builds it on its own, or as part of Fluffy's
 
 The interface is versioned. Every structure starts with its size, and Fluffy refuses a
 model built for a newer version than it knows.
+
+### Coprocessors
+
+From version 2, a model can be a coprocessor of the cores it is wired to (`cores`), or a
+set of custom instructions, with `add_coprocessor`. The board file's `[core]` must list the
+number. The model's handler gets each instruction once the core has checked `CPACR` and
+`NSACR`, with its fields and operands, and returns the result, the cycles it holds the
+core for, and whether it accepts the instruction. Refused ones are UNDEFINSTR UsageFaults.
+
+[examples/vendor-coprocessor](../examples/vendor-coprocessor) is a sample: a coprocessor
+with eight registers and two operations, and custom instructions on core and floating-point
+registers, in about 200 lines of C. From C++, a `Coprocessor` (`src/core/coprocessor.hpp`)
+can be attached to a core directly with `Cpu::attach`.

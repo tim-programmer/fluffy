@@ -20,8 +20,8 @@ TEST(CoreConfig, AcceptsFullAndMinimalM33) {
                       .fpu = true,
                       .dsp = true,
                       .trustzone = true,
-                      .coprocessors = true,
-                      .custom_instructions = true}),
+                      .coprocessors = 0x19,
+                      .custom_instructions = 0x10}),
             "");
   EXPECT_EQ(validate({.type = CoreType::CortexM33}), "");
 }
@@ -31,8 +31,10 @@ TEST(CoreConfig, RejectsOptionsTheCoreCannotHave) {
   EXPECT_NE(validate({.type = CoreType::CortexM0Plus, .dsp = true}), "");
   EXPECT_NE(validate({.type = CoreType::CortexM4}), "");
   EXPECT_NE(validate({.type = CoreType::CortexM4, .dsp = true, .trustzone = true}), "");
-  EXPECT_NE(validate({.type = CoreType::CortexM4, .dsp = true, .coprocessors = true}), "");
-  EXPECT_NE(validate({.type = CoreType::CortexM4, .dsp = true, .custom_instructions = true}), "");
+  EXPECT_NE(validate({.type = CoreType::CortexM4, .dsp = true, .coprocessors = 1}), "");
+  EXPECT_NE(validate({.type = CoreType::CortexM4, .dsp = true, .custom_instructions = 1}), "");
+  EXPECT_NE(validate({.type = CoreType::CortexM33, .coprocessors = 1, .custom_instructions = 2}),
+            "");
   EXPECT_NE(validate({.type = CoreType::CortexM33, .slow_multiplier = true}), "");
   EXPECT_NE(validate({.type = CoreType::CortexM33, .io_port_size = 0x1000}), "");
 }

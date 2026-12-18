@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+# Like QEMU's model of Arm's MPS2 board with the AN505 image: a Cortex-M33 with all its
+# options, which starts in Secure state from the Secure alias of the first SSRAM. Programs
+# built with tests/firmware/common/an505.ld run on both. QEMU gives it 8 bits of priority.
+name = "mps2-an505"
+
+[core]
+type = "cortex-m33"
+count = 1
+mpu = true
+fpu = true
+dsp = true
+trustzone = true
+priority-bits = 8
+irqs = 92
+vector-table = 0x1000_0000
+
+# SSRAM1, 4 MB, which QEMU loads programs into.
+[[memory]]
+name = "ssram1"
+base = 0x1000_0000
+size = 0x40_0000
+aliases = [0x0000_0000]
+
+# SSRAM2, 2 MB.
+[[memory]]
+name = "ssram2"
+base = 0x3800_0000
+size = 0x20_0000
+aliases = [0x2800_0000]
+
+# Internal SRAM, 32 KB.
+[[memory]]
+name = "iram"
+base = 0x3000_0000
+size = 0x8000
+aliases = [0x2000_0000]

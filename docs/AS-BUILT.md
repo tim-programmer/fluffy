@@ -3,7 +3,7 @@
 What exists today, and where it differs from [DESIGN.md](DESIGN.md). Update this with
 every change that affects behaviour, structure, accuracy or known gaps.
 
-Last updated: 2026-12-18
+Last updated: 2026-12-19
 
 ## Status
 
@@ -17,7 +17,9 @@ Last updated: 2026-12-18
 | M5 Boards, SVD and the C interface | Done. Both exit tests pass |
 | M6 Cortex-M4 integer | Done. Random sequences agree with QEMU |
 | M7 Cortex-M4 FPU and timing | Done. Random sequences agree with an nRF52840 bit for bit, and all 242 timing probes agree cycle for cycle |
-| M8 to M12 | Not started |
+| M8 Cortex-M33 baseline | Random sequences and the system test agree with the MCXN947 and with QEMU. FreeRTOS not yet run |
+| M9 TrustZone and extensions | Secure and Non-secure code call each other, and illegal accesses fault, as on the MCXN947, line for line. The coprocessor interface and custom instructions run a sample coprocessor added as a vendor model |
+| M10 to M13 | Not started |
 
 ## What exists
 
@@ -45,6 +47,13 @@ Last updated: 2026-12-18
   saved at once or late (lazy stacking), and `EXC_RETURN` values for them. Arithmetic is
   Fluffy's own bit-exact software floating point in `fpu.cpp`, so results do not depend on
   the host. `fluffy run --core cortex-m4` and board files with `fpu = true` have it.
+- The same `Cpu` as a Cortex-M33 in Secure state: Armv8-M Mainline with the DSP extension and
+  FPv5-SP. It adds load-acquire and store-release (`LDA`, `STL`, `LDAEX`, `STLEX`), `TT`
+  and `TTT`, `VSEL`, `VMAXNM`, `VMINNM`, `VRINT` and `VCVT` with a rounding mode given, the
+  PMSAv8 MPU (`mpu.hpp`), the stack limits `MSPLIM` and `PSPLIM` with their UsageFault,
+  `CONTROL.SFPA`, the Armv8-M `FPCCR` bits and the `ID_*` registers as the MCXN947 reads
+  them. `fluffy run --core cortex-m33`, `boards/mps2-an505.toml` (QEMU's board) and
+  `hw/mcxn947/board.toml` have it. Non-secure state and the SAU come in M9.
 - `fluffy_board` library: `Board`, built from a `BoardSpec` that a board file or code
   describes; readers for board files (a TOML subset) and SVD files (a small XML reader);
   and the loader for vendor model libraries. `GenericBoard` is a built-in description: a
@@ -64,12 +73,30 @@ Last updated: 2026-12-18
 - `tests/firmware/compare_v7m.c`: random Armv7E-M sequences, compared with QEMU and with the
   nRF52840. See Verification against QEMU. `tests/firmware/system_v7m.c` checks the M4's system registers,
   and `tests/firmware/fp_v7m.c` the FPU's.
+- `hw/mcxn947`: programs run from RAM on an FRDM-MCXN947 through NXP's LinkServer, which
+  relays their semihosting output. `capture.sh` keeps it in `hw/captures`, and the tests
+  replay it on `hw/mcxn947/board.toml`. `tests/firmware/common/build_m33.sh` builds such
+  programs, for that board or for QEMU's `mps2-an505`, with `start_ram.S` in place of the C
+  library's start file. `tests/firmware/system_v8m.c` prints what the PMSAv8 MPU and the
+  stack limits do, `tests/firmware/security_v8m.c` what Secure and Non-secure code do to
+  each other, and `tests/firmware/coprocessor_v8m.c` how coprocessor instructions fault.
+- The Security extension (`src/core/cpu_security.cpp`): Secure and Non-secure states, the SAU
+  and an IDAU described by the board file, `SG`, `BXNS`, `BLXNS`, `FNC_RETURN`, `TT` and its
+  variants, `VLSTM` and `VLLDM`, SecureFault, the banked registers and their Non-secure
+  aliases at `0xE002E000`, both SysTicks, `NSACR`, `ITNS`, `AIRCR.PRIS`, `BFHFNMINS` and the
+  additional state context with its integrity signature.
+- The coprocessor interface and custom instructions (`src/core/cpu_coprocessor.cpp`):
+  `MCR`, `MRC`, `MCRR`, `MRRC` and `CDP` and their `2` forms, and `CX1` to `CX3` and `VCX1`
+  to `VCX3` with their accumulating and dual forms. A `Coprocessor` attached to a core, or a
+  vendor model, does the work. See [BOARDS.md](BOARDS.md).
 - `bench`: a build target that measures speed.
 - Unit tests using GoogleTest. Firmware tests need the Arm toolchain. `tests/sample_timer.hpp` is an example vendor peripheral.
 - `libfluffy.so`: the C interface in `include/fluffy/fluffy.h`. It exports only C
   functions. `include/fluffy/model.h` is the interface for vendor model libraries.
 - `examples/vendor-timer`: a vendor peripheral from an SVD file and a C model, built
   outside the main source. The tests build it and run firmware that uses it.
+- `examples/vendor-coprocessor`: a sample coprocessor and set of custom instructions as a
+  vendor model. The tests build it and check what `coprocessor_v8m.c` prints with it.
 - `System` hooks: access hooks, problem handlers for unmapped, forbidden and unmodelled
   accesses, region permissions, host-owned memory, and map changes during a run. `Cpu` has
   code hooks, an exception hook and an instruction limit.
@@ -135,6 +162,13 @@ the same area of code:
 | 2026-12-18 | A fault while saving late leaves `LSPACT` set, so the instruction starts the save again after the fault | As QEMU does, and as TI's Cortex-M4F documentation describes. Not yet checked on hardware |
 | 2026-12-18 | Exception entry clears `CONTROL.FPCA`, and tail-chaining too. The frame's reserved word is not written | Armv7-M's rules. The reserved word's value is not defined |
 | 2026-12-18 | GDB sees D0 to D15 and `FPSCR`, in the standard `org.gnu.gdb.arm.vfp` feature | GDB makes S0 to S31 from them, as for other Cortex-M4 targets |
+| 2026-12-19 | The registers of the running security state are the core's ordinary ones, and the other state's are swapped in when the state changes | Nothing that runs in one state pays for the other |
+| 2026-12-19 | The IDAU is a list of regions in the board file | Vendors' IDAUs are fixed maps. The MCXN947's was read with `TT` |
+| 2026-12-19 | Where the current state may fetch and access data is kept as one range each, found again only when the address leaves it | The checks then cost one comparison. Fetches are checked only when the code page changes, as code pages are cached only if all of the page may be run |
+| 2026-12-19 | The run loop is built separately for cores with the Security extension | Cores without it run no check at all. Keeping the checks in one loop slowed the M0+ by 6% |
+| 2026-12-19 | Coprocessor instructions are decoded when they run, not ahead | Whether a number is a coprocessor or custom instructions is the core's configuration, and the decoded instruction cache is shared |
+| 2026-12-19 | A coprocessor is one `execute` call with the whole instruction, and models reach it through `add_coprocessor` in version 2 of `model.h` | One call covers every instruction kind, and the structure can grow |
+| 2026-12-19 | `VLSTM` saves the floating-point state at once, not at the first Non-secure floating-point instruction | What the program sees is the same. Only the memory written and its timing differ |
 
 ## Timing status
 
@@ -161,6 +195,7 @@ Each rule is listed here as published, measured or estimated.
 | Cortex-M4 | Exception entry, return and tail-chaining, with and without floating-point state, saved at once or late | Measured on an nRF52840 |
 | Cortex-M4 | Code fetched from the system bus (`0x20000000`), flash wait states and caches | Not modelled: fetches take no time |
 | Cortex-M4 | Late arrival, preemption, interrupts during long instructions, sleep, SysTick and device interrupts | The M0+ figures. Estimated |
+| Cortex-M33 | Everything, including the new instructions | The Cortex-M4 rules. Estimated until M10 |
 
 ### Cortex-M4 timing
 
@@ -260,7 +295,7 @@ back to the bootloader. `run.sh` copies a UF2 file to the drive and reads the re
 On Fluffy the same ELF starts from its own vectors and writes its results with
 semihosting. The results must be identical.
 
-- `compare`: `compare_v7m.c` built with `REAL_M4`, which allows what QEMU gets wrong. Ten
+- `compare`: `compare_v7m.c` built with `REAL_HW`, which allows what QEMU gets wrong. Ten
   seeds of 4,096 sequences agree exactly, with the FPU.
 - `itblock`: 13 cases of barriers in `IT` blocks.
 - `timing`: 242 probes of instruction and exception timing, read with the DWT cycle counter.
@@ -276,6 +311,71 @@ All agree exactly and are replayed by the tests. Found this way:
   architecture.
 - All of the timing rules above. The published figures were wrong for `MLA` (1 cycle, not
   2), and said nothing of overlap.
+
+### MCXN947
+
+`hw/mcxn947` runs programs from RAM on the primary core of an FRDM-MCXN947, a Cortex-M33
+r0p4 in Secure state, through LinkServer. Its output must match Fluffy's on
+`hw/mcxn947/board.toml`.
+
+- `compare_v7m.c` built for the Cortex-M33 with `REAL_HW`: ten seeds of 4,096 sequences
+  agree exactly. Sequences also use what Armv8-M adds, a random `CONTROL.SFPA`, and in a
+  quarter of them `MSPLIM` just below the stack.
+- `system_v8m.c`: the PMSAv8 registers, permissions, overlapping regions, execute-never,
+  `PRIVDEFENA`, and every way an instruction or exception entry can meet a stack limit.
+
+Found this way:
+
+- `RBAR` keeps every bit and `RLAR` clears bit 4. The aliases `RBAR_A1` to `A3` reach
+  regions 1 to 3 of `RNR`'s group of four, not `RNR` plus 1 to 3.
+- Device memory can be executed.
+- An instruction that would take SP below its limit changes nothing: not memory, not SP,
+  not the flags. `MSR` to `MSP` or `PSP` is not checked.
+- When exception entry meets the limit, the core writes the frame's xPSR, then its return
+  address, then stops at the first word below the limit. SP is left at the limit, and the
+  UsageFault is taken before the exception that was entering, which stays pending.
+- `VPUSH` sets `FPCA` before its limit check, so its fault's frame has room for
+  floating-point state.
+- Late saving needs only `LSPEN`, unlike the Cortex-M4. If the room left for the state is
+  below the limit, `FPCCR.SPLIMVIOL` is set and the late save writes nothing.
+- `FPCCR.UFRDY` is set when a UsageFault could be taken.
+- A floating-point instruction sets `FPCA`, and starts a new context if `FPCA` or `SFPA` was
+  clear. A save at entry or a late save clears S0 to S15 and `FPSCR`.
+- An `ISB` in an `IT` block does not end it, unlike the Cortex-M4.
+- `STREX` succeeds after any `LDREX`, as on the Cortex-M4.
+- `CCR` resets to `0x201`. LinkServer leaves the boot ROM's masks, SysTick and vector
+  catches in place, which `start_ram.S` undoes.
+
+`security_v8m.c`, built with `-mcmse` and `mcxn947_security.ld`, runs Non-secure code from
+the Non-secure alias of RAM, with an SAU region for it and a Non-secure callable region of
+veneers in RAMX. It calls between the states, faults in every way it can, reads each banked
+register through both aliases from both states, and takes interrupts across the states.
+`coprocessor_v8m.c` runs coprocessor instructions on coprocessors that are absent or not
+enabled. Found this way:
+
+- The IDAU: `TT` gives each 256 MB a region numbered by its top four bits. The odd ones are
+  Secure, except `0x10000000`; `0xE0000000` is exempt. The SAU has 8 regions.
+- `BLXNS` stores the return address and a partial `RETPSR` on the Secure stack, and sets LR
+  to `0xFEFFFFFF`. Non-secure code called from a Secure handler sees `IPSR` 1. `SG` from
+  Non-secure code clears bit 0 of LR.
+- A Non-secure load or store of Secure memory is a SecureFault with `AUVIOL` and `SFAR`. A
+  Non-secure branch to Secure code that is not an `SG` in a callable region is `INVEP`, with
+  the target as the stacked PC. A Secure `BX` to a Non-secure address with bit 0 clear is
+  `INVTRAN`, before `INVSTATE`, with the stacked xPSR's T bit clear.
+- With `BFHFNMINS` clear, a Non-secure fault that cannot be taken escalates to the Secure
+  HardFault. `NSACR` refusing coprocessor 10 makes Non-secure floating point a Secure
+  UsageFault, `NOCP`.
+- Non-secure code reads the `0xE002E000` aliases as zero, and its writes to the SAU are
+  ignored. Non-secure `SHCSR` cannot enable BusFault. Non-secure `FPCCR` hides `S`, `HFRDY`,
+  `BFRDY` and `SFRDY`. There are two SysTicks, with `CALIB` zero.
+- A Non-secure interrupt taken from Secure code stacks the additional state context: the
+  integrity signature `0xFEFA125B` (`0xFEFA125A` with a floating-point frame), a reserved
+  word left unwritten, then R4 to R11 under the basic frame. The Non-secure handler starts
+  with R0 to R12 cleared. A Secure interrupt that tail-chains to a Non-secure one stacks it
+  then.
+- `CPACR` and `NSACR` keep the bits of coprocessor 0 alone, which is NXP's PowerQuad.
+  Every coprocessor instruction for an absent or disabled coprocessor, `LDC` and `STC`
+  included, is a `NOCP` UsageFault.
 
 ## Verification against QEMU
 
@@ -295,6 +395,14 @@ Each starts with random registers, `FPSCR` modes and flags, `CPACR`, `FPCCR` and
 `CONTROL.FPCA`, so frames saved at once or late are compared too, along with `FPCCR` and
 `FPCAR`. Thirty seeds of 4,096 sequences agree, and seeds 1 to 10 are kept as captures.
 
+Built for the Cortex-M33 (`qemu-m33-seed*.txt`), the same program runs on QEMU's
+`mps2-an505` in Secure state, and Fluffy on `boards/mps2-an505.toml`. Ten seeds of 4,096
+sequences agree. `system_v8m.c` agrees too (`qemu-m33-system.txt`), leaving out what QEMU
+does differently from the MCXN947: it ignores an `RNR` too large, keeps `RLAR` bit 4, sets
+the flags of a `SUBS` that the stack limit stops, ignores `STKOFHFNMIGN`, writes none of a
+frame that meets the limit, keeps S0 to S15 after a late save, and does not set `FPCA` for
+a floating-point instruction when `SFPA` is already set.
+
 `system_v7m.c` also passes on QEMU, except for the cycle counter, which QEMU lacks.
 `fp_v7m.c` passes on both, and the tests run it on QEMU when it is installed.
 
@@ -304,7 +412,7 @@ Found this way:
 - A new floating-point context took only the modes from `FPDSCR`, leaving old flags.
 - A fault while saving late cleared `LSPACT`, so the save was not tried again.
 
-Where QEMU differs from the Cortex-M4, so the generator avoids it unless `REAL_M4` is set:
+Where QEMU differs from the Cortex-M4, so the generator avoids it unless `REAL_HW` is set:
 `LSPEN` without `ASPEN`, `STREX` to another address than the `LDREX`, and `ISB` in an `IT`
 block. See nRF52840 above.
 
@@ -329,6 +437,13 @@ found. Hooks, board files and the M4 changed nothing measurable. The same progra
 the M4 runs at about 83 million, down from about 98 before its timing was measured: noting
 each load, store and branch for the next instruction costs about 15%.
 A simple loop runs at about 145 million. Link-time optimisation accounts for about 40%.
+
+The same program on the Cortex-M33 runs at about 84 million. The stack limit checks cost
+the M4 nothing measurable.
+
+At M9, the M0+ and M4 run as fast as at M7, within 1%: the run loop for cores with the
+Security extension is separate, and the data check costs one comparison. The M33 with the
+Security extension runs the program at about 80 to 82 million, in Secure state.
 
 Two busy cores run at about 27 million instructions per second in total, five times slower
 than one. Each core can run ahead only to the other's next step, so they take turns about a
@@ -363,6 +478,17 @@ Primary core, access port 0:
 | `MPU_TYPE` | `0x00000800` | 8 regions |
 | `SAU_TYPE` | `0x00000008` | 8 regions |
 | `DWT_CTRL` | `0x40000001` | 4 comparators, cycle counter present |
+
+Read by programs in Secure state, through LinkServer: `ID_PFR0` `0x30`, `ID_DFR0`
+`0x00200000`, `ID_MMFR0` `0x00101F40`, `ID_MMFR2` `0x01000000`, `ID_ISAR0` to `ID_ISAR5`
+`0x01141110 0x02212000 0x20232232 0x01111131 0x01310132 0`, `MVFR1` `0x11000011`, `MVFR2`
+`0x40`, `ICTR` `4`. `CCR` resets to `0x201`, and keeps bits 1, 3, 4, 8 and 10. `FPCCR`
+resets to `0xC0000004`. Priorities have 3 bits. RAM is at `0x30000000` (Secure) and
+`0x20000000` (Non-secure).
+
+`LinkServer run --mode semihost` loads a program into RAM and relays its output. Its reset
+only sets SP and PC, it sets `DEMCR`'s vector catches, and it does not support
+`SYS_EXIT_EXTENDED`. Occasionally a run prints nothing; running it again works.
 
 The secondary core, access port 1, did not answer register reads, probably because it
 had not been released from reset. NXP's datasheet lists no optional features for it,
@@ -423,7 +549,22 @@ either would wipe the bootloader.
   device interrupts use the M0+ rules.
 - Unaligned accesses that go over the bus rather than to direct memory are made as single
   bytes, so they take longer than on a Cortex-M4.
-- The Cortex-M33 (M8 onwards) is not built. Asking for one fails.
+- `FPCCR.TS`, `CLRONRET` and `CLRONRETS` are kept but have no effect.
+- `VLSTM` saves at once rather than late (see Decisions).
+- `LDC` and `STC` for a coprocessor that is present and enabled are UNDEFINSTR UsageFaults,
+  and its other instructions take one cycle and what the coprocessor adds. Neither is
+  measured: the MCXN947's one coprocessor, PowerQuad, is not modelled, and is never enabled
+  by the tests.
+- Custom instructions are checked against the encodings the GNU assembler makes, not
+  against a core: the MCXN947's Cortex-M33 r0p4 has none. For `VCX`, `CPACR` for the
+  coprocessor is checked before the FPU's.
+- The C interface cannot attach a coprocessor or describe an IDAU. Board files and vendor
+  models can.
+- The MCXN947 forces a HardFault on exception entry when software leaves `SFPA`, `FPCA` and
+  `ASPEN` inconsistent, or clears `FPCCR.S` with `FPCA` set. Fluffy does not.
+- The M33's timing is the M4's, unmeasured. Its second, smaller core is not modelled yet
+  (M10).
+- FreeRTOS has not yet been run on the Cortex-M33, which M8 requires.
 - The M4's `ID_*` feature registers read as zero.
 - An exclusive monitor belongs to its core. A store by another core does not clear it.
 - Bit-band aliases are reached by single loads and stores, not `LDM` and `STM`.

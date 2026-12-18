@@ -40,6 +40,37 @@ struct fluffy_event {
   fluffy::Event event{[this] { callback(user); }};
 };
 
+// A model's coprocessor, as one core sees it.
+struct ModelCoprocessor final : fluffy::Coprocessor {
+  ModelCoprocessor(fluffy_coprocessor_fn h, void* u) : handler(h), user(u) {}
+  bool execute(fluffy::CoprocessorCall& call) override {
+    fluffy_coprocessor_call out{
+        .size = sizeof(fluffy_coprocessor_call),
+        .kind = static_cast<std::uint32_t>(call.kind),
+        .coprocessor = call.number,
+        .flags = (call.two ? FLUFFY_CP_TWO : 0U) | (call.dual ? FLUFFY_CP_DUAL : 0U) |
+                 (call.to_flags ? FLUFFY_CP_TO_FLAGS : 0U) | (call.secure ? FLUFFY_CP_SECURE : 0U) |
+                 (call.privileged ? FLUFFY_CP_PRIVILEGED : 0U),
+        .opc1 = call.opc1,
+        .opc2 = call.opc2,
+        .crd = call.crd,
+        .crn = call.crn,
+        .crm = call.crm,
+        .imm = call.imm,
+        .d = call.d,
+        .n = call.n,
+        .m = call.m,
+        .stall = 0,
+    };
+    if (handler(user, &out) != FLUFFY_MODEL_OK) return false;
+    call.d = out.d;
+    call.stall = out.stall;
+    return true;
+  }
+  fluffy_coprocessor_fn handler;
+  void* user;
+};
+
 // One loaded peripheral. Its library is closed only after everything else is gone.
 struct fluffy_model final : fluffy::Peripheral {
   fluffy_model(fluffy::Board& b, const fluffy::PeripheralSpec& s,
@@ -73,6 +104,7 @@ struct fluffy_model final : fluffy::Peripheral {
   std::deque<fluffy_register> registers;
   std::deque<fluffy_event> events;
   std::deque<fluffy::Signal> outputs;
+  std::deque<ModelCoprocessor> coprocessors;
   fluffy_model_instance instance{};
 };
 
@@ -211,6 +243,20 @@ void log(fluffy_model* model, const char* message) {
   }
 }
 
+int add_coprocessor(fluffy_model* model, std::uint32_t number, fluffy_coprocessor_fn handler,
+                    void* user) {
+  if (model == nullptr || handler == nullptr || number >= 8) return FLUFFY_MODEL_ERROR_ARGUMENT;
+  const CoreConfig& core = model->board.spec().core;
+  if ((core.coprocessors >> number & 1) == 0) return FLUFFY_MODEL_ERROR_ARGUMENT;
+  try {
+    ModelCoprocessor& coprocessor = model->coprocessors.emplace_back(handler, user);
+    for (const unsigned n : model->spec.cores) model->board.cpu(n).attach(number, &coprocessor);
+  } catch (const std::exception&) {
+    return FLUFFY_MODEL_ERROR_FAILED;
+  }
+  return FLUFFY_MODEL_OK;
+}
+
 constexpr fluffy_model_host kHost{
     .size = sizeof(fluffy_model_host),
     .version = FLUFFY_MODEL_VERSION,
@@ -228,6 +274,7 @@ constexpr fluffy_model_host kHost{
     .options = options,
     .name = name,
     .log = log,
+    .add_coprocessor = add_coprocessor,
 };
 
 }  // namespace

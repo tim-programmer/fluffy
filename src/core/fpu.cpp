@@ -136,6 +136,9 @@ std::uint32_t round(bool sign, int exp, std::uint64_t mant, bool sticky, std::ui
       break;
     case Rounding::Zero:
       break;
+    case Rounding::TiesAway:
+      up = half;
+      break;
   }
   kept += up ? 1 : 0;
   if (tiny && inexact) fpscr |= kUnderflow;
@@ -148,7 +151,7 @@ std::uint32_t round(bool sign, int exp, std::uint64_t mant, bool sticky, std::ui
       return sign_bit | largest;
     }
     fpscr |= kOverflow | kInexact;
-    const bool to_infinity = mode == Rounding::Nearest ||
+    const bool to_infinity = mode == Rounding::Nearest || mode == Rounding::TiesAway ||
                              (mode == Rounding::PlusInfinity && !sign) ||
                              (mode == Rounding::MinusInfinity && sign);
     return sign_bit |
@@ -385,6 +388,9 @@ std::uint32_t to_fixed(std::uint32_t a, bool is_unsigned, unsigned size, unsigne
           break;
         case Rounding::Zero:
           break;
+        case Rounding::TiesAway:
+          up = half;
+          break;
       }
       magnitude = kept + (up ? 1 : 0);
     }
@@ -430,6 +436,79 @@ std::uint32_t from_fixed(std::uint32_t value, bool is_unsigned, unsigned size, u
   const bool sign = number < 0;
   const auto magnitude = static_cast<std::uint64_t>(sign ? -number : number);
   return round(sign, -static_cast<int>(fraction), magnitude, false, fpscr, mode);
+}
+
+std::uint32_t round_to_integral(std::uint32_t a, Rounding mode, bool exact,
+                                std::uint32_t& fpscr) {
+  const Value v = unpack(a, fpscr);
+  if (is_nan(v)) return nan_result(v, a, fpscr);
+  if (v.type == Type::Zero) return signed_zero(v.sign);
+  if (v.type == Type::Infinity || v.exp >= 0) return a;  // Already integral.
+  // Whole is the integer part, and half and sticky the fraction's top bit and the rest.
+  const int drop = -v.exp;
+  const std::uint64_t whole = drop < 64 ? v.mant >> drop : 0;
+  const bool half = drop <= 64 && (v.mant >> (drop - 1) & 1) != 0;
+  const bool sticky = drop > 64 || (v.mant & ((std::uint64_t{1} << (drop - 1)) - 1)) != 0;
+  bool up = false;
+  switch (mode) {
+    case Rounding::Nearest:
+      up = half && (sticky || (whole & 1) != 0);
+      break;
+    case Rounding::PlusInfinity:
+      up = (half || sticky) && !v.sign;
+      break;
+    case Rounding::MinusInfinity:
+      up = (half || sticky) && v.sign;
+      break;
+    case Rounding::Zero:
+      break;
+    case Rounding::TiesAway:
+      up = half;
+      break;
+  }
+  if (exact && (half || sticky)) fpscr |= kInexact;
+  const std::uint64_t result = whole + (up ? 1 : 0);
+  if (result == 0) return signed_zero(v.sign);
+  std::uint32_t ignored = fpscr;  // Exact, as the result has at most 24 bits.
+  return round(v.sign, 0, result, false, ignored, Rounding::Zero);
+}
+
+namespace {
+
+// maxNum and minNum: a quiet NaN gives way to a number. Otherwise NaNs are handled as by
+// any other operation, and +0 is greater than -0.
+std::uint32_t max_or_min(std::uint32_t a, std::uint32_t b, bool max, std::uint32_t& fpscr) {
+  Value va = unpack(a, fpscr);
+  Value vb = unpack(b, fpscr);
+  if (va.type == Type::Quiet && !is_nan(vb)) {
+    a = max ? infinity(true) : infinity(false);
+    va = unpack(a, fpscr);
+  } else if (vb.type == Type::Quiet && !is_nan(va)) {
+    b = max ? infinity(true) : infinity(false);
+    vb = unpack(b, fpscr);
+  }
+  std::uint32_t result = 0;
+  if (nans(std::array{va, vb}, std::array{a, b}, fpscr, result)) return result;
+  if (va.type == Type::Zero && vb.type == Type::Zero) {
+    return signed_zero(max ? va.sign && vb.sign : va.sign || vb.sign);
+  }
+  // Flushed denormals count as zeros.
+  const auto x = std::bit_cast<float>(va.type == Type::Zero ? a & kSign : a);
+  const auto y = std::bit_cast<float>(vb.type == Type::Zero ? b & kSign : b);
+  const bool first = max ? x > y : x < y;
+  const Value& chosen = first ? va : vb;
+  if (chosen.type == Type::Zero) return signed_zero(chosen.sign);
+  return first ? a : b;
+}
+
+}  // namespace
+
+std::uint32_t max_number(std::uint32_t a, std::uint32_t b, std::uint32_t& fpscr) {
+  return max_or_min(a, b, true, fpscr);
+}
+
+std::uint32_t min_number(std::uint32_t a, std::uint32_t b, std::uint32_t& fpscr) {
+  return max_or_min(a, b, false, fpscr);
 }
 
 std::uint16_t to_half(std::uint32_t a, std::uint32_t& fpscr) {

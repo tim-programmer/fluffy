@@ -14,6 +14,9 @@ std::string_view validate(const CoreConfig& config) noexcept {
   if (!m33 && config.trustzone) return "TrustZone requires Cortex-M33";
   if (!m33 && config.coprocessors) return "the coprocessor interface requires Cortex-M33";
   if (!m33 && config.custom_instructions) return "custom instructions require Cortex-M33";
+  if ((config.custom_instructions & ~config.coprocessors) != 0) {
+    return "custom instructions use coprocessor numbers the core has";
+  }
   if (m0plus && config.irq_count > 32) return "Cortex-M0+ supports at most 32 interrupts";
   if (m4 && config.irq_count > 240) return "Cortex-M4 supports at most 240 interrupts";
   if (m33 && config.irq_count > 480) return "Cortex-M33 supports at most 480 interrupts";
