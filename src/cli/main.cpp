@@ -6,12 +6,14 @@
 #include <exception>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "board/generic_board.hpp"
+#include "board/board.hpp"
+#include "board/svd.hpp"
 #include "host/elf.hpp"
 #include "host/gdb_session.hpp"
 #include "host/semihosting.hpp"
@@ -28,19 +30,28 @@ constexpr int kFirmwareStuck = 126;
 
 constexpr const char* kUsage =
     "usage: fluffy run [options] <firmware.elf>\n"
+    "       fluffy svd <file.svd> [<peripheral> [<prefix>]] [-o <header.h>]\n"
     "       fluffy --version | --help\n"
     "\n"
-    "Runs firmware on a generic Cortex-M0+ board and exits with its exit code.\n"
+    "Runs firmware and exits with its exit code. Without --board, the board is a generic\n"
+    "one with Cortex-M0+ cores.\n"
     "\n"
-    "  --cores <n>       number of cores, from 1 to 8. The first one starts the others\n"
+    "  --board <file>    the board, described in a TOML file. See docs/BOARDS.md\n"
+    "  --cores <n>       number of cores on the generic board, from 1 to 8. The first one\n"
+    "                    starts the others\n"
     "  --gdb <port>      wait for GDB on this local port, and let it control the run\n"
     "  --max-cycles <n>  stop after this many cycles, with exit code 124\n"
-    "  --stats           print instruction and cycle counts to standard error\n";
+    "  --stats           print instruction and cycle counts to standard error\n"
+    "\n"
+    "fluffy svd lists the peripherals in an SVD file or, given one, writes a C header\n"
+    "declaring its registers for include/fluffy/model.h. Names start with <prefix>, which\n"
+    "is the peripheral's name and an underscore if not given.\n";
 
 struct Options {
   std::string path;
   Cycle max_cycles = kNever;
-  unsigned cores = 1;
+  std::optional<unsigned> cores;
+  std::string board;
   std::optional<std::uint16_t> gdb_port;
   bool stats = false;
 };
@@ -60,7 +71,9 @@ std::optional<Options> parse(const std::vector<std::string_view>& args) {
     } else if (arg == "--max-cycles" && i + 1 < args.size()) {
       if (!parse_number(args[++i], options.max_cycles)) return std::nullopt;
     } else if (arg == "--cores" && i + 1 < args.size()) {
-      if (!parse_number(args[++i], options.cores)) return std::nullopt;
+      if (!parse_number(args[++i], options.cores.emplace())) return std::nullopt;
+    } else if (arg == "--board" && i + 1 < args.size()) {
+      options.board = args[++i];
     } else if (arg == "--gdb" && i + 1 < args.size()) {
       if (!parse_number(args[++i], options.gdb_port.emplace())) return std::nullopt;
     } else if (!arg.starts_with('-') && options.path.empty()) {
@@ -69,7 +82,7 @@ std::optional<Options> parse(const std::vector<std::string_view>& args) {
       return std::nullopt;
     }
   }
-  if (options.path.empty()) return std::nullopt;
+  if (options.path.empty() || (options.cores && !options.board.empty())) return std::nullopt;
   return options;
 }
 
@@ -86,13 +99,38 @@ int run(const Options& options) {
     return kCannotRun;
   }
 
-  if (options.cores == 0 || options.cores > GenericBoard::kMaxCores) {
+  const unsigned cores = options.cores.value_or(1);
+  if (cores == 0 || cores > GenericBoard::kMaxCores) {
     std::fprintf(stderr, "fluffy: --cores must be from 1 to %u\n", GenericBoard::kMaxCores);
     return kCannotRun;
   }
-  GenericBoard board({.core = {.mpu = true}, .cores = options.cores, .uart_output = [](char c) {
-                        std::fputc(c, stdout);
-                      }});
+  Board* described = nullptr;  // For warnings, which can name what was accessed.
+  Board::Options board_options{
+      .uart_output = [](char c) { std::fputc(c, stdout); },
+      .warn =
+          [&](const AccessProblem& p) {
+            const bool unmapped = p.kind == AccessProblem::Kind::Unmapped;
+            std::fflush(stdout);
+            std::fprintf(stderr, "fluffy: warning: %s %s of %u bytes at 0x%08X (%s), ignored\n",
+                         unmapped ? "unmapped" : "unmodelled", p.write ? "write" : "read",
+                         static_cast<unsigned>(p.size), p.addr,
+                         described == nullptr ? "?" : described->describe(p.addr).c_str());
+          }};
+  std::unique_ptr<Board> created;
+  try {
+    if (options.board.empty()) {
+      created =
+          std::make_unique<Board>(GenericBoard::describe({.core = {.mpu = true}, .cores = cores}),
+                                  std::move(board_options));
+    } else {
+      created = std::make_unique<Board>(load_board(options.board), std::move(board_options));
+    }
+  } catch (const BoardFileError& error) {
+    std::fprintf(stderr, "fluffy: %s\n", error.what());
+    return kCannotRun;
+  }
+  Board& board = *created;
+  described = &board;
   Semihosting semihosting(board.system(), [](std::string_view text) {
     std::fwrite(text.data(), 1, text.size(), stdout);
   });
@@ -155,6 +193,54 @@ int run(const Options& options) {
   return kFirmwareStuck;
 }
 
+int svd(std::vector<std::string_view> args) {
+  std::string output;
+  for (std::size_t i = 0; i + 1 < args.size(); ++i) {
+    if (args[i] == "-o") {
+      output = args[i + 1];
+      args.erase(args.begin() + static_cast<std::ptrdiff_t>(i),
+                 args.begin() + static_cast<std::ptrdiff_t>(i) + 2);
+      break;
+    }
+  }
+  if (args.empty() || args.size() > 3 || (args.size() == 1 && !output.empty())) {
+    std::fputs(kUsage, stderr);
+    return 2;
+  }
+  try {
+    const SvdDevice device = load_svd(std::string(args[0]));
+    if (args.size() == 1) {
+      for (const SvdPeripheral& p : device.peripherals) {
+        std::printf("%-24s 0x%08X  %zu registers\n", p.name.c_str(), p.base, p.registers.size());
+      }
+      return 0;
+    }
+    const SvdPeripheral* peripheral = device.find(args[1]);
+    if (peripheral == nullptr) {
+      std::fprintf(stderr, "fluffy: there is no peripheral %.*s in %.*s\n",
+                   static_cast<int>(args[1].size()), args[1].data(),
+                   static_cast<int>(args[0].size()), args[0].data());
+      return kCannotRun;
+    }
+    const std::string prefix = args.size() == 3 ? std::string(args[2]) : peripheral->name + "_";
+    const std::string header = svd_to_c(*peripheral, prefix);
+    if (output.empty()) {
+      std::fputs(header.c_str(), stdout);
+      return 0;
+    }
+    std::ofstream file(output, std::ios::binary);
+    file << header;
+    if (!file.flush()) {
+      std::fprintf(stderr, "fluffy: cannot write %s\n", output.c_str());
+      return kCannotRun;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "fluffy: %s\n", e.what());
+    return kCannotRun;
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -167,6 +253,7 @@ int main(int argc, char** argv) {
     std::fputs(kUsage, stdout);
     return 0;
   }
+  if (!args.empty() && args[0] == "svd") return svd({args.begin() + 1, args.end()});
   if (!args.empty() && args[0] == "run") {
     if (const auto options = parse({args.begin() + 1, args.end()})) {
       try {

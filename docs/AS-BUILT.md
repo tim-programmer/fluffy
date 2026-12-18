@@ -13,23 +13,29 @@ Last updated: 2026-12-18
 | M1 System skeleton | Done |
 | M2 Cortex-M0+ behaviour | Done |
 | M3 Cortex-M0+ timing | Done. CI passed with GCC, Clang and the sanitizers |
-| M4 Multi-core and GDB | Done. One rare timing difference remains: see Known gaps |
-| M5 to M12 | Not started |
+| M4 Multi-core and GDB | Done. CI passed. One rare timing difference remains: see Known gaps |
+| M5 Boards, SVD and the C interface | Done. Both exit tests pass |
+| M6 to M12 | Not started |
 
 ## What exists
 
 - CMake build with GCC, Clang and sanitizer presets.
 - `fluffy_core` library holding per-core configuration and its validation.
-- `fluffy run`, which exits with the firmware's exit code. `--cores` sets the number of
-  cores, and `--gdb` waits for GDB.
+- `fluffy run`, which exits with the firmware's exit code. `--board` takes a board file,
+  `--cores` sets the number of cores on the generic board, and `--gdb` waits for GDB.
+- `fluffy svd`, which lists an SVD file's peripherals or writes a C header of one's
+  registers. See [BOARDS.md](BOARDS.md).
 - `src/core/bus.hpp`: the contract between a bus master, such as a CPU, and the system.
 - `fluffy_system` library: deterministic scheduler, event queue, per-master memory
   maps, arbitration, memory, interrupt signals, the declarative peripheral API, and
   `CallbackDevice` for devices made of a read and a write function.
 - `Cpu` in `fluffy_core`: the Cortex-M0+ with NVIC, SysTick, MPU, single-cycle I/O port,
   faults and sleep modes. `fluffy run` has the MPU but no I/O port.
-- `fluffy_board` library: a generic board with a UART at MPS2 addresses, and from one to
-  eight cores. `CoreControl` at `0x4001F000` lets the cores identify, start, stop and
+- `fluffy_board` library: `Board`, built from a `BoardSpec` that a board file or code
+  describes; readers for board files (a TOML subset) and SVD files (a small XML reader);
+  and the loader for vendor model libraries. `GenericBoard` is a built-in description: a
+  UART at MPS2 addresses, and from one to eight cores. `boards/generic.toml` is the same
+  board as a file. `CoreControl` at `0x4001F000` lets the cores identify, start, stop and
   interrupt each other. Its layout is Fluffy's own, described in `core_control.hpp`.
 - `fluffy_host` library: ELF loader, semihosting and a GDB server. Firmware can print and
   exit, but cannot open host files.
@@ -39,6 +45,13 @@ Last updated: 2026-12-18
   tests replay the captures of the first three.
 - `bench`: a build target that measures speed.
 - Unit tests using GoogleTest. Firmware tests need the Arm toolchain. `tests/sample_timer.hpp` is an example vendor peripheral.
+- `libfluffy.so`: the C interface in `include/fluffy/fluffy.h`. It exports only C
+  functions. `include/fluffy/model.h` is the interface for vendor model libraries.
+- `examples/vendor-timer`: a vendor peripheral from an SVD file and a C model, built
+  outside the main source. The tests build it and run firmware that uses it.
+- `System` hooks: access hooks, problem handlers for unmapped, forbidden and unmodelled
+  accesses, region permissions, host-owned memory, and map changes during a run. `Cpu` has
+  code hooks, an exception hook and an instruction limit.
 - GitHub Actions workflow.
 
 ### How a cycle works
@@ -70,7 +83,6 @@ the same area of code:
 - Reporting of unpredictable behaviour. Most such encodings are treated as undefined.
 - The NVIC holds 32 interrupts, which is enough for the M0+ only.
 - Exclusive monitors and peripherals acting as bus masters.
-- Choosing what happens on access to an unmodelled register. It always faults.
 - The event queue can allocate if more events are pending than ever before.
 
 ## Decisions
@@ -84,6 +96,12 @@ the same area of code:
 | 2026-12-18 | Board probes run from RAM | Zero wait states, and flash is left alone |
 | 2026-12-18 | GDB sees each core as a thread, and all cores stop and run together | Works with any GDB, and keeps the cores' relative timing exact |
 | 2026-12-18 | Core start and core interrupts through Fluffy's own `CoreControl` | There is no standard. Vendor boards add their own, as the RP2040's SIO would be |
+| 2026-12-18 | Board files are TOML, read by Fluffy's own reader of the subset needed | Readable, with comments, and no new dependency |
+| 2026-12-18 | SVD files are read by Fluffy's own small XML reader | No new dependency, and only a little XML is needed |
+| 2026-12-18 | The C handle is `fluffy_system` | `fluffy` alone clashes with the C++ namespace |
+| 2026-12-18 | Hooks run with the system at the exact cycle, and a hook makes only the addresses it covers slow | Hooked code is marked in the decoded instruction cache, and hooked memory is left out of direct access windows |
+| 2026-12-18 | Everything is built as position-independent code, with `-fno-semantic-interposition` | Needed for the shared library. The flag keeps the speed |
+| 2026-12-18 | Setting a freshly reset core's PC from C skips its vector table | As Unicorn users expect. Firmware still starts from its vectors otherwise |
 
 ## Timing status
 
@@ -164,8 +182,9 @@ Not compared with hardware: device interrupts and `SEVONPEND`.
 
 ## Performance
 
-`cmake --build --preset gcc --target bench` runs about 135 million instructions per second
-on the development machine, down from about 145 at milestone 3. The cause is not yet found.
+`cmake --build --preset gcc --target bench` runs about 135 to 139 million instructions per
+second on the development machine, down from about 145 at milestone 3. The cause is not yet
+found. Hooks and board files changed nothing measurable.
 A simple loop runs at about 145 million. Link-time optimisation accounts for about 40%.
 
 Two busy cores run at about 27 million instructions per second in total, five times slower
@@ -236,6 +255,16 @@ either would wipe the bootloader.
   off by 1 to 3 cycles.
 - Two cores run five times slower than one. See Performance.
 - GDB cannot read peripheral registers, or system registers such as the NVIC and SysTick.
+  Nor can `fluffy_mem_read` in the C interface.
+- Access hooks do not see the core's private space (`0xE0000000` and up), and a hook there
+  is not possible.
+- The exception hook is called at the core's cycle, which may be ahead of the system's.
+- A code hook and a GDB breakpoint at the same address: the breakpoint stops, and the hook
+  is not called for that instruction. `FLUFFY_RUN_UNTIL` uses a breakpoint, so the same
+  applies to its address.
+- Memory unmapped through the C interface stays allocated until the system is closed.
+- Model libraries are loaded with `dlopen`, so only on Linux and similar systems.
+- The board file's `irqs` key for a core-control peripheral holds one line for all cores.
 - The sanitizer build skips the two-core replays with code-only direct memory, which take
   over eight minutes each. `Firmware.SeveralCoresByEveryMemoryPath` covers that path.
 - The M4 board is not yet verified, and has no debugger attached.

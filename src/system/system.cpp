@@ -36,13 +36,29 @@ void System::attach(std::unique_ptr<Device> device) {
 
 System::Port& System::port(PortId id) { return ports_.at(static_cast<std::size_t>(id)); }
 
-void System::map(PortId id, Addr base, std::uint64_t size, Device& device, std::uint32_t offset) {
-  if (device.system_ != this) throw std::invalid_argument("device belongs to another system");
-  if (size == 0 || base % 4 != 0 || size % 4 != 0 || offset % 4 != 0) {
+const System::Port& System::port(PortId id) const {
+  return ports_.at(static_cast<std::size_t>(id));
+}
+
+namespace {
+
+void check_range(Addr base, std::uint64_t size) {
+  if (size == 0 || base % 4 != 0 || size % 4 != 0) {
     throw std::invalid_argument("regions must be word-aligned and not empty");
   }
-  if (base + size > kAddressSpace || offset + size > kAddressSpace) {
+  if (base + size > kAddressSpace) {
     throw std::invalid_argument("region does not fit in the address space");
+  }
+}
+
+}  // namespace
+
+void System::map(PortId id, Addr base, std::uint64_t size, Device& device, std::uint32_t offset,
+                 std::uint8_t permissions) {
+  if (device.system_ != this) throw std::invalid_argument("device belongs to another system");
+  check_range(base, size);
+  if (offset % 4 != 0 || offset + size > kAddressSpace) {
+    throw std::invalid_argument("device offset must be word-aligned and fit the address space");
   }
   auto& regions = port(id).regions;
   const auto next = std::find_if(regions.begin(), regions.end(),
@@ -51,11 +67,120 @@ void System::map(PortId id, Addr base, std::uint64_t size, Device& device, std::
   const bool hits_previous =
       next != regions.begin() && std::prev(next)->base + std::prev(next)->size > base;
   if (hits_next || hits_previous) throw std::invalid_argument("region overlaps another");
-  regions.insert(next, {base, size, &device, offset});
+  regions.insert(next, {base, size, &device, offset, permissions});
+  changed();
 }
 
-void System::map_all(Addr base, std::uint64_t size, Device& device, std::uint32_t offset) {
-  for (std::size_t i = 0; i < ports_.size(); ++i) map(PortId{i}, base, size, device, offset);
+void System::map_all(Addr base, std::uint64_t size, Device& device, std::uint32_t offset,
+                     std::uint8_t permissions) {
+  for (std::size_t i = 0; i < ports_.size(); ++i) {
+    map(PortId{i}, base, size, device, offset, permissions);
+  }
+}
+
+std::pair<std::size_t, std::size_t> System::split(std::vector<Region>& regions, Addr base,
+                                                  std::uint64_t size) {
+  const std::uint64_t end = base + size;
+  for (const std::uint64_t cut : {std::uint64_t{base}, end}) {
+    const auto inside = std::find_if(regions.begin(), regions.end(), [&](const Region& r) {
+      return r.base < cut && cut < r.base + r.size;
+    });
+    if (inside == regions.end()) continue;
+    Region right = *inside;
+    right.base = static_cast<Addr>(cut);
+    right.size = inside->base + inside->size - cut;
+    right.offset = static_cast<std::uint32_t>(inside->offset + (cut - inside->base));
+    inside->size = cut - inside->base;
+    regions.insert(std::next(inside), right);
+  }
+  const auto at_or_after = [&](std::uint64_t addr) {
+    return static_cast<std::size_t>(std::find_if(regions.begin(), regions.end(),
+                                                 [&](const Region& r) { return r.base >= addr; }) -
+                                    regions.begin());
+  };
+  return {at_or_after(base), at_or_after(end)};
+}
+
+void System::unmap(PortId id, Addr base, std::uint64_t size) {
+  check_range(base, size);
+  auto& regions = port(id).regions;
+  const auto [first, last] = split(regions, base, size);
+  regions.erase(regions.begin() + static_cast<std::ptrdiff_t>(first),
+                regions.begin() + static_cast<std::ptrdiff_t>(last));
+  changed();
+}
+
+void System::unmap_all(Addr base, std::uint64_t size) {
+  for (std::size_t i = 0; i < ports_.size(); ++i) unmap(PortId{i}, base, size);
+}
+
+void System::protect(PortId id, Addr base, std::uint64_t size, std::uint8_t permissions) {
+  check_range(base, size);
+  auto& regions = port(id).regions;
+  const auto [first, last] = split(regions, base, size);
+  for (std::size_t i = first; i < last; ++i) regions[i].permissions = permissions;
+  changed();
+}
+
+void System::protect_all(Addr base, std::uint64_t size, std::uint8_t permissions) {
+  for (std::size_t i = 0; i < ports_.size(); ++i) protect(PortId{i}, base, size, permissions);
+}
+
+bool System::mapped(PortId id, Addr base, std::uint64_t size) const {
+  const auto& regions = port(id).regions;
+  return std::any_of(regions.begin(), regions.end(), [&](const Region& r) {
+    return r.base < base + size && base < r.base + r.size;
+  });
+}
+
+HookId System::add_access_hook(Addr begin, std::uint64_t end, std::uint8_t kinds, AccessHook hook) {
+  if (end <= begin || end > kAddressSpace) throw std::invalid_argument("bad hook range");
+  if (kinds == 0) throw std::invalid_argument("a hook must watch something");
+  hooks_.push_back({next_hook_, begin, end, kinds, std::move(hook)});
+  changed();
+  return next_hook_++;
+}
+
+void System::remove_access_hook(HookId id) {
+  const auto found =
+      std::find_if(hooks_.begin(), hooks_.end(), [&](const Hook& h) { return h.id == id; });
+  if (found == hooks_.end()) return;
+  if (calling_hooks_) {
+    found->kinds = 0;  // Removed once the hooks have been called.
+    return;
+  }
+  hooks_.erase(found);
+  changed();
+}
+
+// Masters forget what they knew of the map, and requests waiting for the bus are looked up
+// again.
+void System::changed() {
+  for (Port& p : ports_) {
+    if (p.state == State::Requesting) route(p);
+    p.master->map_changed();
+  }
+}
+
+void System::route(Port& p) {
+  const auto size = static_cast<Addr>(p.request.size);
+  p.device = nullptr;
+  p.arbiter = nullptr;
+  p.forbidden = false;
+  p.request.addr = p.addr;
+  const Region* region = p.addr % size == 0 ? find(p, p.addr, size) : nullptr;
+  if (region == nullptr) return;
+  const std::uint8_t needed = p.request.instruction ? kPermitExecute
+                              : p.request.write     ? kPermitWrite
+                                                    : kPermitRead;
+  if ((region->permissions & needed) == 0) {
+    p.forbidden = true;
+    return;
+  }
+  p.device = region->device;
+  p.request.addr = p.addr - region->base + region->offset;
+  auto& arbiters = p.device->arbiters_;
+  p.arbiter = &arbiters[p.request.addr / 4 & (arbiters.size() - 1)];
 }
 
 const System::Region* System::find(const Port& port, Addr addr, std::uint64_t size) {
@@ -78,6 +203,31 @@ DirectWindow System::PortMemory::window(Addr addr) {
   window.versions += region->offset / kPage;
   window.size = std::min(window.size - region->offset, region->size);
   window.base = region->base;
+  window.readable = (region->permissions & kPermitRead) != 0;
+  window.writable = window.writable && (region->permissions & kPermitWrite) != 0;
+  window.executable = (region->permissions & kPermitExecute) != 0;
+  // Hooked accesses must go over the bus. A hook on the page holding `addr` stops the kinds
+  // of direct access it watches. Others are kept out of the window.
+  const std::uint64_t page = addr / kPage * kPage;
+  for (const Hook& hook : system_.hooks_) {
+    const std::uint64_t first = hook.begin / kPage * kPage;
+    const std::uint64_t last = (hook.end + kPage - 1) / kPage * kPage;
+    if (last <= window.base || first >= window.base + window.size) continue;
+    if (first <= page && page < last) {
+      if ((hook.kinds & kPermitRead) != 0) window.readable = false;
+      if ((hook.kinds & kPermitWrite) != 0) window.writable = false;
+      if ((hook.kinds & kPermitExecute) != 0) window.executable = false;
+    } else if (last <= page) {
+      const std::uint64_t cut = last - window.base;
+      window.data += cut;
+      window.versions += cut / kPage;
+      window.base = static_cast<Addr>(last);
+      window.size -= cut;
+    } else {
+      window.size = first - window.base;
+    }
+  }
+  if (!window.readable && !window.writable && !window.executable) return {};
   window.arbiters = region->device->arbiters_.data();
   window.bank_mask = static_cast<std::uint32_t>(region->device->arbiters_.size() - 1);
   window.port = static_cast<std::size_t>(port_);
@@ -164,15 +314,10 @@ StopReason System::run(Cycle until) {
         assert(action.at >= now_ && action.at < horizon);
         p.state = State::Requesting;
         p.request = action.request;
-        const auto size = static_cast<Addr>(p.request.size);
-        const Region* region = p.request.addr % size == 0 ? find(p, p.request.addr, size) : nullptr;
-        p.device = region == nullptr ? nullptr : region->device;
-        if (region != nullptr) {
-          p.request.addr = p.request.addr - region->base + region->offset;
-          auto& arbiters = p.device->arbiters_;
-          p.arbiter = &arbiters[p.request.addr / 4 & (arbiters.size() - 1)];
-        }
+        p.addr = p.request.addr;
+        route(p);
         p.request.master = static_cast<std::uint32_t>(index);
+        const auto size = static_cast<unsigned>(p.request.size);
         if (size < 4) p.request.data &= (1U << (size * 8)) - 1;
         break;
       }
@@ -240,19 +385,74 @@ void System::grant(std::size_t index) {
   BusResult result{.fault = true, .granted = now_, .done = now_ + kUnmappedCycles};
   // Settle the port first: the device may hold or wake this very master.
   p.state = State::Ready;
+  ++bus_accesses_;
   const std::uint64_t holds = p.holds;
+  const auto problem = [&](AccessProblem::Kind kind, bool fault) {
+    if (!problem_handler_) return Resolution::Default;
+    return problem_handler_({.kind = kind,
+                             .port = PortId{index},
+                             .addr = p.addr,
+                             .size = p.request.size,
+                             .write = p.request.write,
+                             .instruction = p.request.instruction,
+                             .data = p.request.data,
+                             .fault = fault});
+  };
+  if (p.device == nullptr) {
+    const Resolution resolution =
+        problem(p.forbidden ? AccessProblem::Kind::Forbidden : AccessProblem::Kind::Unmapped, true);
+    if (resolution == Resolution::Retry) {
+      route(p);
+    } else if (resolution == Resolution::Ignore) {
+      result = {.granted = now_, .done = now_ + 1};
+    }
+  }
   if (p.device != nullptr) {
     p.arbiter->last_granted = index;
-    const DeviceResponse response = p.device->access(p.request);
+    DeviceResponse response = p.device->access(p.request);
+    if (response.unmodelled) {
+      const Resolution resolution = problem(AccessProblem::Kind::Unmodelled, response.fault);
+      if (resolution == Resolution::Fault) response.fault = true;
+      if (resolution == Resolution::Ignore) response = {.wait_states = response.wait_states};
+    }
     result.data = response.data;
     result.fault = response.fault;
     result.done = now_ + 1 + response.wait_states;
     p.arbiter->free_at = result.done;
   }
+  if (!hooks_.empty()) report(index, result);
   // A master held by its own access never sees the result, even if already released.
   if (p.holds != holds) return;
   p.at = p.request.pipelined ? result.done - 1 : result.done;
   p.master->complete(result);
+}
+
+void System::report(std::size_t index, const BusResult& result) {
+  const Port& p = ports_[index];
+  const std::uint8_t kind = p.request.instruction ? kPermitExecute
+                            : p.request.write     ? kPermitWrite
+                                                  : kPermitRead;
+  const HookedAccess access{.port = PortId{index},
+                            .addr = p.addr,
+                            .size = p.request.size,
+                            .write = p.request.write,
+                            .instruction = p.request.instruction,
+                            .fault = result.fault,
+                            .data = p.request.write ? p.request.data : result.data,
+                            .at = now_};
+  // A hook may add hooks, which wait for the next access, or remove them, which happens
+  // afterwards.
+  calling_hooks_ = true;
+  const std::size_t count = hooks_.size();
+  for (std::size_t i = 0; i < count; ++i) {
+    const Hook& hook = hooks_[i];
+    if ((hook.kinds & kind) != 0 && p.addr >= hook.begin && p.addr < hook.end) hook.call(access);
+  }
+  calling_hooks_ = false;
+  if (std::any_of(hooks_.begin(), hooks_.end(), [](const Hook& h) { return h.kinds == 0; })) {
+    std::erase_if(hooks_, [](const Hook& h) { return h.kinds == 0; });
+    changed();
+  }
 }
 
 bool System::debug_read(PortId id, Addr addr, std::span<std::uint8_t> out) {

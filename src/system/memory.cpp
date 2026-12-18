@@ -10,16 +10,35 @@ namespace fluffy {
 
 static_assert(std::endian::native == std::endian::little, "big-endian hosts are not supported");
 
-Memory::Memory(std::uint32_t size, Options options)
-    : bytes_(size, options.fill),
-      versions_((std::size_t{size} + DirectWindow::kPageSize - 1) / DirectWindow::kPageSize),
-      options_(options) {
-  if (size == 0 || size % 4 != 0) {
+namespace {
+
+std::size_t checked(std::size_t size, std::size_t banks) {
+  if (size == 0 || size % 4 != 0 || size > (std::size_t{1} << 32)) {
     throw std::invalid_argument("memory size must be a non-zero multiple of four");
   }
-  if (!std::has_single_bit(options.banks) || options.banks > DirectWindow::kPageSize / 4) {
+  if (!std::has_single_bit(banks) || banks > DirectWindow::kPageSize / 4) {
     throw std::invalid_argument("the number of banks must be a power of two, up to 256");
   }
+  return size;
+}
+
+}  // namespace
+
+Memory::Memory(std::uint32_t size, Options options)
+    : owned_(checked(size, options.banks), options.fill),
+      data_(owned_.data()),
+      size_(owned_.size()),
+      versions_((size_ + DirectWindow::kPageSize - 1) / DirectWindow::kPageSize),
+      options_(options) {
+  set_banks(options.banks);
+}
+
+Memory::Memory(std::span<std::uint8_t> host, Options options)
+    : data_(host.data()),
+      size_(checked(host.size(), options.banks)),
+      versions_((size_ + DirectWindow::kPageSize - 1) / DirectWindow::kPageSize),
+      options_(options) {
+  if (data_ == nullptr) throw std::invalid_argument("host memory is missing");
   set_banks(options.banks);
 }
 
@@ -29,17 +48,17 @@ DeviceResponse Memory::access(const BusRequest& request) {
   if (!contains(request.addr, size) || (request.write && !options_.writable)) {
     response.fault = true;
   } else if (request.write) {
-    std::memcpy(bytes_.data() + request.addr, &request.data, size);
+    std::memcpy(data_ + request.addr, &request.data, size);
     touch(request.addr, size);
   } else {
-    std::memcpy(&response.data, bytes_.data() + request.addr, size);
+    std::memcpy(&response.data, data_ + request.addr, size);
   }
   return response;
 }
 
 DirectWindow Memory::direct() {
-  return {.data = bytes_.data(),
-          .size = bytes_.size(),
+  return {.data = data_,
+          .size = size_,
           .writable = options_.writable,
           .wait_states = options_.wait_states,
           .versions = versions_.data()};
@@ -55,13 +74,13 @@ void Memory::touch(std::uint32_t offset, std::size_t size) {
 
 bool Memory::debug_read(std::uint32_t offset, std::span<std::uint8_t> out) {
   if (!contains(offset, out.size())) return false;
-  std::copy_n(bytes_.begin() + offset, out.size(), out.begin());
+  std::copy_n(data_ + offset, out.size(), out.begin());
   return true;
 }
 
 bool Memory::debug_write(std::uint32_t offset, std::span<const std::uint8_t> in) {
   if (!contains(offset, in.size())) return false;
-  std::copy(in.begin(), in.end(), bytes_.begin() + offset);
+  std::copy(in.begin(), in.end(), data_ + offset);
   touch(offset, in.size());
   return true;
 }

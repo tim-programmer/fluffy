@@ -3,6 +3,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -17,6 +19,53 @@ namespace fluffy {
 
 // Identifies one master's connection to the bus.
 enum class PortId : std::size_t {};
+
+// What a master may do with a region of its map.
+enum Permission : std::uint8_t {
+  kPermitRead = 1,
+  kPermitWrite = 2,
+  kPermitExecute = 4,
+  kPermitAll = kPermitRead | kPermitWrite | kPermitExecute,
+};
+
+// An access that went wrong, as told to System::on_problem.
+struct AccessProblem {
+  enum class Kind : std::uint8_t {
+    Unmapped,    // Nothing is mapped there.
+    Forbidden,   // The region's permissions do not allow it.
+    Unmodelled,  // The device has nothing modelled there, and its policy is to tell.
+  };
+  Kind kind;
+  PortId port;
+  Addr addr;
+  AccessSize size;
+  bool write;
+  bool instruction;
+  std::uint32_t data;  // Written data, for writes.
+  bool fault;          // Whether it faults if the handler leaves it be.
+};
+
+// What the system does about an AccessProblem.
+enum class Resolution : std::uint8_t {
+  Default,  // What it would have done anyway: a bus error, or the device's policy.
+  Fault,    // A bus error.
+  Ignore,   // Reads give zero, and writes are dropped.
+  Retry,    // Look the address up again, as the handler has changed the map.
+};
+
+// An access seen by an access hook, after it has been made.
+struct HookedAccess {
+  PortId port;
+  Addr addr;
+  AccessSize size;
+  bool write;
+  bool instruction;
+  bool fault;
+  std::uint32_t data;  // Written or read.
+  Cycle at;            // Cycle in which it was granted.
+};
+
+using HookId = std::uint64_t;
 
 enum class StopReason {
   Limit,    // Reached the requested cycle.
@@ -58,10 +107,33 @@ class System {
   }
 
   // Makes part of a device visible to one master. Each master has its own map, and
-  // a device may appear in any number of places.
-  void map(PortId port, Addr base, std::uint64_t size, Device& device, std::uint32_t offset = 0);
+  // a device may appear in any number of places. Allowed during a run.
+  void map(PortId port, Addr base, std::uint64_t size, Device& device, std::uint32_t offset = 0,
+           std::uint8_t permissions = kPermitAll);
   // The same, for every master added so far.
-  void map_all(Addr base, std::uint64_t size, Device& device, std::uint32_t offset = 0);
+  void map_all(Addr base, std::uint64_t size, Device& device, std::uint32_t offset = 0,
+               std::uint8_t permissions = kPermitAll);
+  // Removes whatever is mapped in a range, splitting regions that lie partly inside it.
+  void unmap(PortId port, Addr base, std::uint64_t size);
+  void unmap_all(Addr base, std::uint64_t size);
+  // Changes the permissions of whatever is mapped in a range, splitting regions likewise.
+  void protect(PortId port, Addr base, std::uint64_t size, std::uint8_t permissions);
+  void protect_all(Addr base, std::uint64_t size, std::uint8_t permissions);
+  // Whether anything is mapped in the range for this master.
+  [[nodiscard]] bool mapped(PortId port, Addr base, std::uint64_t size) const;
+
+  // Decides what happens to unmapped, forbidden and unmodelled accesses. Without a
+  // handler, each gets its Resolution::Default.
+  using ProblemHandler = std::function<Resolution(const AccessProblem&)>;
+  void on_problem(ProblemHandler handler) { problem_handler_ = std::move(handler); }
+
+  // Calls `hook` after each access over the bus by any master to [begin, end), of the kinds
+  // given as Permission bits: kPermitRead for data reads, kPermitWrite for writes, kPermitExecute
+  // for instruction fetches. Addresses with a hook are not accessed directly, so other addresses
+  // keep their speed. Accesses to the core's own private space are not seen.
+  using AccessHook = std::function<void(const HookedAccess&)>;
+  HookId add_access_hook(Addr begin, std::uint64_t end, std::uint8_t kinds, AccessHook hook);
+  void remove_access_hook(HookId id);
 
   // Fast access to memory for the master on this port. Lives as long as the system.
   DirectMemory& direct_memory(PortId port);
@@ -72,6 +144,8 @@ class System {
   void stop() { stop_requested_ = true; }
 
   [[nodiscard]] Cycle now() const { return now_; }
+  // Requests granted so far. Direct accesses are not counted.
+  [[nodiscard]] std::uint64_t bus_accesses() const { return bus_accesses_; }
 
   // Schedules an event `delay` cycles from now. A delay of zero means one.
   void schedule(Event& event, Cycle delay);
@@ -105,6 +179,15 @@ class System {
     std::uint64_t size;
     Device* device;
     std::uint32_t offset;
+    std::uint8_t permissions;
+  };
+
+  struct Hook {
+    HookId id;
+    Addr begin;
+    std::uint64_t end;
+    std::uint8_t kinds;
+    AccessHook call;
   };
 
   enum class State : std::uint8_t { Ready, Requesting, Asleep, Held };
@@ -117,7 +200,9 @@ class System {
     std::uint64_t holds = 0;  // Times held, to spot requests that were abandoned.
     Cycle wake_at = 0;        // Latest wake, kept in case it races with falling asleep.
     BusRequest request{};
+    Addr addr = 0;                  // Of the request, before translation into the device.
     Device* device = nullptr;       // Target of the request, or null if unmapped.
+    bool forbidden = false;         // Mapped, but not with the needed permission.
     Arbiter* arbiter = nullptr;     // For the device, or the bank of it.
     std::vector<Region> regions{};  // Sorted by base.
     std::unique_ptr<PortMemory> memory{};
@@ -125,7 +210,15 @@ class System {
 
   void attach(std::unique_ptr<Device> device);
   Port& port(PortId id);
+  [[nodiscard]] const Port& port(PortId id) const;
   static const Region* find(const Port& port, Addr addr, std::uint64_t size);
+  // Points the port's request at its device, or records why it cannot be.
+  static void route(Port& port);
+  // Cuts regions at both ends of the range, and returns the ones inside it.
+  static std::pair<std::size_t, std::size_t> split(std::vector<Region>& regions, Addr base,
+                                                   std::uint64_t size);
+  void changed();
+  void report(std::size_t index, const BusResult& result);
   void arbitrate();
   [[nodiscard]] bool wins_over(std::size_t challenger, std::size_t holder,
                                const Arbiter& arbiter) const;
@@ -136,6 +229,13 @@ class System {
   std::vector<Port> ports_;
   Cycle now_ = 0;
   bool stop_requested_ = false;
+  ProblemHandler problem_handler_;
+  // A deque, so that a hook can add hooks without moving the one being called. Any with no
+  // kinds are waiting to be removed.
+  std::deque<Hook> hooks_;
+  HookId next_hook_ = 1;
+  bool calling_hooks_ = false;
+  std::uint64_t bus_accesses_ = 0;
 };
 
 }  // namespace fluffy

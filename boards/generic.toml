@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+# The generic board that `fluffy run` uses without --board, with one core. The addresses
+# match Arm's MPS2 boards. See docs/BOARDS.md for the format.
+name = "generic"
+
+[core]
+type = "cortex-m0plus"
+count = 1
+mpu = true
+
+[[memory]]
+name = "flash"
+base = 0x0000_0000
+size = 0x40_0000
+writable = false
+fill = 0xFF
+
+[[memory]]
+name = "ram"
+base = 0x2000_0000
+size = 0x40_0000
+
+# CMSDK UART: receive interrupt 0, transmit interrupt 1.
+[[peripheral]]
+name = "uart0"
+type = "uart"
+base = 0x4000_4000
+irqs = [0, 1]
+
+# Starts and stops the other cores, when there are some. Interrupt 2.
+[[peripheral]]
+name = "cores"
+type = "core-control"
+base = 0x4001_F000
+irqs = [2]

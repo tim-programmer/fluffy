@@ -189,6 +189,7 @@ void Cpu::reset(Cycle at) {
   windows_.fill({});
   page_ = nullptr;
   begin(After::Reset, vtor_, 2, false);
+  untouched_ = true;
 }
 
 // --- Inputs ---
@@ -218,6 +219,62 @@ void Cpu::receive_event(Cycle now) {
 void Cpu::add_breakpoint(Addr addr) {
   breakpoints_.push_back(addr & ~1U);
   forget_decoded();
+}
+
+void Cpu::set_instruction_limit(std::uint64_t total) {
+  instruction_limit_ = total;
+  if (total <= instructions_) {
+    stop_reason_ = HaltReason::InstructionLimit;
+    halt();
+  }
+}
+
+std::uint64_t Cpu::add_code_hook(Addr begin, std::uint64_t end, CodeHook hook) {
+  if (end <= begin) throw std::invalid_argument("bad hook range");
+  code_hooks_.push_back({next_code_hook_, begin & ~1U, end, std::move(hook)});
+  forget_decoded();
+  return next_code_hook_++;
+}
+
+void Cpu::remove_code_hook(std::uint64_t id) {
+  if (calling_code_hooks_) {
+    for (HookRange& h : code_hooks_) {
+      if (h.id == id) h.end = h.begin;  // Removed once the hooks have been called.
+    }
+    return;
+  }
+  std::erase_if(code_hooks_, [&](const HookRange& h) { return h.id == id; });
+  forget_decoded();
+}
+
+bool Cpu::hooked(Addr addr) const {
+  return std::any_of(code_hooks_.begin(), code_hooks_.end(),
+                     [&](const HookRange& h) { return addr >= h.begin && addr < h.end; });
+}
+
+const Op* Cpu::run_code_hooks() {
+  const Addr at = pc_;
+  hooked_at_ = at;
+  // A hook may add hooks, which wait for the next instruction, or remove them, which happens
+  // afterwards.
+  calling_code_hooks_ = true;
+  const std::size_t count = code_hooks_.size();
+  for (std::size_t i = 0; i < count && pc_ == at; ++i) {
+    const HookRange& hook = code_hooks_[i];
+    if (at >= hook.begin && at < hook.end) hook.call(at);
+  }
+  calling_code_hooks_ = false;
+  if (std::any_of(code_hooks_.begin(), code_hooks_.end(),
+                  [](const HookRange& h) { return h.end <= h.begin; })) {
+    std::erase_if(code_hooks_, [](const HookRange& h) { return h.end <= h.begin; });
+    forget_decoded();
+  }
+  page_ = nullptr;  // The hook may have written to memory.
+  if (pc_ != at) {
+    hooked_at_ = kNowhere;
+    return nullptr;
+  }
+  return at_breakpoint();
 }
 
 void Cpu::remove_breakpoint(Addr addr) {
@@ -285,6 +342,18 @@ void Cpu::set_special(std::uint32_t number, std::uint32_t value) {
 }
 
 // --- Registers ---
+
+bool Cpu::awaiting_reset_vectors() const {
+  return untouched_ && phase_ == Phase::Transferring && transfer_.after == After::Reset;
+}
+
+bool Cpu::skip_reset_vectors() {
+  if (awaiting_reset_vectors()) {
+    phase_ = Phase::Running;
+    attention_ = true;
+  }
+  return phase_ == Phase::Running;
+}
 
 void Cpu::set_reg(unsigned number, std::uint32_t value) {
   if (number == 15) {
@@ -406,6 +475,17 @@ void Cpu::write_special(std::uint32_t number, std::uint32_t value) {
 
 // --- Memory ---
 
+const DirectWindow* Cpu::code_window(Addr addr) {
+  const DirectWindow* w = window(addr);
+  return w != nullptr && w->executable ? w : nullptr;
+}
+
+void Cpu::map_changed() {
+  windows_.fill({});
+  forget_decoded();
+  fetch_timing_known_ = false;
+}
+
 const DirectWindow* Cpu::window(Addr addr) {
   DirectWindow& cached = windows_[addr >> 29];
   if (cached.data != nullptr && addr - cached.base < cached.size) return &cached;
@@ -425,7 +505,9 @@ bool Cpu::direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data)
   const std::uint32_t offset = addr - w->base;
   Arbiter& arbiter = w->arbiter(offset);
   if (t_ < arbiter.free_at) return false;
-  if (offset + std::uint64_t{size} > w->size || (write && !w->writable)) return false;
+  if (offset + std::uint64_t{size} > w->size || !(write ? w->writable : w->readable)) {
+    return false;
+  }
   std::uint8_t* host = w->data + offset;
   if (write) {
     std::memcpy(host, &data, size);
@@ -445,7 +527,7 @@ bool Cpu::direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data)
 // overlaps the instruction being run, so it takes time only if the memory is busy or slow.
 // Returns false if the system must act first. The decoder reads memory for itself.
 bool Cpu::fetch_word(Addr addr, bool ahead, Action& action) {
-  const DirectWindow* w = window(addr);
+  const DirectWindow* w = code_window(addr);
   if (w != nullptr) {
     Arbiter& arbiter = w->arbiter(addr - w->base);
     if (!direct_data_ || t_ + 1 + w->wait_states >= horizon_ || t_ < arbiter.free_at) {
@@ -868,6 +950,8 @@ bool Cpu::take_pending() {
 
 void Cpu::enter(std::uint32_t return_address) {
   uncached_ready_ = fetched_ahead_ = false;  // Any instruction already fetched will not run now.
+  hooked_at_ = kNowhere;
+  if (exception_hook_) exception_hook_(entering_, t_);
   const std::uint32_t sp = regs_[kSp];
   t_ += kEntryDelay;
   begin(After::Stack, (sp - 32) & ~7U, 8, true);
@@ -986,6 +1070,7 @@ void Cpu::escalate() {
 // --- Execution ---
 
 Action Cpu::advance(Cycle now, Cycle horizon) {
+  untouched_ = false;
   advance_start_ = now;
   t_ = std::max(t_, now);
   horizon_ = horizon;
@@ -994,7 +1079,8 @@ Action Cpu::advance(Cycle now, Cycle horizon) {
     fetch_timing_known_ = true;
     fetches_take_time_ = memory_ != nullptr && memory_->fetches_take_time();
   }
-  const bool careful = fetches_take_time_ || stepping_ || stop_next_ || !breakpoints_.empty();
+  const bool careful = fetches_take_time_ || stepping_ || stop_next_ || !breakpoints_.empty() ||
+                       instruction_limit_ != kNever;
   return careful ? run<true>(horizon) : run<false>(horizon);
 }
 
@@ -1075,15 +1161,28 @@ Action Cpu::run(Cycle horizon) {
       }
       const Op* op = fetch();
       if (op == nullptr) continue;
-      const bool at_stop = Careful && op->kind == OpKind::Breakpoint;
-      if (at_stop) {
-        if (pc_ != resume_at_) {
-          if (t_ != advance_start_) return Action::yield(t_);
-          stepping_ = false;
-          halt_reason_ = HaltReason::Breakpoint;
-          return Action::halt(t_);
+      bool at_stop = false;
+      bool hooked = false;
+      if (op->kind >= OpKind::Breakpoint) [[unlikely]] {
+        if (op->kind == OpKind::Hooked) {
+          hooked = true;
+          if (pc_ != hooked_at_) {
+            if (t_ != advance_start_) return Action::yield(t_);  // Show the system this cycle.
+            op = run_code_hooks();
+            if (op == nullptr) continue;
+          } else {
+            op = at_breakpoint();
+          }
+        } else if (Careful) {
+          at_stop = true;
+          if (pc_ != resume_at_) {
+            if (t_ != advance_start_) return Action::yield(t_);
+            stepping_ = false;
+            halt_reason_ = HaltReason::Breakpoint;
+            return Action::halt(t_);
+          }
+          op = at_breakpoint();
         }
-        op = at_breakpoint();
       }
       if (t_ + kRecognitionDelay > next_interrupt_ &&
           t_ + abandonable_cycles(*op) > next_interrupt_) {
@@ -1100,13 +1199,24 @@ Action Cpu::run(Cycle horizon) {
         if (t_ != before) continue;  // An interrupt may be ready by now.
       }
       const bool ahead = Careful && std::exchange(fetched_ahead_, false);
+      const std::uint64_t count = instructions_;
       execute(*op);
+      const bool ran = instructions_ != count;  // Otherwise it has to wait for the system.
+      if (hooked && ran) [[unlikely]] {
+        hooked_at_ = kNowhere;  // So that its hooks run again next time.
+        yield_ = true;          // In case a hook has stopped the system.
+      }
+      if (Careful && instructions_ >= instruction_limit_) {
+        instruction_limit_ = kNever;
+        stop_reason_ = HaltReason::InstructionLimit;
+        stop_next_ = attention_ = true;
+      }
       if (!Careful && yield_) {
         yield_ = false;
         return Action::yield(std::min(std::max(t_, advance_start_ + 1), horizon));
       }
       if (Careful && (yield_ || stepping_ || at_stop)) {
-        const bool again = yield_ && pc_ == instruction_;  // It has to wait for the system.
+        const bool again = yield_ && !ran;
         if (again) {
           fetched_ahead_ = ahead;
         } else {
@@ -1157,7 +1267,7 @@ bool Cpu::fetch_permitted() {
       fault();
       return nullptr;
     }
-    const DirectWindow* w = window(pc_);
+    const DirectWindow* w = code_window(pc_);
     if (w != nullptr) {
       std::unique_ptr<CodePage>& slot = pages_[number % kCachedPages];
       if (slot == nullptr) slot = std::make_unique<CodePage>();
@@ -1189,6 +1299,10 @@ bool Cpu::fetch_permitted() {
       op.kind = OpKind::Breakpoint;
       return &op;
     }
+    if (!code_hooks_.empty() && hooked(pc_)) {
+      op.kind = OpKind::Hooked;
+      return &op;
+    }
     const std::uint32_t first = half(offset);
     if (!is_wide(first)) {
       op = decode_v6m(first, 0);
@@ -1199,7 +1313,7 @@ bool Cpu::fetch_permitted() {
       return &op;
     }
     // The second half is on another page, so it cannot be cached here.
-    if (const DirectWindow* w = window(pc_ + 2); w != nullptr) {
+    if (const DirectWindow* w = code_window(pc_ + 2); w != nullptr) {
       std::uint16_t second = 0;
       std::memcpy(&second, w->data + (pc_ + 2 - w->base), 2);
       uncached_op_ = decode_v6m(first, second);
@@ -1556,6 +1670,7 @@ void Cpu::host_call(const Op& op) {
       refetch(kSpecialExtra);
       break;
     case OpKind::Breakpoint:
+    case OpKind::Hooked:
     case OpKind::Bkpt:
     case OpKind::Sev:
       break;  // Handled above.

@@ -16,6 +16,16 @@ struct DeviceResponse {
   std::uint32_t data = 0;
   bool fault = false;
   std::uint32_t wait_states = 0;
+  // Nothing is modelled at this address. The system reports it, and the device's policy
+  // decides the rest of the response.
+  bool unmodelled = false;
+};
+
+// What happens on access to a part of a device that is not modelled.
+enum class Unmodelled : std::uint8_t {
+  Fault,    // A bus error.
+  Warn,     // Reported. Reads as zero, and writes are ignored.
+  Storage,  // Silently behaves as plain read-write memory.
 };
 
 // Anything that answers bus requests. `addr` in the request is an offset from the
@@ -69,6 +79,10 @@ class Memory final : public Device {
   // `size` must be a non-zero multiple of four.
   explicit Memory(std::uint32_t size) : Memory(size, Options{}) {}
   Memory(std::uint32_t size, Options options);
+  // Memory owned by the host, which must outlive the device. `fill` is not used. If the host
+  // changes it during a run, code already decoded from it may be used; write through
+  // debug_write instead to avoid that.
+  Memory(std::span<std::uint8_t> host, Options options);
 
   DeviceResponse access(const BusRequest& request) override;
   DirectWindow direct() override;
@@ -77,12 +91,14 @@ class Memory final : public Device {
 
  private:
   [[nodiscard]] bool contains(std::uint64_t offset, std::uint64_t size) const {
-    return offset + size <= bytes_.size();
+    return offset + size <= size_;
   }
 
   void touch(std::uint32_t offset, std::size_t size);
 
-  std::vector<std::uint8_t> bytes_;
+  std::vector<std::uint8_t> owned_;
+  std::uint8_t* data_;
+  std::size_t size_;
   std::vector<std::uint32_t> versions_;
   Options options_;
 };

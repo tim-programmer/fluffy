@@ -12,7 +12,7 @@
 #include <tuple>
 #include <vector>
 
-#include "board/generic_board.hpp"
+#include "board/board.hpp"
 #include "host/elf.hpp"
 #include "host/semihosting.hpp"
 

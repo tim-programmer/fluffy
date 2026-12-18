@@ -1,0 +1,270 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Fluffy's C interface, for running firmware from programs in C and other languages.
+ *
+ * Rules that hold for every function:
+ * - Every structure passed in starts with its size in bytes. Set it with sizeof. A smaller
+ *   size, from an older header, means the fields past it take their defaults.
+ * - Functions return FLUFFY_OK or an error code, and fluffy_message() says more about the
+ *   last error. Nothing is thrown, and nothing aborts, whatever the arguments.
+ * - Callbacks run on the thread that called fluffy_run, with the system at the exact cycle
+ *   of the access or instruction. They may call any function here except fluffy_open and
+ *   fluffy_close, including ones that change the memory map.
+ * - A hook slows down only the addresses it covers.
+ * - One fluffy instance must not be used by two threads at once. Instances are independent.
+ */
+#ifndef FLUFFY_FLUFFY_H
+#define FLUFFY_FLUFFY_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32) && defined(FLUFFY_BUILDING)
+#define FLUFFY_API __declspec(dllexport)
+#elif defined(_WIN32)
+#define FLUFFY_API __declspec(dllimport)
+#else
+#define FLUFFY_API __attribute__((visibility("default")))
+#endif
+
+/* Bumped when something is added. Older programs keep working. */
+#define FLUFFY_API_VERSION 1u
+
+typedef struct fluffy_system fluffy_system;
+
+typedef enum fluffy_error {
+  FLUFFY_OK = 0,
+  FLUFFY_ERROR_ARGUMENT = 1,    /* A null pointer, bad size, misaligned or overlapping range. */
+  FLUFFY_ERROR_UNMAPPED = 2,    /* No memory there to read or write. */
+  FLUFFY_ERROR_BOARD = 3,       /* The board file could not be read or built. */
+  FLUFFY_ERROR_UNSUPPORTED = 4, /* Not implemented, such as a core type. */
+  FLUFFY_ERROR_STATE = 5,       /* Not allowed now, such as writing registers mid-instruction. */
+  FLUFFY_ERROR_NOT_FOUND = 6,   /* No such hook. */
+  FLUFFY_ERROR_MEMORY = 7,      /* Out of host memory. */
+  FLUFFY_ERROR_INTERNAL = 8,
+} fluffy_error;
+
+/* The interface version of the library, which may be newer than the header. */
+FLUFFY_API uint32_t fluffy_version(void);
+/* A short description of an error code. Never null. */
+FLUFFY_API const char* fluffy_error_string(int error);
+/* More about the last error from this instance, or "". Valid until the next call that
+ * fails. */
+FLUFFY_API const char* fluffy_message(const fluffy_system* f);
+
+/* --- Opening --- */
+
+typedef enum fluffy_core_type {
+  FLUFFY_CORTEX_M0PLUS = 0,
+  FLUFFY_CORTEX_M4 = 1,
+  FLUFFY_CORTEX_M33 = 2,
+} fluffy_core_type;
+
+#define FLUFFY_FEATURE_MPU 1u
+#define FLUFFY_FEATURE_FPU 2u
+#define FLUFFY_FEATURE_DSP 4u
+#define FLUFFY_FEATURE_TRUSTZONE 8u
+
+typedef struct fluffy_options {
+  uint32_t size;
+  /* A board file. Null for cores alone with nothing mapped, described by the rest. */
+  const char* board_file;
+  uint32_t core_type; /* fluffy_core_type */
+  uint32_t cores;     /* 0 means 1. Only the first runs; the others are held in reset. */
+  uint32_t features;  /* FLUFFY_FEATURE_* */
+  uint32_t irqs;      /* External interrupt lines. 0 means 32. */
+  uint32_t vector_table;
+  /* Characters a board's UART sends, and messages from peripheral models. May be null. */
+  void (*output)(void* user, const char* text, size_t length);
+  void* output_user;
+  /* If fluffy_open fails, it writes why here, as a null-terminated string. May be null. */
+  char* message;
+  size_t message_size;
+} fluffy_options;
+
+/* Builds a system. On failure *out is null. */
+FLUFFY_API int fluffy_open(const fluffy_options* options, fluffy_system** out);
+/* Frees everything, including memory mapped with fluffy_mem_map. Null is allowed. */
+FLUFFY_API void fluffy_close(fluffy_system* f);
+/* Resets the cores and peripherals, as a core can through AIRCR. Memory is left alone. */
+FLUFFY_API int fluffy_reset(fluffy_system* f);
+
+/* --- Memory map --- */
+
+#define FLUFFY_PERM_READ 1u
+#define FLUFFY_PERM_WRITE 2u
+#define FLUFFY_PERM_EXEC 4u
+#define FLUFFY_PERM_ALL 7u
+
+/* Addresses and sizes must be multiples of 4, and ranges may not overlap what is mapped.
+ * A size is a uint64_t so that the whole 4 GB can be given. Accesses that the permissions
+ * forbid fault, or go to a problem hook. */
+
+/* Memory owned by Fluffy, filled with zero. */
+FLUFFY_API int fluffy_mem_map(fluffy_system* f, uint32_t address, uint64_t size, uint32_t perms);
+/* Memory owned by the caller, which must outlive the mapping. Fluffy reads and writes it
+ * directly. Change it during a run only through fluffy_mem_write, so that cached
+ * instructions are forgotten. */
+FLUFFY_API int fluffy_mem_map_ptr(fluffy_system* f, uint32_t address, uint64_t size, uint32_t perms,
+                                  void* memory);
+
+/* Device registers made of two functions. `offset` is from `address`, and `bytes` is 1, 2 or
+ * 4. Reads return the value in the low bits. Either function may be null: reads then return
+ * zero, and writes are ignored. */
+typedef uint32_t (*fluffy_mmio_read_fn)(fluffy_system* f, uint32_t offset, uint32_t bytes,
+                                        void* user);
+typedef void (*fluffy_mmio_write_fn)(fluffy_system* f, uint32_t offset, uint32_t bytes,
+                                     uint32_t value, void* user);
+FLUFFY_API int fluffy_mmio_map(fluffy_system* f, uint32_t address, uint64_t size,
+                               fluffy_mmio_read_fn read, void* read_user,
+                               fluffy_mmio_write_fn write, void* write_user);
+
+/* Unmaps any part of the range that is mapped. */
+FLUFFY_API int fluffy_mem_unmap(fluffy_system* f, uint32_t address, uint64_t size);
+/* Changes the permissions of a mapped range, splitting regions if needed. */
+FLUFFY_API int fluffy_mem_protect(fluffy_system* f, uint32_t address, uint64_t size,
+                                  uint32_t perms);
+
+/* Reads and writes memory as a debugger does: no side effects, no permissions, no time.
+ * Device registers cannot be reached this way. */
+FLUFFY_API int fluffy_mem_read(fluffy_system* f, uint32_t address, void* out, size_t size);
+FLUFFY_API int fluffy_mem_write(fluffy_system* f, uint32_t address, const void* in, size_t size);
+
+/* --- Registers --- */
+
+typedef enum fluffy_reg {
+  FLUFFY_REG_R0 = 0, /* R0 to R12 are 0 to 12. */
+  FLUFFY_REG_SP = 13,
+  FLUFFY_REG_LR = 14,
+  FLUFFY_REG_PC = 15,
+  FLUFFY_REG_XPSR = 16, /* Writes change only the N, Z, C, V and Q flags. */
+  FLUFFY_REG_MSP = 17,
+  FLUFFY_REG_PSP = 18,
+  FLUFFY_REG_PRIMASK = 19,
+  FLUFFY_REG_CONTROL = 20,
+} fluffy_reg;
+
+/* Writes are allowed between instructions: before or after a run, or in a code hook. */
+FLUFFY_API int fluffy_reg_read(fluffy_system* f, uint32_t core, uint32_t reg, uint32_t* value);
+FLUFFY_API int fluffy_reg_write(fluffy_system* f, uint32_t core, uint32_t reg, uint32_t value);
+
+/* --- Hooks --- */
+
+typedef uint64_t fluffy_hook;
+
+/* Before each instruction in [begin, end) on any core. The hook may change registers,
+ * including the PC to skip the instruction, and memory, or call fluffy_stop, in which case
+ * the run ends after this instruction. Timing is unchanged. */
+typedef void (*fluffy_code_fn)(fluffy_system* f, uint32_t core, uint32_t address, void* user);
+FLUFFY_API int fluffy_hook_code(fluffy_system* f, uint32_t begin, uint64_t end, fluffy_code_fn hook,
+                                void* user, fluffy_hook* out);
+
+#define FLUFFY_ACCESS_READ 1u
+#define FLUFFY_ACCESS_WRITE 2u
+#define FLUFFY_ACCESS_FETCH 4u
+
+typedef struct fluffy_access {
+  uint32_t size;
+  uint32_t core;
+  uint32_t kind; /* One FLUFFY_ACCESS_* */
+  uint32_t address;
+  uint32_t bytes;
+  uint32_t value; /* Written or read. */
+  uint32_t fault; /* Nonzero if it faulted. */
+  uint64_t cycle; /* In which it was granted. */
+} fluffy_access;
+
+/* After each access over the bus to [begin, end) of the given kinds, by any core. Accesses
+ * to the core's private space (0xE0000000 and up) are not seen. */
+typedef void (*fluffy_access_fn)(fluffy_system* f, const fluffy_access* access, void* user);
+FLUFFY_API int fluffy_hook_access(fluffy_system* f, uint32_t kinds, uint32_t begin, uint64_t end,
+                                  fluffy_access_fn hook, void* user, fluffy_hook* out);
+
+typedef enum fluffy_problem_kind {
+  FLUFFY_PROBLEM_UNMAPPED = 0,
+  FLUFFY_PROBLEM_FORBIDDEN = 1,  /* The permissions do not allow it. */
+  FLUFFY_PROBLEM_UNMODELLED = 2, /* A register a peripheral does not model. */
+} fluffy_problem_kind;
+
+typedef struct fluffy_problem {
+  uint32_t size;
+  uint32_t kind; /* fluffy_problem_kind */
+  uint32_t core;
+  uint32_t access; /* One FLUFFY_ACCESS_* */
+  uint32_t address;
+  uint32_t bytes;
+  uint32_t value;  /* Written, for writes. */
+  uint32_t faults; /* Nonzero if it faults when left to the default. */
+  uint64_t cycle;
+} fluffy_problem;
+
+typedef enum fluffy_resolution {
+  FLUFFY_RESOLVE_DEFAULT = 0, /* Leave it to the next hook, then to the board's policy. */
+  FLUFFY_RESOLVE_FAULT = 1,   /* A bus fault. */
+  FLUFFY_RESOLVE_IGNORE = 2,  /* Reads return zero, and writes are dropped. */
+  FLUFFY_RESOLVE_RETRY = 3,   /* Try again: the hook changed the map. */
+} fluffy_resolution;
+
+/* For unmapped, forbidden and unmodelled accesses. Hooks are asked in the order added. */
+typedef int (*fluffy_problem_fn)(fluffy_system* f, const fluffy_problem* problem, void* user);
+FLUFFY_API int fluffy_hook_problem(fluffy_system* f, fluffy_problem_fn hook, void* user,
+                                   fluffy_hook* out);
+
+/* On entry to each exception, with its number (11 for SVCall, 16 and up for interrupts),
+ * before anything is stacked. */
+typedef void (*fluffy_exception_fn)(fluffy_system* f, uint32_t core, uint32_t number, void* user);
+FLUFFY_API int fluffy_hook_exception(fluffy_system* f, fluffy_exception_fn hook, void* user,
+                                     fluffy_hook* out);
+
+/* Allowed inside the hook being removed. */
+FLUFFY_API int fluffy_hook_remove(fluffy_system* f, fluffy_hook hook);
+
+/* --- Running --- */
+
+typedef struct fluffy_run_options {
+  uint32_t size;
+  uint32_t flags;            /* FLUFFY_RUN_* */
+  uint64_t max_cycles;       /* 0 for no limit. */
+  uint64_t max_instructions; /* On any one core. 0 for no limit. */
+  uint64_t max_host_ns;      /* Wall-clock time, checked about every million cycles. */
+  uint32_t until;            /* With FLUFFY_RUN_UNTIL: stop before running this address. */
+} fluffy_run_options;
+
+#define FLUFFY_RUN_UNTIL 1u
+
+typedef enum fluffy_stop_reason {
+  FLUFFY_STOP_CYCLES = 0,
+  FLUFFY_STOP_INSTRUCTIONS = 1,
+  FLUFFY_STOP_HOST_TIME = 2,
+  FLUFFY_STOP_UNTIL = 3,
+  FLUFFY_STOP_REQUESTED = 4, /* fluffy_stop. */
+  FLUFFY_STOP_ASLEEP = 5,    /* Every core is asleep, and nothing can wake them. */
+} fluffy_stop_reason;
+
+/* Runs until a limit is reached. Options may be null, to run until stopped. */
+FLUFFY_API int fluffy_run(fluffy_system* f, const fluffy_run_options* options, uint32_t* reason);
+/* From a callback: ends the run once the current instruction or access is done. */
+FLUFFY_API int fluffy_stop(fluffy_system* f);
+
+typedef struct fluffy_stats {
+  uint32_t size;
+  uint64_t cycles;
+  uint64_t instructions; /* On all cores. */
+  uint64_t bus_accesses; /* Made over the bus, not directly to memory. */
+} fluffy_stats;
+FLUFFY_API int fluffy_get_stats(const fluffy_system* f, fluffy_stats* stats);
+
+/* --- Peripherals --- */
+
+/* Drives an external interrupt line of a core. */
+FLUFFY_API int fluffy_irq_set(fluffy_system* f, uint32_t core, uint32_t irq, int level);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* FLUFFY_FLUFFY_H */

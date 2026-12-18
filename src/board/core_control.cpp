@@ -48,12 +48,12 @@ void CoreControl::raise(std::uint32_t mask, bool level) {
   }
 }
 
-void CoreControl::restart() {
+void CoreControl::restart(Addr vectors) {
   raise(~0U, false);
   reset();
   for (const Core& core : cores_) {
     system().hold(core.port);
-    core.cpu->set_reset_vectors(0);
+    core.cpu->set_reset_vectors(vectors);
   }
   system().release(cores_.front().port);
 }

@@ -1,0 +1,125 @@
+# Boards, SVD files and vendor models
+
+A board is described in a text file, so that its cores, memories and peripherals can
+change without building Fluffy again. Vendor peripherals start from their SVD file, and get
+behaviour from a model library that Fluffy loads.
+
+```sh
+build/gcc/fluffy run --board boards/generic.toml firmware.elf
+```
+
+[boards/generic.toml](../boards/generic.toml) describes the board `fluffy run` uses without
+`--board`. [examples/vendor-timer](../examples/vendor-timer) adds a vendor peripheral to it.
+
+## Board files
+
+Board files use [TOML](https://toml.io), except for floating-point numbers and dates.
+Integers may be hexadecimal (`0x4000_0000`), octal or binary, with `_` between digits.
+Unknown keys are errors, which are reported with their line number.
+
+```toml
+name = "my board"
+unmapped = "fault"     # Or "warn": unmapped accesses read zero and print a warning.
+unmodelled = "fault"   # Default for peripherals: "fault", "warn" or "storage".
+
+[core]
+type = "cortex-m0plus" # Only the Cortex-M0+ is implemented so far.
+count = 1              # 1 to 8. Only core 0 runs until a core-control peripheral starts the others.
+mpu = true
+irqs = 32
+vector-table = 0x0000_0000
+
+[[memory]]
+name = "flash"
+base = 0x0000_0000
+size = 0x10_0000
+writable = false       # Firmware cannot write it; the loader and debugger can.
+fill = 0xFF            # Value of every byte at start.
+wait-states = 1
+access = "rx"          # Permissions: letters from "rwx". Other accesses fault.
+
+[[memory]]
+name = "ram"
+base = 0x2000_0000
+size = 0x4_0000
+banks = 4              # Striped by word address, each bank with its own arbiter.
+
+[[peripheral]]
+name = "uart0"
+type = "uart"
+base = 0x4000_4000
+irqs = [0, 1]          # Interrupt lines for the peripheral's outputs, in order.
+cores = [0]            # Cores whose interrupt lines they drive. Default [0].
+```
+
+The other `[core]` keys are `fpu`, `dsp`, `trustzone`, `slow-multiplier`, `unprivileged`,
+`vtor`, `io-port-base` and `io-port-size`. Memories and peripherals may not overlap, and
+names must be unique.
+
+### Peripheral types
+
+| Type | What it is | Keys of its own |
+|---|---|---|
+| `uart` | CMSDK UART. Outputs: receive, transmit | |
+| `core-control` | Starts, stops and interrupts cores. See `src/board/core_control.hpp` | `irqs` must hold one line, raised on whichever core is signalled |
+| `registers` | Plain storage, for a block nothing reads back specially | |
+| `svd` | The registers of one SVD peripheral, with no behaviour | `svd`, `peripheral` |
+| `model` | A model library, see below | `library`, `options`, and optionally `svd`, `peripheral` |
+
+Every peripheral also takes `size` (default `0x1000`), `wait-states`, and `unmodelled`,
+which decides what accesses to addresses with no register do:
+
+| Policy | Effect |
+|---|---|
+| `fault` | A bus fault, as for unmapped memory |
+| `warn` | Reads return zero and writes are ignored, with a warning naming the peripheral and offset |
+| `storage` | Plain memory, so that firmware reads back what it wrote |
+
+Programs that build boards in C++ can add types of their own through
+`Board::Options::types`. Their entries may hold any keys, which the factory reads from
+`PeripheralSpec::table`.
+
+## SVD files
+
+`fluffy svd` reads CMSIS-SVD files:
+
+```sh
+fluffy svd device.svd                       # Lists the peripherals.
+fluffy svd device.svd TIMER0 -o timer0.h    # Writes a C header for a model.
+```
+
+The reader handles inherited register properties, `derivedFrom` on peripherals, clusters,
+registers and fields, `dim` arrays of registers and clusters, the three ways of giving a
+field's bits, field access, `oneToClear`, `oneToSet` and `readAction` `clear`. Registers
+in clusters are named `CLUSTER.REGISTER`. It skips, with a comment in the header,
+registers that are 64 bits wide, misaligned, outside the address block, alternates of
+another register, or overlapping an earlier one.
+
+SVD files keep their own licences. Do not commit a vendor's SVD file to this repository
+unless its licence allows it.
+
+## Vendor models
+
+A model is a shared library written against [include/fluffy/model.h](../include/fluffy/model.h),
+in C or anything that can export a C function. It exports `fluffy_model_create`, which adds
+the peripheral's registers, from a header `fluffy svd` wrote or from the board file's
+`svd` key, and attaches what they do: read and write handlers, events at later cycles, and
+interrupt outputs. Fluffy calls it at the exact cycle of each access or event.
+
+```toml
+[[peripheral]]
+name = "ticker"
+type = "model"
+library = "libticker.so"   # Relative to the board file.
+options = "anything"       # Passed to the model as a string.
+base = 0x4002_0000
+size = 0x100
+irqs = [3]
+```
+
+[examples/vendor-timer](../examples/vendor-timer) is a complete example built outside
+Fluffy's source: an SVD file, a model of about 100 lines of C, a board file, and firmware that
+uses the peripheral. Its CMake file builds it on its own, or as part of Fluffy's tests.
+
+The interface is versioned. Every structure starts with its size, and Fluffy refuses a
+model built for a newer version than it knows.

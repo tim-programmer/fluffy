@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "board/generic_board.hpp"
+#include "board/board.hpp"
 #include "host/gdb_session.hpp"
 
 namespace fluffy {

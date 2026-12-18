@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "board/board_spec.hpp"
+
+#include <algorithm>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <utility>
+
+namespace fluffy {
+namespace {
+
+// Reads one table, insisting that every key in it is used.
+class Reader {
+ public:
+  Reader(const toml::Value& table, std::string where) : table_(table), where_(std::move(where)) {}
+  Reader(const Reader&) = delete;
+  Reader& operator=(const Reader&) = delete;
+
+  ~Reader() noexcept(false) {
+    if (std::uncaught_exceptions() > 0) return;
+    for (const toml::Entry& entry : std::get<toml::Table>(table_.data)) {
+      if (std::find(used_.begin(), used_.end(), entry.key) == used_.end()) {
+        throw BoardFileError(entry.value.line, "unknown key '" + entry.key + "' in " + where_);
+      }
+    }
+  }
+
+  const toml::Value* get(std::string_view key) {
+    used_.emplace_back(key);
+    return table_.find(key);
+  }
+
+  [[noreturn]] void wrong(const toml::Value& value, std::string_view key, std::string_view want) {
+    throw BoardFileError(value.line, std::string(key) + " in " + where_ + " must be " +
+                                         std::string(want) + ", not " + value.type_name());
+  }
+
+  template <typename T>
+  void integer(std::string_view key, T& out, std::int64_t low = 0,
+               std::int64_t high = std::numeric_limits<std::uint32_t>::max()) {
+    const toml::Value* value = get(key);
+    if (value == nullptr) return;
+    const auto* number = std::get_if<std::int64_t>(&value->data);
+    if (number == nullptr) wrong(*value, key, "an integer");
+    if (*number < low || *number > high) {
+      throw BoardFileError(value->line, std::string(key) + " in " + where_ + " must be from " +
+                                            std::to_string(low) + " to " + std::to_string(high));
+    }
+    out = static_cast<T>(*number);
+  }
+
+  void boolean(std::string_view key, bool& out) {
+    const toml::Value* value = get(key);
+    if (value == nullptr) return;
+    const auto* flag = std::get_if<bool>(&value->data);
+    if (flag == nullptr) wrong(*value, key, "true or false");
+    out = *flag;
+  }
+
+  void string(std::string_view key, std::string& out) {
+    const toml::Value* value = get(key);
+    if (value == nullptr) return;
+    const auto* text = std::get_if<std::string>(&value->data);
+    if (text == nullptr) wrong(*value, key, "a string");
+    out = *text;
+  }
+
+  void integers(std::string_view key, std::vector<unsigned>& out, unsigned high) {
+    const toml::Value* value = get(key);
+    if (value == nullptr) return;
+    const auto* items = std::get_if<toml::Array>(&value->data);
+    if (items == nullptr) wrong(*value, key, "an array of integers");
+    out.clear();
+    for (const toml::Value& item : *items) {
+      const auto* number = std::get_if<std::int64_t>(&item.data);
+      if (number == nullptr || *number < 0 || *number > high) {
+        throw BoardFileError(item.line, std::string(key) + " in " + where_ +
+                                            " must hold integers from 0 to " +
+                                            std::to_string(high));
+      }
+      out.push_back(static_cast<unsigned>(*number));
+    }
+  }
+
+  // A string that must be one of `names`, giving the matching value.
+  template <typename T>
+  void choice(std::string_view key, T& out,
+              std::initializer_list<std::pair<std::string_view, T>> names) {
+    std::string text;
+    string(key, text);
+    if (!table_.find(key)) return;
+    for (const auto& [name, value] : names) {
+      if (name == text) {
+        out = value;
+        return;
+      }
+    }
+    std::string list;
+    for (const auto& [name, value] : names) list += (list.empty() ? "" : ", ") + std::string(name);
+    throw BoardFileError(table_.find(key)->line,
+                         std::string(key) + " in " + where_ + " must be one of " + list);
+  }
+
+  [[nodiscard]] int line() const { return table_.line; }
+
+ private:
+  const toml::Value& table_;
+  std::string where_;
+  std::vector<std::string> used_;
+};
+
+const std::initializer_list<std::pair<std::string_view, Unmodelled>> kPolicies{
+    {"fault", Unmodelled::Fault}, {"warn", Unmodelled::Warn}, {"storage", Unmodelled::Storage}};
+
+std::uint8_t permissions(const toml::Value& value, std::string_view where) {
+  const auto* text = std::get_if<std::string>(&value.data);
+  std::uint8_t result = 0;
+  if (text != nullptr) {
+    for (const char c : *text) {
+      const std::uint8_t bit = c == 'r'   ? kPermitRead
+                               : c == 'w' ? kPermitWrite
+                               : c == 'x' ? kPermitExecute
+                                          : 0;
+      if (bit == 0 || (result & bit) != 0) {
+        text = nullptr;
+        break;
+      }
+      result |= bit;
+    }
+  }
+  if (text == nullptr) {
+    throw BoardFileError(value.line, "access in " + std::string(where) +
+                                         " must be letters from \"rwx\", such as \"rx\"");
+  }
+  return result;
+}
+
+void read_core(Reader& reader, BoardSpec& spec) {
+  CoreConfig& core = spec.core;
+  reader.choice("type", core.type,
+                {{"cortex-m0plus", CoreType::CortexM0Plus},
+                 {"cortex-m4", CoreType::CortexM4},
+                 {"cortex-m33", CoreType::CortexM33}});
+  reader.integer("count", spec.cores, 1, 8);
+  reader.boolean("mpu", core.mpu);
+  reader.boolean("fpu", core.fpu);
+  reader.boolean("dsp", core.dsp);
+  reader.boolean("trustzone", core.trustzone);
+  reader.boolean("slow-multiplier", core.slow_multiplier);
+  reader.boolean("unprivileged", core.unprivileged);
+  reader.boolean("vtor", core.vtor);
+  reader.integer("irqs", core.irq_count, 0, 480);
+  reader.integer("vector-table", core.vector_table);
+  reader.integer("io-port-base", core.io_port_base);
+  reader.integer("io-port-size", core.io_port_size);
+  if (const std::string_view problem = validate(core); !problem.empty()) {
+    throw BoardFileError(reader.line(), "[core]: " + std::string(problem));
+  }
+}
+
+MemorySpec read_memory(const toml::Value& table) {
+  Reader reader(table, "[[memory]]");
+  MemorySpec memory;
+  memory.line = table.line;
+  reader.string("name", memory.name);
+  reader.integer("base", memory.base);
+  reader.integer("size", memory.size, 4, std::int64_t{1} << 32);
+  reader.boolean("writable", memory.writable);
+  reader.integer("wait-states", memory.wait_states, 0, 255);
+  reader.integer("fill", memory.fill, 0, 255);
+  reader.integer("banks", memory.banks, 1, 256);
+  if (const toml::Value* access = reader.get("access")) {
+    memory.permissions = permissions(*access, "[[memory]]");
+  }
+  if (memory.name.empty() || table.find("base") == nullptr || table.find("size") == nullptr) {
+    throw BoardFileError(table.line, "[[memory]] needs name, base and size");
+  }
+  return memory;
+}
+
+PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type) {
+  // Types the host adds may have keys of their own, so only built-in types are strict.
+  const bool built_in = type == "uart" || type == "core-control" || type == "registers" ||
+                        type == "svd" || type == "model";
+  PeripheralSpec peripheral;
+  peripheral.table = table;
+  toml::Value checked{toml::Table{}, table.line};
+  for (const toml::Entry& entry : std::get<toml::Table>(table.data)) {
+    const std::string_view key = entry.key;
+    const bool common = key == "name" || key == "type" || key == "base" || key == "size" ||
+                        key == "irqs" || key == "cores" || key == "unmodelled" ||
+                        key == "wait-states" || key == "svd" || key == "peripheral" ||
+                        key == "library" || key == "options";
+    if (built_in || common) std::get<toml::Table>(checked.data).push_back(entry);
+  }
+  Reader reader(checked, "[[peripheral]]");
+  reader.string("name", peripheral.name);
+  reader.string("type", peripheral.type);
+  reader.integer("base", peripheral.base);
+  reader.integer("size", peripheral.size, 4, std::int64_t{1} << 32);
+  reader.integers("irqs", peripheral.irqs, 479);
+  reader.integers("cores", peripheral.cores, 7);
+  Unmodelled policy{};
+  reader.choice("unmodelled", policy, kPolicies);
+  if (table.find("unmodelled") != nullptr) peripheral.unmodelled = policy;
+  reader.integer("wait-states", peripheral.wait_states, 0, 255);
+  reader.string("svd", peripheral.svd);
+  reader.string("peripheral", peripheral.svd_peripheral);
+  reader.string("library", peripheral.library);
+  reader.string("options", peripheral.options);
+  if (peripheral.name.empty() || peripheral.type.empty() || table.find("base") == nullptr) {
+    throw BoardFileError(table.line, "[[peripheral]] needs name, type and base");
+  }
+  if (peripheral.type == "svd" && (peripheral.svd.empty() || peripheral.svd_peripheral.empty())) {
+    throw BoardFileError(table.line, "an svd peripheral needs svd and peripheral");
+  }
+  if (peripheral.type == "model" && peripheral.library.empty()) {
+    throw BoardFileError(table.line, "a model peripheral needs library");
+  }
+  return peripheral;
+}
+
+// Two regions overlap.
+bool overlap(Addr a, std::uint64_t a_size, Addr b, std::uint64_t b_size) {
+  return a < b + b_size && b < a + a_size;
+}
+
+}  // namespace
+
+BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
+  const auto parsed = toml::parse(text);
+  if (const auto* error = std::get_if<toml::Error>(&parsed)) {
+    throw BoardFileError(error->line, error->message);
+  }
+  const toml::Value& root = std::get<toml::Value>(parsed);
+  BoardSpec spec;
+  spec.directory = std::move(directory);
+  {
+    Reader reader(root, "the board file");
+    reader.string("name", spec.name);
+    reader.choice("unmapped", spec.unmapped,
+                  {{"fault", Unmodelled::Fault}, {"warn", Unmodelled::Warn}});
+    reader.choice("unmodelled", spec.unmodelled, kPolicies);
+    if (const toml::Value* core = reader.get("core")) {
+      if (!std::holds_alternative<toml::Table>(core->data)) reader.wrong(*core, "core", "a table");
+      Reader core_reader(*core, "[core]");
+      read_core(core_reader, spec);
+    }
+    const auto list = [&](std::string_view key) -> const toml::Array* {
+      const toml::Value* value = reader.get(key);
+      if (value == nullptr) return nullptr;
+      const auto* items = std::get_if<toml::Array>(&value->data);
+      if (items == nullptr || std::any_of(items->begin(), items->end(), [](const toml::Value& v) {
+            return !std::holds_alternative<toml::Table>(v.data);
+          })) {
+        reader.wrong(*value, key, "written as [[" + std::string(key) + "]] tables");
+      }
+      return items;
+    };
+    if (const toml::Array* memories = list("memory")) {
+      for (const toml::Value& table : *memories) spec.memories.push_back(read_memory(table));
+    }
+    if (const toml::Array* peripherals = list("peripheral")) {
+      for (const toml::Value& table : *peripherals) {
+        const toml::Value* type = table.find("type");
+        const auto* name = type == nullptr ? nullptr : std::get_if<std::string>(&type->data);
+        spec.peripherals.push_back(read_peripheral(table, name == nullptr ? "" : *name));
+      }
+    }
+  }
+
+  // Names are unique, and nothing overlaps.
+  struct Placed {
+    const std::string* name;
+    Addr base;
+    std::uint64_t size;
+    int line;
+  };
+  std::vector<Placed> placed;
+  for (const MemorySpec& m : spec.memories) placed.push_back({&m.name, m.base, m.size, m.line});
+  for (std::size_t i = 0; i < spec.peripherals.size(); ++i) {
+    const PeripheralSpec& p = spec.peripherals[i];
+    placed.push_back({&p.name, p.base, p.size, p.table.line});
+    for (const unsigned core : p.cores) {
+      if (core >= spec.cores) {
+        throw BoardFileError(p.table.line, p.name + " is wired to core " + std::to_string(core) +
+                                               ", but there are only " +
+                                               std::to_string(spec.cores));
+      }
+    }
+    for (const unsigned irq : p.irqs) {
+      if (irq >= spec.core.irq_count) {
+        throw BoardFileError(p.table.line, p.name + " uses interrupt " + std::to_string(irq) +
+                                               ", but the cores have " +
+                                               std::to_string(spec.core.irq_count));
+      }
+    }
+  }
+  for (std::size_t i = 0; i < placed.size(); ++i) {
+    const Placed& a = placed[i];
+    if (a.base % 4 != 0 || a.size % 4 != 0 || a.base + a.size > (std::uint64_t{1} << 32)) {
+      throw BoardFileError(a.line, *a.name + " must be word-aligned and fit in 4 GB");
+    }
+    for (std::size_t j = 0; j < i; ++j) {
+      const Placed& b = placed[j];
+      if (*a.name == *b.name)
+        throw BoardFileError(a.line, "the name " + *a.name + " is used twice");
+      if (overlap(a.base, a.size, b.base, b.size)) {
+        throw BoardFileError(a.line, *a.name + " overlaps " + *b.name);
+      }
+    }
+  }
+  return spec;
+}
+
+BoardSpec load_board(const std::filesystem::path& file) {
+  std::ifstream stream(file, std::ios::binary);
+  if (!stream) throw BoardFileError(0, "cannot read it", file.string());
+  const std::string text{std::istreambuf_iterator<char>(stream), {}};
+  try {
+    return parse_board(text, file.parent_path());
+  } catch (const BoardFileError& error) {
+    throw BoardFileError(error.line(), error.message(), file.string());
+  }
+}
+
+}  // namespace fluffy

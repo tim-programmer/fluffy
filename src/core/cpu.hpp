@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -52,6 +53,7 @@ class Cpu final : public Master {
   void reset(Cycle at) override;
   Action advance(Cycle now, Cycle horizon) override;
   void complete(const BusResult& result) override;
+  void map_changed() override;
 
   // Interrupt inputs, for events and bus accesses to call. `now` is the current cycle.
   void set_irq(unsigned irq, bool level, Cycle now);
@@ -72,7 +74,13 @@ class Cpu final : public Master {
 
   // --- For a debugger ---
 
-  enum class HaltReason : std::uint8_t { None, Requested, Breakpoint, Watchpoint };
+  enum class HaltReason : std::uint8_t {
+    None,
+    Requested,
+    Breakpoint,
+    Watchpoint,
+    InstructionLimit,
+  };
   enum class Watch : std::uint8_t { Write = 1, Read = 2, Access = 3 };
 
   // These do not change the timing.
@@ -83,6 +91,21 @@ class Cpu final : public Master {
 
   // Ends the system's run before the next instruction starts.
   void halt() { stop_next_ = attention_ = true; }
+  // Ends the run with HaltReason::InstructionLimit once instructions() reaches `total`.
+  // Running with a limit is slower. kNever removes it.
+  void set_instruction_limit(std::uint64_t total);
+
+  // Calls `hook` with the address of each instruction in [begin, end) just before it runs,
+  // with the system at that cycle. The hook may read and write registers and memory, change
+  // the PC to skip the instruction, or stop the system, which then stops after it. Other
+  // instructions run at full speed, and timing is unchanged.
+  using CodeHook = std::function<void(Addr)>;
+  // Calls `hook` on entry to each exception, with its number and the core's cycle, before
+  // anything is stacked. The system's clock may be behind the core's. Null removes it.
+  using ExceptionHook = std::function<void(unsigned number, Cycle at)>;
+  void on_exception(ExceptionHook hook) { exception_hook_ = std::move(hook); }
+  std::uint64_t add_code_hook(Addr begin, std::uint64_t end, CodeHook hook);
+  void remove_code_hook(std::uint64_t id);
   // Ends the run after one more instruction, or on entering an exception handler.
   void step() { stepping_ = true; }
   // Call before running on, so that a breakpoint on the next instruction does not stop it.
@@ -91,6 +114,12 @@ class Cpu final : public Master {
   [[nodiscard]] HaltReason halt_reason() const { return halt_reason_; }
   [[nodiscard]] Addr watched_address() const { return watched_address_; }
   [[nodiscard]] Watch watched_kind() const { return watched_kind_; }
+  // For hosts that set the registers themselves: if the core has been reset and has not yet
+  // started to read its vector table, it skips doing so, and starts at the PC it is given.
+  // Returns whether the core is now between instructions.
+  bool skip_reset_vectors();
+  // Whether the core has been reset and has not yet started to read its vector table.
+  [[nodiscard]] bool awaiting_reset_vectors() const;
   // Whether the core is between instructions, so that its registers can be changed.
   [[nodiscard]] bool between_instructions() const { return phase_ == Phase::Running; }
   // The instruction being run if there is one, or else the next.
@@ -165,6 +194,8 @@ class Cpu final : public Master {
 
   // Memory.
   const DirectWindow* window(Addr addr);
+  // The window, if instructions may be fetched from it directly.
+  const DirectWindow* code_window(Addr addr);
   bool direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data);
   // Whether the MPU applies to what the core is doing now.
   [[nodiscard]] bool protection_on() const {
@@ -283,6 +314,25 @@ class Cpu final : public Master {
   };
   static constexpr Addr kNowhere = 1;
   std::vector<Addr> breakpoints_;
+  struct HookRange {
+    std::uint64_t id;
+    Addr begin;
+    std::uint64_t end;
+    CodeHook call;
+  };
+  // A deque, so that a hook can add hooks without moving the one being called. Any with an
+  // empty range are waiting to be removed.
+  std::deque<HookRange> code_hooks_;
+  bool calling_code_hooks_ = false;
+  bool untouched_ = false;  // Reset, and not yet advanced.
+  ExceptionHook exception_hook_;
+  std::uint64_t next_code_hook_ = 1;
+  Addr hooked_at_ = kNowhere;  // Its hooks have run, and it has yet to.
+  std::uint64_t instruction_limit_ = kNever;
+  [[nodiscard]] bool hooked(Addr addr) const;
+  // Calls the hooks for the instruction at pc_, then returns it, decoded, or null if the
+  // hooks moved the PC.
+  const Op* run_code_hooks();
   std::vector<Watchpoint> watchpoints_;
   bool stop_next_ = false;
   Addr resume_at_ = kNowhere;  // A breakpoint to pass over once.

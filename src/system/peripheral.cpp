@@ -2,6 +2,7 @@
 #include "system/peripheral.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -97,17 +98,24 @@ Register& Peripheral::add_register(RegisterSpec spec) {
   return **registers_.insert(next, std::move(added));
 }
 
+Register* Peripheral::find_register(std::string_view name) {
+  const auto found = std::find_if(registers_.begin(), registers_.end(),
+                                  [&](const auto& r) { return r->spec().name == name; });
+  return found == registers_.end() ? nullptr : found->get();
+}
+
 DeviceResponse Peripheral::access(const BusRequest& request) {
   request_ = request;
   DeviceResponse response{.wait_states = wait_states_};
   const auto next =
       std::upper_bound(registers_.begin(), registers_.end(), request.addr,
                        [](std::uint32_t addr, const auto& r) { return addr < r->spec().offset; });
-  response.fault = true;
-  if (next == registers_.begin()) return response;
+  if (next == registers_.begin()) return miss(request, response);
   Register& target = **std::prev(next);
   const RegisterSpec& spec = target.spec();
   const std::uint32_t byte = request.addr - spec.offset;
+  if (byte >= bytes(spec.size)) return miss(request, response);
+  response.fault = true;
   if (std::uint64_t{byte} + bytes(request.size) > bytes(spec.size)) return response;
   if (spec.privileged_only && !request.privileged) return response;
   if (spec.secure_only && !request.secure) return response;
@@ -123,8 +131,29 @@ DeviceResponse Peripheral::access(const BusRequest& request) {
   return response;
 }
 
+DeviceResponse Peripheral::miss(const BusRequest& request, DeviceResponse response) {
+  const std::size_t size = bytes(request.size);
+  if (unmodelled_ == Unmodelled::Storage && request.addr + size <= storage_.size()) {
+    if (request.write) {
+      std::memcpy(storage_.data() + request.addr, &request.data, size);
+    } else {
+      std::memcpy(&response.data, storage_.data() + request.addr, size);
+    }
+    return response;
+  }
+  response.unmodelled = true;
+  response.fault = unmodelled_ != Unmodelled::Warn;
+  return response;
+}
+
+void Peripheral::set_unmodelled(Unmodelled policy, std::uint32_t span) {
+  unmodelled_ = policy;
+  storage_.assign(policy == Unmodelled::Storage ? span : 0, 0);
+}
+
 void Peripheral::reset() {
   for (const auto& r : registers_) r->set(r->spec().reset);
+  std::fill(storage_.begin(), storage_.end(), 0);
   on_reset();
 }
 

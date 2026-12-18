@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "system/device.hpp"
@@ -78,12 +79,18 @@ class Register {
 
 class Peripheral : public Device {
  public:
-  // Accesses that miss every register, cross a register boundary, or lack the
-  // required privilege or security, fault. Narrow accesses within a register work.
+  // Accesses that cross a register boundary, or lack the required privilege or security,
+  // fault. Narrow accesses within a register work. Those that miss every register follow
+  // the policy for unmodelled registers.
   DeviceResponse access(const BusRequest& request) final;
 
-  // Restores every register's reset value, then calls on_reset().
+  // Restores every register's reset value, clears any storage for unmodelled registers, then
+  // calls on_reset().
   void reset();
+
+  // What accesses that miss every register do. The default is a fault. Storage covers the
+  // first `span` bytes; beyond that, misses fault.
+  void set_unmodelled(Unmodelled policy, std::uint32_t span = 0x1000);
 
  protected:
   explicit Peripheral(std::uint32_t wait_states = 0) : wait_states_(wait_states) {}
@@ -94,13 +101,30 @@ class Peripheral : public Device {
 
   virtual void on_reset() {}
 
+  // The register with this name, or null.
+  [[nodiscard]] Register* find_register(std::string_view name);
+
   // The access being handled, for handlers that need to know which master made it, or how.
   [[nodiscard]] const BusRequest& request() const { return request_; }
 
  private:
+  DeviceResponse miss(const BusRequest& request, DeviceResponse response);
+
   std::vector<std::unique_ptr<Register>> registers_;  // Sorted by offset.
   std::uint32_t wait_states_;
+  Unmodelled unmodelled_ = Unmodelled::Fault;
+  std::vector<std::uint8_t> storage_;
   BusRequest request_{};
+};
+
+// A peripheral whose registers are added from outside, such as from an SVD file. With no
+// behaviour added, it is a stub that holds what is written to it.
+class RegisterBlock : public Peripheral {
+ public:
+  explicit RegisterBlock(std::uint32_t wait_states = 0) : Peripheral(wait_states) {}
+
+  using Peripheral::add_register;
+  using Peripheral::find_register;
 };
 
 }  // namespace fluffy

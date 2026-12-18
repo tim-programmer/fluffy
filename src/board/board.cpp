@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "board/board.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <stdexcept>
+#include <utility>
+
+#include "board/svd.hpp"
+#include "board/uart.hpp"
+
+namespace fluffy {
+Board::Board(const BoardSpec& spec, Options options)
+    : spec_(spec), options_(std::move(options)), reset_([this] { reset(); }) {
+  std::vector<CoreControl::Core> cores;
+  for (unsigned i = 0; i < spec_.cores; ++i) {
+    try {
+      cpus_.push_back(std::make_unique<Cpu>(spec_.core));
+    } catch (const std::invalid_argument& error) {
+      throw BoardFileError(0, std::string("[core]: ") + error.what());
+    }
+    cores.push_back({cpus_.back().get(), system_.add_master(*cpus_.back(), {.held = i != 0})});
+  }
+
+  for (const MemorySpec& m : spec_.memories) {
+    Device& memory =
+        system_.add_device<Memory>(m.size, Memory::Options{.writable = m.writable,
+                                                           .wait_states = m.wait_states,
+                                                           .fill = m.fill,
+                                                           .banks = m.banks});
+    system_.map_all(m.base, m.size, memory, 0, m.permissions);
+    named_.push_back({m.name, m.base, m.size, &memory});
+  }
+
+  for (const PeripheralSpec& p : spec_.peripherals) {
+    MadePeripheral made;
+    if (p.type == "core-control") {
+      if (control_ != nullptr)
+        throw BoardFileError(p.table.line, "only one core-control is allowed");
+      if (p.irqs.size() != 1) {
+        throw BoardFileError(p.table.line, "core-control needs one interrupt, raised on any core");
+      }
+      control_ = &system_.add_device<CoreControl>(cores, p.irqs.front());
+      made = {control_, nullptr, {}};
+    } else {
+      made = make(p);
+      if (made.interrupts.size() < p.irqs.size()) {
+        throw BoardFileError(
+            p.table.line,
+            p.name + " has only " + std::to_string(made.interrupts.size()) + " interrupt outputs");
+      }
+      for (std::size_t i = 0; i < p.irqs.size(); ++i) {
+        const unsigned irq = p.irqs[i];
+        for (const unsigned core : p.cores) {
+          made.interrupts[i]->connect(
+              [this, core, irq](bool level) { cpu(core).set_irq(irq, level, system_.now()); });
+        }
+      }
+    }
+    if (made.peripheral != nullptr) {
+      const Unmodelled fallback = p.type == "registers" ? Unmodelled::Storage : spec_.unmodelled;
+      made.peripheral->set_unmodelled(p.unmodelled.value_or(fallback), p.size);
+      peripherals_.push_back(made.peripheral);
+    }
+    system_.map_all(p.base, p.size, *made.device);
+    named_.push_back({p.name, p.base, p.size, made.device});
+  }
+
+  for (unsigned i = 0; i < cores.size(); ++i) {
+    cpu(i).use_direct_memory(system_.direct_memory(port(i)), options_.direct_memory);
+    cpu(i).connect({.wake = [this, i] { system_.wake(port(i)); },
+                    .breakpoint =
+                        [this, i](std::uint32_t comment) {
+                          return on_breakpoint && on_breakpoint(i, comment);
+                        },
+                    .system_reset = [this] { system_.schedule(reset_, 1); },
+                    .send_event =
+                        [this, i] {
+                          for (unsigned other = 0; other < cpus_.size(); ++other) {
+                            if (other != i) cpu(other).receive_event(system_.now());
+                          }
+                        }});
+  }
+  system_.on_problem([this](const AccessProblem& p) { return problem(p); });
+  reset();
+}
+
+Board::~Board() = default;
+
+MadePeripheral Board::make(const PeripheralSpec& spec) {
+  if (const auto found = options_.types.find(spec.type); found != options_.types.end()) {
+    MadePeripheral made = found->second(*this, spec);
+    if (made.device == nullptr) throw BoardFileError(spec.table.line, spec.name + " was not made");
+    return made;
+  }
+  if (spec.type == "uart") {
+    auto& uart = system_.add_device<Uart>(options_.uart_output);
+    return {&uart, &uart, {&uart.receive_irq, &uart.transmit_irq}};
+  }
+  if (spec.type == "model") return make_model(*this, spec);
+  if (spec.type == "registers") {
+    auto& registers = system_.add_device<RegisterBlock>(spec.wait_states);
+    return {&registers, &registers, {}};
+  }
+  if (spec.type == "svd") {
+    auto& registers = system_.add_device<RegisterBlock>(spec.wait_states);
+    for (RegisterSpec r : svd_registers(spec)) {
+      try {
+        registers.add_register(std::move(r));
+      } catch (const std::invalid_argument& error) {
+        throw BoardFileError(spec.table.line, spec.svd + ": " + error.what());
+      }
+    }
+    return {&registers, &registers, {}};
+  }
+  throw BoardFileError(spec.table.line, "unknown peripheral type '" + spec.type + "'");
+}
+
+std::vector<RegisterSpec> Board::svd_registers(const PeripheralSpec& spec) {
+  const std::filesystem::path file = spec_.directory / spec.svd;
+  auto loaded = svds_.find(file.string());
+  if (loaded == svds_.end()) {
+    try {
+      loaded = svds_.emplace(file.string(), load_svd(file)).first;
+    } catch (const SvdError& error) {
+      throw BoardFileError(spec.table.line, error.what());
+    }
+  }
+  const SvdPeripheral* peripheral = loaded->second.find(spec.svd_peripheral);
+  if (peripheral == nullptr) {
+    throw BoardFileError(spec.table.line,
+                         "there is no peripheral " + spec.svd_peripheral + " in " + spec.svd);
+  }
+  return peripheral->registers;
+}
+
+Resolution Board::problem(const AccessProblem& p) {
+  if (on_problem) {
+    const Resolution resolution = on_problem(p);
+    if (resolution != Resolution::Default) return resolution;
+  }
+  if (p.kind == AccessProblem::Kind::Unmapped && spec_.unmapped == Unmodelled::Warn) {
+    if (options_.warn) options_.warn(p);
+    return Resolution::Ignore;
+  }
+  if (p.kind == AccessProblem::Kind::Unmodelled && !p.fault && options_.warn) options_.warn(p);
+  return Resolution::Default;
+}
+
+void Board::reset() {
+  for (Peripheral* peripheral : peripherals_) peripheral->reset();
+  if (control_ != nullptr) {
+    control_->restart(spec_.core.vector_table);
+    return;
+  }
+  for (unsigned i = 0; i < cores(); ++i) system_.hold(port(i));
+  system_.release(port(0));
+}
+
+Device* Board::device(std::string_view name) {
+  const auto found =
+      std::find_if(named_.begin(), named_.end(), [&](const Named& n) { return n.name == name; });
+  return found == named_.end() ? nullptr : found->device;
+}
+
+std::string Board::describe(Addr addr) const {
+  for (const Named& n : named_) {
+    if (addr >= n.base && addr - n.base < n.size) {
+      std::array<char, 16> offset{};
+      std::snprintf(offset.data(), offset.size(), "+0x%X", addr - n.base);
+      return n.name + offset.data();
+    }
+  }
+  return "nothing";
+}
+
+BoardSpec GenericBoard::describe(const Options& options) {
+  BoardSpec spec;
+  spec.name = "generic";
+  spec.core = options.core;
+  spec.cores = options.cores;
+  spec.memories = {
+      {.name = "flash",
+       .base = kFlash,
+       .size = options.flash_size,
+       .writable = false,
+       .fill = 0xFF},
+      {.name = "ram", .base = kRam, .size = options.ram_size, .banks = options.ram_banks},
+  };
+  PeripheralSpec uart;
+  uart.name = "uart0";
+  uart.type = "uart";
+  uart.base = kUart;
+  uart.irqs = {kUartReceiveIrq, kUartTransmitIrq};
+  PeripheralSpec control;
+  control.name = "cores";
+  control.type = "core-control";
+  control.base = kCoreControl;
+  control.irqs = {kCoreIrq};
+  spec.peripherals = {uart, control};
+  return spec;
+}
+
+namespace {
+
+const GenericBoard::Options& checked(const GenericBoard::Options& options) {
+  if (options.cores == 0 || options.cores > GenericBoard::kMaxCores) {
+    throw std::invalid_argument("the board can have 1 to 8 cores");
+  }
+  return options;
+}
+
+}  // namespace
+
+GenericBoard::GenericBoard(Options options)
+    : Board(describe(checked(options)), {.uart_output = std::move(options.uart_output),
+                                         .direct_memory = options.direct_memory,
+                                         .types = {},
+                                         .warn = {},
+                                         .log = {}}) {}
+
+Uart& GenericBoard::uart() { return static_cast<Uart&>(*device("uart0")); }
+
+}  // namespace fluffy

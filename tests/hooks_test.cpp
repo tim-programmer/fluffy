@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Changes to the memory map during a run, problem accesses, hooks and instruction limits.
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+#include "board/board.hpp"
+#include "system/callback_device.hpp"
+
+namespace fluffy {
+namespace {
+
+constexpr Addr kCounter = 0x2000'0100;
+constexpr Addr kLoop = 0x44;
+constexpr Addr kEnd = 0x4E;
+constexpr std::uint64_t kLoopInstructions = 2 + 10 * 5;  // Up to the end of the loop.
+
+// Counts to 10 in r1, storing each count at kCounter and reading it back into r2, then waits
+// at kEnd. HardFault and SVC go to 0x60, which waits too.
+std::vector<std::uint8_t> program(std::uint16_t first = 0x2100) {
+  std::vector<std::uint16_t> code(0x34);
+  const auto words = [&](std::size_t at, std::uint32_t value) {
+    code[at / 2] = static_cast<std::uint16_t>(value);
+    code[at / 2 + 1] = static_cast<std::uint16_t>(value >> 16);
+  };
+  words(0x00, 0x2000'1000);
+  words(0x04, 0x41);
+  words(0x0C, 0x61);  // HardFault.
+  words(0x2C, 0x61);  // SVCall.
+  const std::array<std::uint16_t, 8> loop{
+      0x4803,  // 40: ldr r0, =kCounter
+      first,   // 42: movs r1, #0, or another instruction
+      0x3101,  // 44: adds r1, #1
+      0x6001,  // 46: str r1, [r0]
+      0x6802,  // 48: ldr r2, [r0]
+      0x290A,  // 4a: cmp r1, #10
+      0xD1FA,  // 4c: bne 44
+      0xE7FE,  // 4e: b 4e
+  };
+  std::copy(loop.begin(), loop.end(), code.begin() + 0x40 / 2);
+  words(0x50, kCounter);
+  code[0x60 / 2] = 0xE7FE;  // 60: b 60
+  std::vector<std::uint8_t> bytes;
+  for (const std::uint16_t half : code) {
+    bytes.push_back(static_cast<std::uint8_t>(half));
+    bytes.push_back(static_cast<std::uint8_t>(half >> 8));
+  }
+  return bytes;
+}
+
+class Hooks : public testing::Test {
+ protected:
+  explicit Hooks(Cpu::Direct path = Cpu::Direct::CodeAndData) : board_({.direct_memory = path}) {
+    load(program());
+  }
+
+  void load(const std::vector<std::uint8_t>& bytes) {
+    EXPECT_TRUE(system().debug_write(board_.port(), 0, bytes));
+    board_.reset();
+  }
+
+  // Runs up to the end of the loop.
+  StopReason run_loop() {
+    cpu().set_instruction_limit(cpu().instructions() + kLoopInstructions);
+    return system().run(100'000);
+  }
+
+  System& system() { return board_.system(); }
+  Cpu& cpu() { return board_.cpu(); }
+
+  GenericBoard board_;
+};
+
+TEST_F(Hooks, InstructionLimit) {
+  EXPECT_EQ(run_loop(), StopReason::Stopped);
+  EXPECT_EQ(cpu().halt_reason(), Cpu::HaltReason::InstructionLimit);
+  EXPECT_EQ(cpu().instructions(), kLoopInstructions);
+  EXPECT_EQ(cpu().reg(15), kEnd);
+  EXPECT_EQ(cpu().reg(1), 10U);
+  // Without a limit, it runs to the cycle limit.
+  cpu().resume();
+  EXPECT_EQ(system().run(system().now() + 1000), StopReason::Limit);
+}
+
+TEST_F(Hooks, AccessHookSeesEveryAccessWithoutChangingTiming) {
+  ASSERT_EQ(run_loop(), StopReason::Stopped);
+  const Cycle unhooked = cpu().cycle();
+
+  GenericBoard board({});
+  ASSERT_TRUE(board.system().debug_write(board.port(), 0, program()));
+  board.reset();
+  std::vector<std::pair<bool, std::uint32_t>> seen;
+  board.system().add_access_hook(kCounter, kCounter + 4, kPermitRead | kPermitWrite,
+                                 [&](const HookedAccess& access) {
+                                   EXPECT_EQ(access.addr, kCounter);
+                                   EXPECT_FALSE(access.fault);
+                                   EXPECT_EQ(access.at, board.system().now());
+                                   seen.emplace_back(access.write, access.data);
+                                 });
+  board.cpu().set_instruction_limit(kLoopInstructions);
+  ASSERT_EQ(board.system().run(100'000), StopReason::Stopped);
+  EXPECT_EQ(board.cpu().cycle(), unhooked);
+  ASSERT_EQ(seen.size(), 20U);
+  for (std::uint32_t i = 0; i < 10; ++i) {
+    EXPECT_EQ(seen[2 * i], std::make_pair(true, i + 1));
+    EXPECT_EQ(seen[2 * i + 1], std::make_pair(false, i + 1));
+  }
+}
+
+TEST_F(Hooks, HookElsewhereKeepsDirectAccess) {
+  ASSERT_EQ(run_loop(), StopReason::Stopped);
+  const std::uint64_t accesses = system().bus_accesses();
+  board_.reset();
+  int calls = 0;
+  // Another page of the same RAM.
+  system().add_access_hook(kCounter + 0x1000, kCounter + 0x1004, kPermitRead | kPermitWrite,
+                           [&](const HookedAccess&) { ++calls; });
+  ASSERT_EQ(run_loop(), StopReason::Stopped);
+  EXPECT_EQ(calls, 0);
+  EXPECT_EQ(system().bus_accesses() - accesses, accesses);
+}
+
+TEST_F(Hooks, RemovedHookSeesNothing) {
+  int calls = 0;
+  const HookId id = system().add_access_hook(kCounter, kCounter + 4, kPermitWrite,
+                                             [&](const HookedAccess&) { ++calls; });
+  // A hook may remove itself.
+  system().add_access_hook(kCounter, kCounter + 4, kPermitWrite,
+                           [&](const HookedAccess&) { system().remove_access_hook(id); });
+  ASSERT_EQ(run_loop(), StopReason::Stopped);
+  EXPECT_EQ(calls, 1);
+}
+
+TEST_F(Hooks, CodeHookRunsBeforeEachInstruction) {
+  std::vector<std::uint32_t> counts;
+  std::vector<Cycle> cycles;
+  cpu().add_code_hook(kLoop, kLoop + 2, [&](Addr addr) {
+    EXPECT_EQ(addr, kLoop);
+    EXPECT_EQ(cpu().reg(15), kLoop);
+    counts.push_back(cpu().reg(1));
+    cycles.push_back(system().now());
+  });
+  int waits = 0;
+  cpu().add_code_hook(kEnd, kEnd + 2, [&](Addr) { ++waits; });
+  ASSERT_EQ(run_loop(), StopReason::Stopped);
+  ASSERT_EQ(counts.size(), 10U);
+  for (std::uint32_t i = 0; i < 10; ++i) EXPECT_EQ(counts[i], i);
+  EXPECT_EQ(cycles[1] - cycles[0], 8U);  // adds, str, ldr, cmp and a taken bne.
+  EXPECT_EQ(waits, 0);
+  // A branch to itself runs its hook every time.
+  cpu().resume();
+  cpu().set_instruction_limit(cpu().instructions() + 3);
+  ASSERT_EQ(system().run(100'000), StopReason::Stopped);
+  EXPECT_EQ(waits, 3);
+}
+
+TEST_F(Hooks, CodeHooksDoNotChangeTiming) {
+  ASSERT_EQ(run_loop(), StopReason::Stopped);
+  const Cycle unhooked = cpu().cycle();
+  board_.reset();
+  const Cycle start = system().now();
+  cpu().add_code_hook(0, 0x100, [](Addr) {});
+  ASSERT_EQ(run_loop(), StopReason::Stopped);
+  EXPECT_EQ(cpu().cycle() - start, unhooked);
+}
+
+TEST_F(Hooks, CodeHookCanSkipAnInstruction) {
+  cpu().add_code_hook(0x46, 0x48, [&](Addr) { cpu().set_reg(15, 0x48); });
+  ASSERT_EQ(system().run(100'000), StopReason::Limit);
+  EXPECT_EQ(cpu().reg(15), kEnd);
+  std::array<std::uint8_t, 4> stored{};
+  ASSERT_TRUE(system().debug_read(board_.port(), kCounter, stored));
+  EXPECT_EQ(stored, (std::array<std::uint8_t, 4>{}));
+}
+
+// Hooks that add and remove hooks while being called, including themselves.
+TEST_F(Hooks, CodeHooksCanChangeHooks) {
+  int added_calls = 0;
+  int self_calls = 0;
+  std::uint64_t self = 0;
+  self = cpu().add_code_hook(0x48, 0x4A, [&](Addr) {
+    ++self_calls;
+    // Enough to make a vector move its contents.
+    for (int i = 0; i < 64; ++i) cpu().add_code_hook(0x4A, 0x4C, [&](Addr) { ++added_calls; });
+    cpu().remove_code_hook(self);
+  });
+  int access_calls = 0;
+  HookId access = 0;
+  access = system().add_access_hook(kCounter, kCounter + 4, kPermitWrite, [&](const HookedAccess&) {
+    ++access_calls;
+    for (int i = 0; i < 64; ++i) {
+      system().add_access_hook(0x3000'0000, 0x3000'0004, kPermitRead, [](const HookedAccess&) {});
+    }
+    system().remove_access_hook(access);
+  });
+  system().run(100'000);
+  EXPECT_EQ(self_calls, 1);
+  EXPECT_EQ(added_calls, 64 * 10);  // Once per hook for each of the ten passes.
+  EXPECT_EQ(access_calls, 1);
+  EXPECT_EQ(cpu().reg(2), 10U);
+}
+
+TEST_F(Hooks, CodeHookCanStopTheSystem) {
+  cpu().add_code_hook(0x48, 0x4A, [&](Addr) {
+    if (cpu().reg(1) == 3) system().stop();
+  });
+  ASSERT_EQ(system().run(100'000), StopReason::Stopped);
+  EXPECT_EQ(cpu().reg(15), 0x4AU);  // After the hooked instruction.
+  EXPECT_EQ(cpu().reg(2), 3U);
+}
+
+TEST_F(Hooks, ExceptionHook) {
+  load(program(0xDF00));  // svc #0 in place of movs.
+  std::vector<unsigned> taken;
+  cpu().on_exception([&](unsigned number, Cycle) { taken.push_back(number); });
+  system().run(1000);
+  EXPECT_EQ(taken, std::vector<unsigned>{11});
+  EXPECT_EQ(cpu().reg(15), 0x60U);
+}
+
+TEST_F(Hooks, UnmappedAccessCanBeMappedAndRetried) {
+  system().unmap_all(kCounter & ~0xFFFU, 0x1000);
+  std::vector<AccessProblem::Kind> problems;
+  Memory* added = nullptr;
+  system().on_problem([&](const AccessProblem& problem) {
+    problems.push_back(problem.kind);
+    EXPECT_EQ(problem.addr, kCounter);
+    EXPECT_TRUE(problem.write);
+    EXPECT_EQ(problem.data, 1U);
+    added = &system().add_device<Memory>(std::uint32_t{0x1000});
+    system().map_all(kCounter & ~0xFFFU, 0x1000, *added);
+    return Resolution::Retry;
+  });
+  ASSERT_EQ(run_loop(), StopReason::Stopped);
+  EXPECT_EQ(problems, std::vector{AccessProblem::Kind::Unmapped});
+  EXPECT_EQ(cpu().reg(2), 10U);  // Read back from the new memory, directly after the first.
+}
+
+TEST_F(Hooks, ForbiddenWriteCanBeIgnored) {
+  system().protect_all(kCounter & ~0xFFFU, 0x1000, kPermitRead);
+  int problems = 0;
+  system().on_problem([&](const AccessProblem& problem) {
+    EXPECT_EQ(problem.kind, AccessProblem::Kind::Forbidden);
+    ++problems;
+    return Resolution::Ignore;
+  });
+  ASSERT_EQ(run_loop(), StopReason::Stopped);
+  EXPECT_EQ(problems, 10);
+  EXPECT_EQ(cpu().reg(2), 0U);
+}
+
+TEST_F(Hooks, ForbiddenWriteFaults) {
+  system().protect_all(kCounter & ~0xFFFU, 0x1000, kPermitRead);
+  std::vector<unsigned> taken;
+  cpu().on_exception([&](unsigned number, Cycle) { taken.push_back(number); });
+  system().run(1000);
+  EXPECT_EQ(taken, std::vector<unsigned>{3});
+  EXPECT_EQ(cpu().reg(15), 0x60U);
+  EXPECT_EQ(cpu().reg(1), 1U);
+}
+
+TEST_F(Hooks, ProtectSplitsRegions) {
+  system().protect(board_.port(), 0x2000'0800, 0x400, kPermitRead);
+  EXPECT_TRUE(system().mapped(board_.port(), 0x2000'0000, 0x800));
+  // Unmap the middle, then the edges remain.
+  system().unmap(board_.port(), 0x2000'0400, 0x800);
+  EXPECT_FALSE(system().mapped(board_.port(), 0x2000'0400, 0x800));
+  EXPECT_TRUE(system().mapped(board_.port(), 0x2000'0000, 0x400));
+  EXPECT_TRUE(system().mapped(board_.port(), 0x2000'0C00, 4));
+  std::array<std::uint8_t, 4> bytes{1, 2, 3, 4};
+  EXPECT_TRUE(system().debug_write(board_.port(), 0x2000'0C00, bytes));
+  EXPECT_FALSE(system().debug_write(board_.port(), 0x2000'0800, bytes));
+}
+
+TEST_F(Hooks, MapChangeDuringARun) {
+  // After the fifth store, the counter's page is replaced by a device that reads as 99.
+  system().add_access_hook(kCounter, kCounter + 4, kPermitWrite, [&](const HookedAccess& a) {
+    if (a.data != 5) return;
+    system().unmap_all(kCounter & ~0xFFFU, 0x1000);
+    system().map_all(
+        kCounter & ~0xFFFU, 0x1000,
+        system().add_device<CallbackDevice>([](std::uint64_t, unsigned) { return 99; }, nullptr));
+  });
+  ASSERT_EQ(run_loop(), StopReason::Stopped);
+  EXPECT_EQ(cpu().reg(2), 99U);
+}
+
+TEST(HostMemory, IsSharedWithTheHost) {
+  GenericBoard board({});
+  std::vector<std::uint8_t> host(0x1000);
+  auto& memory = board.system().add_device<Memory>(std::span(host), Memory::Options{});
+  board.system().unmap_all(kCounter & ~0xFFFU, 0x1000);
+  board.system().map_all(kCounter & ~0xFFFU, 0x1000, memory);
+  ASSERT_TRUE(board.system().debug_write(board.port(), 0, program()));
+  board.reset();
+  board.cpu().set_instruction_limit(kLoopInstructions);
+  ASSERT_EQ(board.system().run(100'000), StopReason::Stopped);
+  EXPECT_EQ(host[0x100], 10);
+  EXPECT_THROW(Memory(std::span<std::uint8_t>(host.data(), 6), {}), std::invalid_argument);
+}
+
+}  // namespace
+}  // namespace fluffy

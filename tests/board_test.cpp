@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "board/board.hpp"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "board/svd.hpp"
+#include "board/toml.hpp"
+
+namespace fluffy {
+namespace {
+
+toml::Value parsed(std::string_view text) {
+  auto result = toml::parse(text);
+  if (const auto* error = std::get_if<toml::Error>(&result)) {
+    ADD_FAILURE() << "line " << error->line << ": " << error->message;
+    return {};
+  }
+  return std::get<toml::Value>(std::move(result));
+}
+
+int error_line(std::string_view text) {
+  const auto result = toml::parse(text);
+  const auto* error = std::get_if<toml::Error>(&result);
+  return error == nullptr ? 0 : error->line;
+}
+
+TEST(Toml, Values) {
+  const toml::Value root = parsed(R"(
+# A comment
+name = "a \"b\"\n"   # Another
+literal = 'C:\path'
+count = 1_000
+hex = 0xFF_FF
+negative = -5
+binary = 0b101
+yes = true
+list = [1, 2,
+  3,  # Spread over lines.
+]
+point = { x = 1, y = "two" }
+dotted.key = 7
+)");
+  EXPECT_EQ(std::get<std::string>(root.find("name")->data), "a \"b\"\n");
+  EXPECT_EQ(std::get<std::string>(root.find("literal")->data), "C:\\path");
+  EXPECT_EQ(std::get<std::int64_t>(root.find("count")->data), 1000);
+  EXPECT_EQ(std::get<std::int64_t>(root.find("hex")->data), 0xFFFF);
+  EXPECT_EQ(std::get<std::int64_t>(root.find("negative")->data), -5);
+  EXPECT_EQ(std::get<std::int64_t>(root.find("binary")->data), 5);
+  EXPECT_TRUE(std::get<bool>(root.find("yes")->data));
+  EXPECT_EQ(std::get<toml::Array>(root.find("list")->data).size(), 3U);
+  EXPECT_EQ(std::get<std::string>(root.find("point")->find("y")->data), "two");
+  EXPECT_EQ(std::get<std::int64_t>(root.find("dotted")->find("key")->data), 7);
+  EXPECT_EQ(root.find("hex")->line, 6);
+}
+
+TEST(Toml, Tables) {
+  const toml::Value root = parsed(R"(
+[core]
+count = 2
+[[memory]]
+name = "a"
+[[memory]]
+name = "b"
+[core.extra]
+on = true
+)");
+  EXPECT_EQ(std::get<std::int64_t>(root.find("core")->find("count")->data), 2);
+  EXPECT_TRUE(std::get<bool>(root.find("core")->find("extra")->find("on")->data));
+  const auto& memories = std::get<toml::Array>(root.find("memory")->data);
+  ASSERT_EQ(memories.size(), 2U);
+  EXPECT_EQ(std::get<std::string>(memories[1].find("name")->data), "b");
+}
+
+TEST(Toml, Errors) {
+  EXPECT_EQ(error_line("a = 1\nb = \n"), 2);
+  EXPECT_EQ(error_line("a = 1\na = 2\n"), 2);
+  EXPECT_EQ(error_line("[t]\n[t]\n"), 2);
+  EXPECT_EQ(error_line("a = \"open\n"), 1);
+  EXPECT_EQ(error_line("a = 1 2\n"), 1);
+  EXPECT_EQ(error_line("a = [1, 2\n"), 2);
+  EXPECT_EQ(error_line("a = 1.5\n"), 1);
+  EXPECT_EQ(error_line("a = 99999999999999999999\n"), 1);
+}
+
+constexpr std::string_view kBoard = R"(
+name = "test"
+unmapped = "warn"
+
+[core]
+count = 2
+mpu = true
+
+[[memory]]
+name = "rom"
+base = 0x0
+size = 0x10000
+writable = false
+access = "rx"
+
+[[memory]]
+name = "ram"
+base = 0x2000_0000
+size = 0x8000
+banks = 4
+
+[[peripheral]]
+name = "serial"
+type = "uart"
+base = 0x4000_0000
+irqs = [3, 4]
+cores = [1]
+
+[[peripheral]]
+name = "scratch"
+type = "registers"
+base = 0x4000_1000
+size = 0x100
+
+[[peripheral]]
+name = "cores"
+type = "core-control"
+base = 0x4001_F000
+irqs = [5]
+)";
+
+TEST(BoardFile, Reads) {
+  const BoardSpec spec = parse_board(kBoard);
+  EXPECT_EQ(spec.name, "test");
+  EXPECT_EQ(spec.cores, 2U);
+  EXPECT_TRUE(spec.core.mpu);
+  ASSERT_EQ(spec.memories.size(), 2U);
+  EXPECT_FALSE(spec.memories[0].writable);
+  EXPECT_EQ(spec.memories[0].permissions, kPermitRead | kPermitExecute);
+  EXPECT_EQ(spec.memories[1].banks, 4U);
+  ASSERT_EQ(spec.peripherals.size(), 3U);
+  EXPECT_EQ(spec.peripherals[0].irqs, (std::vector<unsigned>{3, 4}));
+  EXPECT_EQ(spec.peripherals[0].cores, (std::vector<unsigned>{1}));
+  EXPECT_EQ(spec.unmapped, Unmodelled::Warn);
+}
+
+std::string board_error(std::string_view text) {
+  try {
+    (void)parse_board(text);
+  } catch (const BoardFileError& error) {
+    return error.what();
+  }
+  return "";
+}
+
+TEST(BoardFile, Errors) {
+  EXPECT_EQ(board_error("nme = 1\n"), "board:1: unknown key 'nme' in the board file");
+  EXPECT_EQ(board_error("[core]\ncount = 9\n"), "board:2: count in [core] must be from 1 to 8");
+  EXPECT_EQ(board_error("[core]\ntype = \"m7\"\n"),
+            "board:2: type in [core] must be one of cortex-m0plus, cortex-m4, cortex-m33");
+  EXPECT_EQ(board_error("[[memory]]\nname = \"a\"\nbase = 0\n"),
+            "board:1: [[memory]] needs name, base and size");
+  EXPECT_EQ(board_error("[[memory]]\nname = \"a\"\nbase = 0\nsize = 8\nspeed = 1\n"),
+            "board:5: unknown key 'speed' in [[memory]]");
+  EXPECT_EQ(board_error("[[memory]]\nname = \"a\"\nbase = 0\nsize = 8\n"
+                        "[[memory]]\nname = \"b\"\nbase = 4\nsize = 8\n"),
+            "board:5: b overlaps a");
+  EXPECT_EQ(board_error("[[memory]]\nname = \"a\"\nbase = 0\nsize = 8\naccess = \"rq\"\n"),
+            "board:5: access in [[memory]] must be letters from \"rwx\", such as \"rx\"");
+  EXPECT_EQ(board_error("[[peripheral]]\nname = \"u\"\ntype = \"uart\"\nbase = 0\nirqs = [1]\n"
+                        "cores = [3]\n"),
+            "board:1: u is wired to core 3, but there are only 1");
+  EXPECT_EQ(
+      board_error("memory = 1\n"),
+      "board:1: memory in the board file must be written as [[memory]] tables, not an integer");
+  EXPECT_EQ(board_error("a = \n"), "board:1: expected a value");
+}
+
+TEST(BoardFile, Builds) {
+  std::string printed;
+  std::vector<AccessProblem> warnings;
+  Board board(parse_board(kBoard),
+              {.uart_output = [&](char c) { printed.push_back(c); },
+               .warn = [&](const AccessProblem& p) { warnings.push_back(p); }});
+  EXPECT_EQ(board.cores(), 2U);
+  EXPECT_NE(board.device("serial"), nullptr);
+  EXPECT_EQ(board.device("missing"), nullptr);
+  EXPECT_EQ(board.describe(0x4000'1010), "scratch+0x10");
+  EXPECT_EQ(board.describe(0x5000'0000), "nothing");
+
+  // Firmware: write to the scratch registers, read them back, read an unmapped address, and
+  // print a character.
+  const std::array<std::uint16_t, 16> code{
+      0x4803,                          // 40 ldr r0, =0x40001000
+      0x2142,                          // 42 movs r1, #0x42
+      0x6081,                          // 44 str r1, [r0, #8]
+      0x6882,                          // 46 ldr r2, [r0, #8]
+      0x4B02,                          // 48 ldr r3, =0x50000000
+      0x681C,                          // 4a ldr r4, [r3]
+      0xE7FE,                          // 4c b .
+      0xBF00,                          // 4e
+      0x1000, 0x4000, 0x0000, 0x5000,  // 50: the literals
+  };
+  std::vector<std::uint8_t> bytes(0x100);
+  const std::array<std::uint32_t, 2> vectors{0x2000'1000, 0x41};
+  std::memcpy(bytes.data(), vectors.data(), sizeof vectors);
+  std::memcpy(bytes.data() + 0x40, code.data(), sizeof code);
+  ASSERT_TRUE(board.system().debug_write(board.port(), 0, bytes));
+  board.reset();
+  board.system().run(1000);
+  EXPECT_EQ(board.cpu().reg(2), 0x42U);
+  EXPECT_EQ(board.cpu().reg(4), 0U);  // Unmapped, and the board only warns.
+  ASSERT_EQ(warnings.size(), 1U);
+  EXPECT_EQ(warnings[0].kind, AccessProblem::Kind::Unmapped);
+  EXPECT_EQ(warnings[0].addr, 0x5000'0000U);
+  EXPECT_EQ(board.cpu().reg(15), 0x4CU);
+  // The ROM may not be written.
+  EXPECT_FALSE(board.cpu().locked_up());
+}
+
+TEST(BoardFile, HostTypes) {
+  int made = 0;
+  Board::Options options;
+  options.types["counter"] = [&](Board& board, const PeripheralSpec& spec) {
+    ++made;
+    EXPECT_EQ(std::get<std::int64_t>(spec.table.find("start")->data), 5);
+    auto& device = board.system().add_device<Memory>(std::uint32_t{0x100});
+    return MadePeripheral{&device, nullptr, {}};
+  };
+  Board board(parse_board("[[peripheral]]\nname = \"c\"\ntype = \"counter\"\nbase = 0\n"
+                          "size = 0x100\nstart = 5\n"),
+              std::move(options));
+  EXPECT_EQ(made, 1);
+  EXPECT_NE(board.device("c"), nullptr);
+  EXPECT_THROW(Board(parse_board("[[peripheral]]\nname = \"c\"\ntype = \"what\"\nbase = 0\n"), {}),
+               BoardFileError);
+}
+
+}  // namespace
+}  // namespace fluffy
+
+namespace fluffy {
+namespace {
+
+constexpr std::string_view kSvd = R"(<?xml version="1.0"?>
+<!-- A comment -->
+<device>
+  <name>TEST</name>
+  <size>32</size>
+  <resetValue>0x0</resetValue>
+  <peripherals>
+    <peripheral>
+      <name>UART0</name>
+      <baseAddress>0x40000000</baseAddress>
+      <size>16</size>
+      <addressBlock><offset>0</offset><size>0x40</size></addressBlock>
+      <interrupt><name>UART0</name><value>7</value></interrupt>
+      <registers>
+        <register>
+          <name>DATA</name>
+          <description>Data &amp; more &#x41;</description>
+          <addressOffset>0</addressOffset>
+          <resetValue>0x1234</resetValue>
+        </register>
+        <register>
+          <name>ALT</name>
+          <addressOffset>0</addressOffset>
+          <alternateRegister>DATA</alternateRegister>
+        </register>
+        <register>
+          <name>CTRL</name>
+          <addressOffset>4</addressOffset>
+          <size>32</size>
+          <protection>p</protection>
+          <resetValue>0xFF</resetValue>
+          <resetMask>0x0F</resetMask>
+          <fields>
+            <field><name>A</name><bitRange>[3:0]</bitRange><access>read-only</access></field>
+            <field><name>B</name><lsb>4</lsb><msb>5</msb><modifiedWriteValues>oneToSet</modifiedWriteValues></field>
+            <field derivedFrom="A"><name>C</name><bitOffset>8</bitOffset><bitWidth>2</bitWidth></field>
+          </fields>
+        </register>
+        <register>
+          <name>SAME</name>
+          <addressOffset>6</addressOffset>
+        </register>
+        <cluster>
+          <name>CH[%s]</name>
+          <dim>2</dim>
+          <dimIncrement>0x10</dimIncrement>
+          <addressOffset>0x10</addressOffset>
+          <register>
+            <name>R%s</name>
+            <dim>2</dim>
+            <dimIncrement>4</dimIncrement>
+            <dimIndex>A,B</dimIndex>
+            <addressOffset>0</addressOffset>
+            <access>write-only</access>
+          </register>
+        </cluster>
+      </registers>
+    </peripheral>
+    <peripheral derivedFrom="UART0">
+      <name>UART1</name>
+      <baseAddress>0x40001000</baseAddress>
+      <interrupt><name>UART1</name><value>8</value></interrupt>
+    </peripheral>
+  </peripherals>
+</device>
+)";
+
+TEST(Svd, Reads) {
+  const SvdDevice device = parse_svd(kSvd);
+  EXPECT_EQ(device.name, "TEST");
+  ASSERT_EQ(device.peripherals.size(), 2U);
+  const SvdPeripheral& uart = device.peripherals[0];
+  EXPECT_EQ(uart.size, 0x40U);
+  ASSERT_EQ(uart.interrupts.size(), 1U);
+  EXPECT_EQ(uart.interrupts[0].number, 7U);
+
+  std::vector<std::string> names;
+  for (const RegisterSpec& r : uart.registers) names.push_back(r.name);
+  EXPECT_EQ(names,
+            (std::vector<std::string>{"DATA", "CTRL", "CH0.RA", "CH0.RB", "CH1.RA", "CH1.RB"}));
+  EXPECT_EQ(uart.registers[0].size, AccessSize::Half);
+  EXPECT_EQ(uart.registers[0].reset, 0x1234U);
+  const RegisterSpec& ctrl = uart.registers[1];
+  EXPECT_EQ(ctrl.size, AccessSize::Word);
+  EXPECT_EQ(ctrl.reset, 0x0FU);
+  EXPECT_TRUE(ctrl.privileged_only);
+  ASSERT_EQ(ctrl.fields.size(), 3U);
+  EXPECT_EQ(ctrl.fields[0].access, FieldAccess::ReadOnly);
+  EXPECT_EQ(ctrl.fields[1].lsb, 4U);
+  EXPECT_EQ(ctrl.fields[1].width, 2U);
+  EXPECT_EQ(ctrl.fields[1].access, FieldAccess::WriteOneToSet);
+  EXPECT_EQ(ctrl.fields[2].lsb, 8U);
+  EXPECT_EQ(ctrl.fields[2].access, FieldAccess::ReadOnly);  // From A.
+  EXPECT_EQ(uart.registers[5].offset, 0x24U);
+  ASSERT_EQ(uart.registers[5].fields.size(), 1U);
+  EXPECT_EQ(uart.registers[5].fields[0].access, FieldAccess::WriteOnly);
+  EXPECT_EQ(uart.skipped, (std::vector<std::string>{"ALT: an alternate view of another register",
+                                                    "SAME: overlaps CTRL"}));
+
+  const SvdPeripheral* derived = device.find("UART1");
+  ASSERT_NE(derived, nullptr);
+  EXPECT_EQ(derived->base, 0x4000'1000U);
+  EXPECT_EQ(derived->registers.size(), 6U);
+  ASSERT_EQ(derived->interrupts.size(), 1U);
+  EXPECT_EQ(derived->interrupts[0].number, 8U);
+}
+
+std::string svd_error(std::string_view text) {
+  try {
+    (void)parse_svd(text);
+  } catch (const SvdError& error) {
+    return error.what();
+  }
+  return "";
+}
+
+TEST(Svd, Errors) {
+  EXPECT_EQ(svd_error("<device>\n<peripherals>\n</device>"), "svd:3: expected </peripherals>");
+  EXPECT_EQ(svd_error("<chip/>"), "svd:1: the root element must be <device>");
+  EXPECT_EQ(svd_error("<device><peripherals><peripheral><name>A</name>\n"
+                      "<baseAddress>zz</baseAddress></peripheral></peripherals></device>"),
+            "svd:2: <baseAddress> must be a number, not 'zz'");
+  EXPECT_EQ(svd_error("<device><peripherals>\n<peripheral derivedFrom=\"B\"><name>A</name>"
+                      "</peripheral></peripherals></device>"),
+            "svd:2: derivedFrom names 'B', which is not found next to it");
+  EXPECT_EQ(svd_error("<device>&bogus;</device>"), "svd:1: unknown entity '&bogus;'");
+  // Arrays of arrays big enough to use up memory.
+  EXPECT_EQ(
+      svd_error("<device><peripherals><peripheral><name>A</name><baseAddress>0</baseAddress>"
+                "<registers><cluster><name>C%s</name><dim>1024</dim><dimIncrement>0</dimIncrement>"
+                "<addressOffset>0</addressOffset><register><name>R%s</name><dim>1024</dim>"
+                "<dimIncrement>0</dimIncrement><addressOffset>0</addressOffset></register>"
+                "</cluster></registers></peripheral></peripherals></device>"),
+      "svd:1: more than 65536 registers");
+  EXPECT_EQ(
+      svd_error("<device><peripherals><peripheral><name>A</name><baseAddress>0</baseAddress>"
+                "<registers><register><name>R%s</name><dim>2</dim><dimIncrement>4</dimIncrement>"
+                "<dimIndex>0-4000000000</dimIndex><addressOffset>0</addressOffset></register>"
+                "</registers></peripheral></peripherals></device>"),
+      "svd:1: <dimIndex> must have <dim> entries");
+}
+
+TEST(Svd, WritesC) {
+  const SvdDevice device = parse_svd(kSvd);
+  const std::string header = svd_to_c(device.peripherals[0], "U_");
+  EXPECT_NE(header.find("#define U_CH0_RA_OFFSET 0x10u\n"), std::string::npos);
+  EXPECT_NE(header.find("#define U_UART0_IRQ 7u\n"), std::string::npos);
+  EXPECT_NE(header.find("{sizeof(fluffy_register_spec), \"CTRL\", 0x4u, 0xFu, 4, "
+                        "FLUFFY_REGISTER_PRIVILEGED, U_CTRL_fields, 3},"),
+            std::string::npos);
+  EXPECT_NE(header.find("/* Skipped SAME: overlaps CTRL */"), std::string::npos);
+}
+
+TEST(BoardFile, SvdStub) {
+  Board board(parse_board(R"(
+[[memory]]
+name = "ram"
+base = 0x2000_0000
+size = 0x1000
+
+[[peripheral]]
+name = "ticker"
+type = "svd"
+svd = "ticker.svd"
+peripheral = "TICKER"
+base = 0x4002_0000
+size = 0x100
+)",
+                          FLUFFY_SOURCE_DIR "/examples/vendor-timer"),
+              {});
+  Device& ticker = *board.device("ticker");
+  const auto read = [&](Addr addr) {
+    const DeviceResponse response = ticker.access({.addr = addr - 0x4002'0000});
+    EXPECT_FALSE(response.fault);
+    return response.data;
+  };
+  const auto write = [&](Addr addr, std::uint32_t value) {
+    EXPECT_FALSE(ticker.access({.addr = addr - 0x4002'0000, .data = value, .write = true}).fault);
+  };
+  EXPECT_EQ(read(0x4002'00FC), 0x71C4'E001U);
+  write(0x4002'00FC, 0);
+  EXPECT_EQ(read(0x4002'00FC), 0x71C4'E001U);
+  write(0x4002'0004, 0xFFFF'FFFF);
+  EXPECT_EQ(read(0x4002'0004), 0xFF'FFFFU);
+  EXPECT_THROW(
+      Board(parse_board("[[peripheral]]\nname = \"t\"\ntype = \"svd\"\nsvd = \"ticker.svd\"\n"
+                        "peripheral = \"NONE\"\nbase = 0\n",
+                        FLUFFY_SOURCE_DIR "/examples/vendor-timer"),
+            {}),
+      BoardFileError);
+}
+
+}  // namespace
+}  // namespace fluffy

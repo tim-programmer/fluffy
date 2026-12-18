@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "board/board_spec.hpp"
+#include "board/core_control.hpp"
+#include "board/svd.hpp"
+#include "board/uart.hpp"
+#include "core/cpu.hpp"
+#include "system/peripheral.hpp"
+#include "system/signal.hpp"
+#include "system/system.hpp"
+
+namespace fluffy {
+
+class Board;
+
+// What a peripheral factory makes for one [[peripheral]] entry.
+struct MadePeripheral {
+  Device* device = nullptr;          // Added to the board's system. Mapped by the board.
+  Peripheral* peripheral = nullptr;  // The same, if it is one: reset with the board.
+  std::vector<Signal*> interrupts;   // Outputs, wired to the entry's irqs in order.
+};
+
+// Makes one kind of peripheral. Throws BoardFileError, or std::exception, if it cannot.
+using PeripheralFactory = std::function<MadePeripheral(Board& board, const PeripheralSpec& spec)>;
+
+// Loads a peripheral of type "model" from a shared library. See include/fluffy/model.h.
+MadePeripheral make_model(Board& board, const PeripheralSpec& spec);
+
+// Cores, memories and peripherals as a BoardSpec describes them. All cores share one map, and
+// only the first runs until it starts the others, through a core-control peripheral.
+class Board {
+ public:
+  struct Options {
+    std::function<void(char)> uart_output = [](char) {};
+    Cpu::Direct direct_memory = Cpu::Direct::CodeAndData;
+    // Types of peripheral beyond the built-in ones, by name. They may replace built-in ones.
+    std::map<std::string, PeripheralFactory> types = {};
+    // Told about unmapped and unmodelled accesses that the board's policy says to warn of.
+    std::function<void(const AccessProblem&)> warn = {};
+    // Messages from peripheral models. Standard error if null.
+    std::function<void(const std::string&)> log = {};
+  };
+
+  // Throws BoardFileError if the description cannot be built.
+  Board(const BoardSpec& spec, Options options);
+  virtual ~Board();
+  Board(const Board&) = delete;
+  Board& operator=(const Board&) = delete;
+
+  // Handles BKPT instructions, for semihosting.
+  std::function<bool(unsigned core, std::uint32_t comment)> on_breakpoint;
+  // Sees problem accesses before the board's policy. Return Resolution::Default to leave
+  // them to it.
+  System::ProblemHandler on_problem;
+
+  // Resets the cores and peripherals, as a core can through AIRCR. Memory is left alone.
+  void reset();
+
+  [[nodiscard]] System& system() { return system_; }
+  [[nodiscard]] Cpu& cpu(unsigned core = 0) { return *cpus_.at(core); }
+  [[nodiscard]] unsigned cores() const { return static_cast<unsigned>(cpus_.size()); }
+  static constexpr PortId port(unsigned core = 0) { return PortId{core}; }
+  [[nodiscard]] const BoardSpec& spec() const { return spec_; }
+  // A peripheral or memory by name, or null.
+  [[nodiscard]] Device* device(std::string_view name);
+  // The name of whatever is at an address, with the offset into it, such as "uart0+0x10".
+  [[nodiscard]] std::string describe(Addr addr) const;
+  // For factories.
+  [[nodiscard]] const Options& options() const { return options_; }
+  // The registers of the SVD peripheral that `spec` names with its svd and peripheral keys.
+  // Each file is read once.
+  [[nodiscard]] std::vector<RegisterSpec> svd_registers(const PeripheralSpec& spec);
+
+ private:
+  struct Named {
+    std::string name;
+    Addr base;
+    std::uint64_t size;
+    Device* device;
+  };
+
+  MadePeripheral make(const PeripheralSpec& spec);
+  Resolution problem(const AccessProblem& problem);
+
+  BoardSpec spec_;
+  Options options_;
+  std::vector<std::unique_ptr<Cpu>> cpus_;
+  System system_;
+  std::vector<Named> named_;
+  std::vector<Peripheral*> peripherals_;
+  CoreControl* control_ = nullptr;
+  std::map<std::string, SvdDevice> svds_;
+  Event reset_;
+};
+
+// One or more Cortex-M0+ cores with flash, RAM and a UART. The addresses match Arm's MPS2
+// boards, so a single-core image also runs on other emulators of those.
+class GenericBoard final : public Board {
+ public:
+  static constexpr Addr kFlash = 0x0000'0000;
+  static constexpr Addr kRam = 0x2000'0000;
+  static constexpr Addr kUart = 0x4000'4000;
+  static constexpr Addr kCoreControl = 0x4001'F000;
+  static constexpr unsigned kUartReceiveIrq = 0;
+  static constexpr unsigned kUartTransmitIrq = 1;
+  static constexpr unsigned kCoreIrq = 2;
+  static constexpr unsigned kMaxCores = 8;
+
+  struct Options {
+    CoreConfig core{};
+    unsigned cores = 1;
+    std::uint32_t flash_size = 4U << 20;
+    std::uint32_t ram_size = 4U << 20;
+    std::size_t ram_banks = 1;  // See Device::set_banks.
+    std::function<void(char)> uart_output = [](char) {};
+    // For comparing the optimised paths with the plain one.
+    Cpu::Direct direct_memory = Cpu::Direct::CodeAndData;
+  };
+
+  // Throws std::invalid_argument if the options are not valid.
+  explicit GenericBoard(Options options);
+
+  // The description of this board, for board files to start from.
+  [[nodiscard]] static BoardSpec describe(const Options& options);
+
+  [[nodiscard]] Uart& uart();
+};
+
+}  // namespace fluffy

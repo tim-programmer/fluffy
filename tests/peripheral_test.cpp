@@ -89,6 +89,34 @@ TEST(Peripheral, FaultsWhereItShould) {
   EXPECT_TRUE(block.faults({.addr = 16}));
 }
 
+TEST(Peripheral, UnmodelledRegisters) {
+  Block block;
+  block.add_register({.name = "R", .offset = 4, .reset = 7});
+  const BusRequest read_gap{.addr = 8};
+  const BusRequest write_gap{.addr = 0, .data = 0x1234, .write = true};
+
+  DeviceResponse r = block.access(read_gap);  // Faults by default.
+  EXPECT_TRUE(r.fault);
+  EXPECT_TRUE(r.unmodelled);
+
+  block.set_unmodelled(Unmodelled::Warn);
+  r = block.access(write_gap);
+  EXPECT_FALSE(r.fault);
+  EXPECT_TRUE(r.unmodelled);
+  EXPECT_EQ(block.access(BusRequest{.addr = 0}).data, 0U);
+
+  block.set_unmodelled(Unmodelled::Storage, 0x10);
+  r = block.access(write_gap);
+  EXPECT_FALSE(r.fault);
+  EXPECT_FALSE(r.unmodelled);
+  EXPECT_EQ(block.read(0), 0x1234U);
+  EXPECT_EQ(block.read(1, AccessSize::Byte), 0x12U);
+  EXPECT_EQ(block.read(4), 7U);                               // The register still works.
+  EXPECT_TRUE(block.access(BusRequest{.addr = 0x10}).fault);  // Beyond the storage.
+  block.reset();
+  EXPECT_EQ(block.read(0), 0U);
+}
+
 TEST(Peripheral, RejectsMalformedRegisters) {
   Block block;
   block.add_register({.name = "A", .offset = 4});

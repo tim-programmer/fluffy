@@ -77,7 +77,9 @@ struct DirectWindow {
   std::uint8_t* data = nullptr;  // Null if there is no window.
   Addr base = 0;                 // A multiple of the page size.
   std::uint64_t size = 0;
-  bool writable = false;
+  bool readable = true;    // Data may be read directly. Otherwise use the bus.
+  bool writable = false;   // Data may be written directly.
+  bool executable = true;  // Instructions may be fetched directly.
   std::uint32_t wait_states = 0;
   std::uint32_t* versions = nullptr;  // One per page, changed by every write.
   Arbiter* arbiters = nullptr;        // One per bank. Banks take turns, a word at a time.
@@ -92,10 +94,11 @@ struct DirectWindow {
 class DirectMemory {
  public:
   virtual ~DirectMemory() = default;
-  // The window holding `addr`. The memory map must not change once this is used.
+  // The window holding `addr`. Once the map changes, the master is told through
+  // Master::map_changed, and must ask again.
   virtual DirectWindow window(Addr addr) = 0;
   // Whether fetching instructions can take time: there is another master to compete with, or
-  // some memory has wait states. Like the map, this must not change once used.
+  // some memory has wait states. Like a window, this holds until the map changes.
   virtual bool fetches_take_time() = 0;
 };
 
@@ -117,6 +120,10 @@ class Master {
   // Delivers the result of the last request. The next call to advance() is for
   // cycle `result.done`.
   virtual void complete(const BusResult& result) = 0;
+
+  // The memory map has changed, so any window or other knowledge of it is stale. May come
+  // between advance() and complete(), from a device acting on a request.
+  virtual void map_changed() {}
 };
 
 }  // namespace fluffy

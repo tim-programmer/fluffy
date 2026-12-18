@@ -2,8 +2,10 @@ find_package(GTest REQUIRED)
 include(GoogleTest)
 
 add_executable(fluffy_tests
-  config_test.cpp cpu_test.cpp elf_test.cpp gdb_test.cpp peripheral_test.cpp system_test.cpp)
+  board_test.cpp config_test.cpp cpu_test.cpp elf_test.cpp gdb_test.cpp hooks_test.cpp
+  peripheral_test.cpp system_test.cpp)
 target_link_libraries(fluffy_tests PRIVATE fluffy_board fluffy_host fluffy_options GTest::gtest_main)
+target_compile_definitions(fluffy_tests PRIVATE FLUFFY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 # Firmware tests need the Arm GNU toolchain and are left out without it.
 find_program(ARM_GCC arm-none-eabi-gcc)
@@ -41,6 +43,20 @@ if(ARM_GCC)
   add_firmware(${CMAKE_CURRENT_SOURCE_DIR}/firmware/exceptions.c 0)
   add_firmware(${CMAKE_CURRENT_SOURCE_DIR}/firmware/cores.c 0 --cores 3)
   add_firmware(${PROJECT_SOURCE_DIR}/bench/firmware/mixed.c 0)
+
+  # A vendor peripheral made outside Fluffy's source, from an SVD file and a model library.
+  set(FLUFFY_INCLUDE ${PROJECT_SOURCE_DIR}/include)
+  set(FLUFFY_PROGRAM $<TARGET_FILE:fluffy>)
+  set(ticker ${PROJECT_BINARY_DIR}/examples/vendor-timer)
+  add_subdirectory(${PROJECT_SOURCE_DIR}/examples/vendor-timer ${ticker})
+  add_dependencies(ticker fluffy)
+  add_dependencies(test_firmware ticker)
+  add_firmware(${PROJECT_SOURCE_DIR}/examples/vendor-timer/ticker_firmware.c 0
+    --board ${ticker}/board.toml)
+  add_test(NAME firmware_ticker_prints
+    COMMAND fluffy run --board ${ticker}/board.toml ${CMAKE_CURRENT_BINARY_DIR}/ticker_firmware.elf)
+  set_tests_properties(firmware_ticker_prints PROPERTIES
+    PASS_REGULAR_EXPRESSION "^ticker: 5 interrupts, [0-9]+ expiries\n$")
 
   # Prints the speed of the emulator. Use an optimised build.
   add_custom_target(bench
@@ -86,6 +102,17 @@ else()
 endif()
 
 gtest_discover_tests(fluffy_tests PROPERTIES TIMEOUT 300)
+
+# The C interface, used from C.
+add_executable(c_api_test c_api_test.c)
+set_target_properties(c_api_test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+target_compile_options(c_api_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion
+  $<$<BOOL:${FLUFFY_WERROR}>:-Werror>)
+target_link_libraries(c_api_test PRIVATE fluffy_c)
+if(FLUFFY_SANITIZE)
+  target_link_options(c_api_test PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME c_api COMMAND c_api_test ${PROJECT_SOURCE_DIR}/boards/generic.toml)
 
 add_test(NAME cli_version COMMAND fluffy --version)
 set_tests_properties(cli_version PROPERTIES

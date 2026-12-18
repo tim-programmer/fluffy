@@ -3,8 +3,9 @@
 A cycle-accurate emulator for Arm Cortex-M0+, Cortex-M4 and Cortex-M33 systems,
 including multi-core ones. It is built for testing firmware on the bench and in CI.
 
-**Status:** early development. Fluffy runs Cortex-M0+ firmware on a generic board with one
-or more cores, with cycle timing measured against an RP2040, and GDB can debug it. See [AS-BUILT.md](docs/AS-BUILT.md) for what exists today.
+**Status:** early development. Fluffy runs Cortex-M0+ firmware with one or more cores, with
+cycle timing measured against an RP2040. Boards are text files, vendor peripherals start from
+their SVD files, GDB can debug, and programs can drive it through a C interface. See [AS-BUILT.md](docs/AS-BUILT.md) for what exists today.
 
 ## Aims
 
@@ -48,11 +49,31 @@ arm-none-eabi-gdb firmware.elf -ex 'target remote localhost:3333'
 
 GDB shows each core as a thread. [AS-BUILT.md](docs/AS-BUILT.md) lists what it can do.
 
+## Boards and vendor peripherals
+
+```sh
+build/gcc/fluffy run --board boards/generic.toml firmware.elf
+build/gcc/fluffy svd vendor.svd UART0 -o uart0.h
+```
+
+A board file lists cores, memories and peripherals. A vendor peripheral starts from its SVD
+file, and a model library gives it behaviour. See [BOARDS.md](docs/BOARDS.md) and
+[examples/vendor-timer](examples/vendor-timer).
+
+## C interface
+
+`libfluffy.so` and [include/fluffy/fluffy.h](include/fluffy/fluffy.h) let a program map
+memory and device callbacks, hook instructions, accesses, problems and exceptions, change the
+map during a run, and run with limits on cycles, instructions, wall-clock time or an address.
+Its shape follows Unicorn's, so device models written for it move over easily.
+[tests/c_api_test.c](tests/c_api_test.c) uses all of it.
+
 ## Documents
 
 - [Design](docs/DESIGN.md): how it is designed, and why
 - [Milestones](docs/MILESTONES.md): the order of work
 - [As built](docs/AS-BUILT.md): current state, decisions and measurements
+- [Boards](docs/BOARDS.md): board files, SVD files and vendor models
 
 ## Licence
 

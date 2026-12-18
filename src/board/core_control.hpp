@@ -29,8 +29,9 @@ class CoreControl final : public Peripheral {
   // Ports must be numbered in the order of the cores, from zero.
   CoreControl(std::vector<Core> cores, unsigned irq);
 
-  // Back to only the first core running, as after power-on.
-  void restart();
+  // Back to only the first core running, as after power-on, from the vector table at
+  // `vectors`.
+  void restart(Addr vectors);
 
  private:
   void raise(std::uint32_t mask, bool level);
