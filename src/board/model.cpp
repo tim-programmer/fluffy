@@ -1,8 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Loads vendor peripheral models from shared libraries, through include/fluffy/model.h.
-#include <dlfcn.h>
 #include <fluffy/model.h>
+
+#if defined(FLUFFY_WITH_MODELS)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -24,11 +34,20 @@ struct Library {
   Library& operator=(const Library&) = delete;
   void* handle;
   ~Library() {
-    if (handle != nullptr) dlclose(handle);
+#if defined(FLUFFY_WITH_MODELS)
+    if (handle != nullptr) {
+#if defined(_WIN32)
+      FreeLibrary(static_cast<HMODULE>(handle));
+#else
+      dlclose(handle);
+#endif
+    }
+#endif
   }
 };
 }  // namespace fluffy
 
+#if defined(FLUFFY_WITH_MODELS)
 struct fluffy_register {
   fluffy::Register* reg;
 };
@@ -51,9 +70,19 @@ struct fluffy_model final : fluffy::Peripheral {
 
   ~fluffy_model() override {
     if (instance.ops.destroy != nullptr) instance.ops.destroy(instance.state);
+    detach_coprocessors();
+  }
+
+  void detach_coprocessors() {
+    for (const auto& [core, number] : attached_coprocessors) {
+      if (core < board.cores()) board.cpu(core).attach(number, nullptr);
+    }
+    attached_coprocessors.clear();
   }
 
   void on_reset() override {
+    for (fluffy_event& event : events) event.system.cancel(event.event);
+    for (fluffy::Signal& output : outputs) output.set(false);
     if (instance.ops.reset != nullptr) instance.ops.reset(instance.state);
   }
 
@@ -75,40 +104,56 @@ struct fluffy_model final : fluffy::Peripheral {
   std::deque<fluffy_event> events;
   std::deque<fluffy::Signal> outputs;
   std::deque<fluffy::CallbackCoprocessor> coprocessors;
+  std::vector<std::pair<unsigned, unsigned>> attached_coprocessors;
   fluffy_model_instance instance{};
 };
+#endif  // FLUFFY_WITH_MODELS
 
 namespace fluffy {
+#if defined(FLUFFY_WITH_MODELS)
 namespace {
 
 int add_register(fluffy_model* model, const fluffy_register_spec* spec, fluffy_register** out) {
-  if (model == nullptr || spec == nullptr || spec->size < offsetof(fluffy_register_spec, fields) ||
-      spec->name == nullptr || (spec->bytes != 1 && spec->bytes != 2 && spec->bytes != 4)) {
+  if (model == nullptr || spec == nullptr || spec->name == nullptr ||
+      (spec->size != offsetof(fluffy_register_spec, fields) &&
+       spec->size < sizeof(fluffy_register_spec)) ||
+      (spec->bytes != 1 && spec->bytes != 2 && spec->bytes != 4)) {
     return FLUFFY_MODEL_ERROR_ARGUMENT;
+  }
+  const auto* bytes = reinterpret_cast<const unsigned char*>(spec);
+  for (std::size_t i = sizeof(fluffy_register_spec); i < spec->size; ++i) {
+    if (bytes[i] != 0) return FLUFFY_MODEL_ERROR_ARGUMENT;
   }
   fluffy_register_spec in{};
   std::memcpy(&in, spec, std::min<std::size_t>(spec->size, sizeof in));
-  RegisterSpec r;
-  r.name = in.name;
-  r.offset = in.offset;
-  r.reset = in.reset;
-  r.size = static_cast<AccessSize>(in.bytes);
-  r.privileged_only = (in.flags & FLUFFY_REGISTER_PRIVILEGED) != 0;
-  r.secure_only = (in.flags & FLUFFY_REGISTER_SECURE) != 0;
-  for (std::uint32_t i = 0; i < in.field_count; ++i) {
-    const fluffy_field& f = in.fields[i];
-    if (f.access > FLUFFY_FIELD_READ_TO_CLEAR || f.width == 0 || f.lsb + f.width > in.bytes * 8) {
-      return FLUFFY_MODEL_ERROR_ARGUMENT;
-    }
-    r.fields.push_back({f.lsb, f.width, static_cast<FieldAccess>(f.access)});
+  if ((in.flags & ~(FLUFFY_REGISTER_PRIVILEGED | FLUFFY_REGISTER_SECURE)) != 0) {
+    return FLUFFY_MODEL_ERROR_ARGUMENT;
   }
-  if (r.offset % in.bytes != 0 || std::uint64_t{r.offset} + in.bytes > model->spec.size) {
+  if (in.field_count != 0 && in.fields == nullptr) return FLUFFY_MODEL_ERROR_ARGUMENT;
+  if (in.offset % in.bytes != 0 || std::uint64_t{in.offset} + in.bytes > model->spec.size) {
     return FLUFFY_MODEL_ERROR_ARGUMENT;
   }
   try {
+    RegisterSpec r;
+    r.name = in.name;
+    r.offset = in.offset;
+    r.reset = in.reset;
+    r.size = static_cast<AccessSize>(in.bytes);
+    r.privileged_only = (in.flags & FLUFFY_REGISTER_PRIVILEGED) != 0;
+    r.secure_only = (in.flags & FLUFFY_REGISTER_SECURE) != 0;
+    for (std::uint32_t i = 0; i < in.field_count; ++i) {
+      const fluffy_field& f = in.fields[i];
+      if (f.access > FLUFFY_FIELD_READ_TO_CLEAR || f.width == 0 ||
+          std::uint32_t{f.lsb} + f.width > in.bytes * 8) {
+        return FLUFFY_MODEL_ERROR_ARGUMENT;
+      }
+      r.fields.push_back({f.lsb, f.width, static_cast<FieldAccess>(f.access)});
+    }
     fluffy_register* added = model->wrap(model->add_register(std::move(r)));
     if (out != nullptr) *out = added;
     return FLUFFY_MODEL_OK;
+  } catch (const std::bad_alloc&) {
+    return FLUFFY_MODEL_ERROR_FAILED;
   } catch (const std::exception&) {
     return FLUFFY_MODEL_ERROR_ARGUMENT;
   }
@@ -187,8 +232,12 @@ int event_create(fluffy_model* model, fluffy_event_fn callback, void* user, fluf
 
 int event_schedule(fluffy_event* event, std::uint64_t delay) {
   if (event == nullptr || delay == 0) return FLUFFY_MODEL_ERROR_ARGUMENT;
-  event->system.cancel(event->event);
-  event->system.schedule(event->event, delay);
+  try {
+    event->system.cancel(event->event);
+    event->system.schedule(event->event, delay);
+  } catch (const std::exception&) {
+    return FLUFFY_MODEL_ERROR_FAILED;
+  }
   return FLUFFY_MODEL_OK;
 }
 
@@ -206,10 +255,13 @@ const char* name(const fluffy_model* model) {
 
 void log(fluffy_model* model, const char* message) {
   if (model == nullptr || message == nullptr) return;
-  if (model->board.options().log) {
-    model->board.options().log(model->spec.name + ": " + message);
-  } else {
-    std::fprintf(stderr, "fluffy: %s: %s\n", model->spec.name.c_str(), message);
+  try {
+    if (model->board.options().log) {
+      model->board.options().log(model->spec.name + ": " + message);
+    } else {
+      std::fprintf(stderr, "fluffy: %s: %s\n", model->spec.name.c_str(), message);
+    }
+  } catch (...) {
   }
 }
 
@@ -224,7 +276,10 @@ int add_coprocessor(fluffy_model* model, std::uint32_t number, fluffy_coprocesso
   }
   try {
     fluffy::CallbackCoprocessor& coprocessor = model->coprocessors.emplace_back(handler, user);
-    for (const unsigned n : model->spec.cores) model->board.cpu(n).attach(number, &coprocessor);
+    for (const unsigned n : model->spec.cores) {
+      model->board.cpu(n).attach(number, &coprocessor);
+      model->attached_coprocessors.emplace_back(n, number);
+    }
   } catch (const std::exception&) {
     return FLUFFY_MODEL_ERROR_FAILED;
   }
@@ -252,11 +307,37 @@ constexpr fluffy_model_host kHost{
 };
 
 }  // namespace
+#endif  // FLUFFY_WITH_MODELS
 
 MadePeripheral make_model(Board& board, const PeripheralSpec& spec) {
-  const std::filesystem::path path = board.spec().directory / spec.library;
+#if !defined(FLUFFY_WITH_MODELS)
+  (void)board;
+  throw BoardFileError(spec.table.line,
+                       spec.name + ": dynamically loaded peripheral models are disabled");
+#else
+  std::filesystem::path path = board.spec().directory.empty()
+                                   ? std::filesystem::path(spec.library)
+                                   : board.spec().directory / spec.library;
+  if (path.is_relative() && !path.has_parent_path()) {
+    path = std::filesystem::path(".") / path;
+  }
   // Each instance opens the library again, which the loader counts, so that it stays loaded
   // while any instance is alive.
+#if defined(_WIN32)
+  HMODULE module = LoadLibraryA(path.string().c_str());
+  auto library = std::make_shared<Library>(static_cast<void*>(module));
+  if (library->handle == nullptr) {
+    throw BoardFileError(spec.table.line, "cannot load " + path.string() + ": Windows error " +
+                                              std::to_string(GetLastError()));
+  }
+  const FARPROC symbol = GetProcAddress(module, FLUFFY_MODEL_ENTRY);
+  if (symbol == nullptr) {
+    throw BoardFileError(spec.table.line,
+                         path.string() + " has no " FLUFFY_MODEL_ENTRY " function");
+  }
+  fluffy_model_create_fn create = nullptr;
+  std::memcpy(&create, &symbol, sizeof create);
+#else
   auto library = std::make_shared<Library>(dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL));
   if (library->handle == nullptr) {
     const char* why = dlerror();
@@ -269,22 +350,32 @@ MadePeripheral make_model(Board& board, const PeripheralSpec& spec) {
     throw BoardFileError(spec.table.line,
                          path.string() + " has no " FLUFFY_MODEL_ENTRY " function");
   }
+#endif
 
   auto& model = board.system().add_device<fluffy_model>(board, spec, std::move(library));
   if (!spec.svd.empty()) {
-    for (RegisterSpec r : board.svd_registers(spec)) model.add_register(std::move(r));
+    for (RegisterSpec r : board.svd_registers(spec)) {
+      try {
+        model.add_register(std::move(r));
+      } catch (const std::invalid_argument& error) {
+        throw BoardFileError(spec.table.line, spec.svd + ": " + error.what());
+      }
+    }
   }
   model.instance.size = sizeof(fluffy_model_instance);
   model.instance.ops.size = sizeof(fluffy_model_ops);
   const int result = create(&kHost, &model, &model.instance);
   if (result != FLUFFY_MODEL_OK) {
     model.instance = {};  // A model that failed is not told to destroy itself.
+    for (fluffy_event& event : model.events) event.system.cancel(event.event);
+    model.detach_coprocessors();
     throw BoardFileError(spec.table.line, spec.name + ": the model failed to start, with error " +
                                               std::to_string(result));
   }
   MadePeripheral made{&model, &model, {}};
   for (Signal& output : model.outputs) made.interrupts.push_back(&output);
   return made;
+#endif
 }
 
 }  // namespace fluffy

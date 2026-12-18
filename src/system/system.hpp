@@ -146,6 +146,11 @@ class System {
   [[nodiscard]] Cycle now() const { return now_; }
   // Requests granted so far. Direct accesses are not counted.
   [[nodiscard]] std::uint64_t bus_accesses() const { return bus_accesses_; }
+  // Multi-core execution slice in cycles. Zero (the default) interleaves cores cycle-by-cycle;
+  // a positive value lets each active core run up to the next slice boundary for faster
+  // deterministic execution.
+  void set_slice(Cycle cycles);
+  [[nodiscard]] Cycle slice() const { return slice_; }
 
   // Schedules an event `delay` cycles from now. A delay of zero means one.
   void schedule(Event& event, Cycle delay);
@@ -161,6 +166,9 @@ class System {
   // Host access through one master's map. Fails unless the whole range is memory.
   bool debug_read(PortId port, Addr addr, std::span<std::uint8_t> out);
   bool debug_write(PortId port, Addr addr, std::span<const std::uint8_t> in);
+  // Whether the whole range is mapped memory with the requested permission (for host services
+  // acting on behalf of guest firmware, such as semihosting).
+  [[nodiscard]] bool can_access_memory(PortId port, Addr addr, std::size_t size, bool write) const;
 
  private:
   class PortMemory final : public DirectMemory {
@@ -225,16 +233,17 @@ class System {
   void grant(std::size_t index);
 
   EventQueue events_;  // Declared first: devices own events that refer to it.
+  std::vector<Port> ports_;  // Before devices_: device destructors may touch ports via signals.
   std::vector<std::unique_ptr<Device>> devices_;
-  std::vector<Port> ports_;
   Cycle now_ = 0;
+  Cycle slice_ = 0;
   bool stop_requested_ = false;
   ProblemHandler problem_handler_;
   // A deque, so that a hook can add hooks without moving the one being called. Any with no
   // kinds are waiting to be removed.
   std::deque<Hook> hooks_;
   HookId next_hook_ = 1;
-  bool calling_hooks_ = false;
+  int calling_hooks_ = 0;
   std::uint64_t bus_accesses_ = 0;
 };
 

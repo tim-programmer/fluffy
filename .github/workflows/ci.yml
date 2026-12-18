@@ -18,3 +18,27 @@ jobs:
       - run: cmake --preset ${{ matrix.preset }}
       - run: cmake --build --preset ${{ matrix.preset }}
       - run: ctest --preset ${{ matrix.preset }}
+
+  mingw64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - run: >-
+          cmake -B build/mingw64 -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DFLUFFY_WERROR=ON
+          -DFLUFFY_BUILD_CLI=OFF
+          -DFLUFFY_BUILD_TESTS=ON
+      - run: cmake --build build/mingw64
+      - run: ctest --test-dir build/mingw64 --output-on-failure

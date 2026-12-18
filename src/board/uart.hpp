@@ -16,7 +16,7 @@ namespace fluffy {
 // as found on the MPS2 boards. Each character takes ten bit times.
 class Uart final : public Peripheral {
  public:
-  explicit Uart(std::function<void(char)> output);
+  explicit Uart(std::function<void(char)> output, std::uint32_t wait_states = 0);
 
   // Queues characters to arrive one after another. Call it between runs or from events.
   void receive(std::string_view text);

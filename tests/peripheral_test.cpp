@@ -132,5 +132,14 @@ TEST(Peripheral, RejectsMalformedRegisters) {
       std::invalid_argument);
 }
 
+TEST(Peripheral, WideAccessStartingInGapAndCrossingRegisterFaults) {
+  Block block;
+  block.add_register({.name = "HALF", .offset = 2, .size = AccessSize::Half});
+  block.set_unmodelled(Unmodelled::Storage, 0x10);
+  const DeviceResponse r = block.access(BusRequest{.addr = 0, .size = AccessSize::Word});
+  EXPECT_TRUE(r.fault);
+  EXPECT_FALSE(r.unmodelled);
+}
+
 }  // namespace
 }  // namespace fluffy

@@ -24,8 +24,9 @@ constexpr std::uint32_t kMinimumDivider = 16;
 
 }  // namespace
 
-Uart::Uart(std::function<void(char)> output)
-    : output_(std::move(output)),
+Uart::Uart(std::function<void(char)> output, std::uint32_t wait_states)
+    : Peripheral(wait_states),
+      output_(std::move(output)),
       data_(add_register({.name = "DATA", .offset = 0x00, .fields = {{0, 8}}})),
       state_(add_register(
           {.name = "STATE",
@@ -40,21 +41,25 @@ Uart::Uart(std::function<void(char)> output)
   data_.on_write([this](std::uint32_t written, std::uint32_t previous) {
     // Reads return received characters, so keep what was there.
     data_.set(previous);
+    if ((request().addr & 3) != 0) return;
     if ((control_.value() & kTxEnable) == 0) return;
     if ((state_.value() & kTxFull) != 0) {
       state_.set(state_.value() | 1U << 2);  // Overrun: the character is lost.
+      set_interrupt(1U << 2);
       return;
     }
-    output_(static_cast<char>(written & 0xFF));
+    if (output_) output_(static_cast<char>(written & 0xFF));
     state_.set(state_.value() | kTxFull);
     system().schedule(transmit_done_, character_time());
   });
   data_.on_read([this](std::uint32_t stored) {
-    state_.set(state_.value() & ~kRxFull);
+    if ((request().addr & 3) == 0) state_.set(state_.value() & ~kRxFull);
     return stored;
   });
   control_.on_write([this](std::uint32_t, std::uint32_t) {
-    if (!incoming_.empty() && !receive_done_.pending()) {
+    if ((control_.value() & kRxEnable) == 0) {
+      if (receive_done_.pending()) system().cancel(receive_done_);
+    } else if (!incoming_.empty() && !receive_done_.pending()) {
       system().schedule(receive_done_, character_time());
     }
     update_interrupts();
@@ -86,7 +91,10 @@ void Uart::transmitted() {
 
 void Uart::arrived() {
   if ((control_.value() & kRxEnable) == 0 || incoming_.empty()) return;
-  if ((state_.value() & kRxFull) != 0) state_.set(state_.value() | kRxOverrun);
+  if ((state_.value() & kRxFull) != 0) {
+    state_.set(state_.value() | kRxOverrun);
+    set_interrupt(1U << 3);
+  }
   data_.set(static_cast<std::uint8_t>(incoming_.front()));
   incoming_.pop_front();
   state_.set(state_.value() | kRxFull);
@@ -101,8 +109,8 @@ void Uart::set_interrupt(std::uint32_t bit) {
 }
 
 void Uart::update_interrupts() {
-  transmit_irq.set((interrupts_.value() & kTxInterrupt) != 0);
-  receive_irq.set((interrupts_.value() & kRxInterrupt) != 0);
+  transmit_irq.set((interrupts_.value() & (kTxInterrupt | (1U << 2))) != 0);
+  receive_irq.set((interrupts_.value() & (kRxInterrupt | (1U << 3))) != 0);
 }
 
 }  // namespace fluffy

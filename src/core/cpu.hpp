@@ -34,6 +34,8 @@ class Cpu final : public Master {
     std::function<bool(std::uint32_t comment)> breakpoint;
     // Called when software requests a system reset. The core then waits for reset().
     std::function<void()> system_reset;
+    // Called when the core enters Lockup. The core then waits for reset().
+    std::function<void()> lockup;
     // Called for SEV, to signal other cores.
     std::function<void()> send_event;
   };
@@ -120,10 +122,50 @@ class Cpu final : public Master {
   // the PC to skip the instruction, or stop the system, which then stops after it. Other
   // instructions run at full speed, and timing is unchanged.
   using CodeHook = std::function<void(Addr)>;
+  // The causes of faults. The Cortex-M0+ makes all of them HardFaults.
+  enum class Fault : std::uint8_t {
+    Undefined,
+    InvalidState,
+    InvalidPc,
+    NoCoprocessor,
+    Unaligned,
+    DivideByZero,
+    InstructionAccess,  // The MPU, or execute-never memory.
+    DataAccess,
+    StackAccess,
+    UnstackAccess,
+    InstructionBus,
+    DataBus,
+    StackBus,
+    UnstackBus,
+    LazyAccess,  // Saving the floating-point state late.
+    LazyBus,
+    Breakpoint,     // BKPT with nothing to handle it.
+    StackOverflow,  // Armv8-M: below the stack limit.
+    // The Security extension's SecureFaults.
+    InvalidEntry,          // INVEP: Non-secure code branched into Secure code, not to an SG.
+    InvalidIntegrity,      // INVIS: the integrity signature of a frame was wrong.
+    InvalidReturn,         // INVER: an EXC_RETURN with the wrong security state.
+    AttributionViolation,  // AUVIOL: Non-secure code accessed Secure memory.
+    InvalidTransition,     // INVTRAN: Secure code branched to Non-secure code, not by BXNS.
+    LazyStateError,        // LSERR
+    SecureNoCoprocessor,   // NSACR refuses Non-secure code a coprocessor: Secure UsageFault.
+    VectorBus,             // Bus error reading a vector table entry.
+    SvcPriority,           // SVC executed when SVCall cannot preempt current execution priority.
+  };
   // Calls `hook` on entry to each exception, with its number and the core's cycle, before
   // anything is stacked. The system's clock may be behind the core's. Null removes it.
   using ExceptionHook = std::function<void(unsigned number, Cycle at)>;
   void on_exception(ExceptionHook hook) { exception_hook_ = std::move(hook); }
+  // Calls `hook` when a fault is raised, before its exception is taken.
+  using FaultHook = std::function<void(Fault cause, Addr addr, Addr pc, Cycle at)>;
+  void on_fault(FaultHook hook) { fault_hook_ = std::move(hook); }
+  // Calls `hook` on reads/writes to the core's private system space (0xE0000000..0xE00FFFFF).
+  using SystemAccessHook = std::function<void(Addr addr, std::uint32_t size, bool write,
+                                              std::uint32_t value, bool fault, Addr pc, Cycle at)>;
+  void on_system_access(SystemAccessHook hook) { system_hook_ = std::move(hook); }
+  // Side-effect-free read of a word-aligned register in the core's private space (0xE0000000+).
+  [[nodiscard]] bool peek_system(Addr addr, std::uint32_t& value) const;
   std::uint64_t add_code_hook(Addr begin, std::uint64_t end, CodeHook hook);
   void remove_code_hook(std::uint64_t id);
   // Ends the run after one more instruction, or on entering an exception handler.
@@ -142,15 +184,23 @@ class Cpu final : public Master {
   // Whether the core has been reset and has not yet started to read its vector table.
   [[nodiscard]] bool awaiting_reset_vectors() const;
   // Whether the core is between instructions, so that its registers can be changed.
-  [[nodiscard]] bool between_instructions() const { return phase_ == Phase::Running; }
+  [[nodiscard]] bool between_instructions() const {
+    return phase_ != Phase::Transferring && phase_ != Phase::Fetching;
+  }
   // The instruction being run if there is one, or else the next.
   [[nodiscard]] Addr current_instruction() const {
-    return phase_ == Phase::Transferring ? instruction_ : pc_;
+    return (phase_ == Phase::Transferring || phase_ == Phase::AwaitingReset ||
+            phase_ == Phase::LockedUp || in_callback_)
+               ? instruction_
+               : pc_;
   }
   // Numbered as for MRS and MSR, but with no privilege needed.
   [[nodiscard]] std::uint32_t special(std::uint32_t number) const;
   void set_special(std::uint32_t number, std::uint32_t value);
   void set_xpsr_flags(std::uint32_t value) { set_apsr(value); }
+  // Whether the core, in its current security and privilege state, may read or write every
+  // byte of [addr, addr + size) for a host service such as semihosting.
+  [[nodiscard]] bool can_access(Addr addr, std::size_t size, bool write) const;
 
  private:
   enum class Phase : std::uint8_t {
@@ -188,38 +238,10 @@ class Cpu final : public Master {
     NonSecureCall,   // BLXNS: the return address and partial RETPSR, then the call.
     FunctionReturn,  // A Non-secure branch to FNC_RETURN: those two words back.
     LazyLoad,        // VLLDM: S0 to S31, then FPSCR.
+    LazyStore,       // VLSTM with LSPEN == 0: S0 to S31 and FPSCR, clearing state on completion.
   };
   static constexpr bool is_data(After after);
 
-  // The causes of faults. The Cortex-M0+ makes all of them HardFaults.
-  enum class Fault : std::uint8_t {
-    Undefined,
-    InvalidState,
-    InvalidPc,
-    NoCoprocessor,
-    Unaligned,
-    DivideByZero,
-    InstructionAccess,  // The MPU, or execute-never memory.
-    DataAccess,
-    StackAccess,
-    UnstackAccess,
-    InstructionBus,
-    DataBus,
-    StackBus,
-    UnstackBus,
-    LazyAccess,  // Saving the floating-point state late.
-    LazyBus,
-    Breakpoint,     // BKPT with nothing to handle it.
-    StackOverflow,  // Armv8-M: below the stack limit.
-    // The Security extension's SecureFaults.
-    InvalidEntry,         // INVEP: Non-secure code branched into Secure code, not to an SG.
-    InvalidIntegrity,     // INVIS: the integrity signature of a frame was wrong.
-    InvalidReturn,        // INVER: an EXC_RETURN with the wrong security state.
-    AttributionViolation, // AUVIOL: Non-secure code accessed Secure memory.
-    InvalidTransition,    // INVTRAN: Secure code branched to Non-secure code, not by BXNS.
-    LazyStateError,       // LSERR
-    SecureNoCoprocessor,  // NSACR refuses Non-secure code a coprocessor: Secure UsageFault.
-  };
   // How a transfer failed.
   enum class Failure : std::uint8_t { None, Bus, Mpu, Unaligned, StackLimit, Security };
 
@@ -349,7 +371,8 @@ class Cpu final : public Master {
   const DirectWindow* window(Addr addr);
   // The window, if instructions may be fetched from it directly.
   const DirectWindow* code_window(Addr addr);
-  bool direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data);
+  bool direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data,
+              bool instruction = false);
   // Whether the MPU applies to what the core is doing now.
   [[nodiscard]] bool protection_on() const {
     return mpu_.enabled() && (mpu_.covers_faults() || execution_priority() >= 0);
@@ -459,6 +482,10 @@ class Cpu final : public Master {
   void exception_return(std::uint32_t value);
   void fault();
   void escalate();
+  void enter_lockup();
+  void notify_fault(Fault cause, Addr addr);
+  void notify_system_access(Addr addr, std::uint32_t size, bool write, std::uint32_t value,
+                            bool fault);
   // Raises a fault for the current instruction. On the Cortex-M0+ that is a HardFault.
   void raise(Fault cause, Addr addr = 0);
   // Records the cause of a fault in the status registers, and returns its exception.
@@ -484,10 +511,12 @@ class Cpu final : public Master {
   [[gnu::noinline, gnu::cold]] bool data_allowed(Addr addr);
   [[nodiscard]] bool data_secure(Addr addr) const;  // Whether a bus access is Secure.
   // Whether the instruction at pc_ may run in the current state, perhaps after SG changes it.
-  [[gnu::noinline, gnu::cold]] bool fetch_allowed();
+  [[gnu::noinline, gnu::cold]] bool fetch_allowed(bool allow_sg = true);
   // Whether the current state may run code at the PC, as fetch_allowed, but quick when the
   // PC is where it last could.
-  bool fetch_secure() { return (pc_ >= fetch_low_ && pc_ <= fetch_high_) || fetch_allowed(); }
+  bool fetch_secure(bool allow_sg = true) {
+    return (pc_ >= fetch_low_ && pc_ <= fetch_high_) || fetch_allowed(allow_sg);
+  }
   // Data accesses from data_low_ to data_low_ + data_span_ need no check: one comparison, in
   // 64 bits so that the range can be empty.
   [[nodiscard]] bool data_known(Addr addr) const {
@@ -712,9 +741,12 @@ class Cpu final : public Master {
   // A deque, so that a hook can add hooks without moving the one being called. Any with an
   // empty range are waiting to be removed.
   std::deque<HookRange> code_hooks_;
-  bool calling_code_hooks_ = false;
+  int calling_code_hooks_ = 0;
   bool untouched_ = false;  // Reset, and not yet advanced.
   ExceptionHook exception_hook_;
+  FaultHook fault_hook_;
+  SystemAccessHook system_hook_;
+  bool in_callback_ = false;
   std::uint64_t next_code_hook_ = 1;
   Addr hooked_at_ = kNowhere;  // Its hooks have run, and it has yet to.
   std::uint64_t instruction_limit_ = kNever;

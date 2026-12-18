@@ -13,7 +13,7 @@ static_assert(std::endian::native == std::endian::little, "big-endian hosts are 
 namespace {
 
 std::size_t checked(std::size_t size, std::size_t banks) {
-  if (size == 0 || size % 4 != 0 || size > (std::size_t{1} << 32)) {
+  if (size == 0 || size % 4 != 0 || size > (std::uint64_t{1} << 32)) {
     throw std::invalid_argument("memory size must be a non-zero multiple of four");
   }
   if (!std::has_single_bit(banks) || banks > DirectWindow::kPageSize / 4) {

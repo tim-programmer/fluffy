@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "core/cpu.hpp"
@@ -27,11 +28,11 @@ class CoreControl final : public Peripheral {
     PortId port;
   };
   // Ports must be numbered in the order of the cores, from zero.
-  CoreControl(std::vector<Core> cores, unsigned irq);
+  CoreControl(std::vector<Core> cores, unsigned irq, std::uint32_t wait_states = 0);
 
-  // Back to only the first core running, as after power-on, from the vector table at
-  // `vectors`.
+  // Back to only the first core running, as after power-on, from the given reset vector tables.
   void restart(Addr vectors);
+  void restart(std::span<const Addr> vectors);
 
  private:
   void raise(std::uint32_t mask, bool level);

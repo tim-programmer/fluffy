@@ -40,7 +40,7 @@ class Connection {
 
   // Returns false when the connection has closed.
   bool read(char& c) {
-    if (next_ == received_.size() && !fill(0)) return false;
+    if (next_ == received_.size() && fill(0) != Fill::Ok) return false;
     c = received_[next_++];
     return true;
   }
@@ -48,11 +48,21 @@ class Connection {
   // Whether GDB has asked to stop, without waiting. A lost connection counts too.
   bool interrupted() {
     pollfd waiting{.fd = socket_, .events = POLLIN, .revents = 0};
-    if (next_ == received_.size() && poll(&waiting, 1, 0) > 0 && !fill(MSG_DONTWAIT)) return true;
+    if (poll(&waiting, 1, 0) > 0) {
+      if ((waiting.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 && (waiting.revents & POLLIN) == 0) {
+        return true;
+      }
+      if ((waiting.revents & POLLIN) != 0) {
+        const Fill status = fill(MSG_DONTWAIT);
+        if (status == Fill::Closed) return true;
+      }
+    }
     while (next_ < received_.size() && received_[next_] == '+') ++next_;  // Late acknowledgements.
-    if (next_ < received_.size() && received_[next_] == kInterrupt) {
-      ++next_;
-      return true;
+    for (std::size_t i = next_; i < received_.size(); ++i) {
+      if (received_[i] == kInterrupt) {
+        received_.erase(i, 1);
+        return true;
+      }
     }
     return false;
   }
@@ -68,16 +78,22 @@ class Connection {
   }
 
  private:
-  bool fill(int flags) {
+  enum class Fill : std::uint8_t { Ok, WouldBlock, Closed };
+
+  Fill fill(int flags) {
+    if (next_ > 0) {
+      received_.erase(0, next_);
+      next_ = 0;
+    }
     std::array<char, 4096> buffer{};
     ssize_t count = 0;
     do {
       count = recv(socket_, buffer.data(), buffer.size(), flags);
     } while (count < 0 && errno == EINTR);
-    if (count <= 0) return false;
-    received_.assign(buffer.data(), static_cast<std::size_t>(count));
-    next_ = 0;
-    return true;
+    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return Fill::WouldBlock;
+    if (count <= 0) return Fill::Closed;
+    received_.append(buffer.data(), static_cast<std::size_t>(count));
+    return Fill::Ok;
   }
 
   int socket_;
@@ -119,7 +135,11 @@ void converse(GdbSession& session, Connection& connection) {
     std::string sent(2, '\0');
     if (c != '#' || !connection.read(sent[0]) || !connection.read(sent[1])) return;
     if (acknowledge) {
-      const bool good = sent == hex_byte(checksum(packet));
+      const auto lower = [](char ch) {
+        return ch >= 'A' && ch <= 'F' ? static_cast<char>(ch + ('a' - 'A')) : ch;
+      };
+      const std::string normalized{lower(sent[0]), lower(sent[1])};
+      const bool good = normalized == hex_byte(checksum(packet));
       if (!connection.send(good ? "+" : "-")) return;
       if (!good) continue;
     }
@@ -152,7 +172,11 @@ bool serve_gdb(GdbSession& session, std::uint16_t port,
     return failed("cannot listen on port " + std::to_string(port));
   }
   listening(ntohs(address.sin_port));
-  const Socket client(accept(listener.get(), nullptr, nullptr));
+  int accepted = -1;
+  do {
+    accepted = accept(listener.get(), nullptr, nullptr);
+  } while (accepted < 0 && errno == EINTR);
+  const Socket client(accepted);
   if (client.get() < 0) return failed("cannot accept a connection");
   setsockopt(client.get(), IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
   Connection connection(client.get());

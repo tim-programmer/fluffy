@@ -158,12 +158,17 @@ class Nvic {
   [[nodiscard]] unsigned next(int priority, Cycle by) const {
     unsigned best = 0;
     int best_priority = kThreadPriority + 1;
+    unsigned best_visible = ~0U;
     for (unsigned w = 0; w < words_; ++w) {
       for (std::uint64_t set = pending_[w] & enabled_[w]; set != 0; set &= set - 1) {
         const unsigned number = w * 64 + index(set);
         const int p = level_[number];
-        if (group_level_[number] < priority && p < best_priority && ready_[number] <= by) {
+        const unsigned vis = exception::visible(number);
+        if (group_level_[number] < priority &&
+            (p < best_priority || (p == best_priority && vis < best_visible)) &&
+            ready_[number] <= by) {
           best_priority = p;
+          best_visible = vis;
           best = number;
         }
       }
@@ -194,8 +199,10 @@ class Nvic {
   // -1), in a security state.
   [[nodiscard]] int mask_level(int value, bool non_secure) const {
     if (value < 0) return value;
-    if (non_secure && pris_) value = 0x80 + value / 2;
-    return value & static_cast<int>(group_masks_[non_secure ? 1 : 0]);
+    if (value == 0) return non_secure && pris_ ? 0x80 : 0;  // PRIMASK (not masked by PRIGROUP).
+    const std::uint32_t mask = group_masks_[non_secure ? 1 : 0];
+    if (non_secure && pris_) return 0x80 + ((value / 2) & static_cast<int>(mask >> 1));
+    return value & static_cast<int>(mask);
   }
   // Reset, NMI and HardFault cannot be changed.
   void set_priority(unsigned number, std::uint32_t value, Cycle ready) {
@@ -305,9 +312,14 @@ class Nvic {
   void update(unsigned number) {
     int p = priority_[number];
     const bool ns = test(non_secure_, number);
-    if (p >= 0 && ns && pris_) p = 0x80 + p / 2;
+    const std::uint32_t mask = group_masks_[ns ? 1 : 0];
+    if (p >= 0 && ns && pris_) {
+      level_[number] = 0x80 + p / 2;
+      group_level_[number] = 0x80 + ((p / 2) & static_cast<int>(mask >> 1));
+      return;
+    }
     level_[number] = p;
-    group_level_[number] = p < 0 ? p : p & static_cast<int>(group_masks_[ns ? 1 : 0]);
+    group_level_[number] = p < 0 ? p : p & static_cast<int>(mask);
   }
 
   unsigned words_;

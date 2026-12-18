@@ -33,10 +33,11 @@ class Parser {
 
   Value document() {
     Value root{Table{}, 1};
-    // Tables defined by a header, which a later header may not define again. Paths through an
-    // array of tables are told apart by the number of [[headers]] before them.
-    std::vector<std::string> defined;
-    int array_headers = 0;
+    // Tables defined by a header, which a later header may not define again. Each path records
+    // both key segments and array-of-tables indices so [[array]] headers never reset unrelated
+    // tables and quoted dotted keys never collide with nested tables.
+    using Segment = std::variant<std::string, std::size_t>;
+    std::vector<std::vector<Segment>> defined;
     Value* current = &root;
     for (;;) {
       skip_blank_lines();
@@ -51,12 +52,19 @@ class Parser {
         expect(array ? "]]" : "]");
         end_of_line();
         current = &root;
-        for (std::size_t i = 0; i + 1 < path.size(); ++i) current = &descend(*current, path[i]);
+        std::vector<Segment> canonical;
+        for (std::size_t i = 0; i + 1 < path.size(); ++i) {
+          canonical.emplace_back(path[i]);
+          Value* next = child(*current, path[i]);
+          if (next != nullptr && std::holds_alternative<Array>(next->data)) {
+            auto& items = std::get<Array>(next->data);
+            if (!items.empty()) canonical.emplace_back(items.size() - 1);
+          }
+          current = &descend(*current, path[i]);
+        }
+        canonical.emplace_back(path.back());
         Value* last = child(*current, path.back());
-        std::string name = std::to_string(array_headers);
-        for (const std::string& key : path) name += "." + key;
         if (array) {
-          ++array_headers;
           if (last == nullptr) last = &add(*current, path.back(), Value{Array{}, line});
           auto* items = std::get_if<Array>(&last->data);
           if (items == nullptr) fail(line, "'" + path.back() + "' is not an array of tables");
@@ -65,10 +73,10 @@ class Parser {
         } else {
           if (last == nullptr) last = &add(*current, path.back(), Value{Table{}, line});
           if (!std::holds_alternative<Table>(last->data) ||
-              std::find(defined.begin(), defined.end(), name) != defined.end()) {
+              std::find(defined.begin(), defined.end(), canonical) != defined.end()) {
             fail(line, "table '" + path.back() + "' is defined twice");
           }
-          defined.push_back(name);
+          defined.push_back(std::move(canonical));
           current = last;
         }
         continue;
@@ -273,12 +281,14 @@ class Parser {
   }
 
   Array array() {
+    if (++depth_ > 64) fail("nested too deeply");
     ++at_;
     Array items;
     for (;;) {
       skip_all();
       if (peek() == ']') {
         ++at_;
+        --depth_;
         return items;
       }
       items.push_back(value());
@@ -292,11 +302,13 @@ class Parser {
   }
 
   Table inline_table() {
+    if (++depth_ > 64) fail("nested too deeply");
     ++at_;
     Value table{Table{}, line_};
     skip_spaces();
     if (peek() == '}') {
       ++at_;
+      --depth_;
       return {};
     }
     for (;;) {
@@ -305,6 +317,7 @@ class Parser {
       skip_spaces();
       if (peek() == '}') {
         ++at_;
+        --depth_;
         return std::get<Table>(std::move(table.data));
       }
       expect(",");
@@ -314,6 +327,7 @@ class Parser {
   std::string_view text_;
   std::size_t at_ = 0;
   int line_ = 1;
+  int depth_ = 0;
 };
 
 }  // namespace

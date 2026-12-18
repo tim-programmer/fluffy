@@ -443,30 +443,35 @@ void Cpu::lazy_store(Addr addr) {
     lazy_stack();
     return;
   }
-  fpca_ = false;
   if ((fpccr_ & kFpccrLspen) != 0) {
+    fpca_ = false;
     save_late(addr, false);
     return;
   }
   const bool high = fp_high_saved();
-  begin(After::StoreMultiple, addr, high ? 34 : 17, true);
+  begin(After::LazyStore, addr, high ? 34 : 17, true);
   std::copy_n(s_.begin(), 16, transfer_.data.begin());
   transfer_.data[16] = fpscr_;
   if (high) {
     transfer_.skip = 1ULL << 17;
     std::copy_n(s_.begin() + 16, 16, transfer_.data.begin() + 18);
   }
-  fp_saved(high);
 }
 
 void Cpu::lazy_load(Addr addr) {
   if (!config_.fpu || !sfpa_) return;
   if (!fp_enabled()) return;
-  fpca_ = true;
   if ((fpccr_ & kFpccrLspact) != 0) {
+    fpca_ = true;
     fpccr_ &= ~kFpccrLspact;  // Never saved, so still in the registers.
     return;
   }
+  // If Non-secure state has a deferred save pending, flush it before overwriting registers.
+  if ((lazy_fpccr() & kFpccrLspact) != 0) {
+    lazy_stack();
+    return;
+  }
+  fpca_ = true;
   begin(After::LazyLoad, addr, fp_high_saved() ? 34 : 17, false);
 }
 

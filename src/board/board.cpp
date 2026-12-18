@@ -37,20 +37,20 @@ Board::Board(const BoardSpec& spec, Options options)
 
   for (const PeripheralSpec& p : spec_.peripherals) {
     MadePeripheral made;
-    if (p.type == "core-control") {
+    if (p.type == "core-control" && !options_.types.contains(p.type)) {
       if (control_ != nullptr)
         throw BoardFileError(p.table.line, "only one core-control is allowed");
       if (p.irqs.size() != 1) {
         throw BoardFileError(p.table.line, "core-control needs one interrupt, raised on any core");
       }
-      control_ = &system_.add_device<CoreControl>(cores, p.irqs.front());
-      made = {control_, nullptr, {}};
+      control_ = &system_.add_device<CoreControl>(cores, p.irqs.front(), p.wait_states);
+      made = {control_, control_, {}};
     } else if (p.type == "mcxn-cpu-control" && !options_.types.contains(p.type)) {
       if (cores.size() != 2) {
         throw BoardFileError(p.table.line, "mcxn-cpu-control needs a board with two cores");
       }
       auto& control =
-          system_.add_device<McxnCpuControl>(cpu(0), cpu(1), cores[1].port);
+          system_.add_device<McxnCpuControl>(cpu(0), cpu(1), cores[1].port, p.wait_states);
       made = {&control, &control, {}};
     } else {
       made = make(p);
@@ -60,6 +60,9 @@ Board::Board(const BoardSpec& spec, Options options)
             p.name + " has only " + std::to_string(made.interrupts.size()) + " interrupt outputs");
       }
       for (std::size_t i = 0; i < p.irqs.size(); ++i) {
+        if (made.interrupts[i] == nullptr) {
+          throw BoardFileError(p.table.line, p.name + " has a null interrupt output");
+        }
         const unsigned irq = p.irqs[i];
         for (const unsigned core : p.cores) {
           made.interrupts[i]->connect(
@@ -84,7 +87,22 @@ Board::Board(const BoardSpec& spec, Options options)
                         [this, i](std::uint32_t comment) {
                           return on_breakpoint && on_breakpoint(i, comment);
                         },
-                    .system_reset = [this] { system_.schedule(reset_, 1); },
+                    .system_reset =
+                        [this, i] {
+                          if (on_reset_request) {
+                            on_reset_request(i, ResetCause::SysResetReq,
+                                             cpu(i).current_instruction(), cpu(i).cycle());
+                          } else {
+                            system_.schedule(reset_, 1);
+                          }
+                        },
+                    .lockup =
+                        [this, i] {
+                          if (on_reset_request) {
+                            on_reset_request(i, ResetCause::Lockup, cpu(i).current_instruction(),
+                                             cpu(i).cycle());
+                          }
+                        },
                     .send_event =
                         [this, i] {
                           for (unsigned other = 0; other < cpus_.size(); ++other) {
@@ -105,7 +123,7 @@ MadePeripheral Board::make(const PeripheralSpec& spec) {
     return made;
   }
   if (spec.type == "uart") {
-    auto& uart = system_.add_device<Uart>(options_.uart_output);
+    auto& uart = system_.add_device<Uart>(options_.uart_output, spec.wait_states);
     return {&uart, &uart, {&uart.receive_irq, &uart.transmit_irq}};
   }
   if (spec.type == "model") return make_model(*this, spec);
@@ -159,12 +177,20 @@ Resolution Board::problem(const AccessProblem& p) {
 }
 
 void Board::reset() {
-  for (Peripheral* peripheral : peripherals_) peripheral->reset();
+  for (Peripheral* peripheral : peripherals_) {
+    if (peripheral != control_) peripheral->reset();
+  }
   if (control_ != nullptr) {
-    control_->restart(spec_.core.vector_table);
+    std::vector<Addr> vectors;
+    vectors.reserve(cores());
+    for (unsigned i = 0; i < cores(); ++i) vectors.push_back(core_config(spec_, i).vector_table);
+    control_->restart(vectors);
     return;
   }
-  for (unsigned i = 0; i < cores(); ++i) system_.hold(port(i));
+  for (unsigned i = 0; i < cores(); ++i) {
+    system_.hold(port(i));
+    cpu(i).set_reset_vectors(core_config(spec_, i).vector_table);
+  }
   system_.release(port(0));
 }
 

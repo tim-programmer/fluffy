@@ -114,5 +114,49 @@ TEST(Elf, LoadsToolchainOutput) {
 }
 #endif
 
+TEST(Elf, RejectsAmplificationAndFileSizeExceedingMemSize) {
+  // Build a minimal valid ARM ET_EXEC header with 2 PT_LOAD headers pointing to the same bytes.
+  Bytes file(52 + 64 + 64, 0);
+  const auto put16 = [&](std::size_t off, std::uint16_t v) {
+    file[off] = static_cast<std::uint8_t>(v);
+    file[off + 1] = static_cast<std::uint8_t>(v >> 8);
+  };
+  const auto put32 = [&](std::size_t off, std::uint32_t v) {
+    put16(off, static_cast<std::uint16_t>(v));
+    put16(off + 2, static_cast<std::uint16_t>(v >> 16));
+  };
+  file[0] = 0x7F;
+  file[1] = 'E';
+  file[2] = 'L';
+  file[3] = 'F';
+  file[4] = 1;  // 32-bit
+  file[5] = 1;  // LE
+  put16(16, 2);   // ET_EXEC
+  put16(18, 40);  // EM_ARM
+  put32(28, 52);  // e_phoff
+  put16(42, 32);  // e_phentsize
+  put16(44, 1);   // e_phnum
+
+  // Case 1: p_filesz > p_memsz must fail.
+  put32(52 + 0, 1);    // PT_LOAD
+  put32(52 + 4, 116);  // p_offset
+  put32(52 + 12, 0);   // p_paddr
+  put32(52 + 16, 32);  // p_filesz
+  put32(52 + 20, 16);  // p_memsz < p_filesz
+  EXPECT_TRUE(std::holds_alternative<ElfError>(parse_elf(file)));
+
+  // Case 2: Multiple PT_LOAD headers duplicating bytes past file.size() must fail.
+  put16(44, 2);
+  put32(52 + 4, 0);
+  put32(52 + 16, 120);
+  put32(52 + 20, 120);
+  put32(84 + 0, 1);
+  put32(84 + 4, 0);
+  put32(84 + 12, 0x100);
+  put32(84 + 16, 120);
+  put32(84 + 20, 120);
+  EXPECT_TRUE(std::holds_alternative<ElfError>(parse_elf(file)));
+}
+
 }  // namespace
 }  // namespace fluffy

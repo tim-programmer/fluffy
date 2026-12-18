@@ -26,10 +26,11 @@ typedef enum fluffy_coprocessor_kind {
   FLUFFY_CP_CX1 = 5, /* d from imm */
   FLUFFY_CP_CX2 = 6, /* d from n and imm */
   FLUFFY_CP_CX3 = 7, /* d from n, m and imm */
-  /* The same on S registers, or with FLUFFY_CP_DUAL D registers. */
-  FLUFFY_CP_VCX1 = 8,
-  FLUFFY_CP_VCX2 = 9,
-  FLUFFY_CP_VCX3 = 10,
+  /* Vector custom instructions on S registers, or with FLUFFY_CP_DUAL D registers.
+   * Note: VCX2 takes its source register in m (matching ARM VCX2 Sd, Sm, #imm). */
+  FLUFFY_CP_VCX1 = 8, /* d from imm */
+  FLUFFY_CP_VCX2 = 9, /* d from m and imm */
+  FLUFFY_CP_VCX3 = 10, /* d from n, m and imm */
 } fluffy_coprocessor_kind;
 
 #define FLUFFY_CP_TWO 1u        /* MCR2 to CDP2; for CDE, the accumulating forms. */

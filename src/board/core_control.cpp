@@ -6,8 +6,8 @@
 
 namespace fluffy {
 
-CoreControl::CoreControl(std::vector<Core> cores, unsigned irq)
-    : cores_(std::move(cores)), irq_(irq) {
+CoreControl::CoreControl(std::vector<Core> cores, unsigned irq, std::uint32_t wait_states)
+    : Peripheral(wait_states), cores_(std::move(cores)), irq_(irq) {
   const auto count = static_cast<std::uint32_t>(cores_.size());
   const std::vector<Field> one_per_core{{.width = count, .access = FieldAccess::WriteOneToSet}};
   add_register(
@@ -34,6 +34,7 @@ CoreControl::CoreControl(std::vector<Core> cores, unsigned irq)
                                   .reset = i == 0 ? 1U : 0U,
                                   .fields = {{}}}));
     run_[i]->on_write([this, i](std::uint32_t written, std::uint32_t) {
+      if ((request().addr & 3) != 0) return;
       system().hold(cores_[i].port);
       if ((written & 1) == 0) return;
       cores_[i].cpu->set_reset_vectors(vectors_[i]->value() & ~0x7FU);
@@ -49,11 +50,18 @@ void CoreControl::raise(std::uint32_t mask, bool level) {
 }
 
 void CoreControl::restart(Addr vectors) {
+  const std::vector<Addr> per_core(cores_.size(), vectors);
+  restart(per_core);
+}
+
+void CoreControl::restart(std::span<const Addr> vectors) {
   raise(~0U, false);
   reset();
-  for (const Core& core : cores_) {
-    system().hold(core.port);
-    core.cpu->set_reset_vectors(vectors);
+  for (std::size_t i = 0; i < cores_.size(); ++i) {
+    const Addr v = i < vectors.size() ? vectors[i] : 0;
+    vectors_[i]->set(v);
+    system().hold(cores_[i].port);
+    cores_[i].cpu->set_reset_vectors(v);
   }
   system().release(cores_.front().port);
 }

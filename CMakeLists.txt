@@ -7,21 +7,30 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(FLUFFY_SANITIZE "Enable address and undefined-behaviour sanitizers" OFF)
 option(FLUFFY_WERROR "Treat warnings as errors" OFF)
+option(FLUFFY_BUILD_SHARED "Build the shared C library (fluffy_c)" ON)
+option(FLUFFY_BUILD_STATIC "Build the static C library (fluffy_c_static)" ON)
+option(FLUFFY_BUILD_MODELS "Support dynamically loaded vendor peripheral models" ON)
+option(FLUFFY_BUILD_CLI "Build the fluffy command-line tool and GDB server" ${PROJECT_IS_TOP_LEVEL})
+option(FLUFFY_BUILD_TESTS "Build Fluffy's test suite" ${PROJECT_IS_TOP_LEVEL})
 
-# Worth about 40% more speed.
+# Worth about 40% more speed. Applied only to Fluffy's own C++ targets so mixed C/C++
+# toolchains (e.g. GCC C + Clang C++) and parent projects do not hit LTO bitcode mismatches.
+set(fluffy_ipo OFF)
 if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
   include(CheckIPOSupported)
   check_ipo_supported(RESULT ipo_supported OUTPUT ipo_output LANGUAGES CXX)
-  set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ${ipo_supported})
+  set(fluffy_ipo ${ipo_supported})
 endif()
 
-# The C interface is a shared library, so everything is built for one.
+# The C interface can be built as a shared library, so everything is position-independent.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 add_library(fluffy_options INTERFACE)
-target_compile_options(fluffy_options INTERFACE
+if(NOT WIN32 AND NOT APPLE)
   # Without this, position-independent code is about 7% slower.
-  -fno-semantic-interposition
+  target_compile_options(fluffy_options INTERFACE -fno-semantic-interposition)
+endif()
+target_compile_options(fluffy_options INTERFACE
   -Wall -Wextra -Wpedantic -Wshadow -Wconversion
   $<$<BOOL:${FLUFFY_WERROR}>:-Werror>)
 if(FLUFFY_SANITIZE)
@@ -33,39 +42,75 @@ endif()
 add_library(fluffy_core STATIC src/core/config.cpp src/core/cpu.cpp src/core/cpu_v7.cpp
   src/core/cpu_coprocessor.cpp src/core/cpu_fp.cpp src/core/cpu_security.cpp src/core/fpu.cpp
   src/core/thumb.cpp src/core/thumb2.cpp)
+set_target_properties(fluffy_core PROPERTIES INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo})
 target_include_directories(fluffy_core PUBLIC src)
 target_link_libraries(fluffy_core PRIVATE fluffy_options)
 
 add_library(fluffy_system STATIC
   src/system/event_queue.cpp src/system/memory.cpp src/system/peripheral.cpp src/system/system.cpp)
+set_target_properties(fluffy_system PROPERTIES INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo})
 target_link_libraries(fluffy_system PUBLIC fluffy_core PRIVATE fluffy_options)
 
 add_library(fluffy_board STATIC
   src/board/board.cpp src/board/board_spec.cpp src/board/core_control.cpp src/board/mcxn_cpu_control.cpp src/board/svd.cpp src/board/toml.cpp
   src/board/model.cpp src/board/uart.cpp src/board/xml.cpp)
+set_target_properties(fluffy_board PROPERTIES INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo})
 target_include_directories(fluffy_board PUBLIC include)
-target_link_libraries(fluffy_board PUBLIC fluffy_system ${CMAKE_DL_LIBS} PRIVATE fluffy_options)
+target_compile_definitions(fluffy_board PRIVATE $<$<BOOL:${FLUFFY_BUILD_MODELS}>:FLUFFY_WITH_MODELS>)
+target_link_libraries(fluffy_board PUBLIC fluffy_system PRIVATE fluffy_options)
+if(FLUFFY_BUILD_MODELS AND NOT WIN32)
+  target_link_libraries(fluffy_board PUBLIC ${CMAKE_DL_LIBS})
+endif()
 
-add_library(fluffy_host STATIC 
-  src/host/elf.cpp src/host/gdb_server.cpp src/host/gdb_session.cpp src/host/semihosting.cpp)
-target_link_libraries(fluffy_host PUBLIC fluffy_system PRIVATE fluffy_options)
+if(FLUFFY_BUILD_CLI OR (FLUFFY_BUILD_TESTS AND NOT WIN32))
+  add_library(fluffy_host STATIC
+    src/host/elf.cpp src/host/gdb_server.cpp src/host/gdb_session.cpp src/host/semihosting.cpp)
+  set_target_properties(fluffy_host PROPERTIES INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo})
+  target_link_libraries(fluffy_host PUBLIC fluffy_system PRIVATE fluffy_options)
+endif()
 
 # The C interface: include/fluffy/fluffy.h.
-add_library(fluffy_c SHARED src/capi/fluffy.cpp)
-set_target_properties(fluffy_c PROPERTIES OUTPUT_NAME fluffy
-  CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
-  VERSION ${PROJECT_VERSION} SOVERSION 0)
-target_compile_definitions(fluffy_c PRIVATE FLUFFY_BUILDING)
-target_include_directories(fluffy_c PUBLIC include)
-target_link_libraries(fluffy_c PRIVATE fluffy_board fluffy_options)
-# Only the C functions are exported, not the C++ inside.
-target_link_options(fluffy_c PRIVATE -Wl,--exclude-libs,ALL)
+if(FLUFFY_BUILD_SHARED)
+  add_library(fluffy_c SHARED src/capi/fluffy.cpp)
+  add_library(fluffy::c ALIAS fluffy_c)
+  set_target_properties(fluffy_c PROPERTIES OUTPUT_NAME fluffy
+    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
+    INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo}
+    VERSION ${PROJECT_VERSION} SOVERSION 0)
+  target_compile_definitions(fluffy_c PRIVATE FLUFFY_BUILDING)
+  target_include_directories(fluffy_c PUBLIC include)
+  target_link_libraries(fluffy_c PRIVATE fluffy_board fluffy_options)
+  # Only the C functions are exported, not the C++ inside.
+  if(NOT APPLE)
+    target_link_options(fluffy_c PRIVATE -Wl,--exclude-libs,ALL)
+  endif()
+endif()
 
-add_executable(fluffy src/cli/main.cpp)
-target_compile_definitions(fluffy PRIVATE FLUFFY_VERSION="${PROJECT_VERSION}")
-target_link_libraries(fluffy PRIVATE fluffy_board fluffy_host fluffy_options)
+if(FLUFFY_BUILD_STATIC)
+  add_library(fluffy_c_static STATIC src/capi/fluffy.cpp)
+  add_library(fluffy::c_static ALIAS fluffy_c_static)
+  set_target_properties(fluffy_c_static PROPERTIES OUTPUT_NAME fluffy_static
+    INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo})
+  target_compile_definitions(fluffy_c_static PUBLIC FLUFFY_STATIC)
+  target_include_directories(fluffy_c_static PUBLIC include)
+  target_link_libraries(fluffy_c_static PUBLIC fluffy_board PRIVATE fluffy_options)
+  if(fluffy_ipo)
+    target_link_options(fluffy_c_static INTERFACE
+      $<$<CXX_COMPILER_ID:Clang>:-flto=thin>
+      $<$<CXX_COMPILER_ID:GNU>:-flto=auto>)
+  endif()
+endif()
 
-include(CTest)
-if(BUILD_TESTING)
-  add_subdirectory(tests)
+if(FLUFFY_BUILD_CLI)
+  add_executable(fluffy src/cli/main.cpp)
+  set_target_properties(fluffy PROPERTIES INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo})
+  target_compile_definitions(fluffy PRIVATE FLUFFY_VERSION="${PROJECT_VERSION}")
+  target_link_libraries(fluffy PRIVATE fluffy_board fluffy_host fluffy_options)
+endif()
+
+if(FLUFFY_BUILD_TESTS)
+  include(CTest)
+  if(BUILD_TESTING)
+    add_subdirectory(tests)
+  endif()
 endif()

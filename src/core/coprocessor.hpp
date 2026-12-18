@@ -20,10 +20,11 @@ struct CoprocessorCall {
     Cx1,  // d = f(imm), or f(d, imm)
     Cx2,  // d = f(n, imm), or f(d, n, imm)
     Cx3,  // d = f(n, m, imm), or f(d, n, m, imm)
-    // The same on floating-point registers: single-precision, or with `dual` double.
-    Vcx1,
-    Vcx2,
-    Vcx3,
+    // Floating-point custom instructions: single-precision, or with `dual` double.
+    // Note: Vcx2 takes its source register in m (Arm VCX2 Sd, Sm, #imm).
+    Vcx1,  // d = f(imm), or f(d, imm)
+    Vcx2,  // d = f(m, imm), or f(d, m, imm)
+    Vcx3,  // d = f(n, m, imm), or f(d, n, m, imm)
   };
   Kind kind = Kind::Cdp;
   std::uint8_t number = 0;  // The coprocessor: 0 to 7.

@@ -50,17 +50,29 @@ std::variant<ElfImage, ElfError> parse_elf(std::span<const std::uint8_t> file) {
     return ElfError{"program headers run past the end of the file"};
   }
 
+  std::uint64_t total_bytes = 0;
   for (std::size_t i = 0; i < count; ++i) {
     const std::size_t header = static_cast<std::size_t>(table) + i * kProgramHeaderSize;
+    if (read32(file, header) != kSegmentLoad) continue;
     const std::uint32_t file_size = read32(file, header + 16);
-    if (read32(file, header) != kSegmentLoad || file_size == 0) continue;
+    const std::uint32_t mem_size = read32(file, header + 20);
+    if (file_size > mem_size) return ElfError{"segment file size exceeds memory size"};
+    const std::uint32_t load_addr = read32(file, header + 12);
+    if (std::uint64_t{load_addr} + mem_size > (std::uint64_t{1} << 32)) {
+      return ElfError{"segment runs past 4 GB"};
+    }
+    if (file_size == 0) continue;
     const std::uint64_t offset = read32(file, header + 4);
     if (offset + file_size > file.size()) {
       return ElfError{"segment runs past the end of the file"};
     }
+    total_bytes += file_size;
+    if (total_bytes > file.size()) {
+      return ElfError{"loadable segments exceed the size of the file"};
+    }
     const auto contents = file.subspan(static_cast<std::size_t>(offset), file_size);
     image.segments.push_back(
-        {.load_addr = read32(file, header + 12), .bytes = {contents.begin(), contents.end()}});
+        {.load_addr = load_addr, .bytes = {contents.begin(), contents.end()}});
   }
   if (image.segments.empty()) return ElfError{"nothing to load"};
   return image;

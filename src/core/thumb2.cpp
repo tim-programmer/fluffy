@@ -150,6 +150,7 @@ Op plain_immediate(std::uint32_t hw1, std::uint32_t hw2, bool dsp) {
       return {.kind = K::Movt, .a = rd, .imm = (rn << 12) | imm12};
     case 0x10:
     case 0x12:
+      if (bad(rn)) return undefined();
       if (bits(hw1, 8, 4) == 0x12 && shift == 0) {
         if (!dsp) return undefined();
         return {.kind = K::Ssat16, .a = rd, .b = u8(rn), .imm = bits(hw2, 3, 0) + 1};
@@ -160,6 +161,7 @@ Op plain_immediate(std::uint32_t hw1, std::uint32_t hw2, bool dsp) {
               .imm = (bits(hw2, 4, 0) + 1) | imm_shift(bit(hw1, 5) != 0 ? 2 : 0, shift) << 8};
     case 0x18:
     case 0x1A:
+      if (bad(rn)) return undefined();
       if (bits(hw1, 8, 4) == 0x1A && shift == 0) {
         if (!dsp) return undefined();
         return {.kind = K::Usat16, .a = rd, .b = u8(rn), .imm = bits(hw2, 3, 0)};
@@ -170,6 +172,7 @@ Op plain_immediate(std::uint32_t hw1, std::uint32_t hw2, bool dsp) {
               .imm = bits(hw2, 4, 0) | imm_shift(bit(hw1, 5) != 0 ? 2 : 0, shift) << 8};
     case 0x14:
     case 0x1C: {
+      if (bad(rn)) return undefined();
       const std::uint32_t width = bits(hw2, 4, 0) + 1;
       if (shift + width > 32) return undefined();
       return {.kind = bits(hw1, 8, 4) == 0x14 ? K::Sbfx : K::Ubfx,
@@ -194,7 +197,9 @@ Op shifted_register(std::uint32_t hw1, std::uint32_t hw2, bool dsp) {
   const std::uint32_t amount = (bits(hw2, 14, 12) << 2) | bits(hw2, 7, 6);
   const std::uint32_t type = bits(hw2, 5, 4);
   if (bits(hw1, 8, 5) == 0x6) {  // PKHBT, PKHTB
-    if (!dsp || bit(hw1, 4) != 0 || bit(hw2, 4) != 0) return undefined();
+    if (!dsp || bit(hw1, 4) != 0 || bit(hw2, 4) != 0 || bad(rd) || bad(rn) || bad(rm)) {
+      return undefined();
+    }
     const bool top = bit(hw2, 5) != 0;
     return {.kind = K::Pkh,
             .a = u8(rd),
@@ -742,11 +747,12 @@ Op floating_point(std::uint32_t hw1, std::uint32_t hw2, bool v8) {
       }
       return kUndefined;
     }
-    // Half of a D register.
-    if (bits(hw1, 7, 6) != 0 || bits(hw2, 6, 5) != 0 || bits(hw2, 3, 0) != 0 || bad(rt)) {
+    // Half of a D register (D0 to D15 only in FPv4-SP / FPv5-SP).
+    if (bits(hw1, 7, 6) != 0 || bits(hw2, 6, 5) != 0 || bits(hw2, 3, 0) != 0 || bad(rt) ||
+        bit(hw2, 7) != 0) {
       return kUndefined;
     }
-    const auto s = u8((bit(hw2, 7) << 4 | bits(hw1, 3, 0)) << 1 | bit(hw1, 5));
+    const auto s = u8((bits(hw1, 3, 0)) << 1 | bit(hw1, 5));
     return to_core ? Op{.kind = K::VMovToCore, .a = rt, .b = s}
                    : Op{.kind = K::VMovFromCore, .a = s, .b = rt};
   }
@@ -755,7 +761,7 @@ Op floating_point(std::uint32_t hw1, std::uint32_t hw2, bool v8) {
     const auto rt = u8(bits(hw2, 15, 12));
     const bool to_core = bit(hw1, 4) != 0;
     const std::uint32_t first = doubles ? (bit(hw2, 5) << 4 | bits(hw2, 3, 0)) << 1 : sm;
-    if ((hw2 & 0xD0) != 0x10 || bad(rt) || bad(rn) || first == 31 || (to_core && rt == rn)) {
+    if ((hw2 & 0xD0) != 0x10 || bad(rt) || bad(rn) || first >= 31 || (to_core && rt == rn)) {
       return kUndefined;
     }
     return {.kind = K::VMovPair, .a = rt, .b = rn, .c = u8(first), .imm = to_core ? 1U : 0U};
@@ -768,7 +774,7 @@ Op floating_point(std::uint32_t hw1, std::uint32_t hw2, bool v8) {
   const std::uint32_t imm8 = bits(hw2, 7, 0);
   const std::uint32_t first = doubles ? (d_bit << 4 | vd) << 1 : sd;
   if (p && !w) {  // VLDR, VSTR
-    if (!load && rn == 15) return kUndefined;
+    if ((!load && rn == 15) || (doubles && d_bit != 0)) return kUndefined;
     const std::uint32_t offset = imm8 * 4;
     return {.kind = load ? K::VLdr : K::VStr,
             .a = u8(first),

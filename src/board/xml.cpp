@@ -30,13 +30,17 @@ class Parser {
   explicit Parser(std::string_view text) : text_(text) {}
 
   Element document() {
+    if (text_.starts_with("\xEF\xBB\xBF")) at_ = 3;  // Strip UTF-8 BOM.
     for (;;) {
       skip_space();
       if (starts("<?")) {
+        advance(2);
         skip_past("?>");
       } else if (starts("<!--")) {
+        advance(4);
         skip_past("-->");
       } else if (starts("<!DOCTYPE")) {
+        advance(9);
         skip_past(">");
       } else {
         break;
@@ -48,8 +52,10 @@ class Parser {
       skip_space();
       if (at_ >= text_.size()) return root;
       if (starts("<!--")) {
+        advance(4);
         skip_past("-->");
       } else if (starts("<?")) {
+        advance(2);
         skip_past("?>");
       } else {
         fail("unexpected text after the root element");
@@ -123,7 +129,8 @@ class Parser {
         std::uint32_t code = 0;
         const auto [ptr, error] =
             std::from_chars(digits.data(), digits.data() + digits.size(), code, hex ? 16 : 10);
-        if (error != std::errc{} || ptr != digits.data() + digits.size() || code > 0x10FFFF) {
+        if (error != std::errc{} || ptr != digits.data() + digits.size() || code == 0 ||
+            code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
           fail("bad character reference");
         }
         utf8(out, code);

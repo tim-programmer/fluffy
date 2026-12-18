@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <vector>
 
@@ -17,7 +18,11 @@ class Signal {
   void set(bool level) {
     if (level == level_) return;
     level_ = level;
-    for (const Receiver& receiver : receivers_) receiver(level);
+    const std::uint64_t version = ++version_;
+    for (const Receiver& receiver : receivers_) {
+      receiver(level);
+      if (version_ != version) return;  // A re-entrant set() already propagated the newer level.
+    }
   }
 
   [[nodiscard]] bool level() const { return level_; }
@@ -25,6 +30,7 @@ class Signal {
  private:
   std::vector<Receiver> receivers_;
   bool level_ = false;
+  std::uint64_t version_ = 0;
 };
 
 }  // namespace fluffy

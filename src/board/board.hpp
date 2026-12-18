@@ -55,6 +55,11 @@ class Board {
   Board(const Board&) = delete;
   Board& operator=(const Board&) = delete;
 
+  enum class ResetCause : std::uint8_t { SysResetReq, Lockup };
+  // Called when a core writes AIRCR.SYSRESETREQ or enters Lockup. While set, the board does
+  // not reset itself on SYSRESETREQ; the core waits until reset() is called.
+  std::function<void(unsigned core, ResetCause cause, Addr pc, Cycle at)> on_reset_request;
+
   // Handles BKPT instructions, for semihosting.
   std::function<bool(unsigned core, std::uint32_t comment)> on_breakpoint;
   // Sees problem accesses before the board's policy. Return Resolution::Default to leave

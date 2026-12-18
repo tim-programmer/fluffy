@@ -94,11 +94,26 @@ const Element& required(const Element& parent, std::string_view name) {
 }
 
 Properties inherit(const Element& e, Properties properties) {
-  if (const Element* size = e.child("size")) properties.size = static_cast<unsigned>(number(*size));
+  if (const Element* size = e.child("size")) {
+    const std::uint64_t bits = number(*size);
+    properties.size = bits > 0xFFFF ? 0xFFFFU : static_cast<unsigned>(bits);
+  }
   if (const Element* access = e.child("access")) properties.access = access->text;
   if (const Element* protection = e.child("protection")) properties.protection = protection->text;
-  if (const Element* reset = e.child("resetValue")) properties.reset = number32(*reset);
-  if (const Element* mask = e.child("resetMask")) properties.reset_mask = number32(*mask);
+  if (const Element* reset = e.child("resetValue")) {
+    const std::uint64_t val = number(*reset);
+    if (properties.size <= 32 && val > 0xFFFF'FFFF) {
+      throw SvdError(reset->line, "<resetValue> is too large");
+    }
+    properties.reset = static_cast<std::uint32_t>(val);
+  }
+  if (const Element* mask = e.child("resetMask")) {
+    const std::uint64_t val = number(*mask);
+    if (properties.size <= 32 && val > 0xFFFF'FFFF) {
+      throw SvdError(mask->line, "<resetMask> is too large");
+    }
+    properties.reset_mask = static_cast<std::uint32_t>(val);
+  }
   return properties;
 }
 
@@ -155,9 +170,13 @@ std::vector<Instance> instances(const Element& e, std::uint32_t offset) {
       const std::string first = text.substr(0, dash);
       const std::string last = text.substr(dash + 1);
       if (first.size() == 1 && last.size() == 1 &&
-          std::isalpha(static_cast<unsigned char>(first[0]))) {
-        for (char c = first[0]; c <= last[0] && indices.size() <= count; ++c) {
-          indices.emplace_back(1, c);
+          std::isalpha(static_cast<unsigned char>(first[0])) &&
+          std::isalpha(static_cast<unsigned char>(last[0])) &&
+          (std::isupper(static_cast<unsigned char>(first[0])) != 0) ==
+              (std::isupper(static_cast<unsigned char>(last[0])) != 0)) {
+        for (unsigned c = static_cast<unsigned char>(first[0]);
+             c <= static_cast<unsigned char>(last[0]) && indices.size() <= count; ++c) {
+          indices.emplace_back(1, static_cast<char>(c));
         }
       } else {
         Element low = *index;
@@ -169,8 +188,9 @@ std::vector<Instance> instances(const Element& e, std::uint32_t offset) {
         if (last_index < first_index || last_index - first_index >= count) {
           throw SvdError(index->line, "<dimIndex> must have <dim> entries");
         }
-        for (std::uint64_t i = first_index; i <= last_index; ++i) {
-          indices.push_back(std::to_string(i));
+        const std::uint64_t span = last_index - first_index;
+        for (std::uint64_t k = 0; k <= span; ++k) {
+          indices.push_back(std::to_string(first_index + k));
         }
       }
     } else {
@@ -199,6 +219,9 @@ std::vector<Instance> instances(const Element& e, std::uint32_t offset) {
       instance.replace(plain, 2, indices[i]);
     } else {
       throw SvdError(e.line, "'" + name + "' is an array, so it needs %s in its name");
+    }
+    if (i > 0 && increment > (0xFFFF'FFFFULL - offset) / i) {
+      throw SvdError(e.line, "'" + name + "' runs past 4 GB");
     }
     const std::uint64_t at = offset + increment * i;
     if (at > 0xFFFF'FFFF) throw SvdError(e.line, "'" + name + "' runs past 4 GB");
@@ -237,29 +260,44 @@ FieldAccess field_access(const Element* e, const std::string& access, int line) 
 
 Field field(const Element& e, const std::string& register_access, unsigned register_bits) {
   Field f;
+  std::uint64_t lsb = 0;
+  std::uint64_t width = 0;
   if (const Element* offset = e.child("bitOffset")) {
-    f.lsb = static_cast<unsigned>(number(*offset));
-    const Element* width = e.child("bitWidth");
-    f.width = width == nullptr ? 1 : static_cast<unsigned>(number(*width));
-  } else if (const Element* lsb = e.child("lsb")) {
-    const unsigned msb = static_cast<unsigned>(number(required(e, "msb")));
-    f.lsb = static_cast<unsigned>(number(*lsb));
-    if (msb < f.lsb) throw SvdError(e.line, "<msb> is below <lsb>");
-    f.width = msb - f.lsb + 1;
+    lsb = number(*offset);
+    const Element* w = e.child("bitWidth");
+    width = w == nullptr ? 1 : number(*w);
+  } else if (const Element* lsb_e = e.child("lsb")) {
+    const std::uint64_t msb = number(required(e, "msb"));
+    lsb = number(*lsb_e);
+    if (msb < lsb) throw SvdError(e.line, "<msb> is below <lsb>");
+    width = msb - lsb + 1;
   } else if (const Element* range = e.child("bitRange")) {
-    unsigned high = 0;
-    unsigned low = 0;
-    if (std::sscanf(range->text.c_str(), "[%u:%u]", &high, &low) != 2 || high < low) {
+    const std::string_view text = range->text;
+    const std::size_t colon = text.find(':');
+    if (text.size() < 5 || text.front() != '[' || text.back() != ']' ||
+        colon == std::string_view::npos) {
       throw SvdError(range->line, "<bitRange> must look like [7:0]");
     }
-    f.lsb = low;
-    f.width = high - low + 1;
+    std::uint64_t high = 0;
+    std::uint64_t low = 0;
+    const auto a = text.substr(1, colon - 1);
+    const auto b = text.substr(colon + 1, text.size() - colon - 2);
+    const auto [pa, ea] = std::from_chars(a.data(), a.data() + a.size(), high, 10);
+    const auto [pb, eb] = std::from_chars(b.data(), b.data() + b.size(), low, 10);
+    if (ea != std::errc{} || pa != a.data() + a.size() || eb != std::errc{} ||
+        pb != b.data() + b.size() || high < low) {
+      throw SvdError(range->line, "<bitRange> must look like [7:0]");
+    }
+    lsb = low;
+    width = high - low + 1;
   } else {
     throw SvdError(e.line, "a field needs bitOffset, lsb and msb, or bitRange");
   }
-  if (f.width == 0 || f.lsb + f.width > register_bits) {
+  if (width == 0 || lsb > register_bits || width > register_bits - lsb) {
     throw SvdError(e.line, "field '" + required(e, "name").text + "' does not fit its register");
   }
+  f.lsb = static_cast<unsigned>(lsb);
+  f.width = static_cast<unsigned>(width);
   const Element* access = e.child("access");
   f.access = field_access(&e, access != nullptr ? access->text : register_access, e.line);
   return f;
@@ -280,10 +318,14 @@ class Reader {
     for (const Element& child : parent.children) {
       if (child.name != "register" && child.name != "cluster") continue;
       const Element e = resolved(child, parent.children);
-      const std::uint64_t at = std::uint64_t{offset} + number(required(e, "addressOffset"));
-      if (at > 0xFFFF'FFFF) throw SvdError(e.line, "address offset past 4 GB");
+      const std::uint64_t rel = number(required(e, "addressOffset"));
+      if (rel > 0xFFFF'FFFFULL - offset) throw SvdError(e.line, "address offset past 4 GB");
+      const std::uint64_t at = std::uint64_t{offset} + rel;
       const Properties inner = inherit(e, properties);
       for (const Instance& instance : instances(e, static_cast<std::uint32_t>(at))) {
+        if (++visited_ > kMaxRegisters) {
+          throw SvdError(e.line, "more than " + std::to_string(kMaxRegisters) + " registers");
+        }
         if (child.name == "cluster") {
           contents(e, instance.offset, prefix + instance.name + ".", inner, depth + 1);
         } else {
@@ -309,9 +351,11 @@ class Reader {
     switch (p.size) {
       case 8:
         spec.size = AccessSize::Byte;
+        spec.reset &= 0xFFU;
         break;
       case 16:
         spec.size = AccessSize::Half;
+        spec.reset &= 0xFFFFU;
         break;
       case 32:
         spec.size = AccessSize::Word;
@@ -340,6 +384,7 @@ class Reader {
   }
 
   SvdPeripheral& out_;
+  std::size_t visited_ = 0;
 };
 
 std::uint32_t bytes(AccessSize size) { return static_cast<std::uint32_t>(size); }
@@ -352,19 +397,22 @@ SvdPeripheral peripheral(const Element& e, const Properties& device) {
   std::uint64_t end = 0;
   for (const Element& block : e.children) {
     if (block.name != "addressBlock") continue;
-    end = std::max(end, number(required(block, "offset")) + number(required(block, "size")));
+    const std::uint64_t off = number(required(block, "offset"));
+    const std::uint64_t sz = number(required(block, "size"));
+    if (off > 0xFFFF'FFFFULL || sz > 0xFFFF'FFFFULL - off) {
+      throw SvdError(block.line, "address block past 4 GB");
+    }
+    end = std::max(end, off + sz);
   }
   if (end > 0) {
-    if (end > 0xFFFF'FFFF || end % 4 != 0) {
-      end = (end + 3) & ~std::uint64_t{3};
-      if (end > 0xFFFF'FFFF) throw SvdError(e.line, "address block past 4 GB");
-    }
+    if (end > 0xFFFF'FFFCULL) throw SvdError(e.line, "address block past 4 GB");
+    if (end % 4 != 0) end = (end + 3) & ~std::uint64_t{3};
     p.size = static_cast<std::uint32_t>(end);
   }
   for (const Element& interrupt : e.children) {
     if (interrupt.name != "interrupt") continue;
-    p.interrupts.push_back({required(interrupt, "name").text,
-                            static_cast<unsigned>(number(required(interrupt, "value")))});
+    p.interrupts.push_back(
+        {required(interrupt, "name").text, number32(required(interrupt, "value"))});
   }
   const Properties properties = inherit(e, device);
   if (const Element* registers = e.child("registers")) {
@@ -412,6 +460,7 @@ SvdDevice load_svd(const std::filesystem::path& file) {
   std::ifstream stream(file, std::ios::binary);
   if (!stream) throw SvdError(0, "cannot read it", file.string());
   const std::string text{std::istreambuf_iterator<char>(stream), {}};
+  if (stream.bad()) throw SvdError(0, "cannot read it", file.string());
   try {
     return parse_svd(text);
   } catch (const SvdError& error) {
@@ -433,6 +482,40 @@ std::string hex(std::uint32_t value) {
   return text;
 }
 
+std::string sanitize_comment(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    if (text[i] == '*' && i + 1 < text.size() && text[i + 1] == '/') {
+      out += "* /";
+      ++i;
+    } else if (text[i] == '\n' || text[i] == '\r') {
+      out.push_back(' ');
+    } else {
+      out.push_back(text[i]);
+    }
+  }
+  return out;
+}
+
+std::string escape_string(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const char c : text) {
+    if (c == '\\' || c == '"') {
+      out.push_back('\\');
+      out.push_back(c);
+    } else if (c == '\n') {
+      out += "\\n";
+    } else if (c == '\r') {
+      out += "\\r";
+    } else {
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 std::string svd_to_c(const SvdPeripheral& peripheral, std::string_view prefix) {
@@ -441,9 +524,12 @@ std::string svd_to_c(const SvdPeripheral& peripheral, std::string_view prefix) {
       "FLUFFY_FIELD_WRITE_ONLY",       "FLUFFY_FIELD_WRITE_ONE_TO_CLEAR",
       "FLUFFY_FIELD_WRITE_ONE_TO_SET", "FLUFFY_FIELD_READ_TO_CLEAR"};
   std::string out;
-  out += "/* Registers of " + peripheral.name + ", generated by fluffy svd. Do not edit. */\n";
+  out += "/* Registers of " + sanitize_comment(peripheral.name) +
+         ", generated by fluffy svd. Do not edit. */\n";
   out += "#pragma once\n\n#include <fluffy/model.h>\n\n";
-  for (const std::string& skipped : peripheral.skipped) out += "/* Skipped " + skipped + " */\n";
+  for (const std::string& skipped : peripheral.skipped) {
+    out += "/* Skipped " + sanitize_comment(skipped) + " */\n";
+  }
   out += "#define " + identifier(prefix, "BASE") + " " + hex(peripheral.base) + "\n";
   out += "#define " + identifier(prefix, "SIZE") + " " + hex(peripheral.size) + "\n";
   for (const RegisterSpec& r : peripheral.registers) {
@@ -473,7 +559,8 @@ std::string svd_to_c(const SvdPeripheral& peripheral, std::string_view prefix) {
     const std::string fields = r.fields.empty() ? "0, 0"
                                                 : identifier(prefix, r.name) + "_fields, " +
                                                       std::to_string(r.fields.size());
-    out += "    {sizeof(fluffy_register_spec), \"" + r.name + "\", " + hex(r.offset) + ", " +
+    out += "    {sizeof(fluffy_register_spec), \"" + escape_string(r.name) + "\", " +
+           hex(r.offset) + ", " +
            hex(r.reset) + ", " + std::to_string(bytes(r.size)) + ", " + flags + ", " + fields +
            "},\n";
   }

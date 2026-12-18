@@ -26,8 +26,14 @@ class Semihosting {
 
   // Set once the firmware has exited, which also stops the system.
   [[nodiscard]] std::optional<std::uint32_t> exit_code() const { return exit_code_; }
+  void reset() {
+    exit_code_.reset();
+    features_position_ = 0;
+  }
 
  private:
+  bool guest_read(Addr addr, std::span<std::uint8_t> out) const;
+  bool guest_write(Addr addr, std::span<const std::uint8_t> in) const;
   std::uint32_t call(std::uint32_t operation, std::uint32_t parameter);
   std::optional<std::uint32_t> argument(std::uint32_t block, unsigned index);
   std::uint32_t open(std::uint32_t block);
@@ -36,7 +42,8 @@ class Semihosting {
   void exit(std::uint32_t code);
 
   System& system_;
-  PortId port_{};  // Of the core making the call.
+  const Cpu* cpu_ = nullptr;  // The core making the current call.
+  PortId port_{};             // Of the core making the call.
   Output output_;
   std::optional<std::uint32_t> exit_code_;
   std::size_t features_position_ = 0;

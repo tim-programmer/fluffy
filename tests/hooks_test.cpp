@@ -303,5 +303,43 @@ TEST(HostMemory, IsSharedWithTheHost) {
   EXPECT_THROW(Memory(std::span<std::uint8_t>(host.data(), 6), {}), std::invalid_argument);
 }
 
+TEST_F(Hooks, NonExecutablePageFaultsUnderDirectMemory) {
+  // Remove execute permission from the page holding the code while keeping read permission.
+  system().protect_all(0, 0x400, kPermitRead);
+  std::vector<unsigned> taken;
+  cpu().on_exception([&](unsigned number, Cycle) { taken.push_back(number); });
+  system().run(200);
+  // Vector fetch or instruction fetch from NX memory must fault rather than executing directly.
+  EXPECT_TRUE(cpu().locked_up() || !taken.empty());
+}
+
+TEST_F(Hooks, FetchAccessHookFiresOnDirectMemory) {
+  unsigned fetches = 0;
+  system().add_access_hook(0x40, 0x80, kPermitExecute, [&](const HookedAccess& a) {
+    if (a.instruction) ++fetches;
+  });
+  ASSERT_EQ(run_loop(), StopReason::Stopped);
+  EXPECT_GT(fetches, 0U);
+}
+
+TEST_F(Hooks, CodeHookAndBreakpointWorkWithoutDirectMemory) {
+  cpu().use_direct_memory(system().direct_memory(board_.port()), Cpu::Direct::None);
+  unsigned hits = 0;
+  cpu().add_code_hook(0x40, 0x44, [&](Addr) { ++hits; });
+  cpu().add_breakpoint(kEnd);
+  ASSERT_EQ(system().run(100'000), StopReason::Stopped);
+  EXPECT_EQ(cpu().halt_reason(), Cpu::HaltReason::Breakpoint);
+  EXPECT_EQ(cpu().reg(15), kEnd);
+  EXPECT_GT(hits, 0U);
+}
+
+TEST_F(Hooks, UnmappingCodeInsideHookFaultsInsteadOfRunningZero) {
+  std::vector<unsigned> taken;
+  cpu().on_exception([&](unsigned number, Cycle) { taken.push_back(number); });
+  cpu().add_code_hook(0x42, 0x44, [&](Addr) { system().unmap_all(0, 0x400); });
+  system().run(500);
+  EXPECT_TRUE(cpu().locked_up() || !taken.empty());
+}
+
 }  // namespace
 }  // namespace fluffy

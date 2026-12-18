@@ -56,6 +56,7 @@ constexpr Cycle kExceptionRefill = 1;
 constexpr Addr kSystControl = 0xE000'E010;
 constexpr Addr kSystReload = 0xE000'E014;
 constexpr Addr kSystCurrent = 0xE000'E018;
+constexpr Addr kSystCalib = 0xE000'E01C;
 constexpr Addr kIser = 0xE000'E100;
 constexpr Addr kIcer = 0xE000'E180;
 constexpr Addr kIspr = 0xE000'E200;
@@ -231,6 +232,9 @@ void Cpu::reset(Cycle at) {
   event_at_ = kNever;
   event_ = sleep_on_exit_ = send_event_on_pend_ = false;
   attention_ = yield_ = uncached_ready_ = false;
+  stop_next_ = stepping_ = false;
+  halt_reason_ = HaltReason::None;
+  stop_reason_ = HaltReason::Requested;
   next_interrupt_ = kNever;
   unmasked_at_ = 0;
   sleeping_return_ = 0;
@@ -303,7 +307,7 @@ std::uint64_t Cpu::add_code_hook(Addr begin, std::uint64_t end, CodeHook hook) {
 }
 
 void Cpu::remove_code_hook(std::uint64_t id) {
-  if (calling_code_hooks_) {
+  if (calling_code_hooks_ > 0) {
     for (HookRange& h : code_hooks_) {
       if (h.id == id) h.end = h.begin;  // Removed once the hooks have been called.
     }
@@ -323,17 +327,25 @@ const Op* Cpu::run_code_hooks() {
   hooked_at_ = at;
   // A hook may add hooks, which wait for the next instruction, or remove them, which happens
   // afterwards.
-  calling_code_hooks_ = true;
-  const std::size_t count = code_hooks_.size();
-  for (std::size_t i = 0; i < count && pc_ == at; ++i) {
-    const HookRange& hook = code_hooks_[i];
-    if (at >= hook.begin && at < hook.end) hook.call(at);
-  }
-  calling_code_hooks_ = false;
-  if (std::any_of(code_hooks_.begin(), code_hooks_.end(),
-                  [](const HookRange& h) { return h.end <= h.begin; })) {
-    std::erase_if(code_hooks_, [](const HookRange& h) { return h.end <= h.begin; });
-    forget_decoded();
+  struct Guard {
+    Cpu& self;
+    ~Guard() {
+      if (--self.calling_code_hooks_ == 0 &&
+          std::any_of(self.code_hooks_.begin(), self.code_hooks_.end(),
+                      [](const HookRange& h) { return h.end <= h.begin; })) {
+        std::erase_if(self.code_hooks_, [](const HookRange& h) { return h.end <= h.begin; });
+        self.forget_decoded();
+      }
+    }
+  };
+  ++calling_code_hooks_;
+  {
+    const Guard guard{*this};
+    const std::size_t count = code_hooks_.size();
+    for (std::size_t i = 0; i < count && pc_ == at; ++i) {
+      const HookRange& hook = code_hooks_[i];
+      if (at >= hook.begin && at < hook.end) hook.call(at);
+    }
   }
   page_ = nullptr;  // The hook may have written to memory.
   if (pc_ != at) {
@@ -365,6 +377,7 @@ void Cpu::resume(bool only_after_breakpoint) {
   resume_at_ =
       !only_after_breakpoint || halt_reason_ == HaltReason::Breakpoint ? pc_ : kNowhere;
   halt_reason_ = HaltReason::None;
+  stop_next_ = false;
 }
 
 // Stops after this instruction if a watchpoint covers the access.
@@ -434,6 +447,7 @@ bool Cpu::skip_reset_vectors() {
 void Cpu::set_reg(unsigned number, std::uint32_t value) {
   if (number == 15) {
     pc_ = value & ~1U;
+    resume_at_ = kNowhere;
     fetched_ahead_ = uncached_ready_ = false;
   } else {
     regs_[number] = number == kSp ? value & ~3U : value;
@@ -629,22 +643,27 @@ const DirectWindow* Cpu::window(Addr addr) {
 
 // Makes an aligned access in cycle `t_` without the bus, if that is sure to be
 // equivalent. On success, advances `t_` as the bus would have.
-bool Cpu::direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data) {
+bool Cpu::direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data, bool instruction) {
   if (!direct_data_) return false;
   const DirectWindow* w = window(addr);
   if (w == nullptr || t_ + 1 + w->wait_states >= horizon_) return false;
   const std::uint32_t offset = addr - w->base;
   Arbiter& arbiter = w->arbiter(offset);
   if (t_ < arbiter.free_at) return false;
-  if (offset + std::uint64_t{size} > w->size || !(write ? w->writable : w->readable)) {
+  const bool allowed = instruction ? w->executable : (write ? w->writable : w->readable);
+  if (offset + std::uint64_t{size} > w->size || !allowed) {
     return false;
   }
   std::uint8_t* host = w->data + offset;
   if (write) {
     std::memcpy(host, &data, size);
-    std::uint32_t& version = w->versions[offset / DirectWindow::kPageSize];
-    ++version;
-    if (page_ != nullptr && page_->current_version == &version) page_ = nullptr;
+    const std::uint32_t first_page = offset / DirectWindow::kPageSize;
+    const std::uint32_t last_page = (offset + size - 1) / DirectWindow::kPageSize;
+    for (std::uint32_t p = first_page; p <= last_page; ++p) {
+      std::uint32_t& version = w->versions[p];
+      ++version;
+      if (page_ != nullptr && page_->current_version == &version) page_ = nullptr;
+    }
   } else {
     data = 0;
     std::memcpy(&data, host, size);
@@ -688,33 +707,33 @@ bool Cpu::fetch_word(Addr addr, bool ahead, Action& action) {
 void Cpu::access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsigned reg) {
   if ((addr & (size - 1)) != 0) {
     ++t_;
-    fault();
+    raise(Fault::Unaligned, addr);
     return;
   }
   std::uint32_t data = 0;
   if (write) data = size == 4 ? regs_[reg] : regs_[reg] & ((1U << (size * 8)) - 1);
   if (is_private(addr)) {
-    // This may reset the whole system, which must be at this exact cycle first. Run the
-    // instruction again if it is not.
-    if (write && addr == kAircr && t_ - 1 != advance_start_) {
+    // This may reset the whole system or fire a system-space hook, so synchronize time first.
+    if (((write && addr == kAircr) || system_hook_) && t_ - 1 != advance_start_) {
       --t_;
       again();
       yield_ = true;
       return;
     }
-    if (size != 4 || !system_access(addr, write, data)) {
-      ++t_;
-      fault();
+    const bool ok = size == 4 && system_access(addr, write, data);
+    ++t_;
+    if (system_hook_) notify_system_access(addr, size, write, data, !ok);
+    if (!ok) {
+      raise(Fault::DataBus, addr);
       return;
     }
-    ++t_;
     if (!write) regs_[reg] = data;
     return;
   }
   if (watching_) watch(addr, size, write);
   if (mpu_.enabled() && !permitted(addr, write ? Mpu::Access::Write : Mpu::Access::Read)) {
     ++t_;
-    fault();
+    raise(Fault::DataAccess, addr);
     return;
   }
   if (addr - config_.io_port_base < config_.io_port_size) {
@@ -744,6 +763,7 @@ constexpr bool Cpu::is_data(After after) {
     case After::Pop:
     case After::LoadDual:
     case After::FpLoad:
+    case After::LazyStore:
       return true;
     default:
       return false;
@@ -823,8 +843,16 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
         return true;
       }
     } else if (is_private(addr) && x.after != After::Fetch) {
+      const bool sync_needed =
+          system_hook_ ||
+          (x.write && ((addr & ~3U) == kAircr || (security_ && (addr & ~3U) == kAircr + 0x2'0000)));
+      if (sync_needed && t_ != advance_start_) {
+        action = Action::yield(t_);
+        return false;
+      }
       x.fault = v7_ ? !system_access_v7(addr, size, x.write, privileged_access, data)
                     : !system_access(addr, x.write, data);
+      if (system_hook_) notify_system_access(addr, size, x.write, data, x.fault);
       if (x.fault) {
         x.failure = Failure::Bus;
         x.fault_addr = addr;
@@ -846,11 +874,11 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
       }
       ++t_;
       finish_word();
-    } else if (direct(addr, size, x.write, data)) {
+    } else if (const bool code = x.after == After::Fetch || x.after == After::Vector ||
+                                 x.after == After::Reset;
+               direct(addr, size, x.write, data, code)) {
       finish_word();
     } else {
-      const bool code =
-          x.after == After::Fetch || x.after == After::Vector || x.after == After::Reset;
       action = Action::access(t_, {.addr = addr,
                                    .data = x.write ? data : 0,
                                    .size = x.size,
@@ -937,9 +965,11 @@ void Cpu::finish_transfer() {
   if (x.fault) {
     switch (x.after) {
       case After::Reset:
-        phase_ = Phase::LockedUp;
+        notify_fault(Fault::VectorBus, x.fault_addr);
+        enter_lockup();
         return;
       case After::Vector:
+        notify_fault(Fault::VectorBus, x.fault_addr);
         // Armv7-M takes a HardFault instead, unless that is what failed.
         if (v7_ && entering_ != exception::kHardFault && entering_ != exception::kNmi) {
           hfsr_ |= 2;  // VECTTBL
@@ -949,7 +979,7 @@ void Cpu::finish_transfer() {
           begin(After::Vector, vtor_ + exception::kHardFault * 4, 1, false);
           return;
         }
-        phase_ = Phase::LockedUp;
+        enter_lockup();
         return;
       case After::Unstack:
       case After::UnstackExtra:
@@ -1009,7 +1039,7 @@ void Cpu::finish_transfer() {
       }
       if (x.after == After::Table) {
         loaded(15, data, size, false, kTable);
-      } else if (x.sign || x.registers == 15) {
+      } else if (x.sign || x.registers == 15 || x.registers == kSp) {
         loaded(x.registers, data, size, x.sign, 0);
       } else {
         regs_[x.registers] = data;
@@ -1057,6 +1087,29 @@ void Cpu::finish_transfer() {
         x.data[0] = first;
         return;
       }
+      if (security_ && !secure_) {
+        const Attribution a = attribute(x.addr);
+        if (a.security == Security::NonSecureCallable) {
+          if (x.count == 2 && x.data[0] == 0xE97F && x.data[1] == 0xE97F && itstate_ == 0 &&
+              thumb_) {
+            regs_[kLr] &= ~1U;
+            switch_state(true);
+            fetch_low_ = a.low;
+            fetch_high_ = a.high;
+            if (mpu_.enabled() && !fetch_permitted()) {
+              instruction_ = pc_;
+              instruction_it_ = itstate_;
+              raise(Fault::InstructionAccess);
+              return;
+            }
+          } else {
+            instruction_ = pc_;
+            instruction_it_ = itstate_;
+            raise(Fault::InvalidEntry);
+            return;
+          }
+        }
+      }
       uncached_op_ = decode(x.data[0], x.data[1]);
       uncached_ready_ = true;
       break;
@@ -1069,6 +1122,20 @@ void Cpu::finish_transfer() {
     case After::Stack: {
       regs_[kSp] = x.stacking_fault == Failure::StackLimit ? x.written : x.addr;
       const bool fp_frame = (x.registers & 1) != 0;
+      // Record stacking faults in the state whose stack failed, before switching to the target.
+      if (x.stacking_fault != Failure::None) {
+        const Fault cause = x.stacking_fault == Failure::Mpu          ? Fault::StackAccess
+                            : x.stacking_fault == Failure::StackLimit ? Fault::StackOverflow
+                            : x.stacking_fault == Failure::Security   ? Fault::AttributionViolation
+                                                                      : Fault::StackBus;
+        notify_fault(cause, x.addr);
+        if (v7_) {
+          const unsigned fault = record(cause, 0);
+          take_fault(fault);
+        } else {
+          nvic_.pend(exception::kHardFault, t_ - 1);
+        }
+      }
       if (v8_) {
         const bool to_secure = targets_secure(entering_);
         regs_[kLr] = exc_return(fp_frame, secure_, to_secure, true);
@@ -1087,20 +1154,6 @@ void Cpu::finish_transfer() {
       }
       spsel_ = false;  // The state the exception is taken in.
       select_stack(false);
-      // The fault is then usually taken first, and the original exception stays pending.
-      if (x.stacking_fault != Failure::None) {
-        if (v7_) {
-          const unsigned fault =
-              record(x.stacking_fault == Failure::Mpu          ? Fault::StackAccess
-                     : x.stacking_fault == Failure::StackLimit ? Fault::StackOverflow
-                     : x.stacking_fault == Failure::Security   ? Fault::AttributionViolation
-                                                               : Fault::StackBus,
-                     0);
-          take_fault(fault);
-        } else {
-          nvic_.pend(exception::kHardFault, t_ - 1);
-        }
-      }
       // On the Cortex-M33, the vector fetched is chosen with the fault pending, so at the same
       // priority the fault's lower number wins, as measured on an MCXN947.
       fetch_vector(v8_ && x.stacking_fault != Failure::None ? t_ : t_ - 1);
@@ -1233,6 +1286,11 @@ void Cpu::finish_transfer() {
       std::copy_n(x.data.begin(), 16, s_.begin());
       fpscr_ = x.data[16] & kFpscrWritable;
       if (x.count > 17) std::copy_n(x.data.begin() + 18, 16, s_.begin() + 16);
+      if (security_ && secure_) fpccr_ |= kFpccrSecure;
+      break;
+    case After::LazyStore:
+      fpca_ = false;
+      fp_saved(x.count > 17);
       break;
   }
 }
@@ -1402,15 +1460,17 @@ void Cpu::enter(std::uint32_t return_address) {
     }
     fp_saved(high);
   }
-  if (additional && transfer_.stacking_fault == Failure::None) {
-    std::copy_backward(transfer_.data.begin(), transfer_.data.begin() + transfer_.count,
-                       transfer_.data.begin() + transfer_.count + extra);
-    transfer_.data[0] = fp_frame ? 0xFEFA'125AU : 0xFEFA'125BU;
-    std::copy_n(regs_.begin() + 4, 8, transfer_.data.begin() + 2);
-    transfer_.addr = frame;
-    transfer_.count = static_cast<std::uint8_t>(transfer_.count + extra);
-    transfer_.skip = transfer_.skip << extra | 2;  // And the word after the signature.
+  if (additional) {
     transfer_.registers |= 2;
+    if (transfer_.stacking_fault == Failure::None) {
+      std::copy_backward(transfer_.data.begin(), transfer_.data.begin() + transfer_.count,
+                         transfer_.data.begin() + transfer_.count + extra);
+      transfer_.data[0] = fp_frame ? 0xFEFA'125AU : 0xFEFA'125BU;
+      std::copy_n(regs_.begin() + 4, 8, transfer_.data.begin() + 2);
+      transfer_.addr = frame;
+      transfer_.count = static_cast<std::uint8_t>(transfer_.count + extra);
+      transfer_.skip = transfer_.skip << extra | 2;  // And the word after the signature.
+    }
   }
   fpca_ = sfpa_ = false;
   itstate_ = 0;
@@ -1445,8 +1505,18 @@ void Cpu::save_late(Addr fpcar, bool below_limit) {
 void Cpu::fetch_vector(Cycle by) {
   sync_systick();
   const unsigned number = nvic_.next(execution_priority(), by);
-  // The state is chosen by now: one targeting the other state waits.
-  if (number != 0 && targets_secure(number) == targets_secure(entering_)) entering_ = number;
+  if (number != 0) {
+    if (targets_secure(number) == targets_secure(entering_)) {
+      entering_ = number;
+    } else if (security_ && targets_secure(number) && !targets_secure(entering_) &&
+               exception::visible(number) == exception::kHardFault) {
+      // A Secure stacking fault escalated to Secure HardFault must preempt a Non-secure entry.
+      entering_ = number;
+      switch_state(true);
+      spsel_ = false;
+      select_stack(false);
+    }
+  }
   begin(After::Vector, vtor_ + exception::visible(entering_) * 4, 1, false);
 }
 
@@ -1485,14 +1555,19 @@ void Cpu::exception_return(std::uint32_t value) {
   std::uint32_t kind = value | kReturnBasicFrame;
   // The exception that returns. With the Security extension, ES says which state's it is.
   unsigned returning = ipsr_;
+  bool es = true;
   if (security_) {
     // Non-secure code cannot return from a Secure exception. Secure code can return from a
     // Non-secure one, as FreeRTOS's TrustZone port does when a Non-secure SVC handler
     // branches to a Secure function with EXC_RETURN in LR, on the MCXN947 too. S and DCRS say
     // where the frame is and what it holds, which restore() follows.
-    const bool es = (value & 1) != 0;
+    es = (value & 1) != 0;
     if ((value >> 7) == 0x1FF'FFFF && (value & 2) == 0 && es && !secure_) {
       raise(Fault::InvalidReturn);
+      return;
+    }
+    if (es != targets_secure(ipsr_)) {
+      raise(Fault::InvalidPc);
       return;
     }
     returning = exception::instance(exception::visible(ipsr_), es);
@@ -1514,7 +1589,13 @@ void Cpu::exception_return(std::uint32_t value) {
       raise(Fault::InvalidPc);
       return;
     }
-    if (returning != exception::kNmi) faultmask_ = false;
+    if (returning != exception::kNmi) {
+      if (security_ && es != secure_) {
+        other_.faultmask = false;
+      } else {
+        faultmask_ = false;
+      }
+    }
   }
   exclusive_ = false;
   sync_systick();
@@ -1599,11 +1680,38 @@ void Cpu::fault() {
 // Raises a HardFault that returns to `pc_`.
 void Cpu::escalate() {
   if (execution_priority() < 0) {
-    phase_ = Phase::LockedUp;
+    enter_lockup();
     return;
   }
   nvic_.pend(exception::kHardFault, t_);
   attention_ = true;
+}
+
+void Cpu::enter_lockup() {
+  phase_ = Phase::LockedUp;
+  if (hooks_.lockup) {
+    const bool prev = in_callback_;
+    in_callback_ = true;
+    hooks_.lockup();
+    in_callback_ = prev;
+  }
+}
+
+void Cpu::notify_fault(Fault cause, Addr addr) {
+  if (!fault_hook_) return;
+  const bool prev = in_callback_;
+  in_callback_ = true;
+  fault_hook_(cause, addr, instruction_, t_);
+  in_callback_ = prev;
+}
+
+void Cpu::notify_system_access(Addr addr, std::uint32_t size, bool write, std::uint32_t value,
+                               bool fault) {
+  if (!system_hook_) return;
+  const bool prev = in_callback_;
+  in_callback_ = true;
+  system_hook_(addr, size, write, value, fault, instruction_, t_);
+  in_callback_ = prev;
 }
 
 // --- Execution ---
@@ -1840,6 +1948,7 @@ Action Cpu::run(Cycle horizon) {
           break;
         }
         Cycle timer = systick_.next_zero();
+        if (security_) timer = std::min(timer, systick_ns_.next_zero());
         if (phase_ == Phase::WaitingEvent) timer = std::min(timer, event_at_);
         if (timer == kNever) return Action::sleep(t_);
         t_ = std::min(timer, horizon);
@@ -1857,7 +1966,7 @@ Action Cpu::run(Cycle horizon) {
         continue;
       }
       if (attention_) {
-        if (Careful && stop_next_) {
+        if (stop_next_) {
           if (t_ != advance_start_) return Action::yield(t_);
           stop_next_ = stepping_ = false;
           halt_reason_ = std::exchange(stop_reason_, HaltReason::Requested);
@@ -1875,7 +1984,7 @@ Action Cpu::run(Cycle horizon) {
       if (!thumb_) {
         // A branch to the other security state's code faults for that first, as on the
         // MCXN947: INVTRAN before INVSTATE.
-        if (Secure && !fetch_secure()) continue;
+        if (Secure && !fetch_secure(false)) continue;
         instruction_ = pc_;
         instruction_it_ = itstate_;
         ++t_;
@@ -1895,6 +2004,7 @@ Action Cpu::run(Cycle horizon) {
             if (op == nullptr) continue;
           } else {
             op = at_breakpoint();
+            if (op == nullptr) continue;
           }
         } else if (Careful) {
           at_stop = true;
@@ -1905,6 +2015,7 @@ Action Cpu::run(Cycle horizon) {
             return Action::halt(t_);
           }
           op = at_breakpoint();
+          if (op == nullptr) continue;
         }
       }
       if (t_ + kRecognitionDelay > next_interrupt_ &&
@@ -1953,9 +2064,12 @@ Action Cpu::run(Cycle horizon) {
         execute<false>(*op);
       }
       const bool ran = instructions_ != count;  // Otherwise it has to wait for the system.
-      if (hooked && ran) [[unlikely]] {
+      if ((hooked || hooked_at_ == instruction_) && ran) [[unlikely]] {
         hooked_at_ = kNowhere;  // So that its hooks run again next time.
-        yield_ = true;          // In case a hook has stopped the system.
+        if (phase_ == Phase::Running) yield_ = true;  // In case a hook has stopped the system.
+      }
+      if (Careful && resume_at_ == instruction_ && ran) {
+        resume_at_ = kNowhere;
       }
       if (Careful && instructions_ >= instruction_limit_) {
         instruction_limit_ = kNever;
@@ -2021,6 +2135,13 @@ template <bool Secure>
   if (page_ == nullptr || page_->number != number) {
     page_ = nullptr;
     if (Secure && !fetch_secure()) return nullptr;
+    if (Secure && mpu_.enabled() && !fetch_permitted()) {
+      instruction_ = pc_;
+      instruction_it_ = itstate_;
+      ++t_;
+      raise(Fault::InstructionAccess);
+      return nullptr;
+    }
     instruction_ = pc_;
     if (!is_executable(pc_)) {
       instruction_it_ = itstate_;
@@ -2080,11 +2201,26 @@ template <bool Secure>
     }
     // The second half is on another page, so it cannot be cached here.
     if (const DirectWindow* w = code_window(pc_ + 2); w != nullptr) {
-      std::uint16_t second = 0;
-      std::memcpy(&second, w->data + (pc_ + 2 - w->base), 2);
-      uncached_op_ = decode(first, second);
-      return &uncached_op_;
+      const Addr next = pc_ + 2;
+      const bool next_ok = is_executable(next) &&
+                           (!Secure || (next >= fetch_low_ && next <= fetch_high_));
+      if (next_ok) {
+        std::uint16_t second = 0;
+        std::memcpy(&second, w->data + (next - w->base), 2);
+        uncached_op_ = decode(first, second);
+        return &uncached_op_;
+      }
     }
+  }
+
+  static constexpr Op kBreakpointOp{.kind = OpKind::Breakpoint};
+  static constexpr Op kHookedOp{.kind = OpKind::Hooked};
+  if (!breakpoints_.empty() && pc_ != resume_at_ &&
+      std::find(breakpoints_.begin(), breakpoints_.end(), pc_) != breakpoints_.end()) {
+    return &kBreakpointOp;
+  }
+  if (!code_hooks_.empty() && pc_ != hooked_at_ && hooked(pc_)) {
+    return &kHookedOp;
   }
 
   if (uncached_ready_) {
@@ -2100,14 +2236,22 @@ template <bool Secure>
 
 // The instruction that a debugger's breakpoint hides.
 const Op* Cpu::at_breakpoint() {
-  const auto half = [&](Addr addr) {
-    std::uint16_t value = 0;
-    const DirectWindow* w = window(addr);
-    if (w != nullptr) std::memcpy(&value, w->data + (addr - w->base), 2);
-    return std::uint32_t{value};
+  const auto read_half = [&](Addr addr, std::uint16_t& value) -> bool {
+    const DirectWindow* w = code_window(addr);
+    if (w == nullptr || std::uint64_t{addr} + 2 > std::uint64_t{w->base} + w->size) return false;
+    std::memcpy(&value, w->data + (addr - w->base), 2);
+    return true;
   };
-  const std::uint32_t first = half(pc_);
-  uncached_op_ = decode(first, is_wide(first) ? half(pc_ + 2) : 0);
+  std::uint16_t first = 0;
+  std::uint16_t second = 0;
+  if (!read_half(pc_, first) || (is_wide(first) && !read_half(pc_ + 2, second))) {
+    instruction_ = pc_;
+    instruction_it_ = itstate_;
+    begin(After::Fetch, pc_, 1, false);
+    transfer_.size = AccessSize::Half;
+    return nullptr;
+  }
+  uncached_op_ = decode(first, is_wide(first) ? second : 0);
   return &uncached_op_;
 }
 
@@ -2184,7 +2328,7 @@ template <bool V7>
     case OpKind::NotDecoded:
     case OpKind::Undefined:
       t_ += op.imm;
-      fault();
+      raise(Fault::Undefined);
       break;
 
     case OpKind::LslImm:
@@ -2471,6 +2615,7 @@ template <bool V7>
       if (const unsigned svc = exception::instance(exception::kSvCall, secure_ || !security_);
           nvic_.group_level(svc) >= execution_priority()) {
         hfsr_ |= 1U << 30;  // FORCED, which only Armv7-M can read.
+        notify_fault(Fault::SvcPriority, 0);
         escalate();
       } else {
         nvic_.pend(svc, t_);
@@ -2558,7 +2703,7 @@ void Cpu::execute_it(const Op& op) {
   itstate_ = (itstate_ & 7) == 0
                  ? 0
                  : static_cast<std::uint8_t>((itstate_ & 0xE0) | ((itstate_ << 1) & 0x1F));
-  if (!pass) {
+  if (!pass && op.kind != OpKind::Bkpt) {
     instruction_ = pc_;
     pc_ += is_wide_kind(op) ? 4 : 2;
     ++t_;
@@ -2586,6 +2731,41 @@ void Cpu::execute_it(const Op& op) {
 }
 
 // --- Private peripherals ---
+
+bool Cpu::peek_system(Addr addr, std::uint32_t& value) const {
+  if ((addr & 3) != 0 || !is_private(addr)) return false;
+  if (addr == kSystControl) {
+    value = (security_ && !secure_ ? systick_ns_ : systick_).peek_control(t_);
+    return true;
+  }
+  if (addr == kSystCurrent) {
+    value = (security_ && !secure_ ? systick_ns_ : systick_).peek_current(t_);
+    return true;
+  }
+  if (security_ && (addr & ~0xFFFU) == 0xE002'E000) {
+    if (!secure_) {
+      value = 0;
+      return true;
+    }
+    const Addr mapped = addr - 0x2'0000;
+    if (mapped == kSystControl) {
+      value = systick_ns_.peek_control(t_);
+      return true;
+    }
+    if (mapped == kSystCurrent) {
+      value = systick_ns_.peek_current(t_);
+      return true;
+    }
+    auto* self = const_cast<Cpu*>(this);
+    self->switch_state(false);
+    value = self->system_read_v7(mapped);
+    self->switch_state(true);
+    return true;
+  }
+  auto* self = const_cast<Cpu*>(this);
+  value = v7_ ? self->system_read_v7(addr) : self->system_read(addr);
+  return true;
+}
 
 bool Cpu::system_access(Addr addr, bool write, std::uint32_t& data) {
   if (!privileged()) return false;
@@ -2616,6 +2796,8 @@ std::uint32_t Cpu::system_read(Addr addr) {
       return systick_.reload();
     case kSystCurrent:
       return systick_.current(t_);
+    case kSystCalib:
+      return config_.systick_calib;
     case kIser:
     case kIcer:
       return nvic_.irqs_enabled();
@@ -2623,7 +2805,7 @@ std::uint32_t Cpu::system_read(Addr addr) {
     case kIcpr:
       return nvic_.irqs_pending();
     case kCpuid:
-      return 0x410C'C601;  // Cortex-M0+ r0p1.
+      return config_.cpuid != 0 ? config_.cpuid : 0x410C'C601U;  // Cortex-M0+ r0p1.
     case kIcsr: {
       const unsigned next = nvic_.next(Nvic::kThreadPriority);
       return ipsr_ | (next << 12) | (nvic_.any_irq_pending() ? 1U << 22 : 0U) |

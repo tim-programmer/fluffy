@@ -5,21 +5,35 @@
  * must end exactly as it does when it runs alone.
  */
 #include <fluffy/fluffy.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static int failures;
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <process.h>
+#include <windows.h>
+static CRITICAL_SECTION failures_lock;
+#define LOCK_FAILURES() EnterCriticalSection(&failures_lock)
+#define UNLOCK_FAILURES() LeaveCriticalSection(&failures_lock)
+#else
+#include <pthread.h>
 static pthread_mutex_t failures_lock = PTHREAD_MUTEX_INITIALIZER;
+#define LOCK_FAILURES() pthread_mutex_lock(&failures_lock)
+#define UNLOCK_FAILURES() pthread_mutex_unlock(&failures_lock)
+#endif
+
+static int failures;
 
 #define CHECK(condition)                                                      \
   do {                                                                        \
     if (!(condition)) {                                                       \
       fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #condition); \
-      pthread_mutex_lock(&failures_lock);                                     \
+      LOCK_FAILURES();                                                        \
       ++failures;                                                             \
-      pthread_mutex_unlock(&failures_lock);                                   \
+      UNLOCK_FAILURES();                                                      \
     }                                                                         \
   } while (0)
 
@@ -170,7 +184,17 @@ static void* work(void* arg) {
   return NULL;
 }
 
+#ifdef _WIN32
+static unsigned __stdcall work_win32(void* arg) {
+  (void)work(arg);
+  return 0;
+}
+#endif
+
 int main(void) {
+#ifdef _WIN32
+  InitializeCriticalSection(&failures_lock);
+#endif
   const outcome a_alone = alone(100);
   const outcome b_alone = alone(5000);
   CHECK(a_alone.count == 10 && a_alone.ram == 10 && a_alone.pc == kDone);
@@ -206,12 +230,26 @@ int main(void) {
   /* Systems on threads of their own, opened, run and closed over and over. */
   {
     worker workers[kThreads];
-    pthread_t threads[kThreads];
     for (int i = 0; i < kThreads; ++i) {
       workers[i].base = 1000u * (uint32_t)(i + 1);
       workers[i].expected = alone(workers[i].base);
       workers[i].mismatches = 0;
     }
+#ifdef _WIN32
+    HANDLE threads[kThreads];
+    for (int i = 0; i < kThreads; ++i) {
+      threads[i] = (HANDLE)_beginthreadex(NULL, 0, work_win32, &workers[i], 0, NULL);
+      CHECK(threads[i] != NULL);
+    }
+    for (int i = 0; i < kThreads; ++i) {
+      if (threads[i] != NULL) {
+        CHECK(WaitForSingleObject(threads[i], INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(threads[i]);
+      }
+      CHECK(workers[i].mismatches == 0);
+    }
+#else
+    pthread_t threads[kThreads];
     for (int i = 0; i < kThreads; ++i) {
       CHECK(pthread_create(&threads[i], NULL, work, &workers[i]) == 0);
     }
@@ -219,8 +257,12 @@ int main(void) {
       CHECK(pthread_join(threads[i], NULL) == 0);
       CHECK(workers[i].mismatches == 0);
     }
+#endif
   }
 
+#ifdef _WIN32
+  DeleteCriticalSection(&failures_lock);
+#endif
   if (failures != 0) fprintf(stderr, "%d checks failed\n", failures);
   return failures == 0 ? 0 : 1;
 }

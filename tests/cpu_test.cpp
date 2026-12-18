@@ -11,8 +11,11 @@
 #include <utility>
 #include <vector>
 
-#include "core/systick.hpp"
 #include "core/coprocessor.hpp"
+#include "core/mpu.hpp"
+#include "core/nvic.hpp"
+#include "core/systick.hpp"
+#include "host/semihosting.hpp"
 #include "system/system.hpp"
 
 namespace fluffy {
@@ -300,6 +303,7 @@ Outcome run_cores(unsigned seed, std::size_t count, bool direct, Cycle slice,
     cpus.back()->connect({.wake = [&system, port] { system.wake(port); },
                           .breakpoint = {},
                           .system_reset = {},
+                          .lockup = {},
                           .send_event = {}});
     cpus.back()->use_direct_memory(system.direct_memory(port),
                                    direct ? Cpu::Direct::CodeAndData : Cpu::Direct::Code);
@@ -393,6 +397,7 @@ std::pair<Cycle, std::uint32_t> interrupt_at(Cycle at, const std::vector<std::ui
                      return true;
                    },
                .system_reset = {},
+               .lockup = {},
                .send_event = {}});
   Event raise([&] { cpu.set_irq(0, true, system.now()); });
   system.schedule(raise, at);
@@ -467,6 +472,7 @@ Cycle m4f_cycles(std::uint32_t instruction, unsigned count) {
                      return true;
                    },
                .system_reset = {},
+               .lockup = {},
                .send_event = {}});
   EXPECT_EQ(system.run(10'000), StopReason::Stopped);
   return stopped;
@@ -550,6 +556,7 @@ TEST(Cpu, Coprocessors) {
                      return true;
                    },
                .system_reset = {},
+               .lockup = {},
                .send_event = {}});
   const unsigned resets = one.resets;
   cpu.reset(0);
@@ -610,6 +617,7 @@ TEST(Cpu, SpselWrittenInHandlerMode) {
                        return true;
                      },
                  .system_reset = {},
+                 .lockup = {},
                  .send_event = {}});
     cpu.reset(0);
     ASSERT_EQ(system.run(10'000), StopReason::Stopped) << static_cast<int>(type);
@@ -642,6 +650,186 @@ TEST(Cpu, DirectMemoryGivesTheSameResultsAsTheBusOnM4) {
       EXPECT_TRUE(run_cores(seed, cores, true, 13, kM4) == reference) << seed << " on " << cores;
     }
   }
+}
+
+TEST(Cpu, RejectsOutOfRangeDoubleAndPcThumb2Encodings) {
+  // Each pair is a 32-bit Thumb-2 instruction that must decode as undefined rather than
+  // indexing past Cpu::s_[32] or Cpu::regs_[15].
+  const std::array<std::pair<std::uint16_t, std::uint16_t>, 4> bad_fp{{
+      {0xEDDF, 0x1B00},  // VLDR D17, [PC, #0] (d_bit = 1)
+      {0xED40, 0x1B00},  // VSTR D17, [R0, #0] (d_bit = 1)
+      {0xEE01, 0x0B90},  // VMOV.32 D17[0], R0 (hw2 bit 7 = 1)
+      {0xEC41, 0x0B31},  // VMOV D17, R0, R1 (hw2 bit 5 = 1)
+  }};
+  for (const auto [hw1, hw2] : bad_fp) {
+    const Op op = decode_v7m(hw1, hw2, /*dsp=*/true, /*fpu=*/true, /*v8=*/true);
+    EXPECT_EQ(op.kind, OpKind::VUdf) << std::hex << hw1 << " " << hw2;
+  }
+  const std::array<std::pair<std::uint16_t, std::uint16_t>, 4> bad_core{{
+      {0xEAC0, 0x0F00},  // PKHBT PC, R0, R0
+      {0xEACF, 0x0000},  // PKHBT R0, PC, R0
+      {0xF30F, 0x0007},  // SSAT R0, #8, PC
+      {0xF3CF, 0x0007},  // UBFX R0, PC, #0, #8
+  }};
+  for (const auto [hw1, hw2] : bad_core) {
+    const Op op = decode_v7m(hw1, hw2, /*dsp=*/true, /*fpu=*/true, /*v8=*/true);
+    EXPECT_EQ(op.kind, OpKind::Udf) << std::hex << hw1 << " " << hw2;
+  }
+}
+
+TEST(Cpu, BitBandLoadToPcDoesNotReadPastRegs) {
+  CoreConfig config{.type = CoreType::CortexM4, .dsp = true, .bitband = true};
+  System system;
+  Cpu cpu(config);
+  const PortId port = system.add_master(cpu);
+  auto& flash = system.add_device<Memory>(0x1000, Memory::Options{.writable = false});
+  auto& ram = system.add_device<Memory>(0x1000);
+  system.map_all(0, 0x1000, flash);
+  system.map_all(0x2000'0000, 0x1000, ram);
+  cpu.use_direct_memory(system.direct_memory(port), Cpu::Direct::CodeAndData);
+
+  // Vector table: SP = 0x20001000, Reset = 0x41, HardFault = 0x61.
+  // At 0x40: LDR.W R0, =0x22000000; LDR.W PC, [R0] -> reads bit-band alias (bit 0 = 1 -> 0x00000001).
+  // Put a valid target at 0x00000001? No, bit-band returns 0 or 1; 0 clears T bit -> UsageFault/HardFault
+  // after loading PC, which is fine as long as no OOB read of regs_[15] occurs under ASan.
+  std::vector<std::uint8_t> image(0x80, 0);
+  const auto put32 = [&](std::size_t off, std::uint32_t v) { std::memcpy(image.data() + off, &v, 4); };
+  const auto put16 = [&](std::size_t off, std::uint16_t v) { std::memcpy(image.data() + off, &v, 2); };
+  put32(0x00, 0x2000'1000);
+  put32(0x04, 0x41);
+  put32(0x0C, 0x61);
+  put16(0x40, 0x4802);  // ldr r0, [pc, #8] -> 0x4C
+  put16(0x42, 0xF8D0);  // ldr.w pc, [r0, #0]
+  put16(0x44, 0xF000);
+  put16(0x46, 0xE7FE);  // b .
+  put32(0x4C, 0x2200'0000);
+  put16(0x60, 0xE7FE);  // HardFault: b .
+  ASSERT_TRUE(system.debug_write(port, 0, image));
+  cpu.reset(0);
+  system.run(200);
+  EXPECT_EQ(cpu.reg(15), 0x60U);
+}
+
+TEST(Cpu, SemihostingRespectsReadOnlyFlashAndWriteLengthCap) {
+  System system;
+  Cpu cpu({});
+  const PortId port = system.add_master(cpu);
+  auto& flash = system.add_device<Memory>(0x1000, Memory::Options{.writable = false});
+  auto& ram = system.add_device<Memory>(0x1000);
+  system.map_all(0, 0x1000, flash);
+  system.map_all(kRam, 0x1000, ram);
+  std::array<std::uint8_t, 16> sentinel{};
+  sentinel.fill(0xAA);
+  ASSERT_TRUE(system.debug_write(port, 0x100, sentinel));
+
+  std::string out;
+  Semihosting sh(system, [&](std::string_view s) { out.append(s); });
+  // SYS_HEAPINFO pointing at read-only flash 0x100 must NOT zero flash.
+  const std::uint32_t ptr = 0x100;
+  ASSERT_TRUE(system.debug_write(port, kRam, {reinterpret_cast<const std::uint8_t*>(&ptr), 4}));
+  cpu.set_reg(0, 0x16);  // SYS_HEAPINFO
+  cpu.set_reg(1, kRam);
+  EXPECT_TRUE(sh.handle(cpu, port, 0xAB));
+  std::array<std::uint8_t, 16> after{};
+  ASSERT_TRUE(system.debug_read(port, 0x100, after));
+  EXPECT_EQ(after, sentinel);
+
+  // SYS_WRITE with 4 GiB length must not wrap or hang.
+  const std::array<std::uint32_t, 3> args{1, kRam, 0xFFFF'FFFFU};
+  ASSERT_TRUE(system.debug_write(port, kRam + 0x10,
+                                 {reinterpret_cast<const std::uint8_t*>(args.data()), 12}));
+  cpu.set_reg(0, 0x05);  // SYS_WRITE
+  cpu.set_reg(1, kRam + 0x10);
+  EXPECT_TRUE(sh.handle(cpu, port, 0xAB));
+  EXPECT_LE(out.size(), 0x1000U);
+  EXPECT_EQ(cpu.reg(0), 0xFFFF'FFFFU - static_cast<std::uint32_t>(out.size()));
+}
+
+TEST(Cpu, PmsaV7MpuAliasesMapCorrectly) {
+  Mpu mpu(Mpu::Pmsa::V7);
+  // Write RBAR_A1 (0x14) with VALID=1, REGION=2, base=0x20000000, and RASR_A1 (0x18) with ENABLE=1.
+  mpu.write(0x14, 0x2000'0012U);
+  mpu.write(0x18, 0x0300'001FU);
+  EXPECT_EQ(mpu.read(0x08), 2U);
+  EXPECT_EQ(mpu.read(0x0C), 0x2000'0002U);
+  EXPECT_EQ(mpu.read(0x10), 0x0300'001FU);
+  EXPECT_EQ(mpu.read(0x14), 0x2000'0002U);
+  EXPECT_EQ(mpu.read(0x18), 0x0300'001FU);
+}
+
+TEST(Cpu, NvicPrisAndBankedExceptionTieBreaking) {
+  Nvic nvic(32, 4, true);
+  nvic.set_pris(true);
+  nvic.set_priority_group(7, /*non_secure=*/true);
+  // PRIMASK_NS and BASEPRI_NS must never drop below 0x80 when PRIS=1.
+  EXPECT_EQ(nvic.mask_level(0, true), 0x80);
+  EXPECT_EQ(nvic.mask_level(0x20, true), 0x80);
+  nvic.set_non_secure(exception::kFirstIrq, true);
+  nvic.set_priority(exception::kFirstIrq, 0x00, 0);
+  EXPECT_EQ(nvic.group_level(exception::kFirstIrq), 0x80);
+  EXPECT_EQ(nvic.level(exception::kFirstIrq), 0x80);
+
+  // Equal priority: banked NS SysTick (visible 15) must beat NS IRQ 0 (visible 16).
+  const unsigned ns_systick = exception::instance(exception::kSysTick, false);
+  nvic.set_priority(ns_systick, 0x00, 0);
+  nvic.set_enabled(exception::kFirstIrq, true);
+  nvic.pend(exception::kFirstIrq, 0);
+  nvic.pend(ns_systick, 0);
+  EXPECT_EQ(nvic.next(0x100, 0), ns_systick);
+}
+
+TEST(Cpu, SysTickUpdateIsConstantTime) {
+  SysTick st;
+  st.write_reload(0, 1);
+  st.clear_current(0);
+  st.write_control(0, 1);  // Enabled, no interrupt.
+  // 10^12 cycles with reload=1 (period=2) must finish in O(1).
+  EXPECT_FALSE(st.update(1'000'000'000'000ULL));
+  EXPECT_NE(st.read_control() & (1U << 16), 0U);
+  EXPECT_EQ(st.current(1'000'000'000'000ULL), 0U);
+}
+
+TEST(Cpu, CpacrReadableWithoutFpuOnM33AndBkptUnconditionalInIt) {
+  CoreConfig config{.type = CoreType::CortexM33, .coprocessors = 2};
+  System system;
+  Cpu cpu(config);
+  const PortId port = system.add_master(cpu);
+  auto& flash = system.add_device<Memory>(0x1000, Memory::Options{.writable = false});
+  auto& ram = system.add_device<Memory>(0x1000);
+  system.map_all(0, 0x1000, flash);
+  system.map_all(kRam, 0x1000, ram);
+  cpu.use_direct_memory(system.direct_memory(port), Cpu::Direct::CodeAndData);
+
+  // Write CPACR = 0x0000000C (CP1 full access), read back into R2, set Z=1 (MOVS R0,#0),
+  // IT NE (fails), BKPT #0x12 (must still fire!), B .
+  std::vector<std::uint8_t> image(0x80, 0);
+  const auto put32 = [&](std::size_t off, std::uint32_t v) { std::memcpy(image.data() + off, &v, 4); };
+  const auto put16 = [&](std::size_t off, std::uint16_t v) { std::memcpy(image.data() + off, &v, 2); };
+  put32(0x00, kRam + 0x1000);
+  put32(0x04, 0x41);
+  put16(0x40, 0x4805);  // ldr r0, [pc, #20] -> 0x58
+  put16(0x42, 0x210C);  // movs r1, #0x0C
+  put16(0x44, 0x6001);  // str r1, [r0]
+  put16(0x46, 0x6802);  // ldr r2, [r0]
+  put16(0x48, 0x2300);  // movs r3, #0 (Z=1)
+  put16(0x4A, 0xBF18);  // it ne (false)
+  put16(0x4C, 0xBE12);  // bkpt #0x12
+  put16(0x4E, 0xE7FE);  // b .
+  put32(0x58, 0xE000'ED88U);  // CPACR
+  ASSERT_TRUE(system.debug_write(port, 0, image));
+
+  std::uint32_t seen_bkpt = 0;
+  Cpu::Hooks hooks;
+  hooks.breakpoint = [&](std::uint32_t comment) {
+    seen_bkpt = comment;
+    system.stop();
+    return true;
+  };
+  cpu.connect(std::move(hooks));
+  cpu.reset(0);
+  system.run(200);
+  EXPECT_EQ(cpu.reg(2), 0x0CU);
+  EXPECT_EQ(seen_bkpt, 0x12U);
 }
 
 }  // namespace

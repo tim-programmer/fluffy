@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
+#include <thread>
 #include <utility>
 
 namespace fluffy {
@@ -94,10 +96,13 @@ std::string thread_name(std::size_t core) {
   return {digits.begin(), result.ptr};
 }
 
+Cycle add_slice(Cycle now) { return now >= kNever - kSlice ? kNever : now + kSlice; }
+
 }  // namespace
 
 GdbSession::GdbSession(Target target) : target_(std::move(target)) {
-  fpu_ = !target_.cores.empty() && target_.cores.front().cpu->has_fpu();
+  fpu_ = std::any_of(target_.cores.begin(), target_.cores.end(),
+                     [](const Core& c) { return c.cpu->has_fpu(); });
   description_ = kTargetDescription;
   if (fpu_) {
     description_ += kVfpFeature;
@@ -121,7 +126,7 @@ void GdbSession::reset() {
   target_.cores.front().cpu->halt();
   stopped_ = selected_ = stepped_ = 0;
   // If the vector table is bad, the core never gets that far.
-  target_.system.run(target_.system.now() + kSlice);
+  target_.system.run(add_slice(target_.system.now()));
 }
 
 bool GdbSession::select(std::string_view thread, std::size_t& core) const {
@@ -184,6 +189,18 @@ std::string GdbSession::handle(std::string_view packet, const std::function<bool
       return resume("s:" + thread_name(stepped_), interrupted);
     case 'D':
       finished_ = detached_ = true;
+      for (const Point& p : points_) {
+        constexpr std::array kKinds{Cpu::Watch::Write, Cpu::Watch::Read, Cpu::Watch::Access};
+        for (const Core& core : target_.cores) {
+          if (p.type <= '1') {
+            core.cpu->remove_breakpoint(p.addr);
+          } else {
+            core.cpu->remove_watchpoint(p.addr, p.size,
+                                        kKinds[static_cast<std::size_t>(p.type - '2')]);
+          }
+        }
+      }
+      points_.clear();
       for (const Core& core : target_.cores) core.cpu->resume();
       return "OK";
     case 'k':
@@ -259,25 +276,42 @@ std::string GdbSession::monitor(std::string_view command) {
 }
 
 std::string GdbSession::resume(std::string_view actions, const std::function<bool()>& interrupted) {
-  for (const Core& core : target_.cores) core.cpu->resume();
-  // All cores run together, so only steps matter: the run ends when one has finished.
-  while (!actions.empty()) {
-    const auto [action, others] = split(actions, ';');
-    actions = others;
+  // Validate every action before mutating any core, applying GDB's first-match rule per core.
+  std::vector<char> chosen(target_.cores.size(), '\0');
+  std::string_view remaining = actions;
+  while (!remaining.empty()) {
+    const auto [action, others] = split(remaining, ';');
+    remaining = others;
     const auto [what, thread] = split(action, ':');
-    if (what.empty() || std::string_view("cCsS").find(what[0]) == std::string_view::npos) {
+    if (what.empty()) return std::string(kError);
+    const char kind = what[0];
+    if (kind == 'c' || kind == 's') {
+      if (what.size() != 1) return std::string(kError);
+    } else if (kind == 'C' || kind == 'S') {
+      if (what.size() != 3 || !number(what.substr(1))) return std::string(kError);
+    } else {
       return std::string(kError);
     }
-    std::size_t core = stopped_;
-    if (!thread.empty() && !select(thread, core)) return std::string(kError);
-    if (what[0] == 's' || what[0] == 'S') target_.cores[core].cpu->step();
+    if (thread.empty() || thread == "-1" || thread == "0") {
+      for (char& slot : chosen) {
+        if (slot == '\0') slot = kind;
+      }
+    } else {
+      std::size_t core = stopped_;
+      if (!select(thread, core)) return std::string(kError);
+      if (chosen[core] == '\0') chosen[core] = kind;
+    }
+  }
+  for (std::size_t i = 0; i < target_.cores.size(); ++i) {
+    target_.cores[i].cpu->resume();
+    if (chosen[i] == 's' || chosen[i] == 'S') target_.cores[i].cpu->step();
   }
   return run(interrupted);
 }
 
 std::string GdbSession::run(const std::function<bool()>& interrupted) {
   for (;;) {
-    const StopReason reason = target_.system.run(target_.system.now() + kSlice);
+    const StopReason reason = target_.system.run(add_slice(target_.system.now()));
     for (std::size_t i = 0; i < target_.cores.size(); ++i) {
       if (target_.cores[i].cpu->halt_reason() == Cpu::HaltReason::None) continue;
       stopped_ = selected_ = stepped_ = i;
@@ -290,6 +324,9 @@ std::string GdbSession::run(const std::function<bool()>& interrupted) {
       return stop_reply();
     }
     if (interrupted()) return "T02thread:" + thread_name(stopped_) + ";";
+    if (reason == StopReason::Asleep) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
   }
 }
 
@@ -301,6 +338,7 @@ std::string GdbSession::stop_reply() {
   const Cpu& cpu = *target_.cores[stopped_].cpu;
   const std::string thread = "thread:" + thread_name(stopped_) + ";";
   if (cpu.locked_up()) return "T0b" + thread;
+  if (cpu.halt_reason() == Cpu::HaltReason::Breakpoint) return "T05" + thread + "swbreak:;";
   if (cpu.halt_reason() == Cpu::HaltReason::Watchpoint) {
     const std::string_view kind = cpu.watched_kind() == Cpu::Watch::Write  ? "watch:"
                                   : cpu.watched_kind() == Cpu::Watch::Read ? "rwatch:"
@@ -318,6 +356,7 @@ std::string GdbSession::read_register(unsigned n) {
   if (n < 15) return word_to_hex(cpu.reg(n));
   if (n == kXpsr) return word_to_hex(cpu.xpsr());
   if (n < kRegisters) return word_to_hex(cpu.special(kSpecials[n - kXpsr - 1]));
+  if (!cpu.has_fpu()) return n == kFpscr ? word_to_hex(0) : word_to_hex(0) + word_to_hex(0);
   if (n == kFpscr) return word_to_hex(cpu.fpscr());
   const unsigned s = (n - kRegisters) * 2;  // The low half is the lower S register.
   return word_to_hex(cpu.fp_reg(s)) + word_to_hex(cpu.fp_reg(s + 1));
@@ -333,6 +372,8 @@ bool GdbSession::write_register(unsigned n, std::uint64_t value) {
     cpu.set_xpsr_flags(low);
   } else if (n < kRegisters) {
     cpu.set_special(kSpecials[n - kXpsr - 1], low);
+  } else if (!cpu.has_fpu()) {
+    return true;
   } else if (n == kFpscr) {
     cpu.set_fpscr(low);
   } else {
@@ -372,6 +413,10 @@ std::string GdbSession::read_memory(std::string_view arguments) {
   const auto addr = number(addr_text);
   const auto size = number(size_text);
   if (!addr || !size || *size > kLongestRead) return std::string(kError);
+  if (*size == 4 && (*addr & 3) == 0 && (*addr >> 20) == 0xE00) {
+    std::uint32_t word = 0;
+    if (target_.cores[selected_].cpu->peek_system(*addr, word)) return word_to_hex(word);
+  }
   std::vector<std::uint8_t> bytes(*size);
   if (!target_.system.debug_read(target_.cores[selected_].port, *addr, bytes)) {
     return std::string(kError);
@@ -392,6 +437,8 @@ std::string GdbSession::write_memory(std::string_view arguments, bool binary) {
         bytes.push_back(static_cast<std::uint8_t>(data[i]));
       } else if (++i < data.size()) {
         bytes.push_back(static_cast<std::uint8_t>(data[i] ^ 0x20));
+      } else {
+        return std::string(kError);
       }
     }
   } else if (auto decoded = from_hex(data)) {
@@ -412,13 +459,15 @@ std::string GdbSession::change_point(std::string_view packet) {
   const auto size = number(split(rest, ';').first);
   if (type.size() != 1 || type[0] < '0' || type[0] > '4') return {};
   if (!addr || !size) return std::string(kError);
+  if (type[0] >= '2' && *size == 0) return std::string(kError);
+  const Addr normalized = type[0] <= '1' ? (*addr & ~1U) : *addr;
   const auto same = [&](const Point& p) {
-    return p.type == type[0] && p.addr == *addr && p.size == *size;
+    return p.type == type[0] && p.addr == normalized && p.size == *size;
   };
   const auto found = std::find_if(points_.begin(), points_.end(), same);
   if (add == (found != points_.end())) return "OK";  // GDB may repeat itself.
   if (add) {
-    points_.push_back({type[0], *addr, *size});
+    points_.push_back({type[0], normalized, *size});
   } else {
     points_.erase(found);
   }
@@ -426,16 +475,16 @@ std::string GdbSession::change_point(std::string_view packet) {
   for (const Core& core : target_.cores) {
     if (type[0] <= '1') {
       if (add) {
-        core.cpu->add_breakpoint(*addr);
+        core.cpu->add_breakpoint(normalized);
       } else {
-        core.cpu->remove_breakpoint(*addr);
+        core.cpu->remove_breakpoint(normalized);
       }
     } else {
       const Cpu::Watch kind = kKinds[static_cast<std::size_t>(type[0] - '2')];
       if (add) {
-        core.cpu->add_watchpoint(*addr, *size, kind);
+        core.cpu->add_watchpoint(normalized, *size, kind);
       } else {
-        core.cpu->remove_watchpoint(*addr, *size, kind);
+        core.cpu->remove_watchpoint(normalized, *size, kind);
       }
     }
   }

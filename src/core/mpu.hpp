@@ -74,7 +74,7 @@ class Mpu {
   // Registers, by offset from MPU_TYPE.
   [[nodiscard]] std::uint32_t read(std::uint32_t offset) const {
     if (pmsa_ == Pmsa::V8) return read_v8(offset);
-    if (pmsa_ == Pmsa::V7 && offset >= 0x14) offset = 0xC + (offset & 4);  // The aliases.
+    if (pmsa_ == Pmsa::V7 && offset >= 0x14) offset = (offset & 4) != 0 ? 0xC : 0x10;  // The aliases.
     switch (offset) {
       case 0x0:
         return 8U << 8;
@@ -97,7 +97,7 @@ class Mpu {
       return;
     }
     const bool v7 = pmsa_ == Pmsa::V7;
-    if (v7 && offset >= 0x14) offset = 0xC + (offset & 4);
+    if (v7 && offset >= 0x14) offset = (offset & 4) != 0 ? 0xC : 0x10;
     switch (offset) {
       case 0x4:
         control_ = value & 7;

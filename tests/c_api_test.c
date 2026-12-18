@@ -46,12 +46,21 @@ typedef struct device {
   uint32_t reads;
   uint32_t last_written;
   int stop_after; /* Reads; 0 for never. */
+  int fault_read;
+  int fault_write;
+  uint32_t last_read_pc;
+  uint32_t last_write_pc;
 } device;
 
 static uint32_t device_read(fluffy_system* f, uint32_t offset, uint32_t bytes, void* user) {
   device* d = user;
   CHECK(offset == 0 && bytes == 4);
+  OK(fluffy_reg_read(f, 0, FLUFFY_REG_PC, &d->last_read_pc));
   ++d->reads;
+  if (d->fault_read) {
+    OK(fluffy_mmio_fault(f));
+    return 0;
+  }
   if (d->stop_after != 0 && d->reads == (uint32_t)d->stop_after) OK(fluffy_stop(f));
   return 100 + d->reads;
 }
@@ -59,8 +68,12 @@ static uint32_t device_read(fluffy_system* f, uint32_t offset, uint32_t bytes, v
 static void device_write(fluffy_system* f, uint32_t offset, uint32_t bytes, uint32_t value,
                          void* user) {
   device* d = user;
-  (void)f;
   CHECK(offset == 4 && bytes == 4);
+  OK(fluffy_reg_read(f, 0, FLUFFY_REG_PC, &d->last_write_pc));
+  if (d->fault_write) {
+    OK(fluffy_mmio_fault(f));
+    return;
+  }
   d->last_written = value;
 }
 
@@ -145,6 +158,7 @@ static void count_access(fluffy_system* f, const fluffy_access* access, void* us
   if (access->kind == FLUFFY_ACCESS_WRITE) {
     ++c->writes;
     CHECK(access->address == kRam && access->value == c->writes);
+    CHECK(access->pc == kStore);
   } else {
     ++c->reads;
   }
@@ -165,6 +179,7 @@ static int map_on_demand(fluffy_system* f, const fluffy_problem* problem, void* 
   CHECK(problem->kind == FLUFFY_PROBLEM_UNMAPPED);
   CHECK(problem->access == FLUFFY_ACCESS_WRITE && problem->address == kRam);
   CHECK(problem->value == 1);
+  CHECK(problem->pc == kStore);
   OK(fluffy_mem_map_ptr(f, kRam, sizeof ram, FLUFFY_PERM_READ | FLUFFY_PERM_WRITE, ram));
   return FLUFFY_RESOLVE_RETRY;
 }
@@ -218,12 +233,80 @@ static int leave(fluffy_system* f, const fluffy_problem* problem, void* user) {
   return FLUFFY_RESOLVE_DEFAULT;
 }
 
+typedef struct reset_log {
+  unsigned count;
+  uint32_t core;
+  uint32_t cause;
+  uint32_t pc;
+  uint32_t reg_pc;
+  uint32_t reg_r4;
+  uint64_t cycle;
+} reset_log;
+
+static void record_reset(fluffy_system* f, const fluffy_reset_request* req, void* user) {
+  reset_log* log = user;
+  CHECK(req->size >= sizeof(fluffy_reset_request));
+  ++log->count;
+  log->core = req->core;
+  log->cause = req->cause;
+  log->pc = req->pc;
+  log->cycle = req->cycle;
+  OK(fluffy_reg_read(f, req->core, FLUFFY_REG_PC, &log->reg_pc));
+  OK(fluffy_reg_read(f, req->core, 4, &log->reg_r4));
+}
+
+typedef struct fault_log {
+  unsigned count;
+  uint32_t core;
+  uint32_t cause;
+  uint32_t address;
+  uint32_t pc;
+  uint32_t reg_pc;
+  uint64_t cycle;
+  int stop_on_fault;
+} fault_log;
+
+static void record_fault(fluffy_system* f, const fluffy_fault* fault, void* user) {
+  fault_log* log = user;
+  CHECK(fault->size >= sizeof(fluffy_fault));
+  ++log->count;
+  log->core = fault->core;
+  log->cause = fault->cause;
+  log->address = fault->address;
+  log->pc = fault->pc;
+  log->cycle = fault->cycle;
+  OK(fluffy_reg_read(f, fault->core, FLUFFY_REG_PC, &log->reg_pc));
+  if (log->stop_on_fault) OK(fluffy_stop(f));
+}
+
+typedef struct sys_access_log {
+  unsigned count;
+  uint32_t kind;
+  uint32_t address;
+  uint32_t bytes;
+  uint32_t value;
+  uint32_t pc;
+  uint64_t cycle;
+} sys_access_log;
+
+static void record_sys_access(fluffy_system* f, const fluffy_access* access, void* user) {
+  sys_access_log* log = user;
+  (void)f;
+  ++log->count;
+  log->kind = access->kind;
+  log->address = access->address;
+  log->bytes = access->bytes;
+  log->value = access->value;
+  log->pc = access->pc;
+  log->cycle = access->cycle;
+}
+
 int main(int argc, char** argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: c_api_test <board.toml>\n");
     return 2;
   }
-  CHECK(fluffy_version() >= 2);
+  CHECK(fluffy_version() >= FLUFFY_API_VERSION);
 
   /* Errors are codes, with a message. */
   {
@@ -290,6 +373,8 @@ int main(int argc, char** argv) {
     CHECK(reg(f, 1) == 10);
     CHECK(reg(f, FLUFFY_REG_SP) == kRam + sizeof ram);
     CHECK(d.reads == 10 && d.last_written == 110);
+    CHECK(d.last_read_pc == kLoop && d.last_write_pc == kLoop + 2);
+    CHECK(fluffy_mmio_fault(f) == FLUFFY_ERROR_STATE);
     uint32_t stored = 0;
     memcpy(&stored, ram, 4);
     CHECK(stored == 10); /* Host memory is shared. */
@@ -490,6 +575,528 @@ int main(int argc, char** argv) {
       uint32_t word = 0;
       OK(fluffy_mem_read(f, 0x100, &word, 4));
       CHECK(word == 0xFFFFFFFFu); /* Erased flash. */
+      fluffy_close(f);
+    }
+  }
+
+  /* 64-bit range wraparound must be rejected cleanly. */
+  {
+    fluffy_options options;
+    memset(&options, 0, sizeof options);
+    options.size = sizeof options;
+    options.core_type = FLUFFY_CORTEX_M0PLUS;
+    fluffy_system* f = NULL;
+    OK(fluffy_open(&options, &f));
+    OK(fluffy_mem_map(f, 0x20000000u, 0x1000u, FLUFFY_PERM_ALL));
+    uint8_t buf[16];
+    const size_t wrap = (size_t)0 - 16u;
+    CHECK(fluffy_mem_read(f, 0x20000010u, buf, wrap) == FLUFFY_ERROR_ARGUMENT);
+    CHECK(fluffy_mem_write(f, 0x20000010u, buf, wrap) == FLUFFY_ERROR_ARGUMENT);
+    CHECK(fluffy_mem_unmap(f, 0x1000u, 0xFFFFFFFFFFFFF000ULL) == FLUFFY_ERROR_ARGUMENT);
+    CHECK(fluffy_mem_protect(f, 0x1000u, 0xFFFFFFFFFFFFF000ULL, FLUFFY_PERM_READ) ==
+          FLUFFY_ERROR_ARGUMENT);
+    fluffy_close(f);
+  }
+
+  /* Sleeping core with max_host_ns returns FLUFFY_STOP_ASLEEP immediately, and registers can be
+   * written while asleep. Also check unknown run flags / features rejection. */
+  {
+    fluffy_options options;
+    memset(&options, 0, sizeof options);
+    options.size = sizeof options;
+    options.core_type = FLUFFY_CORTEX_M0PLUS;
+    options.features = 0x100u;
+    fluffy_system* bad = NULL;
+    CHECK(fluffy_open(&options, &bad) == FLUFFY_ERROR_ARGUMENT && bad == NULL);
+
+    options.features = 0;
+    fluffy_system* f = NULL;
+    OK(fluffy_open(&options, &f));
+    OK(fluffy_mem_map(f, 0x0u, 0x1000u, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+    OK(fluffy_mem_map(f, 0x20000000u, 0x1000u, FLUFFY_PERM_ALL));
+    const uint32_t vectors[2] = {0x20001000u, 0x41u};
+    const uint16_t wfi_loop[2] = {0xBF30u, 0xE7FDu}; /* wfi; b .-2 */
+    OK(fluffy_mem_write(f, 0u, vectors, sizeof vectors));
+    OK(fluffy_mem_write(f, 0x40u, wfi_loop, sizeof wfi_loop));
+    OK(fluffy_reset(f));
+
+    fluffy_run_options ro;
+    memset(&ro, 0, sizeof ro);
+    ro.size = sizeof ro;
+    ro.flags = 0x80u;
+    CHECK(fluffy_run(f, &ro, NULL) == FLUFFY_ERROR_ARGUMENT);
+
+    ro.flags = 0;
+    ro.max_host_ns = 5ULL * 1000 * 1000 * 1000; /* 5s: must NOT spin. */
+    uint32_t reason = 99;
+    OK(fluffy_run(f, &ro, &reason));
+    CHECK(reason == FLUFFY_STOP_ASLEEP);
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_R0, 0x12345678u));
+    CHECK(reg(f, FLUFFY_REG_R0) == 0x12345678u);
+    fluffy_close(f);
+  }
+
+  /* Version 3: reset-request hook (SYSRESETREQ and Lockup). */
+  {
+    fluffy_options options;
+    memset(&options, 0, sizeof options);
+    options.size = sizeof options;
+    options.core_type = FLUFFY_CORTEX_M0PLUS;
+    fluffy_system* f = NULL;
+    OK(fluffy_open(&options, &f));
+    OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+    OK(fluffy_mem_map(f, kRam, 0x1000, FLUFFY_PERM_ALL));
+    /* 0x40: movs r4, #0x5A; ldr r0, =0xE000ED0C; ldr r1, =0x05FA0004; str r1, [r0];
+     * 0x48: movs r4, #0x99; b . (must NOT run while reset-request hook is attached!) */
+    static const uint16_t reset_prog[] = {
+        0x245A, 0x4803, 0x4903, 0x6001, /* 40: movs r4,#0x5A; ldr r0; ldr r1; str r1,[r0] */
+        0x2499, 0xE7FE,                 /* 48: movs r4,#0x99; b . */
+        0x0000, 0x0000,                 /* 4C: pad */
+        0xED0C, 0xE000,                 /* 50: AIRCR */
+        0x0004, 0x05FA,                 /* 54: VECTKEY | SYSRESETREQ */
+    };
+    /* 0x60 (HardFault handler): udf #0 -> triggers Lockup! */
+    static const uint16_t hf_lockup[] = {0xDE00, 0xE7FE};
+    const uint32_t vectors[4] = {kRam + 0x1000, 0x41, 0x61, 0x61};
+    OK(fluffy_mem_write(f, kFlash, vectors, sizeof vectors));
+    OK(fluffy_mem_write(f, kFlash + 0x40, reset_prog, sizeof reset_prog));
+    OK(fluffy_mem_write(f, kFlash + 0x60, hf_lockup, sizeof hf_lockup));
+    OK(fluffy_reset(f));
+
+    reset_log rlog;
+    memset(&rlog, 0, sizeof rlog);
+    fluffy_hook rhook = 0;
+    OK(fluffy_hook_reset_request(f, record_reset, &rlog, &rhook));
+
+    uint32_t reason = 99;
+    fluffy_run_options ro;
+    memset(&ro, 0, sizeof ro);
+    ro.size = sizeof ro;
+    ro.max_cycles = 10000;
+    OK(fluffy_run(f, &ro, &reason));
+    CHECK(reason == FLUFFY_STOP_ASLEEP);
+    CHECK(rlog.count == 1 && rlog.core == 0 && rlog.cause == FLUFFY_RESET_SYSRESETREQ);
+    CHECK(rlog.pc == 0x46u && rlog.reg_pc == 0x46u && rlog.reg_r4 == 0x5Au && rlog.cycle > 0);
+    /* Core must not have executed movs r4, #0x99. */
+    CHECK(reg(f, 4) == 0x5Au);
+
+    /* Removing the hook restores auto-reset on SYSRESETREQ. */
+    OK(fluffy_hook_remove(f, rhook));
+    OK(fluffy_reset(f));
+    ro.max_cycles = 200;
+    OK(fluffy_run(f, &ro, &reason));
+    CHECK(reason == FLUFFY_STOP_CYCLES);
+
+    /* Lockup: jump to udf #0 at 0x60 -> enters HardFault at 0x60 -> udf #0 -> Lockup. */
+    memset(&rlog, 0, sizeof rlog);
+    OK(fluffy_hook_reset_request(f, record_reset, &rlog, &rhook));
+    OK(fluffy_reset(f));
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_PC, 0x60));
+    ro.max_cycles = 10000;
+    OK(fluffy_run(f, &ro, &reason));
+    CHECK(reason == FLUFFY_STOP_ASLEEP);
+    CHECK(rlog.count == 1 && rlog.cause == FLUFFY_RESET_LOCKUP && rlog.pc == 0x60u);
+    fluffy_close(f);
+  }
+
+  /* Version 3: fault hook covering Cortex-M0+ fault causes + Cortex-M4 fault. */
+  {
+    fluffy_options options;
+    memset(&options, 0, sizeof options);
+    options.size = sizeof options;
+    options.core_type = FLUFFY_CORTEX_M0PLUS;
+    fluffy_system* f = NULL;
+    OK(fluffy_open(&options, &f));
+    OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+    OK(fluffy_mem_map(f, kRam, 0x1000, FLUFFY_PERM_ALL));
+    /* HardFault at 0x80: b . ; SVCall at 0x84: bx lr */
+    static const uint16_t handlers[] = {0xE7FE, 0x0000, 0x4770, 0x0000};
+    /* 0x40: udf #0; 0x44: ldr r0, [r1]; 0x48: bx lr (invalid return); 0x4C: svc #0 */
+    static const uint16_t snippets[] = {0xDE00, 0xE7FE, 0x6808, 0xE7FE,
+                                        0x4770, 0xE7FE, 0xDF00, 0xE7FE};
+    uint32_t vectors[16];
+    memset(vectors, 0, sizeof vectors);
+    vectors[0] = kRam + 0x1000;
+    vectors[1] = 0x41;
+    vectors[3] = 0x81;  /* HardFault */
+    vectors[11] = 0x85; /* SVCall */
+    OK(fluffy_mem_write(f, kFlash, vectors, sizeof vectors));
+    OK(fluffy_mem_write(f, kFlash + 0x40, snippets, sizeof snippets));
+    OK(fluffy_mem_write(f, kFlash + 0x80, handlers, sizeof handlers));
+
+    fault_log flog;
+    fluffy_hook fhook = 0;
+    OK(fluffy_hook_fault(f, record_fault, &flog, &fhook));
+
+    /* 1. Undefined instruction. */
+    memset(&flog, 0, sizeof flog);
+    flog.stop_on_fault = 1;
+    OK(fluffy_reset(f));
+    CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_REQUESTED);
+    CHECK(flog.count == 1 && flog.cause == FLUFFY_FAULT_UNDEFINED && flog.pc == 0x40u &&
+          flog.reg_pc == 0x40u && flog.address == 0u);
+
+    /* 2. Unaligned access. */
+    memset(&flog, 0, sizeof flog);
+    flog.stop_on_fault = 1;
+    OK(fluffy_reset(f));
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_SP, kRam + 0x1000));
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_PC, 0x44));
+    OK(fluffy_reg_write(f, 0, 1, kRam + 1));
+    CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_REQUESTED);
+    CHECK(flog.count == 1 && flog.cause == FLUFFY_FAULT_UNALIGNED && flog.pc == 0x44u &&
+          flog.address == kRam + 1);
+
+    /* 3. Data bus fault (unmapped address). */
+    memset(&flog, 0, sizeof flog);
+    flog.stop_on_fault = 1;
+    OK(fluffy_reset(f));
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_SP, kRam + 0x1000));
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_PC, 0x44));
+    OK(fluffy_reg_write(f, 0, 1, 0x50000000u));
+    CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_REQUESTED);
+    CHECK(flog.count == 1 && flog.cause == FLUFFY_FAULT_DATA_BUS && flog.pc == 0x44u &&
+          flog.address == 0x50000000u);
+
+    /* 4. SVC at HardFault priority (HardFault handler executes svc #0). */
+    const uint16_t hf_svc[] = {0xDF00, 0xE7FE};
+    OK(fluffy_mem_write(f, kFlash + 0x80, hf_svc, sizeof hf_svc));
+    memset(&flog, 0, sizeof flog);
+    OK(fluffy_reset(f));
+    CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_ASLEEP); /* Lockup after SVC in HardFault. */
+    CHECK(flog.count == 2 && flog.cause == FLUFFY_FAULT_SVC_PRIORITY && flog.pc == 0x80u);
+
+    /* 5. Invalid EXC_RETURN inside HardFault (HardFault executes bx lr with 0xFFFFFF00). */
+    const uint16_t hf_bad_ret[] = {
+        0x4801, 0x4686, 0x4770, 0xE7FE, /* 80: ldr r0,[pc,#4]; mov lr,r0; bx lr; b . */
+        0xFF00, 0xFFFF,                 /* 88: 0xFFFFFF00 */
+    };
+    OK(fluffy_mem_write(f, kFlash + 0x80, hf_bad_ret, sizeof hf_bad_ret));
+    memset(&flog, 0, sizeof flog);
+    OK(fluffy_reset(f));
+    CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_ASLEEP);
+    CHECK(flog.count == 2 && flog.cause == FLUFFY_FAULT_INVALID_PC && flog.pc == 0x84u);
+
+    /* 6. Vector table bus fault (VTOR points to unmapped 0x50000000, then svc #0). */
+    OK(fluffy_mem_write(f, kFlash + 0x80, handlers, sizeof handlers));
+    /* 0xA0: ldr r0, =0xE000ED08; ldr r1, =0x50000000; str r1, [r0]; svc #0; b . */
+    static const uint16_t vtor_fault[] = {
+        0x4802, 0x4903, 0x6001, 0xDF00, 0xE7FE, 0x0000, 0xED08, 0xE000, 0x0000, 0x5000,
+    };
+    OK(fluffy_mem_write(f, kFlash + 0xA0, vtor_fault, sizeof vtor_fault));
+    memset(&flog, 0, sizeof flog);
+    flog.stop_on_fault = 1;
+    OK(fluffy_reset(f));
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_SP, kRam + 0x1000));
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_PC, 0xA0));
+    CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_REQUESTED);
+    CHECK(flog.count == 1 && flog.cause == FLUFFY_FAULT_VECTOR_BUS &&
+          flog.address == 0x50000000u + 11u * 4u);
+    fluffy_close(f);
+
+    /* 7. Cortex-M4 fault hook (UNDEFINSTR). */
+    options.core_type = FLUFFY_CORTEX_M4;
+    OK(fluffy_open(&options, &f));
+    OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+    OK(fluffy_mem_map(f, kRam, 0x1000, FLUFFY_PERM_ALL));
+    OK(fluffy_mem_write(f, kFlash, vectors, sizeof vectors));
+    OK(fluffy_mem_write(f, kFlash + 0x40, snippets, sizeof snippets));
+    OK(fluffy_mem_write(f, kFlash + 0x80, handlers, sizeof handlers));
+    memset(&flog, 0, sizeof flog);
+    flog.stop_on_fault = 1;
+    OK(fluffy_hook_fault(f, record_fault, &flog, &fhook));
+    OK(fluffy_reset(f));
+    CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_REQUESTED);
+    CHECK(flog.count == 1 && flog.cause == FLUFFY_FAULT_UNDEFINED && flog.pc == 0x40u);
+    fluffy_close(f);
+  }
+
+  /* Version 3: system-space access hook (FLUFFY_ACCESS_SYSTEM) and fluffy_sysreg_read. */
+  {
+    fluffy_options options;
+    memset(&options, 0, sizeof options);
+    options.size = sizeof options;
+    options.core_type = FLUFFY_CORTEX_M0PLUS;
+    fluffy_system* f = NULL;
+    OK(fluffy_open(&options, &f));
+    OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+    OK(fluffy_mem_map(f, kRam, 0x1000, FLUFFY_PERM_ALL));
+    /* 0x40: write VTOR = 0x200; enable SysTick with reload = 5 (CLKSOURCE | ENABLE); b . */
+    static const uint16_t sys_prog[] = {
+        0x4805, 0x4906, 0x6001, /* 40: ldr r0,=VTOR; ldr r1,=0x200; str r1,[r0] (at 0x44) */
+        0x4806, 0x2105, 0x6041, /* 46: ldr r0,=SYST_CSR; movs r1,#5; str r1,[r0,#4] (RVR) */
+        0x2100, 0x6081,         /* 4C: movs r1,#0; str r1,[r0,#8] (CVR) */
+        0x2105, 0x6001,         /* 50: movs r1,#5; str r1,[r0,#0] (CSR: ENABLE|CLKSOURCE) */
+        0xE7FE, 0x0000,         /* 54: b . */
+        0xED08, 0xE000,         /* 58: VTOR */
+        0x0200, 0x0000,         /* 5C: 0x200 */
+        0xE010, 0xE000,         /* 60: SYST_CSR */
+    };
+    const uint32_t vectors[2] = {kRam + 0x1000, 0x41};
+    OK(fluffy_mem_write(f, kFlash, vectors, sizeof vectors));
+    OK(fluffy_mem_write(f, kFlash + 0x40, sys_prog, sizeof sys_prog));
+    OK(fluffy_reset(f));
+
+    sys_access_log slog;
+    memset(&slog, 0, sizeof slog);
+    fluffy_hook shook = 0;
+    OK(fluffy_hook_access(f, FLUFFY_ACCESS_WRITE | FLUFFY_ACCESS_SYSTEM, 0xE000ED08u, 0xE000ED0Cu,
+                          record_sys_access, &slog, &shook));
+    CHECK(run(f, 200, 0, 0) == FLUFFY_STOP_CYCLES);
+    CHECK(slog.count == 1 && slog.kind == FLUFFY_ACCESS_WRITE && slog.address == 0xE000ED08u &&
+          slog.bytes == 4 && slog.value == 0x200u && slog.pc == 0x44u && slog.cycle > 0);
+
+    uint32_t cpuid = 0, vtor = 0, csr1 = 0, csr2 = 0;
+    OK(fluffy_sysreg_read(f, 0, 0xE000ED00u, &cpuid));
+    CHECK(cpuid == 0x410CC601u);
+    OK(fluffy_sysreg_read(f, 0, 0xE000ED08u, &vtor));
+    CHECK(vtor == 0x200u);
+    /* Reading SYST_CSR via fluffy_sysreg_read must NOT clear COUNTFLAG (bit 16). */
+    OK(fluffy_sysreg_read(f, 0, 0xE000E010u, &csr1));
+    OK(fluffy_sysreg_read(f, 0, 0xE000E010u, &csr2));
+    CHECK((csr1 & (1u << 16)) != 0u && (csr2 & (1u << 16)) != 0u);
+    /* Invalid addresses rejected. */
+    CHECK(fluffy_sysreg_read(f, 0, 0xE000ED01u, &cpuid) == FLUFFY_ERROR_ARGUMENT);
+    CHECK(fluffy_sysreg_read(f, 0, 0x20000000u, &cpuid) == FLUFFY_ERROR_ARGUMENT);
+    fluffy_close(f);
+  }
+
+  /* Version 3: fluffy_mmio_fault raises a precise bus fault from an MMIO callback. */
+  {
+    device d;
+    memset(&d, 0, sizeof d);
+    d.fault_read = 1;
+    fluffy_system* f = open_system(&d);
+    fault_log flog;
+    memset(&flog, 0, sizeof flog);
+    flog.stop_on_fault = 1;
+    fluffy_hook fhook = 0;
+    OK(fluffy_hook_fault(f, record_fault, &flog, &fhook));
+    CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_REQUESTED);
+    CHECK(flog.count == 1 && flog.cause == FLUFFY_FAULT_DATA_BUS && flog.address == kDevice &&
+          flog.pc == kLoop);
+    fluffy_close(f);
+
+    memset(&d, 0, sizeof d);
+    d.fault_write = 1;
+    f = open_system(&d);
+    memset(&flog, 0, sizeof flog);
+    flog.stop_on_fault = 1;
+    OK(fluffy_hook_fault(f, record_fault, &flog, &fhook));
+    CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_REQUESTED);
+    CHECK(flog.count == 1 && flog.cause == FLUFFY_FAULT_DATA_BUS && flog.address == kDevice + 4 &&
+          flog.pc == kLoop + 2);
+    fluffy_close(f);
+  }
+
+  /* Version 3: custom CPUID, SYST_CALIB, slow multiplier, NO_VTOR, wait states, I/O port. */
+  {
+    /* 1. Custom CPUID, SYST_CALIB, slow multiplier (32 cycles vs 1) and NO_VTOR. */
+    static const uint16_t opt_prog[] = {
+        0x2003, 0x2107, 0x4348, /* 40: movs r0,#3; movs r1,#7; muls r0,r1 */
+        0x4A02, 0x2380, 0x6013, /* 46: ldr r2,[pc,#8] (Align(0x4A,4)+8=0x50); str r3,[r2] */
+        0xE7FE, 0x0000,         /* 4C: b . */
+        0xED08, 0xE000,         /* 50: VTOR */
+    };
+    const uint32_t vectors[2] = {kRam + 0x1000, 0x41};
+    uint64_t fast_cycles = 0;
+    uint64_t slow_cycles = 0;
+    for (int slow = 0; slow < 2; ++slow) {
+      fluffy_options options;
+      memset(&options, 0, sizeof options);
+      options.size = sizeof options;
+      options.core_type = FLUFFY_CORTEX_M0PLUS;
+      if (slow) {
+        options.features = FLUFFY_FEATURE_SLOW_MULTIPLIER | FLUFFY_FEATURE_NO_VTOR;
+        options.cpuid = 0x410CC600u; /* Cortex-M0+ r0p0 */
+        options.systick_calib = 0x40001234u;
+      }
+      fluffy_system* f = NULL;
+      OK(fluffy_open(&options, &f));
+      OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+      OK(fluffy_mem_map(f, kRam, 0x1000, FLUFFY_PERM_ALL));
+      OK(fluffy_mem_write(f, kFlash, vectors, sizeof vectors));
+      OK(fluffy_mem_write(f, kFlash + 0x40, opt_prog, sizeof opt_prog));
+      OK(fluffy_reset(f));
+      fluffy_run_options ro;
+      memset(&ro, 0, sizeof ro);
+      ro.size = sizeof ro;
+      ro.flags = FLUFFY_RUN_UNTIL;
+      ro.until = 0x4Cu;
+      ro.max_cycles = 1000;
+      uint32_t reason = 99;
+      OK(fluffy_run(f, &ro, &reason));
+      CHECK(reason == FLUFFY_STOP_UNTIL);
+      CHECK(reg(f, 0) == 21u);
+      if (slow) {
+        slow_cycles = stats(f).cycles;
+        uint32_t cpuid = 0, calib = 0, vtor = 0;
+        OK(fluffy_sysreg_read(f, 0, 0xE000ED00u, &cpuid));
+        OK(fluffy_sysreg_read(f, 0, 0xE000E01Cu, &calib));
+        OK(fluffy_sysreg_read(f, 0, 0xE000ED08u, &vtor));
+        CHECK(cpuid == 0x410CC600u && calib == 0x40001234u && vtor == 0u);
+      } else {
+        fast_cycles = stats(f).cycles;
+      }
+      fluffy_close(f);
+    }
+    CHECK(slow_cycles == fast_cycles + 31u);
+
+    /* 2. Memory wait states via fluffy_mem_map_ptr_ex. */
+    uint8_t flash_buf[0x1000];
+    uint64_t ws0_cycles = 0;
+    uint64_t ws3_cycles = 0;
+    for (int ws = 0; ws <= 3; ws += 3) {
+      memset(flash_buf, 0, sizeof flash_buf);
+      memcpy(flash_buf, vectors, sizeof vectors);
+      memcpy(flash_buf + 0x40, opt_prog, sizeof opt_prog);
+      fluffy_options options;
+      memset(&options, 0, sizeof options);
+      options.size = sizeof options;
+      options.core_type = FLUFFY_CORTEX_M0PLUS;
+      fluffy_system* f = NULL;
+      OK(fluffy_open(&options, &f));
+      OK(fluffy_mem_map_ptr_ex(f, kFlash, sizeof flash_buf, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC,
+                               flash_buf, (uint32_t)ws));
+      OK(fluffy_mem_map(f, kRam, 0x1000, FLUFFY_PERM_ALL));
+      OK(fluffy_reset(f));
+      fluffy_run_options ro;
+      memset(&ro, 0, sizeof ro);
+      ro.size = sizeof ro;
+      ro.flags = FLUFFY_RUN_UNTIL;
+      ro.until = 0x4Cu;
+      ro.max_cycles = 1000;
+      uint32_t reason = 99;
+      OK(fluffy_run(f, &ro, &reason));
+      CHECK(reason == FLUFFY_STOP_UNTIL);
+      if (ws == 0) {
+        ws0_cycles = stats(f).cycles;
+      } else {
+        ws3_cycles = stats(f).cycles;
+      }
+      fluffy_close(f);
+    }
+    CHECK(ws3_cycles > ws0_cycles);
+
+    /* 3. Cortex-M0+ single-cycle I/O port at 0xF8000000 mapped with fluffy_mmio_map. */
+    static const uint16_t ioport_prog[] = {
+        0x4805, 0x2101,                 /* 40: ldr r0,[pc,#20] (0x58); movs r1,#1 */
+        0x6041, 0x6041, 0x6041, 0x6041, /* 44: 4 x str r1, [r0, #4] */
+        0x6041, 0x6041, 0x6041, 0x6041, /* 4C: 4 x str r1, [r0, #4] */
+        0xE7FE, 0x0000,                 /* 54: b . */
+        0x0000, 0xF800,                 /* 58: 0xF8000000 */
+    };
+    uint64_t bus_io_cycles = 0;
+    uint64_t fast_io_cycles = 0;
+    for (int fast_io = 0; fast_io < 2; ++fast_io) {
+      fluffy_options options;
+      memset(&options, 0, sizeof options);
+      options.size = sizeof options;
+      options.core_type = FLUFFY_CORTEX_M0PLUS;
+      if (fast_io) {
+        options.io_port_base = 0xF8000000u;
+        options.io_port_size = 0x1000u;
+      }
+      fluffy_system* f = NULL;
+      OK(fluffy_open(&options, &f));
+      OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+      OK(fluffy_mem_map(f, kRam, 0x1000, FLUFFY_PERM_ALL));
+      device iodev;
+      memset(&iodev, 0, sizeof iodev);
+      OK(fluffy_mmio_map(f, 0xF8000000u, 0x1000u, device_read, &iodev, device_write, &iodev));
+      OK(fluffy_mem_write(f, kFlash, vectors, sizeof vectors));
+      OK(fluffy_mem_write(f, kFlash + 0x40, ioport_prog, sizeof ioport_prog));
+      OK(fluffy_reset(f));
+      fluffy_run_options ro;
+      memset(&ro, 0, sizeof ro);
+      ro.size = sizeof ro;
+      ro.flags = FLUFFY_RUN_UNTIL;
+      ro.until = 0x54u;
+      ro.max_cycles = 1000;
+      uint32_t reason = 99;
+      OK(fluffy_run(f, &ro, &reason));
+      CHECK(reason == FLUFFY_STOP_UNTIL && iodev.last_written == 1u);
+      if (fast_io) {
+        fast_io_cycles = stats(f).cycles;
+      } else {
+        bus_io_cycles = stats(f).cycles;
+      }
+      fluffy_close(f);
+    }
+    CHECK(bus_io_cycles == fast_io_cycles + 8u);
+  }
+
+  /* Version 3: heterogeneous dual-core Cortex-M33 (LPC55S69-style) + core_slice_cycles. */
+  {
+    /* Core 0 loop at 0x40: increments r0 up to 200, stores to kRam, b .
+     * Core 1 loop at 0x240: increments r0 up to 150, stores to kRam+4, b . */
+    static const uint16_t core0_prog[] = {
+        0x2000, 0x4903, 0x3001, 0x28C8, 0xD1FC, 0x6008, 0xE7FE, 0x0000, 0x0000, 0x2000,
+    };
+    static const uint16_t core1_prog[] = {
+        0x2000, 0x4903, 0x3001, 0x2896, 0xD1FC, 0x6048, 0xE7FE, 0x0000, 0x0000, 0x2000,
+    };
+    const uint32_t vec0[2] = {kRam + 0x800, 0x41};
+    const uint32_t vec1[2] = {kRam + 0x1000, 0x241};
+    uint64_t prev_cycles = 0;
+    uint64_t prev_insns = 0;
+    for (int trial = 0; trial < 2; ++trial) {
+      fluffy_core_options cores[2];
+      memset(cores, 0, sizeof cores);
+      cores[0].size = sizeof cores[0];
+      cores[0].core_type = FLUFFY_CORTEX_M33;
+      cores[0].features =
+          FLUFFY_FEATURE_MPU | FLUFFY_FEATURE_FPU | FLUFFY_FEATURE_DSP | FLUFFY_FEATURE_TRUSTZONE;
+      cores[0].vector_table = 0x000u;
+      cores[0].cpuid = 0x410FD210u;
+
+      cores[1].size = sizeof cores[1];
+      cores[1].core_type = FLUFFY_CORTEX_M33;
+      cores[1].features = 0; /* Plain M33: no FPU/MPU/DSP/TrustZone. */
+      cores[1].vector_table = 0x200u;
+      cores[1].cpuid = 0x410FD211u;
+
+      fluffy_options options;
+      memset(&options, 0, sizeof options);
+      options.size = sizeof options;
+      options.core_options = cores;
+      options.core_options_count = 2;
+      options.core_slice_cycles = 100;
+
+      fluffy_system* f = NULL;
+      OK(fluffy_open(&options, &f));
+      OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+      OK(fluffy_mem_map(f, kRam, 0x1000, FLUFFY_PERM_ALL));
+      OK(fluffy_mem_write(f, 0x000u, vec0, sizeof vec0));
+      OK(fluffy_mem_write(f, 0x040u, core0_prog, sizeof core0_prog));
+      OK(fluffy_mem_write(f, 0x200u, vec1, sizeof vec1));
+      OK(fluffy_mem_write(f, 0x240u, core1_prog, sizeof core1_prog));
+      OK(fluffy_reset(f));
+
+      /* Core 0 has FPU; Core 1 does not. Each has its own CPUID. */
+      uint32_t tmp = 0;
+      OK(fluffy_reg_read(f, 0, FLUFFY_REG_S0, &tmp));
+      CHECK(fluffy_reg_read(f, 1, FLUFFY_REG_S0, &tmp) == FLUFFY_ERROR_ARGUMENT);
+      OK(fluffy_sysreg_read(f, 0, 0xE000ED00u, &tmp));
+      CHECK(tmp == 0x410FD210u);
+      OK(fluffy_sysreg_read(f, 1, 0xE000ED00u, &tmp));
+      CHECK(tmp == 0x410FD211u);
+
+      /* Release Core 1 from reset and run both cores in sliced mode. */
+      OK(fluffy_core_set_reset(f, 1, 0));
+      CHECK(run(f, 4000, 0, 0) == FLUFFY_STOP_CYCLES);
+
+      uint32_t out0 = 0, out1 = 0;
+      OK(fluffy_mem_read(f, kRam, &out0, 4));
+      OK(fluffy_mem_read(f, kRam + 4, &out1, 4));
+      CHECK(out0 == 200u && out1 == 150u);
+      const fluffy_stats st = stats(f);
+      if (trial == 0) {
+        prev_cycles = st.cycles;
+        prev_insns = st.instructions;
+      } else {
+        CHECK(st.cycles == prev_cycles && st.instructions == prev_insns);
+      }
       fluffy_close(f);
     }
   }

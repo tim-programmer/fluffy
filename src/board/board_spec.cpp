@@ -2,6 +2,7 @@
 #include "board/board_spec.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -163,8 +164,13 @@ void read_core(Reader& reader, CoreConfig& core, unsigned& count) {
   reader.integer("priority-bits", core.priority_bits, 2, 8);
   reader.boolean("bitband", core.bitband);
   reader.integer("vector-table", core.vector_table);
+  reader.integer("cpuid", core.cpuid);
+  reader.integer("systick-calib", core.systick_calib);
   reader.integer("io-port-base", core.io_port_base);
   reader.integer("io-port-size", core.io_port_size);
+  if (std::uint64_t{core.io_port_base} + core.io_port_size > (std::uint64_t{1} << 32)) {
+    throw BoardFileError(reader.line(), "[core]: io-port does not fit in 4 GB");
+  }
   if (const std::string_view problem = validate(core); !problem.empty()) {
     throw BoardFileError(reader.line(), "[core]: " + std::string(problem));
   }
@@ -176,11 +182,14 @@ MemorySpec read_memory(const toml::Value& table) {
   memory.line = table.line;
   reader.string("name", memory.name);
   reader.integer("base", memory.base);
-  reader.integer("size", memory.size, 4, std::int64_t{1} << 32);
+  reader.integer("size", memory.size, 4, 0xFFFF'FFFCLL);
   reader.boolean("writable", memory.writable);
   reader.integer("wait-states", memory.wait_states, 0, 255);
   reader.integer("fill", memory.fill, 0, 255);
   reader.integer("banks", memory.banks, 1, 256);
+  if (!std::has_single_bit(memory.banks)) {
+    throw BoardFileError(table.line, "[[memory]] banks must be a power of two");
+  }
   std::vector<unsigned> aliases;
   reader.integers("aliases", aliases, 0xFFFF'FFFFU);
   memory.aliases.assign(aliases.begin(), aliases.end());
@@ -212,7 +221,7 @@ PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type
   reader.string("name", peripheral.name);
   reader.string("type", peripheral.type);
   reader.integer("base", peripheral.base);
-  reader.integer("size", peripheral.size, 4, std::int64_t{1} << 32);
+  reader.integer("size", peripheral.size, 4, 0xFFFF'FFFCLL);
   reader.integers("irqs", peripheral.irqs, 479);
   reader.integers("cores", peripheral.cores, 7);
   std::vector<unsigned> aliases;
@@ -315,6 +324,9 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
             table.find("security") == nullptr) {
           throw BoardFileError(table.line, "[[idau]] needs base, size and security");
         }
+        if (std::uint64_t{region.base} + region.size > (std::uint64_t{1} << 32)) {
+          throw BoardFileError(table.line, "[[idau]] region does not fit in 4 GB");
+        }
         // It belongs to the cores with the Security extension.
         bool any = false;
         const auto add = [&](CoreConfig& config) {
@@ -361,6 +373,18 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
       placed.push_back(
           {.name = &p.name, .base = alias, .size = p.size, .line = p.table.line, .alias = true});
     }
+    if (p.type == "core-control") {
+      for (unsigned core = 0; core < core_count(spec); ++core) {
+        const unsigned irqs = core_config(spec, core).irq_count;
+        for (const unsigned irq : p.irqs) {
+          if (irq >= irqs) {
+            throw BoardFileError(p.table.line, p.name + " uses interrupt " + std::to_string(irq) +
+                                                   ", but core " + std::to_string(core) +
+                                                   " has " + std::to_string(irqs));
+          }
+        }
+      }
+    }
     for (const unsigned core : p.cores) {
       if (core >= core_count(spec)) {
         throw BoardFileError(p.table.line, p.name + " is wired to core " + std::to_string(core) +
@@ -398,6 +422,7 @@ BoardSpec load_board(const std::filesystem::path& file) {
   std::ifstream stream(file, std::ios::binary);
   if (!stream) throw BoardFileError(0, "cannot read it", file.string());
   const std::string text{std::istreambuf_iterator<char>(stream), {}};
+  if (stream.bad()) throw BoardFileError(0, "cannot read it", file.string());
   try {
     return parse_board(text, file.parent_path());
   } catch (const BoardFileError& error) {

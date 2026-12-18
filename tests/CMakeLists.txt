@@ -1,9 +1,11 @@
-find_package(GTest REQUIRED)
+find_package(GTest QUIET)
+if(GTest_FOUND AND TARGET fluffy_host AND TARGET fluffy)
 include(GoogleTest)
 
 add_executable(fluffy_tests
   board_test.cpp config_test.cpp cpu_test.cpp elf_test.cpp fpu_test.cpp gdb_test.cpp hooks_test.cpp
   peripheral_test.cpp system_test.cpp)
+set_target_properties(fluffy_tests PROPERTIES INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo})
 target_link_libraries(fluffy_tests PRIVATE fluffy_board fluffy_host fluffy_options GTest::gtest_main)
 target_compile_definitions(fluffy_tests PRIVATE FLUFFY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
@@ -395,34 +397,58 @@ else()
 endif()
 
 gtest_discover_tests(fluffy_tests PROPERTIES TIMEOUT 300)
+endif()
 
 # The C interface, used from C.
-add_executable(c_api_test c_api_test.c)
-set_target_properties(c_api_test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
-target_compile_options(c_api_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion
-  $<$<BOOL:${FLUFFY_WERROR}>:-Werror>)
-target_link_libraries(c_api_test PRIVATE fluffy_c)
-if(FLUFFY_SANITIZE)
-  target_link_options(c_api_test PRIVATE -fsanitize=address,undefined)
-endif()
-add_test(NAME c_api COMMAND c_api_test ${PROJECT_SOURCE_DIR}/boards/generic.toml)
+if(TARGET fluffy_c)
+  add_executable(c_api_test c_api_test.c)
+  set_target_properties(c_api_test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+  target_compile_options(c_api_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion
+    $<$<BOOL:${FLUFFY_WERROR}>:-Werror>)
+  target_link_libraries(c_api_test PRIVATE fluffy::c)
+  if(FLUFFY_SANITIZE)
+    target_link_options(c_api_test PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME c_api COMMAND c_api_test ${PROJECT_SOURCE_DIR}/boards/generic.toml)
 
-# Several systems in one program, in turns and on threads of their own.
-find_package(Threads REQUIRED)
-add_executable(c_api_instances_test c_api_instances_test.c)
-set_target_properties(c_api_instances_test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
-target_compile_options(c_api_instances_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion
-  $<$<BOOL:${FLUFFY_WERROR}>:-Werror>)
-target_link_libraries(c_api_instances_test PRIVATE fluffy_c Threads::Threads)
-if(FLUFFY_SANITIZE)
-  target_link_options(c_api_instances_test PRIVATE -fsanitize=address,undefined)
+  # Several systems in one program, in turns and on threads of their own.
+  add_executable(c_api_instances_test c_api_instances_test.c)
+  set_target_properties(c_api_instances_test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+  target_compile_options(c_api_instances_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion
+    $<$<BOOL:${FLUFFY_WERROR}>:-Werror>)
+  target_link_libraries(c_api_instances_test PRIVATE fluffy::c)
+  if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    target_link_libraries(c_api_instances_test PRIVATE Threads::Threads)
+  endif()
+  if(FLUFFY_SANITIZE)
+    target_link_options(c_api_instances_test PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME c_api_instances COMMAND c_api_instances_test)
+  if(WIN32)
+    set_tests_properties(c_api c_api_instances PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:fluffy_c>")
+  endif()
 endif()
-add_test(NAME c_api_instances COMMAND c_api_instances_test)
 
-add_test(NAME cli_version COMMAND fluffy --version)
-set_tests_properties(cli_version PROPERTIES
-  PASS_REGULAR_EXPRESSION "fluffy ${PROJECT_VERSION}")
-add_test(NAME cli_rejects_unknown_option COMMAND fluffy --bogus)
-set_tests_properties(cli_rejects_unknown_option PROPERTIES WILL_FAIL TRUE)
-add_test(NAME cli_rejects_unknown_core COMMAND fluffy run --core cortex-m7 none.elf)
-set_tests_properties(cli_rejects_unknown_core PROPERTIES WILL_FAIL TRUE)
+if(TARGET fluffy_c_static)
+  add_executable(c_api_static_test c_api_test.c)
+  set_target_properties(c_api_static_test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+  target_compile_options(c_api_static_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion
+    $<$<BOOL:${FLUFFY_WERROR}>:-Werror>)
+  target_link_libraries(c_api_static_test PRIVATE fluffy::c_static)
+  if(FLUFFY_SANITIZE)
+    target_link_options(c_api_static_test PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME c_api_static COMMAND c_api_static_test ${PROJECT_SOURCE_DIR}/boards/generic.toml)
+endif()
+
+if(TARGET fluffy)
+  add_test(NAME cli_version COMMAND fluffy --version)
+  set_tests_properties(cli_version PROPERTIES
+    PASS_REGULAR_EXPRESSION "fluffy ${PROJECT_VERSION}")
+  add_test(NAME cli_rejects_unknown_option COMMAND fluffy --bogus)
+  set_tests_properties(cli_rejects_unknown_option PROPERTIES WILL_FAIL TRUE)
+  add_test(NAME cli_rejects_unknown_core COMMAND fluffy run --core cortex-m7 none.elf)
+  set_tests_properties(cli_rejects_unknown_core PROPERTIES WILL_FAIL TRUE)
+endif()

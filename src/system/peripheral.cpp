@@ -105,16 +105,39 @@ Register* Peripheral::find_register(std::string_view name) {
 }
 
 DeviceResponse Peripheral::access(const BusRequest& request) {
+  const BusRequest previous_request = request_;
+  struct Restore {
+    BusRequest& slot;
+    BusRequest saved;
+    ~Restore() { slot = saved; }
+  };
+  const Restore restore{request_, previous_request};
   request_ = request;
   DeviceResponse response{.wait_states = wait_states_};
   const auto next =
       std::upper_bound(registers_.begin(), registers_.end(), request.addr,
                        [](std::uint32_t addr, const auto& r) { return addr < r->spec().offset; });
-  if (next == registers_.begin()) return miss(request, response);
+  const auto crosses_next = [&]() {
+    return next != registers_.end() &&
+           std::uint64_t{request.addr} + bytes(request.size) > (*next)->spec().offset;
+  };
+  if (next == registers_.begin()) {
+    if (crosses_next()) {
+      response.fault = true;
+      return response;
+    }
+    return miss(request, response);
+  }
   Register& target = **std::prev(next);
   const RegisterSpec& spec = target.spec();
   const std::uint32_t byte = request.addr - spec.offset;
-  if (byte >= bytes(spec.size)) return miss(request, response);
+  if (byte >= bytes(spec.size)) {
+    if (crosses_next()) {
+      response.fault = true;
+      return response;
+    }
+    return miss(request, response);
+  }
   response.fault = true;
   if (std::uint64_t{byte} + bytes(request.size) > bytes(spec.size)) return response;
   if (spec.privileged_only && !request.privileged) return response;

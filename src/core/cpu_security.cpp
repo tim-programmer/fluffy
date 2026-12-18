@@ -112,10 +112,39 @@ bool Cpu::data_secure(Addr addr) const {
   return secure_ && attribute(addr).security != Security::NonSecure;
 }
 
+bool Cpu::can_access(Addr addr, std::size_t size, bool write) const {
+  if (size == 0) return true;
+  constexpr std::uint64_t kSpace = std::uint64_t{1} << 32;
+  if (size > kSpace || addr > kSpace - size) return false;
+  const std::uint64_t end = std::uint64_t{addr} + size;
+  std::uint64_t cur = addr;
+  while (cur < end) {
+    const auto a32 = static_cast<Addr>(cur);
+    if ((a32 >> 20) == 0xE00) return false;
+    std::uint64_t step_end = end;
+    if (security_ && !secure_) {
+      const Attribution a = attribute(a32);
+      if (a.security != Security::NonSecure && a.security != Security::Exempt) return false;
+      step_end = std::min<std::uint64_t>(step_end, std::uint64_t{a.high} + 1);
+    }
+    if (protection_on()) {
+      const Mpu::Access access = write ? Mpu::Access::Write : Mpu::Access::Read;
+      const bool priv = privileged();
+      for (std::uint64_t p = cur; p < step_end;) {
+        if (!mpu_.allows(static_cast<Addr>(p), access, priv)) return false;
+        const std::uint64_t next = (p & ~std::uint64_t{31}) + 32;
+        p = std::min(next, step_end);
+      }
+    }
+    cur = step_end;
+  }
+  return true;
+}
+
 // Secure code may run from Secure and Non-secure-callable memory, and Non-secure code from
 // Non-secure memory. Non-secure code may enter Secure state only at an SG instruction in
 // Non-secure-callable memory, which is where the change happens: SG itself then does nothing.
-bool Cpu::fetch_allowed() {
+bool Cpu::fetch_allowed(bool allow_sg) {
   const Attribution a = attribute(pc_);
   Fault cause = Fault::InvalidEntry;
   if (a.security == Security::Exempt || (a.security == Security::NonSecure) != secure_) {
@@ -126,11 +155,20 @@ bool Cpu::fetch_allowed() {
   if (secure_) {
     cause = Fault::InvalidTransition;
   } else if (a.security == Security::NonSecureCallable) {
-    std::uint16_t half[2] = {0, 0};
-    const DirectWindow* w = window(pc_);
-    if (w != nullptr && std::uint64_t{pc_} + 4 <= w->base + w->size) {
-      std::memcpy(half, w->data + (pc_ - w->base), 4);
+    if (!allow_sg) {
+      instruction_ = pc_;
+      instruction_it_ = itstate_;
+      ++t_;
+      raise(cause);
+      return false;
     }
+    const DirectWindow* w = window(pc_);
+    if (w == nullptr || std::uint64_t{pc_} + 4 > w->base + w->size) {
+      // No direct window: defer SG recognition to After::Fetch over the bus.
+      return true;
+    }
+    std::uint16_t half[2] = {0, 0};
+    std::memcpy(half, w->data + (pc_ - w->base), 4);
     if (half[0] == 0xE97F && half[1] == 0xE97F && itstate_ == 0) {
       // Marks the return address as Non-secure, as the MCXN947 does.
       regs_[kLr] &= ~1U;

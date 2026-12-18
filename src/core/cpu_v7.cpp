@@ -35,6 +35,7 @@ constexpr Addr kIctr = 0xE000'E004;
 constexpr Addr kSystControl = 0xE000'E010;
 constexpr Addr kSystReload = 0xE000'E014;
 constexpr Addr kSystCurrent = 0xE000'E018;
+constexpr Addr kSystCalib = 0xE000'E01C;
 constexpr Addr kIser = 0xE000'E100;
 constexpr Addr kIcer = 0xE000'E180;
 constexpr Addr kIspr = 0xE000'E200;
@@ -295,6 +296,12 @@ unsigned Cpu::record_status(Fault cause, Addr addr) {
     case Fault::SecureNoCoprocessor:  // In Secure state's UFSR, as on the MCXN947.
       (secure_ ? cfsr_ : other_.cfsr) |= 1U << 19;
       return exception::kUsageFault;
+    case Fault::VectorBus:
+      hfsr_ |= 2;
+      return exception::kHardFault;
+    case Fault::SvcPriority:
+      hfsr_ |= kHfsrForced;
+      return exception::kHardFault;
   }
   return exception::kHardFault;
 }
@@ -315,6 +322,7 @@ void Cpu::take_fault(unsigned number) {
 }
 
 void Cpu::raise(Fault cause, Addr addr) {
+  notify_fault(cause, addr);
   if (!v7_) {
     fault();
     return;
@@ -353,6 +361,12 @@ void Cpu::loaded(unsigned reg, std::uint32_t data, std::uint32_t size, bool sign
     return;
   }
   if (reg != 15) {
+    if (reg == kSp) {
+      const std::uint32_t sp = data & ~3U;
+      if (below_stack_limit(sp)) return;
+      regs_[kSp] = sp;
+      return;
+    }
     regs_[reg] = data;
     return;
   }
@@ -381,6 +395,14 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
     raise(Fault::AttributionViolation, addr);
     return;
   }
+  if (!aligned && size > 1) {
+    const Addr last = addr + size - 1;
+    if (!data_known(last) && !data_allowed(last)) [[unlikely]] {
+      ++t_;
+      raise(Fault::AttributionViolation, last);
+      return;
+    }
+  }
   // Its address phase is in the data phase of the load or store before it.
   if (m4_pipelines(addr)) --t_;
   // Whether the next load or store may overlap this one.
@@ -391,8 +413,10 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
   if (write) data = size == 4 ? regs_[reg] : regs_[reg] & ((1U << (size * 8)) - 1);
 
   if (is_private(addr)) {
-    // This may reset the whole system, which must be at this exact cycle first.
-    if (write && (addr & ~3U) == kAircr && t_ - 1 != advance_start_) {
+    // This may reset the whole system or fire a system-space hook, so synchronize time first.
+    const bool aircr =
+        write && ((addr & ~3U) == kAircr || (security_ && (addr & ~3U) == kAircr + 0x2'0000));
+    if ((aircr || system_hook_) && t_ - 1 != advance_start_) {
       --t_;
       again();
       yield_ = true;
@@ -400,6 +424,7 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
     }
     const bool done = aligned && system_access_v7(addr, size, write, privileged_access, data);
     ++t_;
+    if (system_hook_) notify_system_access(addr, size, write, data, !done);
     if (!done) {
       raise(Fault::DataBus, addr);
       return;
@@ -410,11 +435,18 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
     return;
   }
   if (watching_) watch(addr, size, write);
-  if (mpu_.enabled() &&
-      !permitted(addr, write ? Mpu::Access::Write : Mpu::Access::Read, privileged_access)) {
-    ++t_;
-    raise(Fault::DataAccess, addr);
-    return;
+  if (mpu_.enabled()) {
+    const Mpu::Access kind = write ? Mpu::Access::Write : Mpu::Access::Read;
+    if (!permitted(addr, kind, privileged_access)) {
+      ++t_;
+      raise(Fault::DataAccess, addr);
+      return;
+    }
+    if (!aligned && size > 1 && !permitted(addr + size - 1, kind, privileged_access)) {
+      ++t_;
+      raise(Fault::DataAccess, addr + size - 1);
+      return;
+    }
   }
   if (config_.bitband && is_bit_band(addr)) {
     if (!aligned) {
@@ -468,7 +500,7 @@ void Cpu::bit_band(Addr addr, std::uint32_t size, bool write, unsigned reg) {
   const Addr byte = (addr & 0xF000'0000U) + ((addr & 0x01FF'FFFFU) >> 5);
   const Addr target = byte & ~(size - 1);
   const auto bit = static_cast<std::uint8_t>((byte - target) * 8 + (addr >> 2 & 7));
-  const std::uint32_t value = regs_[reg] & 1;
+  const std::uint32_t value = write ? (regs_[reg] & 1) : 0;
   std::uint32_t data = 0;
   if (direct(target, size, false, data)) {
     if (!write) {
@@ -636,6 +668,12 @@ void Cpu::execute_v7(const Op& op) {
       raise(Fault::NoCoprocessor);
       break;
     case OpKind::Coprocessor:
+      yield_ = true;
+      if (t_ - 1 != advance_start_) {
+        --t_;
+        again();
+        break;
+      }
       execute_coprocessor(op.imm);
       break;
     case OpKind::Clrex:
@@ -1337,8 +1375,11 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
       return current_systick().reload();
     case kSystCurrent:
       return current_systick().current(t_);
+    case kSystCalib:
+      return config_.systick_calib;
     case kCpuid:
-      return v8_ ? 0x410F'D214 : 0x410F'C241;  // Cortex-M33 r0p4, or Cortex-M4 r0p1.
+      return config_.cpuid != 0 ? config_.cpuid
+                                : (v8_ ? 0x410F'D214U : 0x410F'C241U);  // M33 r0p4, or M4 r0p1.
     case kIcsr: {
       const unsigned next = exception::visible(nvic_.next(Nvic::kThreadPriority));
       const bool to_base = handler_mode() && nvic_.active_count() <= 1;
@@ -1382,7 +1423,7 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
     case kCfsr:
       return ns_view && !bfhfnmins_ ? cfsr_ & ~0xFF00U : cfsr_;
     case kHfsr:
-      return hfsr_;
+      return ns_view && !bfhfnmins_ ? 0 : hfsr_;
     case kDfsr:
       return dfsr_;
     case kMmfar:
@@ -1398,10 +1439,9 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
     default:
       break;
   }
+  if (addr == kCpacr && (config_.fpu || config_.coprocessors != 0)) return cpacr_;
   if (config_.fpu) {
     switch (addr) {
-      case kCpacr:
-        return cpacr_;
       case kFpccr:
         // Non-secure code does not see S, SFRDY, TS, CLRONRETS or LSPENS, nor HFRDY and BFRDY
         // unless AIRCR.BFHFNMINS, nor MONRDY: the debug monitor is Secure state's while Secure
@@ -1569,7 +1609,7 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
       cfsr_ &= ~(data & lanes & (ns_view && !bfhfnmins_ ? ~0xFF00U : ~0U));
       break;
     case kHfsr:
-      hfsr_ &= ~(data & lanes);
+      if (!ns_view || bfhfnmins_) hfsr_ &= ~(data & lanes);
       break;
     case kDfsr:
       dfsr_ &= ~(data & lanes);

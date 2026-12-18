@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "core/bus.hpp"
@@ -58,7 +60,13 @@ class Device {
   [[nodiscard]] System& system() const { return *system_; }
   // Splits the device into banks that can be accessed at the same time. Consecutive words are
   // in different banks. `count` must be a power of two, up to 256.
-  void set_banks(std::size_t count) { arbiters_.assign(count, {}); }
+  void set_banks(std::size_t count) {
+    if (system_ != nullptr) throw std::logic_error("banks cannot be changed after attachment");
+    if (!std::has_single_bit(count) || count > DirectWindow::kPageSize / 4) {
+      throw std::invalid_argument("the number of banks must be a power of two, up to 256");
+    }
+    arbiters_.assign(count, {});
+  }
 
  private:
   friend class System;
@@ -91,7 +99,7 @@ class Memory final : public Device {
 
  private:
   [[nodiscard]] bool contains(std::uint64_t offset, std::uint64_t size) const {
-    return offset + size <= size_;
+    return offset <= size_ && size <= size_ - offset;
   }
 
   void touch(std::uint32_t offset, std::size_t size);

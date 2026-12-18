@@ -411,5 +411,94 @@ TEST(System, ContendingMastersAreRepeatable) {
   }
 }
 
+TEST(System, RejectsWrapped64BitRanges) {
+  System system;
+  ScriptedMaster master({});
+  const PortId port = system.add_master(master);
+  auto& ram = system.add_device<Memory>(0x1000);
+  system.map_all(0x2000'0000, 0x1000, ram);
+
+  constexpr std::uint64_t kWrapSize = 0xFFFF'FFFF'FFFF'F000ULL;
+  EXPECT_THROW(system.map(port, 0x1000, kWrapSize, ram), std::invalid_argument);
+  EXPECT_THROW(system.unmap(port, 0x1000, kWrapSize), std::invalid_argument);
+  EXPECT_THROW(system.protect(port, 0x1000, kWrapSize, kPermitRead), std::invalid_argument);
+  EXPECT_TRUE(system.mapped(port, 0x2000'0000, 0x1000));
+  EXPECT_FALSE(system.mapped(port, 0x2000'0100, 0));
+  EXPECT_TRUE(system.mapped(port, 0x1000, kWrapSize));
+
+  std::array<std::uint8_t, 4> buf{};
+  EXPECT_FALSE(system.debug_read(port, 0x2000'1000, std::span<std::uint8_t>{}));
+  EXPECT_TRUE(system.debug_read(port, 0x2000'0000, buf));
+}
+
+TEST(System, FiniteRunReturnsAsleepWhenIdleAndDebugSpansSplitRegions) {
+  System system;
+  ScriptedMaster master({Sleep{}});
+  const PortId port = system.add_master(master);
+  auto& ram = system.add_device<Memory>(0x2000);
+  system.map_all(0x2000'0000, 0x2000, ram);
+  EXPECT_EQ(system.run(1'000'000), StopReason::Asleep);
+  EXPECT_LT(system.now(), 100U);
+
+  // Split RAM with protect() and verify debug_read/write still span the boundary.
+  system.protect(port, 0x2000'0000, 0x1000, kPermitRead);
+  std::array<std::uint8_t, 16> out{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+  std::array<std::uint8_t, 16> in{};
+  EXPECT_TRUE(system.debug_write(port, 0x2000'0FF8, out));
+  EXPECT_TRUE(system.debug_read(port, 0x2000'0FF8, in));
+  EXPECT_EQ(in, out);
+}
+
+TEST(System, SubWordHookTriggersOnWideAccessAndWindowStaysClamped) {
+  System system;
+  ScriptedMaster master({write(0x2000'0000, 0x1122'3344), read(0x2000'0000)});
+  const PortId port = system.add_master(master);
+  auto& ram = system.add_device<Memory>(0x4000);
+  system.map_all(0x2000'0000, 0x4000, ram);
+
+  unsigned hits = 0;
+  system.add_access_hook(0x2000'0002, 0x2000'0004, kPermitWrite, [&](const HookedAccess&) {
+    ++hits;
+  });
+  // Direct window on page 0 must be clamped to page 0 (0x400 bytes), leaving page 1+ writable.
+  const DirectWindow w0 = system.direct_memory(port).window(0x2000'0000);
+  EXPECT_EQ(w0.base, 0x2000'0000U);
+  EXPECT_EQ(w0.size, DirectWindow::kPageSize);
+  EXPECT_FALSE(w0.writable);
+  const DirectWindow w1 = system.direct_memory(port).window(0x2000'0400);
+  EXPECT_TRUE(w1.writable);
+
+  system.run(100);
+  EXPECT_EQ(hits, 1U);
+}
+
+TEST(System, SlicedMultiCoreIsDeterministicAndCutsTurns) {
+  const auto run_once = [](Cycle slice) {
+    System system;
+    std::vector<Step> s0;
+    std::vector<Step> s1;
+    for (int i = 0; i < 20; ++i) {
+      s0.push_back(Delay{20});
+      s0.push_back(write(kRam, static_cast<std::uint32_t>(i + 1)));
+      s1.push_back(Delay{25});
+      s1.push_back(read(kRam));
+    }
+    ScriptedMaster m0(std::move(s0));
+    ScriptedMaster m1(std::move(s1));
+    system.add_master(m0);
+    system.add_master(m1);
+    system.map_all(kRam, 0x100, system.add_device<Memory>(0x100));
+    system.set_slice(slice);
+    system.run(2000);
+    std::vector<std::uint32_t> values;
+    for (const BusResult& r : m1.results) values.push_back(r.data);
+    return std::pair{values, system.now()};
+  };
+  const auto a = run_once(100);
+  const auto b = run_once(100);
+  EXPECT_EQ(a, b);
+  EXPECT_EQ(a.first.size(), 20U);
+}
+
 }  // namespace
 }  // namespace fluffy

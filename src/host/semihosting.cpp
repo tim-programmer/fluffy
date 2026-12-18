@@ -51,14 +51,31 @@ constexpr std::uint32_t kLongestString = 1U << 16;
 
 bool Semihosting::handle(Cpu& cpu, PortId port, std::uint32_t comment) {
   if (comment != kComment) return false;
+  cpu_ = &cpu;
   port_ = port;
-  cpu.set_reg(0, call(cpu.reg(0), cpu.reg(1)));
+  const std::uint32_t result = call(cpu.reg(0), cpu.reg(1));
+  cpu_ = nullptr;
+  cpu.set_reg(0, result);
   return true;
 }
 
+bool Semihosting::guest_read(Addr addr, std::span<std::uint8_t> out) const {
+  return cpu_ != nullptr && cpu_->can_access(addr, out.size(), false) &&
+         system_.can_access_memory(port_, addr, out.size(), false) &&
+         system_.debug_read(port_, addr, out);
+}
+
+bool Semihosting::guest_write(Addr addr, std::span<const std::uint8_t> in) const {
+  return cpu_ != nullptr && cpu_->can_access(addr, in.size(), true) &&
+         system_.can_access_memory(port_, addr, in.size(), true) &&
+         system_.debug_write(port_, addr, in);
+}
+
 std::optional<std::uint32_t> Semihosting::argument(std::uint32_t block, unsigned index) {
+  const std::uint64_t at = std::uint64_t{block} + std::uint64_t{index} * 4;
+  if (at > 0xFFFF'FFFCULL) return std::nullopt;
   std::array<std::uint8_t, 4> bytes{};
-  if (!system_.debug_read(port_, block + index * 4, bytes)) return std::nullopt;
+  if (!guest_read(static_cast<Addr>(at), bytes)) return std::nullopt;
   std::uint32_t value = 0;
   std::memcpy(&value, bytes.data(), bytes.size());
   return value;
@@ -72,7 +89,7 @@ std::uint32_t Semihosting::call(std::uint32_t operation, std::uint32_t parameter
       return 0;
     case kWriteCharacter: {
       std::array<std::uint8_t, 1> byte{};
-      if (system_.debug_read(port_, parameter, byte)) {
+      if (guest_read(parameter, byte)) {
         const char c = static_cast<char>(byte[0]);
         output_({&c, 1});
       }
@@ -81,10 +98,11 @@ std::uint32_t Semihosting::call(std::uint32_t operation, std::uint32_t parameter
     case kWriteString: {
       std::string text;
       std::array<std::uint8_t, 1> byte{};
-      while (text.size() < kLongestString && system_.debug_read(port_, parameter, byte) &&
-             byte[0] != 0) {
+      std::uint64_t at = parameter;
+      while (text.size() < kLongestString && at <= 0xFFFF'FFFFULL &&
+             guest_read(static_cast<Addr>(at), byte) && byte[0] != 0) {
         text.push_back(static_cast<char>(byte[0]));
-        ++parameter;
+        ++at;
       }
       output_(text);
       return 0;
@@ -117,7 +135,7 @@ std::uint32_t Semihosting::call(std::uint32_t operation, std::uint32_t parameter
     case kHeapInfo: {
       // Zeros tell the C library to use the linker script's layout.
       const std::array<std::uint8_t, 16> zeros{};
-      if (const auto block = argument(parameter, 0)) system_.debug_write(port_, *block, zeros);
+      if (const auto block = argument(parameter, 0)) guest_write(*block, zeros);
       return 0;
     }
     case kExit:  // Carries a reason, not a code.
@@ -139,7 +157,7 @@ std::uint32_t Semihosting::open(std::uint32_t block) {
   const auto length = argument(block, 2);
   if (!name_addr || !length || *length > kFeaturesName.size()) return kFailed;
   std::array<std::uint8_t, kFeaturesName.size()> bytes{};
-  if (!system_.debug_read(port_, *name_addr, std::span(bytes).first(*length))) return kFailed;
+  if (!guest_read(*name_addr, std::span(bytes).first(*length))) return kFailed;
   const std::string name(bytes.begin(), bytes.begin() + *length);
   if (name == ":tt") return kConsole;
   if (name == kFeaturesName) {
@@ -157,12 +175,17 @@ std::uint32_t Semihosting::write(std::uint32_t block) {
   if (!handle || !addr || !length) return kFailed;
   if (*handle != kConsole) return *length;
   std::array<std::uint8_t, 256> chunk{};
+  const std::uint32_t limit = std::min<std::uint32_t>(*length, static_cast<std::uint32_t>(kLongestString));
   std::uint32_t done = 0;
-  while (done < *length) {
-    const std::size_t size = std::min<std::size_t>(chunk.size(), *length - done);
+  while (done < limit) {
+    const std::uint64_t at = std::uint64_t{*addr} + done;
+    if (at > 0xFFFF'FFFFULL) break;
+    const std::size_t max_here =
+        static_cast<std::size_t>(std::min<std::uint64_t>(chunk.size(), 0x1'0000'0000ULL - at));
+    const std::size_t size = std::min<std::size_t>(max_here, limit - done);
     const auto part = std::span(chunk).first(size);
-    if (!system_.debug_read(port_, *addr + done, part)) break;
-    output_(std::string(part.begin(), part.end()));
+    if (!guest_read(static_cast<Addr>(at), part)) break;
+    output_({reinterpret_cast<const char*>(part.data()), part.size()});
     done += static_cast<std::uint32_t>(size);
   }
   return *length - done;
@@ -177,7 +200,7 @@ std::uint32_t Semihosting::read(std::uint32_t block) {
   const std::size_t size =
       std::min<std::size_t>(*length, kFeatureBytes.size() - features_position_);
   const auto part = std::span(kFeatureBytes).subspan(features_position_, size);
-  if (!system_.debug_write(port_, *addr, part)) return *length;
+  if (!guest_write(*addr, part)) return *length;
   features_position_ += size;
   return *length - static_cast<std::uint32_t>(size);
 }

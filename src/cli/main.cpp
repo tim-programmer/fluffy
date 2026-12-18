@@ -52,10 +52,10 @@ constexpr const char* kUsage =
 
 struct Options {
   std::string path;
-  Cycle max_cycles = kNever;
+  std::optional<Cycle> max_cycles;
   std::optional<unsigned> cores;
   std::optional<CoreType> core;
-  std::string board;
+  std::optional<std::string> board;
   std::optional<std::uint16_t> gdb_port;
   bool stats = false;
 };
@@ -73,7 +73,7 @@ std::optional<Options> parse(const std::vector<std::string_view>& args) {
     if (arg == "--stats") {
       options.stats = true;
     } else if (arg == "--max-cycles" && i + 1 < args.size()) {
-      if (!parse_number(args[++i], options.max_cycles)) return std::nullopt;
+      if (!parse_number(args[++i], options.max_cycles.emplace())) return std::nullopt;
     } else if (arg == "--cores" && i + 1 < args.size()) {
       if (!parse_number(args[++i], options.cores.emplace())) return std::nullopt;
     } else if (arg == "--core" && i + 1 < args.size()) {
@@ -88,7 +88,8 @@ std::optional<Options> parse(const std::vector<std::string_view>& args) {
         return std::nullopt;
       }
     } else if (arg == "--board" && i + 1 < args.size()) {
-      options.board = args[++i];
+      options.board = std::string(args[++i]);
+      if (options.board->empty()) return std::nullopt;
     } else if (arg == "--gdb" && i + 1 < args.size()) {
       if (!parse_number(args[++i], options.gdb_port.emplace())) return std::nullopt;
     } else if (!arg.starts_with('-') && options.path.empty()) {
@@ -97,7 +98,7 @@ std::optional<Options> parse(const std::vector<std::string_view>& args) {
       return std::nullopt;
     }
   }
-  if (options.path.empty() || ((options.cores || options.core) && !options.board.empty())) {
+  if (options.path.empty() || ((options.cores || options.core) && options.board)) {
     return std::nullopt;
   }
   return options;
@@ -135,7 +136,7 @@ int run(const Options& options) {
           }};
   std::unique_ptr<Board> created;
   try {
-    if (options.board.empty()) {
+    if (!options.board) {
       // An M4 is like the one in QEMU's model of Arm's MPS2 AN386 board, which makes
       // comparing the two easy. An M33 has all its options, as on QEMU's AN505, and runs in
       // Secure state.
@@ -152,7 +153,7 @@ int run(const Options& options) {
       created = std::make_unique<Board>(GenericBoard::describe({.core = core, .cores = cores}),
                                         std::move(board_options));
     } else {
-      created = std::make_unique<Board>(load_board(options.board), std::move(board_options));
+      created = std::make_unique<Board>(load_board(*options.board), std::move(board_options));
     }
   } catch (const BoardFileError& error) {
     std::fprintf(stderr, "fluffy: %s\n", error.what());
@@ -175,7 +176,11 @@ int run(const Options& options) {
   if (options.gdb_port) {
     GdbSession::Target target{.system = board.system(),
                               .cores = {},
-                              .reset = [&] { board.reset(); },
+                              .reset =
+                                  [&] {
+                                    semihosting.reset();
+                                    board.reset();
+                                  },
                               .exit_code = [&] { return semihosting.exit_code(); }};
     for (unsigned i = 0; i < board.cores(); ++i)
       target.cores.push_back({&board.cpu(i), board.port(i)});
@@ -193,13 +198,20 @@ int run(const Options& options) {
       std::fprintf(stderr, "fluffy: %s\n", failure.c_str());
       return kCannotRun;
     }
+    const auto exit_status = [](std::uint32_t code) {
+      return code != 0 && (code & 0xFF) == 0 ? 1 : static_cast<int>(code & 0xFF);
+    };
     const auto code = semihosting.exit_code();
-    if (code || !session.detached()) return code ? static_cast<int>(*code & 0xFF) : 0;
+    if (code || !session.detached()) return code ? exit_status(*code) : 0;
     std::fprintf(stderr, "fluffy: GDB has detached, so the firmware runs on\n");
   }
 
+  const Cycle start = board.system().now();
+  const Cycle until =
+      !options.max_cycles || *options.max_cycles >= kNever - start ? kNever
+                                                                   : start + *options.max_cycles;
   const auto started = std::chrono::steady_clock::now();
-  const StopReason reason = board.system().run(options.max_cycles);
+  const StopReason reason = board.system().run(until);
   const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - started;
   std::fflush(stdout);
 
@@ -207,32 +219,48 @@ int run(const Options& options) {
   if (options.stats) {
     std::uint64_t instructions = 0;
     for (unsigned i = 0; i < board.cores(); ++i) instructions += board.cpu(i).instructions();
+    const double mips =
+        elapsed.count() > 0.0 ? static_cast<double>(instructions) / elapsed.count() / 1e6 : 0.0;
     std::fprintf(stderr, "%llu instructions, %llu cycles, %.1f million instructions per second\n",
                  static_cast<unsigned long long>(instructions),
-                 static_cast<unsigned long long>(board.system().now()),
-                 static_cast<double>(instructions) / elapsed.count() / 1e6);
+                 static_cast<unsigned long long>(board.system().now()), mips);
   }
-  if (const auto code = semihosting.exit_code()) return static_cast<int>(*code & 0xFF);
+  if (const auto code = semihosting.exit_code()) {
+    return *code != 0 && (*code & 0xFF) == 0 ? 1 : static_cast<int>(*code & 0xFF);
+  }
   if (reason == StopReason::Limit) {
     std::fprintf(stderr, "fluffy: cycle limit reached at pc 0x%08X\n", cpu.reg(15));
     return kLimitReached;
   }
+  bool any_locked_up = false;
+  Addr report_pc = cpu.reg(15);
+  for (unsigned i = 0; i < board.cores(); ++i) {
+    if (board.cpu(i).locked_up()) {
+      any_locked_up = true;
+      report_pc = board.cpu(i).reg(15);
+      break;
+    }
+  }
   std::fprintf(stderr, "fluffy: firmware %s at pc 0x%08X\n",
-               cpu.locked_up() ? "locked up" : "is asleep with nothing to wake it", cpu.reg(15));
+               any_locked_up ? "locked up" : "is asleep with nothing to wake it", report_pc);
   return kFirmwareStuck;
 }
 
 int svd(std::vector<std::string_view> args) {
-  std::string output;
-  for (std::size_t i = 0; i + 1 < args.size(); ++i) {
+  std::optional<std::string> output;
+  for (std::size_t i = 0; i < args.size(); ++i) {
     if (args[i] == "-o") {
-      output = args[i + 1];
+      if (output || i + 1 >= args.size() || args[i + 1].empty()) {
+        std::fputs(kUsage, stderr);
+        return 2;
+      }
+      output = std::string(args[i + 1]);
       args.erase(args.begin() + static_cast<std::ptrdiff_t>(i),
                  args.begin() + static_cast<std::ptrdiff_t>(i) + 2);
       break;
     }
   }
-  if (args.empty() || args.size() > 3 || (args.size() == 1 && !output.empty())) {
+  if (args.empty() || args.size() > 3 || (args.size() == 1 && output)) {
     std::fputs(kUsage, stderr);
     return 2;
   }
@@ -253,14 +281,14 @@ int svd(std::vector<std::string_view> args) {
     }
     const std::string prefix = args.size() == 3 ? std::string(args[2]) : peripheral->name + "_";
     const std::string header = svd_to_c(*peripheral, prefix);
-    if (output.empty()) {
+    if (!output) {
       std::fputs(header.c_str(), stdout);
       return 0;
     }
-    std::ofstream file(output, std::ios::binary);
+    std::ofstream file(*output, std::ios::binary);
     file << header;
     if (!file.flush()) {
-      std::fprintf(stderr, "fluffy: cannot write %s\n", output.c_str());
+      std::fprintf(stderr, "fluffy: cannot write %s\n", output->c_str());
       return kCannotRun;
     }
     return 0;
@@ -273,7 +301,9 @@ int svd(std::vector<std::string_view> args) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::vector<std::string_view> args(argv + 1, argv + argc);
+  const std::vector<std::string_view> args =
+      argc > 1 ? std::vector<std::string_view>(argv + 1, argv + argc)
+               : std::vector<std::string_view>{};
   if (args.size() == 1 && args[0] == "--version") {
     std::puts("fluffy " FLUFFY_VERSION);
     return 0;

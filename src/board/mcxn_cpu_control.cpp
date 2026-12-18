@@ -12,8 +12,8 @@ bool running(std::uint32_t control) { return (control & (kClockEnable | kReset))
 
 }  // namespace
 
-McxnCpuControl::McxnCpuControl(Cpu& cpu0, Cpu& cpu1, PortId cpu1_port)
-    : cpu0_(cpu0), cpu1_(cpu1), cpu1_port_(cpu1_port) {
+McxnCpuControl::McxnCpuControl(Cpu& cpu0, Cpu& cpu1, PortId cpu1_port, std::uint32_t wait_states)
+    : Peripheral(wait_states), cpu0_(cpu0), cpu1_(cpu1), cpu1_port_(cpu1_port) {
   control_ = &add_register({.name = "CPUCTRL",
                             .offset = 0x800,
                             .reset = kClockEnable | kReset,

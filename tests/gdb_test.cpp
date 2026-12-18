@@ -115,11 +115,11 @@ TEST_F(Gdb, StopsAtTheFirstInstruction) {
 
 TEST_F(Gdb, BreakpointOnTheSecondCore) {
   EXPECT_EQ(send("Z0,c4,2"), "OK");
-  EXPECT_EQ(send("c"), "T05thread:2;");
+  EXPECT_EQ(send("c"), "T05thread:2;swbreak:;");
   EXPECT_EQ(send("qC"), "QC2");
   EXPECT_EQ(send("p3"), hex_word(1));
   EXPECT_EQ(send("pf"), hex_word(0xC4));
-  EXPECT_EQ(send("c"), "T05thread:2;");  // Steps over the breakpoint, round the loop once.
+  EXPECT_EQ(send("c"), "T05thread:2;swbreak:;");  // Steps over the breakpoint, round the loop once.
   EXPECT_EQ(send("p3"), hex_word(2));
   EXPECT_EQ(send("m20000100,4"), hex_word(1));
   // The other core has been running all along.
@@ -129,7 +129,7 @@ TEST_F(Gdb, BreakpointOnTheSecondCore) {
 
 TEST_F(Gdb, StepsOneCore) {
   EXPECT_EQ(send("Z0,c2,2"), "OK");
-  EXPECT_EQ(send("c"), "T05thread:2;");
+  EXPECT_EQ(send("c"), "T05thread:2;swbreak:;");
   EXPECT_EQ(send("z0,c2,2"), "OK");
   EXPECT_EQ(send("vCont;s:2;c"), "T05thread:2;");
   EXPECT_EQ(send("pf"), hex_word(0xC4));
@@ -202,7 +202,7 @@ TEST(GdbFpu, FloatingPointRegisters) {
 TEST_F(Gdb, MonitorCommands) {
   EXPECT_EQ(send("M20000200,4:" + hex_word(0xCAFE)), "OK");
   EXPECT_EQ(send("Z0,c4,2"), "OK");
-  EXPECT_EQ(send("c"), "T05thread:2;");
+  EXPECT_EQ(send("c"), "T05thread:2;swbreak:;");
   EXPECT_EQ(send("z0,c4,2"), "OK");
   EXPECT_EQ(send("qRcmd,7265736574"), "OK");  // reset
   EXPECT_EQ(send("?"), "T05thread:1;");
@@ -214,13 +214,27 @@ TEST_F(Gdb, MonitorCommands) {
 
 TEST_F(Gdb, DetachResumesEveryCore) {
   EXPECT_EQ(send("Z0,c4,2"), "OK");
-  EXPECT_EQ(send("c"), "T05thread:2;");
-  EXPECT_EQ(send("z0,c4,2"), "OK");
+  EXPECT_EQ(send("c"), "T05thread:2;swbreak:;");
+  // Detaching even with breakpoints still installed must clear them so cores run freely.
   EXPECT_EQ(send("D"), "OK");
   EXPECT_TRUE(session_.finished());
   EXPECT_TRUE(session_.detached());
   board_.system().run(board_.system().now() + 1000);
   EXPECT_GT(board_.cpu(1).reg(3), 10U);
+}
+
+TEST_F(Gdb, ProtocolValidationAndPointNormalization) {
+  EXPECT_EQ(send("X20000200,1:A}"), "E01");
+  EXPECT_EQ(send("Z2,20000200,0"), "E01");
+  EXPECT_EQ(send("Z0,c5,2"), "OK");
+  EXPECT_EQ(send("z0,c4,2"), "OK");
+  EXPECT_EQ(send("vCont;s:1;bogus"), "E01");
+}
+
+TEST_F(Gdb, ReadsSystemControlSpaceRegisters) {
+  // Cortex-M0+ CPUID at 0xE000ED00 and VTOR at 0xE000ED08.
+  EXPECT_EQ(send("me000ed00,4"), hex_word(0x410CC601));
+  EXPECT_EQ(send("me000ed08,4"), hex_word(0x00000000));
 }
 
 }  // namespace

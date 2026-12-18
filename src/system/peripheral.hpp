@@ -59,7 +59,10 @@ class Register {
   [[nodiscard]] const RegisterSpec& spec() const { return spec_; }
   // Direct access for the peripheral itself, ignoring access types.
   [[nodiscard]] std::uint32_t value() const { return value_; }
-  void set(std::uint32_t value) { value_ = value; }
+  void set(std::uint32_t value) {
+    const unsigned bits = static_cast<unsigned>(spec_.size) * 8;
+    value_ = bits == 32 ? value : value & ((1U << bits) - 1);
+  }
 
  private:
   friend class Peripheral;

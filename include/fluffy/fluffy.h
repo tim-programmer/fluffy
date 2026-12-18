@@ -8,8 +8,8 @@
  * - Functions return FLUFFY_OK or an error code, and fluffy_message() says more about the
  *   last error. Nothing is thrown, and nothing aborts, whatever the arguments.
  * - Callbacks run on the thread that called fluffy_run, with the system at the exact cycle
- *   of the access or instruction. They may call any function here except fluffy_open and
- *   fluffy_close, including ones that change the memory map.
+ *   of the access or instruction. They may call any function here except fluffy_open,
+ *   fluffy_close, fluffy_run and fluffy_reset, including ones that change the memory map.
  * - A hook slows down only the addresses it covers.
  * - One fluffy instance must not be used by two threads at once. Instances are independent.
  */
@@ -25,7 +25,9 @@
 extern "C" {
 #endif
 
-#if defined(_WIN32) && defined(FLUFFY_BUILDING)
+#if defined(FLUFFY_STATIC)
+#define FLUFFY_API
+#elif defined(_WIN32) && defined(FLUFFY_BUILDING)
 #define FLUFFY_API __declspec(dllexport)
 #elif defined(_WIN32)
 #define FLUFFY_API __declspec(dllimport)
@@ -34,8 +36,10 @@ extern "C" {
 #endif
 
 /* Bumped when something is added. Older programs keep working. Version 2 adds coprocessors,
- * custom instructions and the IDAU. */
-#define FLUFFY_API_VERSION 2u
+ * custom instructions and the IDAU. Version 3 adds reset-request and fault hooks, system-space
+ * access hooks and reads, instruction PC on access/problem reports, MMIO bus faults, per-core
+ * options and sliced multi-core execution. */
+#define FLUFFY_API_VERSION 3u
 
 typedef struct fluffy_system fluffy_system;
 
@@ -71,6 +75,11 @@ typedef enum fluffy_core_type {
 #define FLUFFY_FEATURE_FPU 2u
 #define FLUFFY_FEATURE_DSP 4u
 #define FLUFFY_FEATURE_TRUSTZONE 8u
+/* Version 3 core-specific feature flags. */
+#define FLUFFY_FEATURE_SLOW_MULTIPLIER 16u /* Cortex-M0+: 32-cycle multiplier. */
+#define FLUFFY_FEATURE_NO_VTOR 32u         /* Cortex-M0+: omit VTOR. */
+#define FLUFFY_FEATURE_NO_UNPRIVILEGED 64u /* Cortex-M0+: omit unprivileged Thread mode. */
+#define FLUFFY_FEATURE_BITBAND 128u        /* Cortex-M4: bit-band alias regions. */
 
 /* How the system's implementation-defined attribution unit marks a range of memory for a core
  * with TrustZone. Memory no region covers is Non-secure, so the SAU decides. */
@@ -87,6 +96,25 @@ typedef struct fluffy_idau_region {
   uint32_t security; /* fluffy_security */
   int32_t region;    /* What TT reports as IREGION, or -1 for none. */
 } fluffy_idau_region;
+
+/* Version 3: per-core configuration, for heterogeneous multi-core systems and core options
+ * without a board file. Set `size` to sizeof(fluffy_core_options). */
+typedef struct fluffy_core_options {
+  uint32_t size;
+  uint32_t core_type;           /* fluffy_core_type */
+  uint32_t features;            /* FLUFFY_FEATURE_* */
+  uint32_t irqs;                /* External interrupt lines. 0 means 32. */
+  uint32_t priority_bits;       /* 0 means the core's default (2 for M0+, 4 otherwise). */
+  uint32_t vector_table;        /* VTOR at reset. */
+  uint32_t cpuid;               /* 0 means the core's default CPUID (0xE000ED00). */
+  uint32_t systick_calib;       /* Value read from SYST_CALIB (0xE000E01C). */
+  uint32_t io_port_base;        /* Cortex-M0+ single-cycle I/O port base. */
+  uint32_t io_port_size;        /* Cortex-M0+ single-cycle I/O port size. 0 for none. */
+  uint32_t coprocessors;        /* Cortex-M33: bitmask for coprocessors 0..7. */
+  uint32_t custom_instructions; /* Cortex-M33: bitmask for CDE coprocessors 0..7. */
+  const fluffy_idau_region* idau;
+  uint32_t idau_count;
+} fluffy_core_options;
 
 typedef struct fluffy_options {
   uint32_t size;
@@ -112,6 +140,21 @@ typedef struct fluffy_options {
   /* With FLUFFY_FEATURE_TRUSTZONE: the IDAU's regions, `idau_count` of them, copied. */
   const fluffy_idau_region* idau;
   uint32_t idau_count;
+  /* Version 3: per-core configuration array (1 to 8 entries). When `core_options_count > 0`,
+   * each entry describes one core and overrides the single-core fields above. Cannot be
+   * combined with `board_file`. */
+  const fluffy_core_options* core_options;
+  uint32_t core_options_count;
+  /* Version 3: uniform core fields when `core_options_count == 0` and `board_file == NULL`. */
+  uint32_t priority_bits; /* 0 means the core's default (2 for M0+, 4 otherwise). */
+  uint32_t cpuid;         /* 0 means the core's default CPUID. */
+  uint32_t systick_calib; /* Value read from SYST_CALIB (0xE000E01C). */
+  uint32_t io_port_base;  /* Cortex-M0+ single-cycle I/O port base. */
+  uint32_t io_port_size;  /* Cortex-M0+ single-cycle I/O port size. 0 for none. */
+  /* Version 3: multi-core execution slice in cycles. 0 (the default) interleaves cores
+   * cycle-accurately; a positive value lets each core run up to the next slice boundary per
+   * turn for faster, deterministic multi-core execution. */
+  uint32_t core_slice_cycles;
 } fluffy_options;
 
 /* Builds a system. On failure *out is null. */
@@ -120,6 +163,9 @@ FLUFFY_API int fluffy_open(const fluffy_options* options, fluffy_system** out);
 FLUFFY_API void fluffy_close(fluffy_system* f);
 /* Resets the cores and peripherals, as a core can through AIRCR. Memory is left alone. */
 FLUFFY_API int fluffy_reset(fluffy_system* f);
+/* Version 3: holds a core in reset (held != 0) or releases it to start from its reset vector
+ * (held == 0). Secondary cores start held in reset. */
+FLUFFY_API int fluffy_core_set_reset(fluffy_system* f, uint32_t core, int held);
 
 /* Makes `handler` coprocessor `number` of a core, which the core must have: see
  * fluffy_options.coprocessors, or a board file's [core] coprocessors and custom-instructions.
@@ -141,11 +187,17 @@ FLUFFY_API int fluffy_coprocessor_attach(fluffy_system* f, uint32_t core, uint32
 
 /* Memory owned by Fluffy, filled with zero. */
 FLUFFY_API int fluffy_mem_map(fluffy_system* f, uint32_t address, uint64_t size, uint32_t perms);
+/* Version 3: same as fluffy_mem_map, with explicit wait states (0 to 255). */
+FLUFFY_API int fluffy_mem_map_ex(fluffy_system* f, uint32_t address, uint64_t size, uint32_t perms,
+                                 uint32_t wait_states);
 /* Memory owned by the caller, which must outlive the mapping. Fluffy reads and writes it
  * directly. Change it during a run only through fluffy_mem_write, so that cached
  * instructions are forgotten. */
 FLUFFY_API int fluffy_mem_map_ptr(fluffy_system* f, uint32_t address, uint64_t size, uint32_t perms,
                                   void* memory);
+/* Version 3: same as fluffy_mem_map_ptr, with explicit wait states (0 to 255). */
+FLUFFY_API int fluffy_mem_map_ptr_ex(fluffy_system* f, uint32_t address, uint64_t size,
+                                     uint32_t perms, void* memory, uint32_t wait_states);
 
 /* Device registers made of two functions. `offset` is from `address`, and `bytes` is 1, 2 or
  * 4. Reads return the value in the low bits. Either function may be null: reads then return
@@ -157,6 +209,9 @@ typedef void (*fluffy_mmio_write_fn)(fluffy_system* f, uint32_t offset, uint32_t
 FLUFFY_API int fluffy_mmio_map(fluffy_system* f, uint32_t address, uint64_t size,
                                fluffy_mmio_read_fn read, void* read_user,
                                fluffy_mmio_write_fn write, void* write_user);
+/* Inside an MMIO read or write callback: makes this access fail with a bus error.
+ * Returns FLUFFY_ERROR_STATE if called outside an MMIO callback. */
+FLUFFY_API int fluffy_mmio_fault(fluffy_system* f);
 
 /* Unmaps any part of the range that is mapped. */
 FLUFFY_API int fluffy_mem_unmap(fluffy_system* f, uint32_t address, uint64_t size);
@@ -168,6 +223,10 @@ FLUFFY_API int fluffy_mem_protect(fluffy_system* f, uint32_t address, uint64_t s
  * Device registers cannot be reached this way. */
 FLUFFY_API int fluffy_mem_read(fluffy_system* f, uint32_t address, void* out, size_t size);
 FLUFFY_API int fluffy_mem_write(fluffy_system* f, uint32_t address, const void* in, size_t size);
+/* Side-effect-free read of a word-aligned register in a core's private system space
+ * (0xE0000000 to 0xE00FFFFF: SCB, NVIC, SysTick, MPU, SAU, FPU). */
+FLUFFY_API int fluffy_sysreg_read(fluffy_system* f, uint32_t core, uint32_t address,
+                                  uint32_t* value);
 
 /* --- Registers --- */
 
@@ -185,7 +244,9 @@ typedef enum fluffy_reg {
   FLUFFY_REG_FPSCR = 64,
 } fluffy_reg;
 
-/* Writes are allowed between instructions: before or after a run, or in a code hook. */
+/* Reading FLUFFY_REG_PC inside a callback (MMIO, access, problem, fault or reset-request)
+ * returns the PC of the instruction making the access or causing the event.
+ * Writes are allowed between instructions: before or after a run, or in a code hook. */
 FLUFFY_API int fluffy_reg_read(fluffy_system* f, uint32_t core, uint32_t reg, uint32_t* value);
 FLUFFY_API int fluffy_reg_write(fluffy_system* f, uint32_t core, uint32_t reg, uint32_t value);
 
@@ -203,6 +264,9 @@ FLUFFY_API int fluffy_hook_code(fluffy_system* f, uint32_t begin, uint64_t end, 
 #define FLUFFY_ACCESS_READ 1u
 #define FLUFFY_ACCESS_WRITE 2u
 #define FLUFFY_ACCESS_FETCH 4u
+/* Version 3: combine with READ/WRITE to also observe accesses to a core's private system
+ * space (0xE0000000 and up, such as VTOR). */
+#define FLUFFY_ACCESS_SYSTEM 8u
 
 typedef struct fluffy_access {
   uint32_t size;
@@ -213,10 +277,11 @@ typedef struct fluffy_access {
   uint32_t value; /* Written or read. */
   uint32_t fault; /* Nonzero if it faulted. */
   uint64_t cycle; /* In which it was granted. */
+  uint32_t pc;    /* Version 3: instruction that made the access. */
 } fluffy_access;
 
-/* After each access over the bus to [begin, end) of the given kinds, by any core. Accesses
- * to the core's private space (0xE0000000 and up) are not seen. */
+/* After each access over the bus to [begin, end) of the given kinds, by any core. Add
+ * FLUFFY_ACCESS_SYSTEM to `kinds` to also see accesses to private space (0xE0000000+). */
 typedef void (*fluffy_access_fn)(fluffy_system* f, const fluffy_access* access, void* user);
 FLUFFY_API int fluffy_hook_access(fluffy_system* f, uint32_t kinds, uint32_t begin, uint64_t end,
                                   fluffy_access_fn hook, void* user, fluffy_hook* out);
@@ -237,6 +302,7 @@ typedef struct fluffy_problem {
   uint32_t value;  /* Written, for writes. */
   uint32_t faults; /* Nonzero if it faults when left to the default. */
   uint64_t cycle;
+  uint32_t pc; /* Version 3: instruction that made the access. */
 } fluffy_problem;
 
 typedef enum fluffy_resolution {
@@ -256,6 +322,71 @@ FLUFFY_API int fluffy_hook_problem(fluffy_system* f, fluffy_problem_fn hook, voi
 typedef void (*fluffy_exception_fn)(fluffy_system* f, uint32_t core, uint32_t number, void* user);
 FLUFFY_API int fluffy_hook_exception(fluffy_system* f, fluffy_exception_fn hook, void* user,
                                      fluffy_hook* out);
+
+/* Version 3: called when software writes AIRCR.SYSRESETREQ or when a core enters Lockup.
+ * While at least one reset-request hook is attached, Fluffy does not reset the system itself;
+ * the core waits until the caller invokes fluffy_reset(). */
+typedef enum fluffy_reset_cause {
+  FLUFFY_RESET_SYSRESETREQ = 0,
+  FLUFFY_RESET_LOCKUP = 1,
+} fluffy_reset_cause;
+
+typedef struct fluffy_reset_request {
+  uint32_t size;
+  uint32_t core;
+  uint32_t cause; /* fluffy_reset_cause */
+  uint32_t pc;    /* Instruction that requested the reset or caused lockup. */
+  uint64_t cycle;
+} fluffy_reset_request;
+
+typedef void (*fluffy_reset_request_fn)(fluffy_system* f, const fluffy_reset_request* request,
+                                        void* user);
+FLUFFY_API int fluffy_hook_reset_request(fluffy_system* f, fluffy_reset_request_fn hook,
+                                         void* user, fluffy_hook* out);
+
+/* Version 3: called when a fault is raised on any core, before its exception is taken. */
+typedef enum fluffy_fault_cause {
+  FLUFFY_FAULT_UNDEFINED = 0,
+  FLUFFY_FAULT_INVALID_STATE = 1,
+  FLUFFY_FAULT_INVALID_PC = 2,
+  FLUFFY_FAULT_NO_COPROCESSOR = 3,
+  FLUFFY_FAULT_UNALIGNED = 4,
+  FLUFFY_FAULT_DIVIDE_BY_ZERO = 5,
+  FLUFFY_FAULT_INSTRUCTION_ACCESS = 6,
+  FLUFFY_FAULT_DATA_ACCESS = 7,
+  FLUFFY_FAULT_STACK_ACCESS = 8,
+  FLUFFY_FAULT_UNSTACK_ACCESS = 9,
+  FLUFFY_FAULT_INSTRUCTION_BUS = 10,
+  FLUFFY_FAULT_DATA_BUS = 11,
+  FLUFFY_FAULT_STACK_BUS = 12,
+  FLUFFY_FAULT_UNSTACK_BUS = 13,
+  FLUFFY_FAULT_LAZY_ACCESS = 14,
+  FLUFFY_FAULT_LAZY_BUS = 15,
+  FLUFFY_FAULT_BREAKPOINT = 16,
+  FLUFFY_FAULT_STACK_OVERFLOW = 17,
+  FLUFFY_FAULT_INVALID_ENTRY = 18,
+  FLUFFY_FAULT_INVALID_INTEGRITY = 19,
+  FLUFFY_FAULT_INVALID_RETURN = 20,
+  FLUFFY_FAULT_ATTRIBUTION = 21,
+  FLUFFY_FAULT_INVALID_TRANSITION = 22,
+  FLUFFY_FAULT_LAZY_STATE = 23,
+  FLUFFY_FAULT_SECURE_NO_COPROCESSOR = 24,
+  FLUFFY_FAULT_VECTOR_BUS = 25,
+  FLUFFY_FAULT_SVC_PRIORITY = 26,
+} fluffy_fault_cause;
+
+typedef struct fluffy_fault {
+  uint32_t size;
+  uint32_t core;
+  uint32_t cause;   /* fluffy_fault_cause */
+  uint32_t address; /* Bus/MPU/SAU fault address, or 0. */
+  uint32_t pc;      /* Faulting instruction. */
+  uint64_t cycle;
+} fluffy_fault;
+
+typedef void (*fluffy_fault_fn)(fluffy_system* f, const fluffy_fault* fault, void* user);
+FLUFFY_API int fluffy_hook_fault(fluffy_system* f, fluffy_fault_fn hook, void* user,
+                                 fluffy_hook* out);
 
 /* Allowed inside the hook being removed. */
 FLUFFY_API int fluffy_hook_remove(fluffy_system* f, fluffy_hook hook);

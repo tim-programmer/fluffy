@@ -42,6 +42,8 @@ struct CoreConfig {
   // first megabyte of SRAM and of peripherals as a word.
   bool bitband = false;
   std::uint32_t vector_table = 0;  // VTOR at reset.
+  std::uint32_t cpuid = 0;         // Non-zero overrides CPUID (0xE000ED00).
+  std::uint32_t systick_calib = 0; // Value returned by SYST_CALIB (0xE000E01C).
   // M0+ only: the single-cycle I/O port. Single loads and stores there take one cycle, not
   // two. A size of zero means there is none.
   std::uint32_t io_port_base = 0;

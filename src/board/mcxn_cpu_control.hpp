@@ -22,7 +22,7 @@ namespace fluffy {
 // The rest of SYSCON is left to the board's policy for unmodelled registers.
 class McxnCpuControl final : public Peripheral {
  public:
-  McxnCpuControl(Cpu& cpu0, Cpu& cpu1, PortId cpu1_port);
+  McxnCpuControl(Cpu& cpu0, Cpu& cpu1, PortId cpu1_port, std::uint32_t wait_states = 0);
 
  private:
   void on_reset() override;

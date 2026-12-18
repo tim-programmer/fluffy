@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "board/svd.hpp"
+#include "board/xml.hpp"
 #include "board/toml.hpp"
 
 namespace fluffy {
@@ -372,6 +373,11 @@ TEST(BoardFile, HostTypes) {
   EXPECT_NE(board.device("c"), nullptr);
   EXPECT_THROW(Board(parse_board("[[peripheral]]\nname = \"c\"\ntype = \"what\"\nbase = 0\n"), {}),
                BoardFileError);
+
+  const BoardSpec custom = parse_board(
+      "[core]\ntype = \"cortex-m0plus\"\ncpuid = 0x410CC600\nsystick-calib = 0x40001234\n");
+  EXPECT_EQ(custom.core.cpuid, 0x410CC600U);
+  EXPECT_EQ(custom.core.systick_calib, 0x40001234U);
 }
 
 }  // namespace
@@ -570,6 +576,65 @@ size = 0x100
                         FLUFFY_SOURCE_DIR "/examples/vendor-timer"),
             {}),
       BoardFileError);
+}
+
+TEST(Board, HardensTomlXmlSvdAndBoardSpecEdgeCases) {
+  // Deeply nested TOML must return an error, not overflow the stack.
+  std::string deep = "a = ";
+  deep.append(200, '[');
+  deep.append(200, ']');
+  EXPECT_TRUE(std::holds_alternative<toml::Error>(toml::parse(deep)));
+
+  // Duplicate table after [[array]] must be rejected.
+  const auto dup = toml::parse("[core]\ntype = \"cortex-m0plus\"\n[[memory]]\nname = \"a\"\n"
+                               "[core]\nirqs = 16\n");
+  EXPECT_TRUE(std::holds_alternative<toml::Error>(dup));
+
+  // Quoted dotted key must not collide with nested table.
+  const auto dotted = toml::parse("[\"a.b\"]\nx = 1\n[a.b]\ny = 2\n");
+  EXPECT_TRUE(std::holds_alternative<toml::Value>(dotted));
+
+  // BoardSpec must reject size = 4 GB (no truncation to 0), non-power-of-two banks, and bad IDAU.
+  EXPECT_THROW((void)parse_board("[[memory]]\nname = \"m\"\nbase = 0\nsize = 0x100000000\n"),
+               BoardFileError);
+  EXPECT_THROW((void)parse_board("[[memory]]\nname = \"m\"\nbase = 0\nsize = 0x1000\nbanks = 3\n"),
+               BoardFileError);
+  EXPECT_THROW((void)parse_board(
+                   "[core]\ntype = \"cortex-m33\"\ntrustzone = true\n"
+                   "[[idau]]\nbase = 0xF0000000\nsize = 0x20000000\nsecurity = \"secure\"\n"),
+               BoardFileError);
+
+  // XML overlapping comment/PI delimiters and NUL/surrogate refs must fail; UTF-8 BOM passes.
+  EXPECT_TRUE(std::holds_alternative<xml::Error>(xml::parse("<!--><root/>")));
+  EXPECT_TRUE(std::holds_alternative<xml::Error>(xml::parse("<?><root/>")));
+  EXPECT_TRUE(std::holds_alternative<xml::Error>(xml::parse("<r>&#0;</r>")));
+  EXPECT_TRUE(std::holds_alternative<xml::Error>(xml::parse("<r>&#xD800;</r>")));
+  EXPECT_TRUE(std::holds_alternative<xml::Element>(xml::parse("\xEF\xBB\xBF<root/>")));
+
+  // SVD UINT64_MAX dimIndex, 64-bit register resetValue, and cluster explosion must not hang/crash.
+  const std::string max_dim =
+      "<device><peripherals><peripheral><name>P</name><baseAddress>0</baseAddress><registers>"
+      "<register><name>R%s</name><addressOffset>0</addressOffset><dim>1</dim><dimIncrement>4</dimIncrement>"
+      "<dimIndex>0xFFFFFFFFFFFFFFFF-0xFFFFFFFFFFFFFFFF</dimIndex></register>"
+      "</registers></peripheral></peripherals></device>";
+  EXPECT_NO_THROW((void)parse_svd(max_dim));
+
+  const std::string wide_reg =
+      "<device><peripherals><peripheral><name>P</name><baseAddress>0</baseAddress><registers>"
+      "<register><name>BIG</name><addressOffset>0</addressOffset><size>64</size>"
+      "<resetValue>0x100000000</resetValue><resetMask>0xFFFFFFFFFFFFFFFF</resetMask></register>"
+      "</registers></peripheral></peripherals></device>";
+  const SvdDevice wide_dev = parse_svd(wide_reg);
+  ASSERT_EQ(wide_dev.peripherals.size(), 1U);
+  EXPECT_TRUE(wide_dev.peripherals[0].registers.empty());
+  EXPECT_EQ(wide_dev.peripherals[0].skipped.size(), 1U);
+
+  const std::string bad_range =
+      "<device><peripherals><peripheral><name>P</name><baseAddress>0</baseAddress><registers>"
+      "<register><name>R</name><addressOffset>0</addressOffset><fields>"
+      "<field><name>F</name><bitRange>[-1:-2]</bitRange></field>"
+      "</fields></register></registers></peripheral></peripherals></device>";
+  EXPECT_THROW((void)parse_svd(bad_range), SvdError);
 }
 
 }  // namespace
