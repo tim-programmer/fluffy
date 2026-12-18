@@ -194,13 +194,16 @@ if(ARM_GCC)
       -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
   endif()
   # TrustZone: Secure and Non-secure code calling each other and faulting, as on the chip.
+  # These two print addresses and stacks that depend on the compiler, so their tests run the
+  # images that ran on the chip, kept in hw/captures. The images built here are for working
+  # on them, and for hw/mcxn947/capture.sh to replace those with.
   build_m33(mcxn947_security mcxn947_security ${CMAKE_CURRENT_SOURCE_DIR}/firmware/security_v8m.c
     -mcmse -DREAL_HW)
   set(capture ${PROJECT_SOURCE_DIR}/hw/captures/mcxn947-security.txt)
   if(EXISTS ${capture})
     add_test(NAME mcxn947_security COMMAND ${CMAKE_COMMAND}
       "-D COMMAND=$<TARGET_FILE:fluffy>;run;--board;${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml"
-      -D ELF=${CMAKE_CURRENT_BINARY_DIR}/mcxn947_security.elf -D EXPECTED_FILE=${capture}
+      -D ELF=${PROJECT_SOURCE_DIR}/hw/captures/mcxn947-security.elf -D EXPECTED_FILE=${capture}
       -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
   endif()
   # The floating-point state around TrustZone: FPCCR's banking, TS, CLRONRET, VLSTM and VLLDM.
@@ -209,7 +212,7 @@ if(ARM_GCC)
   if(EXISTS ${capture})
     add_test(NAME mcxn947_fpstate COMMAND ${CMAKE_COMMAND}
       "-D COMMAND=$<TARGET_FILE:fluffy>;run;--board;${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml"
-      -D ELF=${CMAKE_CURRENT_BINARY_DIR}/mcxn947_fpstate.elf -D EXPECTED_FILE=${capture}
+      -D ELF=${PROJECT_SOURCE_DIR}/hw/captures/mcxn947-fpstate.elf -D EXPECTED_FILE=${capture}
       -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
   endif()
 

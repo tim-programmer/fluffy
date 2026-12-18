@@ -18,6 +18,8 @@
 #   freertos     tests/firmware/freertos in Secure state, to mcxn947-freertos.txt
 #   freertos-tz  the same with the kernel in Non-secure state, to mcxn947-freertos-tz.txt
 # usage: capture.sh [n|system|security|fpstate|coprocessor|dual|timing|freertos|freertos-tz...]
+# security and fpstate print addresses and stack contents that depend on the compiler, so
+# the image itself is kept beside their output, as mcxn947-<name>.elf, for the tests to run.
 # The default is all of them, the FreeRTOS ones only if FREERTOS_KERNEL names a
 # FreeRTOS-Kernel directory.
 # LinkServer is LinkServer on the path unless LINKSERVER names another.
@@ -74,5 +76,11 @@ for what in ${*:-$all}; do
     cat "$work/log" >&2
     exit 1
   }
+  case $what in
+    # Without debug information, which holds this machine's paths. What is loaded is the same.
+    security | fpstate)
+      "${ARM_STRIP:-arm-none-eabi-strip}" --strip-debug -o "${out%.txt}.elf" "$work/program.elf"
+      ;;
+  esac
   echo "$what: $(tail -n 1 "$out")"
 done

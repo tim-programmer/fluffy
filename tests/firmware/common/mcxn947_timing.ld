@@ -17,6 +17,8 @@ SECTIONS
     *(.text*)
     KEEP(*(.init)) KEEP(*(.fini))
     *(.rodata*)
+    /* Older toolchains add this; here it cannot land where the probes load. */
+    KEEP(*(.eh_frame*))
     . = ALIGN(4);
     __probes = .; KEEP(*(.probes)) __probes_end = .;
     . = ALIGN(4);

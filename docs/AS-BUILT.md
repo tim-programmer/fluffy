@@ -186,6 +186,7 @@ the same area of code:
 | 2026-12-19 | Cores of different kinds are `[[core]]` tables, and `[core]` stays for cores that are alike | Existing board files keep working |
 | 2026-12-19 | The MCXN94x's CPU control is a built-in peripheral type, `mcxn-cpu-control` | Fluffy's own MCXN947 board needs it. Hosts can replace it, as any built-in type |
 | 2026-12-19 | Bus contention for fetches applies to Cortex-M0+ cores only | It is measured only on the RP2040, and on the M33 it made 200 single-core timing probes wrong |
+| 2026-12-19 | The MCXN947 security and floating-point state tests run the images that ran on the chip, kept in `hw/captures` without debug information | They print addresses and stacks that depend on the compiler, and CI's differs from the one the captures were made with |
 | 2026-12-19 | `fluffy_run` steps past `until` only if the last run stopped there at a breakpoint | Runs in slices of cycles could end at `until` and then run one instruction too many |
 
 ## Timing status
