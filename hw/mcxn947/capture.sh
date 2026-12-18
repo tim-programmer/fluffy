@@ -11,9 +11,13 @@
 #   coprocessor  tests/firmware/coprocessor_v8m.c, to mcxn947-coprocessor.txt
 #   fpstate      tests/firmware/fpstate_v8m.c, the floating-point state and TrustZone, to
 #                mcxn947-fpstate.txt
+#   dual         tests/firmware/dual_mcxn947.c, which starts the second core, to
+#                mcxn947-dual.txt
+#   timing       the timing probes of hw/nrf52/timing and hw/mcxn947/timing, run from RAMX,
+#                to mcxn947-timing.txt
 #   freertos     tests/firmware/freertos in Secure state, to mcxn947-freertos.txt
 #   freertos-tz  the same with the kernel in Non-secure state, to mcxn947-freertos-tz.txt
-# usage: capture.sh [n|system|security|fpstate|coprocessor|freertos|freertos-tz...]
+# usage: capture.sh [n|system|security|fpstate|coprocessor|dual|timing|freertos|freertos-tz...]
 # The default is all of them, the FreeRTOS ones only if FREERTOS_KERNEL names a
 # FreeRTOS-Kernel directory.
 # LinkServer is LinkServer on the path unless LINKSERVER names another.
@@ -23,7 +27,9 @@ tests=$here/../tests
 linkserver=${LINKSERVER:-LinkServer}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-all="system security fpstate coprocessor 1 2 3 4 5 6 7 8 9 10"
+# The timing probes copy themselves to RAMX, which LinkServer does not load.
+timing_flags="-DPRINT_RESULTS -DCOPY_PROBES -DMAX_PROBES=1024 -DNO_PENDSV_ENTRY"
+all="system security fpstate coprocessor dual timing 1 2 3 4 5 6 7 8 9 10"
 [ -n "${FREERTOS_KERNEL:-}" ] && all="$all freertos freertos-tz"
 for what in ${*:-$all}; do
   if [ "$what" = freertos ]; then
@@ -32,6 +38,16 @@ for what in ${*:-$all}; do
   elif [ "$what" = freertos-tz ]; then
     "$tests/firmware/freertos/build_tz.sh" "$FREERTOS_KERNEL" "$work/program.elf"
     out=$here/captures/mcxn947-freertos-tz.txt
+  elif [ "$what" = dual ]; then
+    "$tests/firmware/common/build_m33.sh" mcxn947 "$work/program.elf" \
+      "$tests/firmware/dual_mcxn947.c" "$tests/firmware/core1_v8m.S"
+    out=$here/captures/mcxn947-dual.txt
+  elif [ "$what" = timing ]; then
+    timing=$here/nrf52/timing
+    "$tests/firmware/common/build_m33.sh" mcxn947_timing "$work/program.elf" \
+      "$timing/timing.c" "$timing/probes.S" "$timing/call.S" "$timing/exceptions.S" \
+      "$here/mcxn947/timing/probes33.S" $timing_flags
+    out=$here/captures/mcxn947-timing.txt
   elif [ "$what" = coprocessor ]; then
     "$tests/firmware/common/build_m33.sh" mcxn947 "$work/program.elf" \
       "$tests/firmware/coprocessor_v8m.c" -DREAL_HW

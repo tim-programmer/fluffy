@@ -167,7 +167,7 @@ class System {
    public:
     PortMemory(System& system, PortId port) : system_(system), port_(port) {}
     DirectWindow window(Addr addr) override;
-    bool fetches_take_time() override;
+    bool fetches_take_time(bool contended) override;
 
    private:
     System& system_;

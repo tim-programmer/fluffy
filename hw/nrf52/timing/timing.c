@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Runs each probe in probes.S, with the DWT cycle counter running, and records what it
-// measured. The same program runs from RAM on an nRF52840 and on Fluffy.
+// measured. The same program runs from RAM on an nRF52840 and on Fluffy. Built with
+// PRINT_RESULTS, it also prints them, for the MCXN947 (hw/mcxn947/capture.sh).
 #include <stdint.h>
+#ifdef PRINT_RESULTS
+#include <stdio.h>
+#endif
 
 #define REG(address) (*(volatile uint32_t*)(address))
+#ifndef MAX_PROBES
 #define MAX_PROBES 320
+#endif
 
 struct probe {
   uint32_t (*run)(uint32_t* counter, uint32_t r1, uint32_t r2, uint32_t r3);
@@ -29,6 +35,14 @@ __attribute__((section(".arena.data"), aligned(64))) uint32_t probe_data[64];
 uint32_t call_probe(uint32_t (*run)(uint32_t*, uint32_t, uint32_t, uint32_t), uint32_t* data);
 
 int main(void) {
+#ifdef COPY_PROBES
+  // The probes are linked where they run, and loaded elsewhere: copy them there.
+  extern uint32_t __probes_text_start[], __probes_text_end[], __probes_text_load[];
+  for (uint32_t* p = __probes_text_start; p < __probes_text_end; ++p) {
+    *p = __probes_text_load[p - __probes_text_start];
+  }
+  __asm volatile("dsb\n isb");
+#endif
   REG(0xE000EDFC) |= 1u << 24;                    // DEMCR.TRCENA
   REG(0xE0001004) = 0;                            // CYCCNT
   REG(0xE0001000) |= 1;                           // DWT_CTRL.CYCCNTENA
@@ -45,5 +59,11 @@ int main(void) {
     r->cycles = call_probe(p->run, probe_data);
   }
   results.count = count;
+#ifdef PRINT_RESULTS
+  for (uint32_t i = 0; i < count && i < MAX_PROBES; ++i) {
+    printf("%-24.24s %lu\n", (const char*)results.records[i].name,
+           (unsigned long)results.records[i].cycles);
+  }
+#endif
   return 0;
 }

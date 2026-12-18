@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "board/mcxn_cpu_control.hpp"
 #include "board/svd.hpp"
 #include "board/uart.hpp"
 
@@ -14,9 +15,9 @@ namespace fluffy {
 Board::Board(const BoardSpec& spec, Options options)
     : spec_(spec), options_(std::move(options)), reset_([this] { reset(); }) {
   std::vector<CoreControl::Core> cores;
-  for (unsigned i = 0; i < spec_.cores; ++i) {
+  for (unsigned i = 0; i < core_count(spec_); ++i) {
     try {
-      cpus_.push_back(std::make_unique<Cpu>(spec_.core));
+      cpus_.push_back(std::make_unique<Cpu>(core_config(spec_, i)));
     } catch (const std::invalid_argument& error) {
       throw BoardFileError(0, std::string("[core]: ") + error.what());
     }
@@ -44,6 +45,13 @@ Board::Board(const BoardSpec& spec, Options options)
       }
       control_ = &system_.add_device<CoreControl>(cores, p.irqs.front());
       made = {control_, nullptr, {}};
+    } else if (p.type == "mcxn-cpu-control" && !options_.types.contains(p.type)) {
+      if (cores.size() != 2) {
+        throw BoardFileError(p.table.line, "mcxn-cpu-control needs a board with two cores");
+      }
+      auto& control =
+          system_.add_device<McxnCpuControl>(cpu(0), cpu(1), cores[1].port);
+      made = {&control, &control, {}};
     } else {
       made = make(p);
       if (made.interrupts.size() < p.irqs.size()) {
@@ -65,6 +73,7 @@ Board::Board(const BoardSpec& spec, Options options)
       peripherals_.push_back(made.peripheral);
     }
     system_.map_all(p.base, p.size, *made.device);
+    for (const Addr alias : p.aliases) system_.map_all(alias, p.size, *made.device);
     named_.push_back({p.name, p.base, p.size, made.device});
   }
 

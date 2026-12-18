@@ -146,27 +146,37 @@ FpSources fp_sources(const Op& op) {
 
 }  // namespace
 
-void Cpu::m4_fp_issue(const Op& op) {
+Cycle Cpu::m4_fp_issue(const Op& op) {
   const Cycle wanted = t_ - 1;
   Cycle start = std::max(wanted, m4_fpu_free_at_);
   const FpSources sources = fp_sources(op);
+  Cycle data = 0;  // When the S registers it needs are ready.
   for (const unsigned s : {sources.a, sources.b, sources.c}) {
-    if (s < 32) start = std::max(start, m4_s_ready_at_[s]);
+    if (s < 32) data = std::max(data, m4_s_ready_at_[s]);
   }
   if (sources.late < 32 && m4_s_ready_at_[sources.late] > 0) {
-    start = std::max(start, m4_s_ready_at_[sources.late] - 1);
+    data = std::max(data, m4_s_ready_at_[sources.late] - 1);
   }
+  // The Cortex-M33 hands an instruction to the FPU a cycle before the FP registers it
+  // needs are ready, unless the core is to read them.
+  const bool early = v8_ && op.kind != OpKind::VMovToCore && op.kind != OpKind::VMovPair &&
+                     op.kind != OpKind::VStr && op.kind != OpKind::VStm && data > start;
+  const Cycle fpu_start = std::max(start, data);
+  start = std::max(start, data - (early ? 1 : 0));
   if (op.kind == OpKind::VMrs) start = std::max(start, m4_fpscr_ready_at_);
   if (op.kind == OpKind::VStm) {  // Each register is read as it is stored.
     for (unsigned i = 0; i < op.imm && op.a + i < 32; ++i) {
       const Cycle ready = m4_s_ready_at_[op.a + i];
-      if (ready > 1 + i) start = std::max(start, ready - 1 - i);
+      // The Cortex-M33 needs each a cycle sooner.
+      const Cycle ahead = v8_ ? i : 1 + i;
+      if (ready > ahead) start = std::max(start, ready - ahead);
     }
   }
   if (start != wanted) {
     t_ = start + 1;
     m4_pending_ &= static_cast<std::uint8_t>(~kM4Pipelining);
   }
+  return early ? fpu_start : start;
 }
 
 void Cpu::m4_fp_done(const Op& op, Cycle issue) {
@@ -204,15 +214,19 @@ void Cpu::m4_fp_done(const Op& op, Cycle issue) {
     case OpKind::VRint:  // FPv5, on the Cortex-M33: estimated.
     case OpKind::VSel:
       break;
-    case OpKind::VCmp:
-      m4_fpscr_ready_at_ = issue + 1;
+    case OpKind::VCmp:  // The Cortex-M33's flags take a cycle more.
+      m4_fpscr_ready_at_ = issue + (v8_ ? 2 : 1);
+      if (v8_) m4_fpu_free_at_ = issue + 1;
       return;
     case OpKind::VMovImm:
     case OpKind::VMovFromCore:
       m4_s_ready_at_[op.a] = issue + 1;
       return;
     case OpKind::VMovPair:
-      if (op.imm == 0) m4_s_ready_at_[op.c] = m4_s_ready_at_[op.c + 1U] = issue + 1;
+      if (op.imm == 0) {
+        m4_s_ready_at_[op.c] = m4_s_ready_at_[op.c + 1U] = issue + 1;
+        if (v8_) m4_fpu_free_at_ = issue + 2;  // The Cortex-M33 takes 2 cycles to move them.
+      }
       return;
     case OpKind::VLdr:
     case OpKind::VLdm:  // Ready when loaded, which the core waits for.
@@ -235,8 +249,7 @@ void Cpu::execute_fp(const Op& op) {
     return;
   }
   if (!fp_check()) return;
-  m4_fp_issue(op);
-  const Cycle issue = t_ - 1;  // When the FPU starts it.
+  const Cycle issue = m4_fp_issue(op);  // When the FPU starts it.
   std::uint32_t& f = fpscr_;
   switch (op.kind) {
     case OpKind::VArith: {
@@ -375,7 +388,8 @@ void Cpu::execute_fp(const Op& op) {
         s_[op.c] = regs_[op.a];
         s_[op.c + 1U] = regs_[op.b];
       }
-      t_ += kPairExtra;
+      // To the FPU, the Cortex-M33 goes on while the FPU takes the second cycle.
+      if (!(v8_ && op.imm == 0)) t_ += kPairExtra;
       break;
     case OpKind::VMrs:
       if (op.a == 15) {

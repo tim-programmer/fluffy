@@ -216,8 +216,12 @@ void log(fluffy_model* model, const char* message) {
 int add_coprocessor(fluffy_model* model, std::uint32_t number, fluffy_coprocessor_fn handler,
                     void* user) {
   if (model == nullptr || handler == nullptr || number >= 8) return FLUFFY_MODEL_ERROR_ARGUMENT;
-  const CoreConfig& core = model->board.spec().core;
-  if ((core.coprocessors >> number & 1) == 0) return FLUFFY_MODEL_ERROR_ARGUMENT;
+  for (const unsigned n : model->spec.cores) {
+    if (n >= model->board.cores() ||
+        (model->board.cpu(n).config().coprocessors >> number & 1) == 0) {
+      return FLUFFY_MODEL_ERROR_ARGUMENT;
+    }
+  }
   try {
     fluffy::CallbackCoprocessor& coprocessor = model->coprocessors.emplace_back(handler, user);
     for (const unsigned n : model->spec.cores) model->board.cpu(n).attach(number, &coprocessor);

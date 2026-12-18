@@ -132,10 +132,16 @@ if(ARM_GCC)
   # (hw/mcxn947/capture.sh) on Fluffy's board for that.
   function(build_m33 layout name source)
     set(elf ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf)
+    set(more)  # Further sources, among the options.
+    foreach(option ${ARGN})
+      if(EXISTS ${option})
+        list(APPEND more ${option})
+      endif()
+    endforeach()
     add_custom_command(OUTPUT ${elf}
       COMMAND ${CMAKE_COMMAND} -E env ARM_GCC=${ARM_GCC}
               ${common}/build_m33.sh ${layout} ${elf} ${source} ${ARGN}
-      DEPENDS ${source} ${common}/build_m33.sh ${common}/startup.S ${common}/start_ram.S
+      DEPENDS ${source} ${more} ${common}/build_m33.sh ${common}/startup.S ${common}/start_ram.S
               ${common}/${layout}.ld ${common}/random_v7m.h
       VERBATIM)
     add_custom_target(firmware_${name} DEPENDS ${elf})
@@ -204,6 +210,33 @@ if(ARM_GCC)
     add_test(NAME mcxn947_fpstate COMMAND ${CMAKE_COMMAND}
       "-D COMMAND=$<TARGET_FILE:fluffy>;run;--board;${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml"
       -D ELF=${CMAKE_CURRENT_BINARY_DIR}/mcxn947_fpstate.elf -D EXPECTED_FILE=${capture}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
+  endif()
+
+  # Both cores: CPU0 starts CPU1, which has none of the MPU, FPU, DSP extension and Security
+  # extension, and they take turns on a counter.
+  build_m33(mcxn947 mcxn947_dual ${CMAKE_CURRENT_SOURCE_DIR}/firmware/dual_mcxn947.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/firmware/core1_v8m.S)
+  set(capture ${PROJECT_SOURCE_DIR}/hw/captures/mcxn947-dual.txt)
+  if(EXISTS ${capture})
+    add_test(NAME mcxn947_dual COMMAND ${CMAKE_COMMAND}
+      "-D COMMAND=$<TARGET_FILE:fluffy>;run;--board;${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml"
+      -D ELF=${CMAKE_CURRENT_BINARY_DIR}/mcxn947_dual.elf -D EXPECTED_FILE=${capture}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
+  endif()
+
+  # Cortex-M33 timing: hw/nrf52/timing's probes and hw/mcxn947/timing's, run from RAMX, must
+  # take what they took on an MCXN947, except those listed as open in docs/AS-BUILT.md.
+  set(timing ${PROJECT_SOURCE_DIR}/hw/nrf52/timing)
+  build_m33(mcxn947_timing mcxn947_timing ${timing}/timing.c ${timing}/probes.S ${timing}/call.S
+    ${timing}/exceptions.S ${PROJECT_SOURCE_DIR}/hw/mcxn947/timing/probes33.S
+    -DPRINT_RESULTS -DCOPY_PROBES -DMAX_PROBES=1024 -DNO_PENDSV_ENTRY)
+  set(capture ${PROJECT_SOURCE_DIR}/hw/captures/mcxn947-timing.txt)
+  if(EXISTS ${capture})
+    add_test(NAME mcxn947_timing COMMAND ${CMAKE_COMMAND}
+      "-D COMMAND=$<TARGET_FILE:fluffy>;run;--board;${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml"
+      -D ELF=${CMAKE_CURRENT_BINARY_DIR}/mcxn947_timing.elf -D EXPECTED_FILE=${capture}
+      "-D IGNORE=pendsv_entry_during_ldm |pendsv_nops4 |pend_n4 |pend_l0 |pend_w3 "
       -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
   endif()
 
@@ -370,6 +403,18 @@ if(FLUFFY_SANITIZE)
   target_link_options(c_api_test PRIVATE -fsanitize=address,undefined)
 endif()
 add_test(NAME c_api COMMAND c_api_test ${PROJECT_SOURCE_DIR}/boards/generic.toml)
+
+# Several systems in one program, in turns and on threads of their own.
+find_package(Threads REQUIRED)
+add_executable(c_api_instances_test c_api_instances_test.c)
+set_target_properties(c_api_instances_test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+target_compile_options(c_api_instances_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion
+  $<$<BOOL:${FLUFFY_WERROR}>:-Werror>)
+target_link_libraries(c_api_instances_test PRIVATE fluffy_c Threads::Threads)
+if(FLUFFY_SANITIZE)
+  target_link_options(c_api_instances_test PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME c_api_instances COMMAND c_api_instances_test)
 
 add_test(NAME cli_version COMMAND fluffy --version)
 set_tests_properties(cli_version PROPERTIES

@@ -594,7 +594,9 @@ int fluffy_run(fluffy_system* f, const fluffy_run_options* options, uint32_t* re
     const bool until = (limits.flags & FLUFFY_RUN_UNTIL) != 0;
     for (unsigned core = 0; core < board.cores(); ++core) {
       fluffy::Cpu& cpu = board.cpu(core);
-      cpu.resume();
+      // A run that ended at a breakpoint goes on past it. One that ended anywhere else stops
+      // at once if it is at one, so that where runs end does not change what happens.
+      cpu.resume(true);
       if (limits.max_instructions != 0) {
         cpu.set_instruction_limit(cpu.instructions() + limits.max_instructions);
       }

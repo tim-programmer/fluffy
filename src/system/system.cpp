@@ -234,8 +234,8 @@ DirectWindow System::PortMemory::window(Addr addr) {
   return window;
 }
 
-bool System::PortMemory::fetches_take_time() {
-  if (system_.ports_.size() > 1) return true;
+bool System::PortMemory::fetches_take_time(bool contended) {
+  if (contended && system_.ports_.size() > 1) return true;
   const auto& regions = system_.port(port_).regions;
   return std::any_of(regions.begin(), regions.end(),
                      [](const Region& region) { return region.device->direct().wait_states != 0; });

@@ -41,7 +41,7 @@ add_library(fluffy_system STATIC
 target_link_libraries(fluffy_system PUBLIC fluffy_core PRIVATE fluffy_options)
 
 add_library(fluffy_board STATIC
-  src/board/board.cpp src/board/board_spec.cpp src/board/core_control.cpp src/board/svd.cpp src/board/toml.cpp
+  src/board/board.cpp src/board/board_spec.cpp src/board/core_control.cpp src/board/mcxn_cpu_control.cpp src/board/svd.cpp src/board/toml.cpp
   src/board/model.cpp src/board/uart.cpp src/board/xml.cpp)
 target_include_directories(fluffy_board PUBLIC include)
 target_link_libraries(fluffy_board PUBLIC fluffy_system ${CMAKE_DL_LIBS} PRIVATE fluffy_options)

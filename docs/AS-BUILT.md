@@ -19,7 +19,8 @@ Last updated: 2026-12-19
 | M7 Cortex-M4 FPU and timing | Done. Random sequences agree with an nRF52840 bit for bit, and all 242 timing probes agree cycle for cycle |
 | M8 Cortex-M33 baseline | Done. Random sequences, the system test and FreeRTOS agree with the MCXN947 and with QEMU |
 | M9 TrustZone and extensions | Secure and Non-secure code call each other, illegal accesses fault, and the floating-point state is saved and cleared across the states, as on the MCXN947, line for line. FreeRTOS's TrustZone port runs as on the chip. The coprocessor interface and custom instructions run a sample coprocessor added as a vendor model, or a C function through the C interface |
-| M10 to M13 | Not started |
+| M10 Cortex-M33 timing and multi-core | Both exit tests pass, with four exceptions: 809 of 813 timing probes agree with the MCXN947 cycle for cycle, and a program that starts its second, differing core prints what the chip prints, line for line |
+| M11 to M13 | Not started |
 
 ## What exists
 
@@ -181,6 +182,11 @@ the same area of code:
 | 2026-12-19 | `VLSTM` now leaves the state to save late when `FPCCR.LSPEN` is set, through `FPCAR` and `LSPACT` as exception entry does. This replaces saving at once | Measured on the MCXN947, with the layout of an exception frame |
 | 2026-12-19 | `FPCCR`'s banked bits are swapped with the other banked registers, and the state to save late is found through `FPCCR.S` | A late save may be started by either state's code |
 | 2026-12-19 | FreeRTOS is fetched by CMake at a fixed commit, and only its source is used | Its tests need no copy in the repository. `FLUFFY_FREERTOS=OFF` turns them off |
+| 2026-12-19 | The Cortex-M33's timing is a separate instantiation of the run loop, with a table of what each instruction kind does | The M0+ and M4 pay nothing for it, and the common M33 instruction costs one lookup |
+| 2026-12-19 | Cores of different kinds are `[[core]]` tables, and `[core]` stays for cores that are alike | Existing board files keep working |
+| 2026-12-19 | The MCXN94x's CPU control is a built-in peripheral type, `mcxn-cpu-control` | Fluffy's own MCXN947 board needs it. Hosts can replace it, as any built-in type |
+| 2026-12-19 | Bus contention for fetches applies to Cortex-M0+ cores only | It is measured only on the RP2040, and on the M33 it made 200 single-core timing probes wrong |
+| 2026-12-19 | `fluffy_run` steps past `until` only if the last run stopped there at a breakpoint | Runs in slices of cycles could end at `until` and then run one instruction too many |
 
 ## Timing status
 
@@ -207,7 +213,9 @@ Each rule is listed here as published, measured or estimated.
 | Cortex-M4 | Exception entry, return and tail-chaining, with and without floating-point state, saved at once or late | Measured on an nRF52840 |
 | Cortex-M4 | Code fetched from the system bus (`0x20000000`), flash wait states and caches | Not modelled: fetches take no time |
 | Cortex-M4 | Late arrival, preemption, interrupts during long instructions, sleep, SysTick and device interrupts | The M0+ figures. Estimated |
-| Cortex-M33 | Everything, including the new instructions | The Cortex-M4 rules. Estimated until M10 |
+| Cortex-M33 | Instructions from RAMX through the code bus, as listed under Cortex-M33 timing | Measured on an MCXN947 |
+| Cortex-M33 | Exception entry, return and tail-chaining | Measured on an MCXN947, except a `PendSV` pended just before `LDM` or `DSB` |
+| Cortex-M33 | Code fetched from the system bus, flash wait states and caches, sleep and device interrupts | Not modelled, or the M4's figures. Estimated |
 
 ### Cortex-M4 timing
 
@@ -242,6 +250,47 @@ As measured on an nRF52840, from RAM with no wait states:
   cycle later. Saving floating-point state late takes a cycle more than its 17 stores.
 
 Interrupt entry already matched: the M0+ rules with the M4's frames.
+
+### Cortex-M33 timing
+
+As measured on an MCXN947, from RAMX at `0x14000000` through the code bus. What is not
+listed is as on the Cortex-M4.
+
+- The next instruction runs in a load's data phase too, unless it uses what was loaded at
+  once, as an address or an operand. `LDM`, `STM`, `PUSH`, `POP`, `LDRD` and `STRD` take one
+  cycle per word, and their last data phase overlaps the next instruction as a single
+  load's does. An unaligned load takes one access per word it touches.
+- A 16-bit `NOP`, or a 16-bit `B<cond>` not taken, issues with the 16-bit instruction before
+  it, outside `IT` blocks, if that one issued alone: not a branch, nor the second of a pair,
+  nor the instruction at a branch target at an odd halfword. `YIELD` does not pair. `IT`
+  takes no time after any 16-bit instruction, and 1 after a 32-bit one.
+- `MULS` takes 2 cycles. `MUL.W`, `MLA`, `MLS`, the long multiplies, `SDIV`, `UDIV`, `SEL`,
+  the saturating, parallel and DSP multiply instructions, `USAD8`, `USADA8`, `PKH`,
+  `SSAT16`, `USAT16`, the extends that add or work on halfword pairs write their result a
+  cycle late: an instruction that uses it at once waits a cycle. Accumulators and data to
+  store are read late, and do not wait.
+- `SDIV` and `UDIV` take 1 cycle by zero, 2 if the dividend is zero or has fewer
+  significant bits than the divisor, and otherwise 4 and one for every 4 bits more, at most
+  11. A negative divisor counts the bits of its complement.
+- `DSB`, `DMB` and `ISB` take 2 cycles.
+- A taken 16-bit `B`, or `B<cond>` on flags not set by the instruction before, takes 1 cycle
+  after a 16-bit instruction issued alone. Other branches take 2: `B.W`, `BL`, `CBZ`, `BX`,
+  `BLX` and moves and adds to the PC. A 32-bit instruction at an odd halfword target adds
+  1. `TBB` and `TBH` take 4, loads of the PC the access and 2, `POP {PC}` the words and 2.
+- The FPU starts an instruction a cycle before its sources are ready. Instructions whose
+  value the core reads, `VMOV` to core registers, `VSTR` and `VSTM`, wait for them. `VCMP`'s
+  flags are ready 2 cycles after it issues. `VMOV` of two core registers takes the core 1
+  cycle and the FPU 2.
+- Tail-chaining takes 3 cycles. A store to the system registers is acted on 2 cycles later
+  than on the Cortex-M4: a `PendSV` pended by a store is taken 3 cycles after its data
+  phase, and its handler starts 17 cycles after the store.
+
+`hw/nrf52/timing`'s 242 probes and `hw/mcxn947/timing/probes33.py`'s 571 more are run on
+the chip by `hw/mcxn947/capture.sh timing`, and the `mcxn947_timing` test compares
+Fluffy's figures with that capture. `pend_w3` is left out, as the chip gives 17 or 18; and
+so are the four cases where the handler starts 14 cycles after the store, not 17: when
+`LDM` follows the store at once, or four 16-bit `NOP`s and `DSB` follow it. Their cause is
+not found.
 
 ### How Cortex-M0+ interrupts are timed
 
@@ -336,8 +385,21 @@ r0p4 in Secure state, through LinkServer. Its output must match Fluffy's on
 - `system_v8m.c`: the PMSAv8 registers, permissions, overlapping regions, execute-never,
   `PRIVDEFENA`, and every way an instruction or exception entry can meet a stack limit.
 
+- `dual_mcxn947.c` with `core1_v8m.S`: CPU0 starts CPU1 through SYSCON from either RAM alias,
+  CPU1 reports its identification and feature registers and the faults that instructions it
+  lacks cause, and the two take turns on a counter.
+
 Found this way:
 
+- CPU1 is a Cortex-M33 r0p4 with no Security extension, MPU, FPU or DSP extension, 3 bits of
+  priority and the same 160 interrupt lines as CPU0. Its `CPACR` keeps no bits. A DSP
+  instruction is an UNDEFINSTR UsageFault and a floating-point one a NOCP UsageFault, each
+  escalated to HardFault. It runs from both RAM aliases.
+- `CPUCTRL` resets to `0x28`, clock on and held in reset, and ignores writes without the key.
+  `CPUSTAT` shows CPU1 asleep in `WFI` only while it runs.
+- `LDREX` and `STREX` on RAM do not keep the two cores out of each other's updates: with both
+  adding to one word 100,000 times, 14 to 16% of the additions were lost. Fluffy's monitors
+  also belong to their core.
 - `RBAR` keeps every bit and `RLAR` clears bit 4. The aliases `RBAR_A1` to `A3` reach
   regions 1 to 3 of `RNR`'s group of four, not `RNR` plus 1 to 3.
 - Device memory can be executed.
@@ -501,6 +563,13 @@ After the floating-point state work, all three cores run as before, within noise
 against the previous build in turn. Frames with S16 to S31 needed a bigger transfer buffer,
 which slowed the M0+ by 5% until it was moved to the end of the structure.
 
+At M10, the M33's measured timing slows it to about 64 million: the work after each
+instruction (pairs, branches, late results) costs about 25%, though the common case is one
+table lookup and no branches. The M33's run loop is separate, so the M0+ runs as before. The
+M4 runs at about 76 to 79 million, against 82 for M9's build measured beside it. Alignment
+flags alone move it by 3%, so part of that is where the code lands; the rest is the M33's
+checks in the load, store and floating-point paths the two share.
+
 Two busy cores run at about 27 million instructions per second in total, five times slower
 than one. Each core can run ahead only to the other's next step, so they take turns about a
 cycle at a time.
@@ -596,6 +665,9 @@ either would wipe the bootloader.
   is not called for that instruction. `FLUFFY_RUN_UNTIL` uses a breakpoint, so the same
   applies to its address.
 - Memory unmapped through the C interface stays allocated until the system is closed.
+- Systems opened through the C interface are independent, and can run on different
+  threads, as `c_api_instances_test.c` checks; one system must not be used by two threads at
+  once.
 - Model libraries are loaded with `dlopen`, so only on Linux and similar systems.
 - The board file's `irqs` key for a core-control peripheral holds one line for all cores.
 - The sanitizer build skips the two-core replays with code-only direct memory, which take
@@ -615,8 +687,13 @@ either would wipe the bootloader.
   coprocessor is checked before the FPU's.
 - The MCXN947 forces a HardFault on exception entry when software leaves `SFPA`, `FPCA` and
   `ASPEN` inconsistent, or clears `FPCCR.S` with `FPCA` set. Fluffy does not.
-- The M33's timing is the M4's, unmeasured. Its second, smaller core is not modelled yet
-  (M10).
+- Cortex-M33 timing differs from the MCXN947's in four of its probes, where a `PendSV`
+  pended by a store just before `LDM`, or before four `NOP`s and `DSB`, starts 3 cycles
+  sooner on the chip. Fetches from flash and the system bus are not measured.
+- The MCXN947's two cores do not compete for the bus when fetching: that contention is
+  measured only on the RP2040's Cortex-M0+, so other cores' fetches take no time even with
+  several masters. Their loads and stores still take turns at each memory's arbiters.
+- Stopping CPU1's clock and starting it again resets it, as releasing it from reset does.
 - The M4's `ID_*` feature registers read as zero.
 - An exclusive monitor belongs to its core. A store by another core does not clear it.
 - Bit-band aliases are reached by single loads and stores, not `LDM` and `STM`.

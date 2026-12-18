@@ -97,9 +97,10 @@ class DirectMemory {
   // The window holding `addr`. Once the map changes, the master is told through
   // Master::map_changed, and must ask again.
   virtual DirectWindow window(Addr addr) = 0;
-  // Whether fetching instructions can take time: there is another master to compete with, or
-  // some memory has wait states. Like a window, this holds until the map changes.
-  virtual bool fetches_take_time() = 0;
+  // Whether fetching instructions can take time: some memory has wait states, or, if
+  // `contended`, there is another master to compete with. Like a window, this holds until the
+  // map changes.
+  virtual bool fetches_take_time(bool contended) = 0;
 };
 
 class Master {

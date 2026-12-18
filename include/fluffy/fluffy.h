@@ -268,7 +268,9 @@ typedef struct fluffy_run_options {
   uint64_t max_cycles;       /* 0 for no limit. */
   uint64_t max_instructions; /* On any one core. 0 for no limit. */
   uint64_t max_host_ns;      /* Wall-clock time, checked about every million cycles. */
-  uint32_t until;            /* With FLUFFY_RUN_UNTIL: stop before running this address. */
+  /* With FLUFFY_RUN_UNTIL: stop before running this address. A run that starts there stops
+   * at once, unless the last run ended there because of it. */
+  uint32_t until;
 } fluffy_run_options;
 
 #define FLUFFY_RUN_UNTIL 1u

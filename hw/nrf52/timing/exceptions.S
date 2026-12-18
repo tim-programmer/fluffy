@@ -157,7 +157,9 @@ fn_\name:
   tail tail_chain_fp_lazy, 2, ASPEN_LSPEN
   tail tail_chain_fp_used, 3, ASPEN_LSPEN
 
-  // From the store that pends PendSV to its handler's first instruction.
+  // From the store that pends PendSV to its handler's first instruction. The Cortex-M33
+  // takes it too late for this, so hw/mcxn947/timing has its own.
+#ifndef NO_PENDSV_ENTRY
   probe pendsv_entry
   setup 0
   ldr r2, =ICSR
@@ -169,6 +171,7 @@ fn_\name:
   ldr r2, [r4, #PENDSV_START]
   sub r12, r2, r1
   finish
+#endif
 
   // The same with the pending store followed by instructions that take longer.
   probe pendsv_entry_during_ldm

@@ -13,6 +13,7 @@
 #include <cstring>
 #include <utility>
 
+#include "core/m33_timing.hpp"
 #include "core/cpu.hpp"
 
 namespace fluffy {
@@ -347,7 +348,7 @@ void Cpu::loaded(unsigned reg, std::uint32_t data, std::uint32_t size, bool sign
   if (sign && size < 4) data = sign_extend(data, size * 8);
   if ((flags & kTable) != 0) {
     pc_ = instruction_ + 4 + data * 2;
-    refill(kTableExtra);
+    refill(v8_ ? kLoadPcExtra : kTableExtra);
     m4_pending_ |= kM4CheckTarget;
     return;
   }
@@ -433,7 +434,13 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
   if (direct(addr, size, write, data)) {
     // Made as aligned pieces: two halfwords, or a byte, a halfword and a byte, for a word;
     // two bytes for a halfword.
-    if (!aligned) t_ += size == 4 && (addr & 1) != 0 ? 2 : 1;
+    if (!aligned) {
+      if (v8_ && !write) {
+        t_ += (addr & 3) + size > 4 ? 1 : 0;  // The Cortex-M33 loads each word touched.
+      } else {
+        t_ += size == 4 && (addr & 1) != 0 ? 2 : 1;
+      }
+    }
     if (writeback != kNoRegister) regs_[writeback] = written;
     if (overlappable) m4_accessed(write, addr, loaded_reg);
     if (!write) loaded(reg, data, size, sign, flags);
@@ -851,7 +858,7 @@ void Cpu::execute_v7(const Op& op) {
           break;
         }
         regs_[op.a] = 0;
-        ++t_;
+        if (!v8_) ++t_;
         break;
       }
       std::uint32_t result = 0;
@@ -868,6 +875,10 @@ void Cpu::execute_v7(const Op& op) {
       // the divisor is the longer, and otherwise 5 and one for every 4 bits the dividend is
       // longer. Signed division goes by the magnitudes.
       const bool sign = op.kind == OpKind::Sdiv;
+      if (v8_) {
+        t_ += m33::divide_cycles(n, m, sign) - 1;
+        break;
+      }
       const auto magnitude = [&](std::uint32_t v) {
         return sign && static_cast<std::int32_t>(v) < 0 ? 0 - v : v;
       };
@@ -1167,7 +1178,7 @@ void Cpu::execute_v7(const Op& op) {
         const bool to_pc = (op.imm >> 15) != 0;
         begin(to_pc ? After::Pop : After::LoadMultiple, start, count, false);
         transfer_.registers = op.imm;
-        if (to_pc) transfer_.extra = kLoadPcExtra + 1;  // As POP {PC}.
+        if (to_pc) transfer_.extra = kLoadPcExtra + (v8_ ? 0 : 1);  // As POP {PC}.
       }
       transfer_.base = op.b;
       if ((op.c & kWriteback) != 0) {
@@ -1422,7 +1433,8 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
   }
   attention_ = true;
   const Cycle written = t_ + 1;  // Writes take effect at the end of the access.
-  const Cycle ready = t_ + kWriteRecognitionDelay;
+  // The Cortex-M33 acts on them 2 cycles later, as measured on an MCXN947.
+  const Cycle ready = t_ + kWriteRecognitionDelay + (v8_ ? 2 : 0);
   const auto byte_written = [&](unsigned i) { return (lanes >> (8 * i) & 0xFF) != 0; };
   const bool ns_view = security_ && !secure_;
   if (security_ && security_write(addr, data, lanes)) return;

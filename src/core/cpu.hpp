@@ -85,6 +85,10 @@ class Cpu final : public Master {
   void set_fpscr(std::uint32_t value);
   [[nodiscard]] std::uint32_t xpsr() const;
   [[nodiscard]] bool locked_up() const { return phase_ == Phase::LockedUp; }
+  // In WFI or WFE.
+  [[nodiscard]] bool asleep() const {
+    return phase_ == Phase::Sleeping || phase_ == Phase::WaitingEvent;
+  }
   [[nodiscard]] std::uint64_t instructions() const { return instructions_; }
   [[nodiscard]] Cycle cycle() const { return t_; }
 
@@ -124,8 +128,9 @@ class Cpu final : public Master {
   void remove_code_hook(std::uint64_t id);
   // Ends the run after one more instruction, or on entering an exception handler.
   void step() { stepping_ = true; }
-  // Call before running on, so that a breakpoint on the next instruction does not stop it.
-  void resume();
+  // Call before running on. A breakpoint on the next instruction does not stop the core,
+  // unless `only_after_breakpoint` is set and the core did not end the last run at one.
+  void resume(bool only_after_breakpoint = false);
   // Why this core ended the run, or None if it did not.
   [[nodiscard]] HaltReason halt_reason() const { return halt_reason_; }
   [[nodiscard]] Addr watched_address() const { return watched_address_; }
@@ -184,6 +189,7 @@ class Cpu final : public Master {
     FunctionReturn,  // A Non-secure branch to FNC_RETURN: those two words back.
     LazyLoad,        // VLLDM: S0 to S31, then FPSCR.
   };
+  static constexpr bool is_data(After after);
 
   // The causes of faults. The Cortex-M0+ makes all of them HardFaults.
   enum class Fault : std::uint8_t {
@@ -286,7 +292,9 @@ class Cpu final : public Master {
   struct CodePage;
 
   // Execution.
-  template <bool Careful, bool V7, bool Secure>
+  // `M33` times instructions as the Cortex-M33 does, and `Secure` checks the Security
+  // extension's rules, which only the Cortex-M33 has.
+  template <bool Careful, bool V7, bool Secure, bool M33>
   Action run(Cycle horizon);
   template <bool Secure>
   const Op* fetch();
@@ -387,8 +395,15 @@ class Cpu final : public Master {
   void m4_check_early_target() {
     if (m4_previous_cycles_ <= 1) m4_pending_ |= kM4CheckTarget;
   }
-  // Waits until the FPU can start `op`, as execute_fp's first step.
-  void m4_fp_issue(const Op& op);
+  // Cortex-M33 timing, as measured on an MCXN947: see "Cortex-M33 timing" in
+  // docs/AS-BUILT.md. Before each instruction, and after it: from `start`, or `issue` after
+  // any overlap with the instruction before, and with the Cortex-M4 state `pending` it had.
+  void m33_before(const Op& op);
+  void m33_after(const Op& op, Cycle start, Cycle issue, std::uint8_t pending);
+  // The same, for instructions that branch, or that need more.
+  void m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pending);
+  // Waits until the FPU can start `op`, as execute_fp's first step. Returns when it starts.
+  Cycle m4_fp_issue(const Op& op);
   void m4_fp_done(const Op& op, Cycle issue);
   // Armv8-M: whether moving the current stack pointer to `sp` takes it below its limit, in
   // which case the instruction raises a UsageFault (STKOF) instead.
@@ -572,6 +587,14 @@ class Cpu final : public Master {
   Cycle m4_access_end_ = 0;               // When the last single load or store finished.
   Cycle m4_fold_it_at_ = kNever;          // An IT that starts in this cycle takes none.
   Cycle m4_previous_cycles_ = 0;          // What the instruction before took.
+  // Cortex-M33 timing, with the Cortex-M4's state above.
+  // What the instruction before was, as kM33* bits.
+  static constexpr std::uint8_t kM33Alone = 1;      // 16-bit, issued alone, and no branch.
+  static constexpr std::uint8_t kM33Flags = 2;      // It set the flags.
+  static constexpr std::uint8_t kM33OddTarget = 4;  // It branched to an odd halfword.
+  std::uint8_t m33_before_ = 0;
+  std::uint16_t m33_late_ = 0;  // Registers that the instruction before writes a cycle late.
+  Cycle m33_late_at_ = kNever;  // When the instruction after that one starts.
 
   std::uint32_t ipsr_ = 0;
   std::uint32_t other_sp_ = 0;  // The stack pointer not in r13.

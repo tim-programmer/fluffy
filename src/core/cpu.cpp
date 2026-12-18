@@ -15,6 +15,7 @@
 #include <string>
 #include <utility>
 
+#include "core/m33_timing.hpp"
 #include "core/m4_timing.hpp"
 
 namespace fluffy {
@@ -98,6 +99,8 @@ constexpr Cycle kTailChainDelay = 6;
 // The Cortex-M4 differs, as measured on an nRF52840: BX LR returning takes no extra cycle,
 // restoring has no idle cycles, and tail-chaining takes 4.
 constexpr Cycle kM4TailChainDelay = 4;
+// The Cortex-M33's, as measured on an MCXN947.
+constexpr Cycle kM33TailChainDelay = 3;
 // The same, from an interrupt that arrives too late to preempt the handler, but before the
 // registers have been restored.
 constexpr Cycle kLateTailChainDelay = 3;
@@ -222,6 +225,9 @@ void Cpu::reset(Cycle at) {
   m4_fold_it_at_ = kNever;
   m4_previous_cycles_ = 0;
   m4_s_ready_at_.fill(0);
+  m33_before_ = 0;
+  m33_late_ = 0;
+  m33_late_at_ = kNever;
   event_at_ = kNever;
   event_ = sleep_on_exit_ = send_event_on_pend_ = false;
   attention_ = yield_ = uncached_ready_ = false;
@@ -355,8 +361,9 @@ void Cpu::remove_watchpoint(Addr addr, std::uint32_t size, Watch kind) {
   watching_ = !watchpoints_.empty();
 }
 
-void Cpu::resume() {
-  resume_at_ = pc_;
+void Cpu::resume(bool only_after_breakpoint) {
+  resume_at_ =
+      !only_after_breakpoint || halt_reason_ == HaltReason::Breakpoint ? pc_ : kNowhere;
   halt_reason_ = HaltReason::None;
 }
 
@@ -727,6 +734,22 @@ void Cpu::access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsig
   transfer_.registers = reg;
 }
 
+// Loads and stores that instructions make, of data.
+constexpr bool Cpu::is_data(After after) {
+  switch (after) {
+    case After::Load:
+    case After::Store:
+    case After::LoadMultiple:
+    case After::StoreMultiple:
+    case After::Pop:
+    case After::LoadDual:
+    case After::FpLoad:
+      return true;
+    default:
+      return false;
+  }
+}
+
 void Cpu::begin(After after, Addr addr, unsigned count, bool write) {
   transfer_.addr = addr;
   transfer_.count = static_cast<std::uint8_t>(count);
@@ -740,6 +763,8 @@ void Cpu::begin(After after, Addr addr, unsigned count, bool write) {
   transfer_.writeback = kNoRegister;
   transfer_.skip = 0;
   phase_ = Phase::Transferring;
+  // On the Cortex-M33, loads and stores of several words overlap others as single ones do.
+  if (v8_ && is_data(after) && m4_pipelines(addr)) --t_;
   if (watching_ &&
       (after == After::LoadMultiple || after == After::StoreMultiple || after == After::Pop)) {
     watch(addr, count * 4, write);
@@ -948,7 +973,21 @@ void Cpu::finish_transfer() {
   }
 
   if (x.writeback != kNoRegister) regs_[x.writeback] = x.written;
-  if (v7_ && x.count == 1) {  // A single load or store that the next may overlap.
+  const bool multiple = x.after == After::LoadMultiple || x.after == After::StoreMultiple ||
+                        x.after == After::Pop;
+  if (v8_ && (x.count > 1 || multiple) && is_data(x.after) &&
+      !(x.after == After::Pop && (x.registers >> 15) != 0)) {
+    // On the Cortex-M33, the next may overlap the last word's data phase.
+    const Addr last = x.addr + (x.count - 1U) * 4U;
+    unsigned reg = kNoRegister;
+    if (x.after == After::LoadDual) {
+      reg = x.registers >> 4;
+    } else if ((x.after == After::LoadMultiple || x.after == After::Pop) &&
+               (x.registers & 0x7FFF) != 0) {
+      reg = 31U - static_cast<unsigned>(std::countl_zero(x.registers & 0x7FFFU));
+    }
+    m4_accessed(x.write, last, reg);
+  } else if (v7_ && x.count == 1) {  // A single load or store that the next may overlap.
     if (x.after == After::Store || x.after == After::FpLoad) {
       m4_accessed(x.after == After::Store, x.addr, kNoRegister);
     } else if (x.after == After::Load && x.registers != 15) {
@@ -1484,7 +1523,9 @@ void Cpu::exception_return(std::uint32_t value) {
   const unsigned next = nvic_.next(execution_priority());
   if (next != 0) {
     tail_chain(next, value,
-               urgent == kNever ? t_ + (v7_ ? kM4TailChainDelay : kTailChainDelay)
+               urgent == kNever ? t_ + (v8_   ? kM33TailChainDelay
+                                        : v7_ ? kM4TailChainDelay
+                                              : kTailChainDelay)
                                 : std::max(urgent, t_ + 1) + kLateTailChainDelay);
     return;
   }
@@ -1575,13 +1616,24 @@ Action Cpu::advance(Cycle now, Cycle horizon) {
   page_ = nullptr;  // Other masters may have written to it.
   if (!fetch_timing_known_) {
     fetch_timing_known_ = true;
-    fetches_take_time_ = memory_ != nullptr && memory_->fetches_take_time();
+    // Competing for the bus to fetch is measured only on the Cortex-M0+.
+    fetches_take_time_ = memory_ != nullptr && memory_->fetches_take_time(!v7_);
   }
   const bool careful = fetches_take_time_ || stepping_ || stop_next_ || !breakpoints_.empty() ||
                        instruction_limit_ != kNever;
-  if (security_) return careful ? run<true, true, true>(horizon) : run<false, true, true>(horizon);
-  if (v7_) return careful ? run<true, true, false>(horizon) : run<false, true, false>(horizon);
-  return careful ? run<true, false, false>(horizon) : run<false, false, false>(horizon);
+  if (security_) {
+    return careful ? run<true, true, true, true>(horizon) : run<false, true, true, true>(horizon);
+  }
+  if (v8_) {
+    return careful ? run<true, true, false, true>(horizon)
+                   : run<false, true, false, true>(horizon);
+  }
+  if (v7_) {
+    return careful ? run<true, true, false, false>(horizon)
+                   : run<false, true, false, false>(horizon);
+  }
+  return careful ? run<true, false, false, false>(horizon)
+                 : run<false, false, false, false>(horizon);
 }
 
 // What the Cortex-M4 overlaps, as measured on an nRF52840:
@@ -1615,10 +1667,145 @@ Action Cpu::advance(Cycle now, Cycle horizon) {
   }
 }
 
+[[gnu::always_inline]] inline void Cpu::m33_before(const Op& op) {
+  const std::uint8_t pending = m4_pending_;
+  if (pending == 0 && t_ != m33_late_at_) return;
+  m4_pending_ = 0;
+  // A branch's target, if 32-bit at an odd halfword, takes a cycle more to fetch.
+  if ((pending & kM4CheckTarget) != 0 && (pc_ & 2) != 0 && is_wide_kind(op)) ++t_;
+  // The registers it needs at once. An instruction skipped in an IT block needs none.
+  const auto reads = [&] {
+    return itstate_ != 0 && !condition(itstate_ >> 4U) ? std::uint16_t{0} : m33::reads(op);
+  };
+  // A result written a cycle late, used at once.
+  if (t_ == m33_late_at_ && (reads() & m33_late_) != 0) ++t_;
+  if ((pending & kM4Accessed) == 0 || t_ != m4_access_end_) return;
+  switch (m4::kind_of(op)) {
+    case m4::Kind::Single:
+    case m4::Kind::Memory:
+      if (m4_access_loaded_ == kNoRegister || !m4::addresses_with(op, m4_access_loaded_)) {
+        m4_pending_ = kM4Pipelining;
+      }
+      break;
+    case m4::Kind::Nop:
+      --t_;
+      break;
+    case m4::Kind::Other:
+      // Anything that does not need what was loaded runs in the data phase.
+      if (m4_access_stored_ || m4_access_loaded_ == kNoRegister ||
+          (reads() & m33::bit(m4_access_loaded_)) == 0) {
+        --t_;
+      }
+      break;
+  }
+}
+
+[[gnu::always_inline]] inline void Cpu::m33_after(const Op& op, Cycle start, Cycle issue,
+                                                  std::uint8_t pending) {
+  const std::uint8_t traits = m33::kTraits[static_cast<unsigned>(op.kind)];
+  const bool wide = (traits & m33::kWide) != 0;
+  constexpr std::uint8_t kSlow =
+      m33::kLate | m33::kBranch | m33::kCond | m33::kCbz | m33::kSpecial;
+  if ((traits & kSlow) == 0 && pc_ == instruction_ + (wide ? 4U : 2U)) [[likely]] {
+    // Without branches: alone if 16-bit and not at an odd target; the flags if it sets
+    // them, which a 16-bit instruction in an IT block does only to compare.
+    const unsigned t = traits;
+    const unsigned before = m33_before_;
+    const unsigned narrow = (t >> 7 ^ 1U) & (before >> 2 ^ 1U) & 1U;
+    const unsigned flags = (t >> 6 | (t >> 5 & (instruction_it_ == 0 ? 1U : 0U))) & 1U;
+    m33_before_ = static_cast<std::uint8_t>(narrow * (kM33Alone | flags << 1));
+    m33_late_at_ = kNever;
+    return;
+  }
+  m33_after_slow(op, start, issue, pending);
+}
+
+void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pending) {
+  const std::uint8_t traits = m33::kTraits[static_cast<unsigned>(op.kind)];
+  const auto straight = [&] {
+    if ((traits & m33::kWide) != 0 || (m33_before_ & kM33OddTarget) != 0) {
+      return std::uint8_t{0};
+    }
+    const bool flags = (traits & m33::kCompare) != 0 ||
+                       ((traits & m33::kFlags) != 0 && instruction_it_ == 0);
+    return static_cast<std::uint8_t>(kM33Alone | (flags ? kM33Flags : 0));
+  };
+  if (phase_ != Phase::Running) [[unlikely]] {
+    m33_before_ = 0;
+    m33_late_at_ = kNever;
+    return;
+  }
+  const bool alone = (m33_before_ & kM33Alone) != 0;
+  // Whether it branched, to the next instruction or anywhere else.
+  bool taken = false;
+  if ((traits & m33::kBranch) != 0) {
+    taken = true;
+  } else if ((traits & m33::kCond) != 0) {
+    taken = condition(op.a);
+  } else if ((traits & m33::kCbz) != 0) {
+    taken = (regs_[op.a] == 0) == (op.c == 0);
+  } else {
+    taken = pc_ != instruction_ + (is_wide_kind(op) ? 4U : 2U);
+  }
+  bool muls = false;
+  if ((traits & m33::kSpecial) != 0 || ((traits & m33::kCond) != 0 && !taken)) {
+    // A 16-bit NOP, or a 16-bit conditional branch not taken, issues with the 16-bit
+    // instruction before it, outside IT blocks. An IT takes no time after any 16-bit
+    // instruction. Either leaves the state as it was.
+    const bool second =
+        alone && instruction_it_ == 0 &&
+        ((op.kind == OpKind::Nop && op.imm == 0) || (op.kind == OpKind::BCond && !taken));
+    if (second || (op.kind == OpKind::It && alone)) {
+      t_ = start;
+      m4_pending_ = pending;
+      if (second) m33_before_ &= static_cast<std::uint8_t>(~kM33Alone);
+      return;
+    }
+    // MULS takes 2 cycles, and its result is ready after them.
+    muls = op.kind == OpKind::Mul && instruction_it_ == 0;
+    if (muls) ++t_;
+  }
+  if (taken) {
+    // A 16-bit B, or B<c> on flags not set by the instruction before, is decoded early after
+    // a 16-bit instruction issued alone, and takes a cycle. Other branches take 2.
+    switch (op.kind) {
+      case OpKind::B:
+      case OpKind::BCond:
+        if (alone && (op.kind == OpKind::B || (m33_before_ & kM33Flags) == 0) &&
+            t_ > issue + 1) {
+          --t_;
+        }
+        break;
+      case OpKind::Bl:
+      case OpKind::Cbz:
+      case OpKind::Bx:
+      case OpKind::Blx:
+      case OpKind::MovToPc:
+      case OpKind::AddToPc:
+        if (t_ > issue + 2) --t_;
+        break;
+      default:
+        break;
+    }
+    m4_pending_ |= kM4CheckTarget;
+    // After a branch to an odd halfword, the instruction there arrives alone, so the one
+    // after it is not decoded early either.
+    m33_before_ = (pc_ & 2) != 0 ? kM33OddTarget : 0;
+  } else {
+    m33_before_ = straight();
+  }
+  if ((traits & m33::kLate) != 0 && !muls) {
+    m33_late_ = m33::late(op);
+    m33_late_at_ = m33_late_ != 0 ? t_ : kNever;
+  } else {
+    m33_late_at_ = kNever;
+  }
+}
+
 // `Careful` adds the timing of fetches, and stopping for a debugger. It is left out when
 // neither is needed, because checking would slow every instruction. `V7` adds IT blocks, and
 // `Secure` the Security extension's checks on where code may run.
-template <bool Careful, bool V7, bool Secure>
+template <bool Careful, bool V7, bool Secure, bool M33>
 Action Cpu::run(Cycle horizon) {
   Action action;
   for (;;) {
@@ -1738,17 +1925,27 @@ Action Cpu::run(Cycle horizon) {
       const std::uint64_t count = instructions_;
       if constexpr (V7) {
         const Cycle start = t_;  // Before any overlap with the instruction before.
-        if (m4_pending_ != 0) m4_before(*op);
+        [[maybe_unused]] const std::uint8_t pending = m4_pending_;
+        [[maybe_unused]] Cycle issue = start;  // After any overlap.
+        if constexpr (M33) {
+          m33_before(*op);
+          issue = t_;
+        } else if (m4_pending_ != 0) {
+          m4_before(*op);
+        }
         instruction_it_ = itstate_;
         if (itstate_ != 0) [[unlikely]] {
           execute_it(*op);
         } else {
           execute<true>(*op);
         }
+        if constexpr (M33) {
+          if (instructions_ != count) m33_after(*op, start, issue, pending);
+        }
         // An IT after a 16-bit instruction that took a cycle of its own, outside an IT
         // block, takes none, as measured on an nRF52840. MULS is the exception.
         m4_previous_cycles_ = t_ - start;
-        m4_fold_it_at_ = m4_previous_cycles_ == 1 && instruction_it_ == 0 &&
+        m4_fold_it_at_ = !M33 && m4_previous_cycles_ == 1 && instruction_it_ == 0 &&
                                  m4::kFoldsIt[static_cast<unsigned>(op->kind)]
                              ? t_
                              : kNever;
@@ -2221,7 +2418,7 @@ template <bool V7>
         transfer_.written = transfer_.addr + count * 4;
       }
       // On the Cortex-M4, POP {PC} takes a cycle more, as measured on an nRF52840.
-      if (op.kind == OpKind::PopPc) transfer_.extra = kPopPcExtra + (V7 ? 1 : 0);
+      if (op.kind == OpKind::PopPc) transfer_.extra = kPopPcExtra + (V7 && !v8_ ? 1 : 0);
       break;
     }
 
@@ -2307,7 +2504,11 @@ template <bool V7>
       break;
     case OpKind::Barrier:
       pc_ += 2;
-      if (!V7 || op.imm == kIsb) refetch(kSpecialExtra);
+      if (!V7 || op.imm == kIsb) {
+        refetch(V7 && v8_ ? 1 : kSpecialExtra);
+      } else if (v8_) {
+        ++t_;  // The Cortex-M33's DSB and DMB take 2 cycles.
+      }
       break;
     case OpKind::Breakpoint:
     case OpKind::Hooked:

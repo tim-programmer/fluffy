@@ -23,7 +23,7 @@ unmapped = "fault"     # Or "warn": unmapped accesses read zero and print a warn
 unmodelled = "fault"   # Default for peripherals: "fault", "warn" or "storage".
 
 [core]
-type = "cortex-m0plus" # Or "cortex-m4".
+type = "cortex-m0plus" # Or "cortex-m4" or "cortex-m33".
 count = 1              # 1 to 8. Only core 0 runs until a core-control peripheral starts the others.
 mpu = true
 irqs = 32
@@ -50,6 +50,20 @@ type = "uart"
 base = 0x4000_4000
 irqs = [0, 1]          # Interrupt lines for the peripheral's outputs, in order.
 cores = [0]            # Cores whose interrupt lines they drive. Default [0].
+```
+
+Cores of different kinds are `[[core]]` tables instead of `[core]`, each with its own keys
+and `count`. Cores are numbered in the order of the tables, and core 0 is the first
+table's first. The MCXN947's two Cortex-M33s differ this way:
+
+```toml
+[[core]]
+type = "cortex-m33"
+fpu = true
+trustzone = true
+
+[[core]]
+type = "cortex-m33"    # CPU1: no MPU, FPU, DSP extension or Security extension.
 ```
 
 A `[[memory]]` may also have `aliases`, a list of further addresses where the same memory
@@ -79,7 +93,8 @@ security = "secure"
 region = 1
 ```
 
-[hw/mcxn947/board.toml](../hw/mcxn947/board.toml) has the MCXN947's.
+[hw/mcxn947/board.toml](../hw/mcxn947/board.toml) has the MCXN947's. The IDAU belongs to the
+cores with `trustzone`.
 
 ### Peripheral types
 
@@ -87,11 +102,13 @@ region = 1
 |---|---|---|
 | `uart` | CMSDK UART. Outputs: receive, transmit | |
 | `core-control` | Starts, stops and interrupts cores. See `src/board/core_control.hpp` | `irqs` must hold one line, raised on whichever core is signalled |
+| `mcxn-cpu-control` | The part of NXP's MCXN94x SYSCON that starts the second core: `CPUCTRL`, `CPBOOT` and `CPUSTAT`. See `src/board/mcxn_cpu_control.hpp` | Needs a board with two cores |
 | `registers` | Plain storage, for a block nothing reads back specially | |
 | `svd` | The registers of one SVD peripheral, with no behaviour | `svd`, `peripheral` |
 | `model` | A model library, see below | `library`, `options`, and optionally `svd`, `peripheral` |
 
-Every peripheral also takes `size` (default `0x1000`), `wait-states`, and `unmodelled`,
+Every peripheral also takes `size` (default `0x1000`), `wait-states`, `aliases` (further
+addresses where the same registers appear, such as a Secure alias), and `unmodelled`,
 which decides what accesses to addresses with no register do:
 
 | Policy | Effect |

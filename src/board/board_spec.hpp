@@ -37,6 +37,7 @@ struct PeripheralSpec {
   // Interrupt lines for the peripheral's outputs, in order, raised on each listed core.
   std::vector<unsigned> irqs;
   std::vector<unsigned> cores{0};
+  std::vector<Addr> aliases;  // Further addresses where the same registers appear.
   std::optional<Unmodelled> unmodelled;  // Otherwise the board's default.
   std::uint32_t wait_states = 0;
   // For svd: the file, relative to the board file, and the peripheral's name in it.
@@ -52,14 +53,23 @@ struct PeripheralSpec {
 // What a board file describes. See docs/BOARDS.md.
 struct BoardSpec {
   std::string name;
-  CoreConfig core{};
-  unsigned cores = 1;
+  CoreConfig core{};  // The first cores'.
+  unsigned cores = 1;  // How many have it.
+  // Cores after those, each with its own configuration, from further [[core]] tables.
+  std::vector<CoreConfig> other_cores;
   std::vector<MemorySpec> memories;
   std::vector<PeripheralSpec> peripherals;
   Unmodelled unmapped = Unmodelled::Fault;    // Storage is not allowed here.
   Unmodelled unmodelled = Unmodelled::Fault;  // Default for peripherals.
   std::filesystem::path directory;            // For relative paths in the file.
 };
+
+[[nodiscard]] inline unsigned core_count(const BoardSpec& spec) {
+  return spec.cores + static_cast<unsigned>(spec.other_cores.size());
+}
+[[nodiscard]] inline const CoreConfig& core_config(const BoardSpec& spec, unsigned core) {
+  return core < spec.cores ? spec.core : spec.other_cores.at(core - spec.cores);
+}
 
 // A problem in a board file, shown as "file:line: message".
 class BoardFileError : public std::runtime_error {

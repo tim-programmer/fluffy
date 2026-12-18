@@ -136,13 +136,12 @@ std::uint8_t permissions(const toml::Value& value, std::string_view where) {
   return result;
 }
 
-void read_core(Reader& reader, BoardSpec& spec) {
-  CoreConfig& core = spec.core;
+void read_core(Reader& reader, CoreConfig& core, unsigned& count) {
   reader.choice("type", core.type,
                 {{"cortex-m0plus", CoreType::CortexM0Plus},
                  {"cortex-m4", CoreType::CortexM4},
                  {"cortex-m33", CoreType::CortexM33}});
-  reader.integer("count", spec.cores, 1, 8);
+  reader.integer("count", count, 1, 8);
   reader.boolean("mpu", core.mpu);
   reader.boolean("fpu", core.fpu);
   core.dsp = core.type == CoreType::CortexM4;  // Which always has it.
@@ -197,7 +196,7 @@ MemorySpec read_memory(const toml::Value& table) {
 PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type) {
   // Types the host adds may have keys of their own, so only built-in types are strict.
   const bool built_in = type == "uart" || type == "core-control" || type == "registers" ||
-                        type == "svd" || type == "model";
+                        type == "svd" || type == "model" || type == "mcxn-cpu-control";
   PeripheralSpec peripheral;
   peripheral.table = table;
   toml::Value checked{toml::Table{}, table.line};
@@ -206,7 +205,7 @@ PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type
     const bool common = key == "name" || key == "type" || key == "base" || key == "size" ||
                         key == "irqs" || key == "cores" || key == "unmodelled" ||
                         key == "wait-states" || key == "svd" || key == "peripheral" ||
-                        key == "library" || key == "options";
+                        key == "library" || key == "options" || key == "aliases";
     if (built_in || common) std::get<toml::Table>(checked.data).push_back(entry);
   }
   Reader reader(checked, "[[peripheral]]");
@@ -216,6 +215,9 @@ PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type
   reader.integer("size", peripheral.size, 4, std::int64_t{1} << 32);
   reader.integers("irqs", peripheral.irqs, 479);
   reader.integers("cores", peripheral.cores, 7);
+  std::vector<unsigned> aliases;
+  reader.integers("aliases", aliases, 0xFFFF'FFFFU);
+  peripheral.aliases.assign(aliases.begin(), aliases.end());
   Unmodelled policy{};
   reader.choice("unmodelled", policy, kPolicies);
   if (table.find("unmodelled") != nullptr) peripheral.unmodelled = policy;
@@ -257,10 +259,31 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
     reader.choice("unmapped", spec.unmapped,
                   {{"fault", Unmodelled::Fault}, {"warn", Unmodelled::Warn}});
     reader.choice("unmodelled", spec.unmodelled, kPolicies);
+    // [core] for cores that are all alike, or [[core]] tables for kinds that differ.
     if (const toml::Value* core = reader.get("core")) {
-      if (!std::holds_alternative<toml::Table>(core->data)) reader.wrong(*core, "core", "a table");
-      Reader core_reader(*core, "[core]");
-      read_core(core_reader, spec);
+      if (std::holds_alternative<toml::Table>(core->data)) {
+        Reader core_reader(*core, "[core]");
+        read_core(core_reader, spec.core, spec.cores);
+      } else if (const auto* kinds = std::get_if<toml::Array>(&core->data);
+                 kinds != nullptr && !kinds->empty() &&
+                 std::all_of(kinds->begin(), kinds->end(), [](const toml::Value& v) {
+                   return std::holds_alternative<toml::Table>(v.data);
+                 })) {
+        for (std::size_t i = 0; i < kinds->size(); ++i) {
+          Reader core_reader((*kinds)[i], "[[core]]");
+          if (i == 0) {
+            read_core(core_reader, spec.core, spec.cores);
+            continue;
+          }
+          CoreConfig other;
+          unsigned count = 1;
+          read_core(core_reader, other, count);
+          spec.other_cores.insert(spec.other_cores.end(), count, other);
+        }
+        if (core_count(spec) > 8) throw BoardFileError(core->line, "there can be 1 to 8 cores");
+      } else {
+        reader.wrong(*core, "core", "a table, or [[core]] tables");
+      }
     }
     const auto list = [&](std::string_view key) -> const toml::Array* {
       const toml::Value* value = reader.get(key);
@@ -292,10 +315,18 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
             table.find("security") == nullptr) {
           throw BoardFileError(table.line, "[[idau]] needs base, size and security");
         }
-        if (!spec.core.trustzone) {
+        // It belongs to the cores with the Security extension.
+        bool any = false;
+        const auto add = [&](CoreConfig& config) {
+          if (!config.trustzone) return;
+          config.idau.push_back(region);
+          any = true;
+        };
+        add(spec.core);
+        for (CoreConfig& config : spec.other_cores) add(config);
+        if (!any) {
           throw BoardFileError(table.line, "[[idau]] needs a core with trustzone = true");
         }
-        spec.core.idau.push_back(region);
       }
     }
     if (const toml::Array* peripherals = list("peripheral")) {
@@ -326,18 +357,23 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
   for (std::size_t i = 0; i < spec.peripherals.size(); ++i) {
     const PeripheralSpec& p = spec.peripherals[i];
     placed.push_back({&p.name, p.base, p.size, p.table.line});
+    for (const Addr alias : p.aliases) {
+      placed.push_back(
+          {.name = &p.name, .base = alias, .size = p.size, .line = p.table.line, .alias = true});
+    }
     for (const unsigned core : p.cores) {
-      if (core >= spec.cores) {
+      if (core >= core_count(spec)) {
         throw BoardFileError(p.table.line, p.name + " is wired to core " + std::to_string(core) +
                                                ", but there are only " +
-                                               std::to_string(spec.cores));
+                                               std::to_string(core_count(spec)));
       }
-    }
-    for (const unsigned irq : p.irqs) {
-      if (irq >= spec.core.irq_count) {
-        throw BoardFileError(p.table.line, p.name + " uses interrupt " + std::to_string(irq) +
-                                               ", but the cores have " +
-                                               std::to_string(spec.core.irq_count));
+      const unsigned irqs = core_config(spec, core).irq_count;
+      for (const unsigned irq : p.irqs) {
+        if (irq >= irqs) {
+          throw BoardFileError(p.table.line, p.name + " uses interrupt " + std::to_string(irq) +
+                                                 ", but core " + std::to_string(core) +
+                                                 " has " + std::to_string(irqs));
+        }
       }
     }
   }

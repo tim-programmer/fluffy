@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # The parts of NXP's MCXN947 that programs loaded into its RAM use: its primary Cortex-M33
 # (r0p4), with the MPU, FPU, DSP extension, Security extension and coprocessor interface,
-# 3 bits of priority and 156 interrupts, in Secure state; its 416 KB of RAM and 96 KB of RAMX,
-# each with a Non-secure and a Secure alias; and its IDAU. Programs built with
+# 3 bits of priority and 156 interrupts, in Secure state; its second Cortex-M33, CPU1, with
+# none of those, which SYSCON starts; its 416 KB of RAM and 96 KB of RAMX, each with a
+# Non-secure and a Secure alias; and its IDAU. Programs built with
 # tests/firmware/common/mcxn947.ld start from their own vectors.
 name = "mcxn947-ram-programs"
 
-[core]
+[[core]]
 type = "cortex-m33"
-count = 1
 mpu = true
 fpu = true
 dsp = true
@@ -19,6 +19,18 @@ coprocessors = [0]
 priority-bits = 3
 irqs = 156
 vector-table = 0x3000_8000
+
+# CPU1, held in reset until SYSCON's CPUCTRL starts it at CPBOOT.
+[[core]]
+type = "cortex-m33"
+priority-bits = 3
+irqs = 156
+
+[[peripheral]]
+name = "syscon"
+type = "mcxn-cpu-control"
+base = 0x4000_0000
+aliases = [0x5000_0000]
 
 [[memory]]
 name = "ram"

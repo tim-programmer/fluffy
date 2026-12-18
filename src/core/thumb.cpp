@@ -127,7 +127,7 @@ constexpr auto kEncodings = std::to_array<Encoding>({
     {0xFFFF, 0xBF20, K::Wfe, F::None},
     {0xFFFF, 0xBF30, K::Wfi, F::None},
     {0xFFFF, 0xBF40, K::Sev, F::None},
-    {0xFF0F, 0xBF00, K::Nop, F::None},  // Includes YIELD and unallocated hints.
+    {0xFF0F, 0xBF00, K::Nop, F::Raw8},  // Includes YIELD and unallocated hints: imm 0 is NOP.
     {0xF8FF, 0xC000, K::Undefined, F::None},
     {0xF800, 0xC000, K::Stm, F::List},
     {0xF8FF, 0xC800, K::Undefined, F::None},

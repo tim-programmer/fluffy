@@ -168,6 +168,24 @@ TEST(BoardFile, SecurityAndCoprocessors) {
   EXPECT_EQ(spec.core.idau[1].number, -1);
 }
 
+// Cores of different kinds, from [[core]] tables, and an IDAU only for those that have the
+// Security extension.
+TEST(BoardFile, DifferentCores) {
+  const BoardSpec spec = parse_board(
+      "[[core]]\ntype = \"cortex-m33\"\ntrustzone = true\nfpu = true\nirqs = 64\n"
+      "[[core]]\ntype = \"cortex-m33\"\ncount = 2\nirqs = 8\n"
+      "[[idau]]\nbase = 0x1000_0000\nsize = 0x1000_0000\nsecurity = \"secure\"\n");
+  ASSERT_EQ(core_count(spec), 3U);
+  EXPECT_TRUE(core_config(spec, 0).fpu);
+  EXPECT_EQ(core_config(spec, 0).idau.size(), 1U);
+  for (const unsigned core : {1U, 2U}) {
+    EXPECT_FALSE(core_config(spec, core).fpu);
+    EXPECT_FALSE(core_config(spec, core).trustzone);
+    EXPECT_TRUE(core_config(spec, core).idau.empty());
+    EXPECT_EQ(core_config(spec, core).irq_count, 8U);
+  }
+}
+
 std::string board_error(std::string_view text) {
   try {
     (void)parse_board(text);
@@ -209,6 +227,23 @@ TEST(BoardFile, Errors) {
             "board:3: coprocessors in [core] must hold integers from 0 to 7");
   EXPECT_EQ(board_error("[core]\ntype = \"cortex-m4\"\ncoprocessors = [1]\n"),
             "board:1: [core]: the coprocessor interface requires Cortex-M33");
+  EXPECT_EQ(board_error("[[core]]\ncount = 5\n[[core]]\ncount = 4\n"),
+            "board:1: there can be 1 to 8 cores");
+  EXPECT_EQ(board_error("core = 1\n"),
+            "board:1: core in the board file must be a table, or [[core]] tables, not an "
+            "integer");
+  EXPECT_EQ(board_error("[[core]]\nirqs = 32\n[[core]]\nirqs = 4\n"
+                        "[[peripheral]]\nname = \"u\"\ntype = \"uart\"\nbase = 0\nirqs = [5]\n"
+                        "cores = [0, 1]\n"),
+            "board:5: u uses interrupt 5, but core 1 has 4");
+  try {
+    Board board(parse_board("[[peripheral]]\nname = \"s\"\ntype = \"mcxn-cpu-control\"\n"
+                            "base = 0x4000_0000\n"),
+                {});
+    ADD_FAILURE() << "built";
+  } catch (const BoardFileError& error) {
+    EXPECT_STREQ(error.what(), "board:1: mcxn-cpu-control needs a board with two cores");
+  }
 }
 
 TEST(BoardFile, Builds) {
@@ -267,6 +302,58 @@ TEST(BoardFile, Aliases) {
   EXPECT_EQ(board_error(std::string(kAliased) + "[[memory]]\nname = \"b\"\nbase = 0x80_0800\n"
                                                 "size = 8\n"),
             "board:6: b overlaps ram");
+}
+
+// A peripheral at a second address is the same peripheral.
+TEST(BoardFile, PeripheralAliases) {
+  constexpr std::string_view kAliased =
+      "[[peripheral]]\nname = \"r\"\ntype = \"registers\"\nbase = 0x4000_0000\n"
+      "size = 0x100\naliases = [0x5000_0000]\n";
+  Board board(parse_board(kAliased), {});
+  EXPECT_EQ(board.describe(0x5000'0010), "nothing");  // Named only at its base.
+  EXPECT_EQ(board_error(std::string(kAliased) + "[[memory]]\nname = \"m\"\nbase = 0x5000_0080\n"
+                                                "size = 8\n"),
+            "board:1: r overlaps m");
+}
+
+// The MCXN947's SYSCON starts its second core only with the key, from CPBOOT's vectors.
+TEST(BoardFile, McxnCpuControl) {
+  Board board(parse_board("[[core]]\ntype = \"cortex-m33\"\n[[core]]\ntype = \"cortex-m33\"\n"
+                          "[[memory]]\nname = \"ram\"\nbase = 0\nsize = 0x4000\n"
+                          "[[peripheral]]\nname = \"syscon\"\ntype = \"mcxn-cpu-control\"\n"
+                          "base = 0x4000_0000\n"),
+              {});
+  const std::array<std::uint16_t, 16> code{
+      0x4803,          // 40 ldr r0, =0x40000800  CPUCTRL
+      0x4904,          // 42 ldr r1, =0x8         clock on, without the key
+      0x6001,          // 44 str r1, [r0]
+      0x4A04,          // 46 ldr r2, =0x100
+      0x6042,          // 48 str r2, [r0, #4]     CPBOOT
+      0x4904,          // 4a ldr r1, =0xC0C40008  the same with the key
+      0x6001,          // 4c str r1, [r0]
+      0xE7FE,          // 4e b .
+      0x0800, 0x4000,  // 50
+      0x0008, 0x0000,  // 54
+      0x0100, 0x0000,  // 58
+      0x0008, 0xC0C4,  // 5c
+  };
+  std::vector<std::uint8_t> bytes(0x200);
+  const std::array<std::uint32_t, 2> vectors{0x1000, 0x41};
+  const std::array<std::uint32_t, 2> vectors1{0x2000, 0x141};
+  const std::array<std::uint16_t, 2> code1{0x2077, 0xE7FE};  // movs r0, #0x77; b .
+  std::memcpy(bytes.data(), vectors.data(), sizeof vectors);
+  std::memcpy(bytes.data() + 0x40, code.data(), sizeof code);
+  std::memcpy(bytes.data() + 0x100, vectors1.data(), sizeof vectors1);
+  std::memcpy(bytes.data() + 0x140, code1.data(), sizeof code1);
+  ASSERT_TRUE(board.system().debug_write(board.port(), 0, bytes));
+  board.reset();
+  // Until the write with the key, the second core is held.
+  board.system().run(8);
+  EXPECT_EQ(board.cpu(1).reg(0), 0U);
+  board.system().run(100);
+  EXPECT_EQ(board.cpu(1).reg(0), 0x77U);
+  EXPECT_EQ(board.cpu(1).reg(15), 0x142U);
+  EXPECT_EQ(board.cpu(1).reg(13), 0x2000U);
 }
 
 TEST(BoardFile, HostTypes) {
