@@ -162,6 +162,43 @@ TEST_F(Gdb, WritesRegistersAndMemory) {
   EXPECT_EQ(send("P99=00000000"), "E01");
 }
 
+// With an FPU, D0 to D15 and FPSCR follow the core's registers, D registers being two S.
+TEST(GdbFpu, FloatingPointRegisters) {
+  GenericBoard board({.core = {.type = CoreType::CortexM4, .fpu = true, .dsp = true}});
+  GdbSession session({.system = board.system(),
+                      .cores = {{&board.cpu(0), board.port(0)}},
+                      .reset = [&] { board.reset(); },
+                      .exit_code = [] { return std::optional<std::uint32_t>(); }});
+  const auto send = [&](std::string_view packet) {
+    return session.handle(packet, [] { return false; });
+  };
+  // A vector table, and b . at 0x40.
+  const std::vector<std::uint8_t> program{0x00, 0x10, 0x00, 0x20, 0x41, 0, 0, 0};
+  EXPECT_TRUE(board.system().debug_write(board.port(), 0, program));
+  EXPECT_TRUE(
+      board.system().debug_write(board.port(), 0x40, std::vector<std::uint8_t>{0xFE, 0xE7}));
+  session.reset();
+  const std::string description = send("qXfer:features:read:target.xml:0,fff");
+  EXPECT_NE(description.find("org.gnu.gdb.arm.vfp"), std::string::npos);
+  EXPECT_NE(description.find("name=\"d15\""), std::string::npos);
+  EXPECT_EQ(description.substr(description.size() - 9), "</target>");
+  // D1, register 22, is S2 and S3. FPSCR is register 37.
+  EXPECT_EQ(send("P16=" + hex_word(0x3F800000) + hex_word(0xC0000000)), "OK");
+  EXPECT_EQ(board.cpu(0).fp_reg(2), 0x3F800000U);
+  EXPECT_EQ(board.cpu(0).fp_reg(3), 0xC0000000U);
+  EXPECT_EQ(send("p16"), hex_word(0x3F800000) + hex_word(0xC0000000));
+  EXPECT_EQ(send("P16=" + hex_word(0)), "E01");  // Too short.
+  EXPECT_EQ(send("P25=" + hex_word(0xFFFFFFFF)), "OK");
+  EXPECT_EQ(board.cpu(0).fpscr(), 0xF7C0009FU);  // Only what FPSCR keeps.
+  EXPECT_EQ(send("p26"), "E01");
+  // g and G carry all of them.
+  const std::string all = send("g");
+  EXPECT_EQ(all.size(), (21 * 4 + 16 * 8 + 4) * 2U);
+  EXPECT_EQ(send("G" + all), "OK");
+  EXPECT_EQ(send("g"), all);
+  EXPECT_EQ(send("G" + all.substr(8)), "E01");
+}
+
 TEST_F(Gdb, MonitorCommands) {
   EXPECT_EQ(send("M20000200,4:" + hex_word(0xCAFE)), "OK");
   EXPECT_EQ(send("Z0,c4,2"), "OK");

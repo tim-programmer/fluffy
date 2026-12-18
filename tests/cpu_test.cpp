@@ -22,7 +22,7 @@ constexpr Addr kRam = 0x2000'0000;
 TEST(Cpu, RejectsUnsupportedConfigurations) {
   EXPECT_THROW(Cpu({.type = CoreType::CortexM33}), std::invalid_argument);
   EXPECT_THROW(Cpu({.type = CoreType::CortexM0Plus, .fpu = true}), std::invalid_argument);
-  EXPECT_THROW(Cpu({.type = CoreType::CortexM4, .fpu = true, .dsp = true}), std::invalid_argument);
+  EXPECT_NO_THROW(Cpu({.type = CoreType::CortexM4, .fpu = true, .dsp = true}));
   EXPECT_NO_THROW(Cpu({.type = CoreType::CortexM4, .dsp = true}));
 }
 
@@ -79,6 +79,71 @@ TEST(Decoder, V7mEncodings) {
   EXPECT_EQ(kind(0xEA4F0F00), OpKind::Udf);       // mov.w pc, r0
   EXPECT_EQ(kind(0xEA4F0D00), OpKind::MovShift);  // mov.w sp, r0
   EXPECT_EQ(kind(0xF1AD0D08), OpKind::SubImmW);   // sub.w sp, sp, #8
+}
+
+// Floating-point encodings, as the GNU assembler makes them, with what each decodes to.
+TEST(Decoder, FloatingPoint) {
+  struct Case {
+    std::uint32_t op;
+    OpKind kind;
+    std::uint8_t a, b, c;
+    std::uint32_t imm;
+  };
+  const auto arith = [](FpOp f) { return static_cast<std::uint32_t>(f); };
+  const auto cvt = [](CvtKind kind, std::uint32_t flags) {
+    return static_cast<std::uint32_t>(kind) | flags;
+  };
+  const std::uint8_t wb = kWriteback;
+  const std::uint8_t wb_db = kWriteback | kDecrement;
+  const Case cases[] = {
+      {0xEE710A21, OpKind::VArith, 1, 2, 3, arith(FpOp::Vadd)},      // vadd.f32 s1, s2, s3
+      {0xEE70FA4F, OpKind::VArith, 31, 0, 30, arith(FpOp::Vsub)},    // vsub.f32 s31, s0, s30
+      {0xEE222AC3, OpKind::VArith, 4, 5, 6, arith(FpOp::Vnmul)},     // vnmul.f32 s4, s5, s6
+      {0xEEC43A24, OpKind::VArith, 7, 8, 9, arith(FpOp::Vdiv)},      // vdiv.f32 s7, s8, s9
+      {0xEE955A86, OpKind::VArith, 10, 11, 12, arith(FpOp::Vfnms)},  // vfnms.f32 s10, s11, s12
+      {0xEEFF6A08, OpKind::VMovImm, 13, 0, 0, 0xBFC00000},           // vmov.f32 s13, #-1.5
+      {0xEEB07AE7, OpKind::VUnary, 14, 0, 15, 1},                    // vabs.f32 s14, s15
+      {0xEEB18AE8, OpKind::VUnary, 16, 0, 17, 3},                    // vsqrt.f32 s16, s17
+      {0xEEB39AE9, OpKind::VCvt, 18, 0, 19, cvt(CvtKind::ToHalf, kCvtUnsigned)},  // vcvtt.f16.f32
+      {0xEEB5AAC0, OpKind::VCmp, 20, 0, 0, 3},  // vcmpe.f32 s20, #0
+      {0xEEF8AA4B, OpKind::VCvt, 21, 0, 22,
+       cvt(CvtKind::FromFixed, kCvtUnsigned | kCvtFpscrRounding)},  // vcvt.f32.u32 s21, s22
+      {0xEEFDBA4C, OpKind::VCvt, 23, 0, 24,
+       cvt(CvtKind::ToFixed, kCvtFpscrRounding)},  // vcvtr.s32.f32 s23, s24
+      {0xEEFFCA66, OpKind::VCvt, 25, 0, 25,
+       cvt(CvtKind::ToFixed, kCvtUnsigned | kCvt16 | 3U << kCvtFractionShift)},  // vcvt.u16.f32 #3
+      {0xEEBADAC0, OpKind::VCvt, 26, 0, 26,
+       cvt(CvtKind::FromFixed, 32U << kCvtFractionShift)},  // vcvt.f32.s32 s26, s26, #32
+      {0xEE1D3A90, OpKind::VMovToCore, 3, 27, 0, 0},        // vmov r3, s27
+      {0xEE0EEA10, OpKind::VMovFromCore, 28, 14, 0, 0},     // vmov s28, lr
+      {0xEE2F2B10, OpKind::VMovFromCore, 31, 2, 0, 0},      // vmov.32 d15[1], r2
+      {0xEEF1FA10, OpKind::VMrs, 15, 0, 0, 0},              // vmrs APSR_nzcv, fpscr
+      {0xEEE1CA10, OpKind::VMsr, 0, 12, 0, 0},              // vmsr fpscr, r12
+      {0xEC521A1F, OpKind::VMovPair, 1, 2, 30, 1},          // vmov r1, r2, s30, s31
+      {0xEC454B13, OpKind::VMovPair, 4, 5, 6, 0},           // vmov d3, r4, r5
+      {0xED56EAFF, OpKind::VLdr, 29, 6, 1, 0U - 1020},      // vldr s29, [r6, #-1020]
+      {0xED8DFB02, OpKind::VStr, 30, 13, 2, 8},             // vstr d15, [sp, #8]
+      {0xEDDF0A01, OpKind::VLdr, 1, 15, 1, 4},              // vldr s1, [pc, #4]
+      {0xED2D8A10, OpKind::VStm, 16, 13, wb_db, 16},        // vpush {s16-s31}
+      {0xECB00B20, OpKind::VLdm, 0, 0, wb, 32},             // vldmia r0!, {d0-d15}
+      {0xED311A02, OpKind::VLdm, 2, 1, wb_db, 2},           // vldmdb r1!, {s2-s3}
+  };
+  for (const Case& x : cases) {
+    const Op op = decode_v7m(x.op >> 16, x.op & 0xFFFF, true, true);
+    EXPECT_EQ(op.kind, x.kind) << std::hex << x.op;
+    EXPECT_EQ(op.a, x.a) << std::hex << x.op;
+    EXPECT_EQ(op.b, x.b) << std::hex << x.op;
+    EXPECT_EQ(op.c, x.c) << std::hex << x.op;
+    EXPECT_EQ(op.imm, x.imm) << std::hex << x.op;
+    // Without an FPU, every one is a missing coprocessor.
+    EXPECT_EQ(decode_v7m(x.op >> 16, x.op & 0xFFFF, true).kind, OpKind::NoCoprocessor);
+  }
+  // Undefined: double precision, a store based on the PC, a list past S31, too many fraction
+  // bits, and the SP as a core register.
+  for (const std::uint32_t op :
+       {0xEE310B02U, 0xED8F0A00U, 0xECD0FA02U, 0xEEFFCA68U, 0xEE10DA10U, 0xEEF1DA10U}) {
+    EXPECT_EQ(decode_v7m(op >> 16, op & 0xFFFF, true, true).kind, OpKind::VUdf) << std::hex << op;
+  }
 }
 
 TEST(Decoder, BranchOffsets) {
@@ -363,6 +428,71 @@ TEST(Cpu, InterruptIsTakenBeforeLeavingSleep) {
   for (const auto path : {Cpu::Direct::None, Cpu::Direct::Code, Cpu::Direct::CodeAndData}) {
     EXPECT_EQ(interrupt_at(200, code, path).second, 0U);
   }
+}
+
+// Runs `count` copies of an instruction on a Cortex-M4 with an FPU, after code that enables
+// the FPU, and returns the cycles taken until a BKPT after them.
+Cycle m4f_cycles(std::uint32_t instruction, unsigned count) {
+  std::vector<std::uint16_t> code{
+      0xF64E, 0x5088, 0xF2CE, 0x0000,  // movw r0, #0xED88; movt r0, #0xE000: CPACR
+      0xF44F, 0x0170, 0x6001,          // mov.w r1, #0x00F00000; str r1, [r0]
+      0xF3BF, 0x8F4F, 0xF3BF, 0x8F6F,  // dsb; isb
+      0xF1AD, 0x0640,                  // sub.w r6, sp, #64
+      0xBF00,                          // nop, so that what follows is word-aligned
+  };
+  for (unsigned i = 0; i < count; ++i) {
+    code.push_back(static_cast<std::uint16_t>(instruction >> 16));
+    code.push_back(static_cast<std::uint16_t>(instruction));
+  }
+  code.push_back(0xBE00);  // bkpt #0
+  std::array<std::uint32_t, 2> vectors{kRam + 0x1000, kRam + 0x101};
+  std::vector<std::uint8_t> image(0x1000);
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 0x100, code.data(), code.size() * 2);
+  Cpu cpu({.type = CoreType::CortexM4, .fpu = true, .dsp = true, .vector_table = kRam});
+  System system;
+  const PortId port = system.add_master(cpu);
+  system.map(port, kRam, 0x1000, system.add_device<Memory>(0x1000));
+  EXPECT_TRUE(system.debug_write(port, kRam, image));
+  cpu.use_direct_memory(system.direct_memory(port), Cpu::Direct::CodeAndData);
+  Cycle stopped = 0;
+  cpu.connect({.wake = [&] { system.wake(port); },
+               .breakpoint =
+                   [&](std::uint32_t) {
+                     stopped = system.now();
+                     system.stop();
+                     return true;
+                   },
+               .system_reset = {},
+               .send_event = {}});
+  EXPECT_EQ(system.run(10'000), StopReason::Stopped);
+  return stopped;
+}
+
+// The Cortex-M4 TRM's figures for FPU instructions, in sequences with nothing to wait for.
+TEST(Cpu, FloatingPointTiming) {
+  const struct {
+    std::uint32_t op;
+    Cycle cycles;
+  } cases[] = {
+      {0xEE300A81, 1},   // vadd.f32 s0, s1, s2
+      {0xEE000A81, 3},   // vmla.f32 s0, s1, s2
+      {0xEEA00A81, 3},   // vfma.f32 s0, s1, s2
+      {0xEE800A81, 14},  // vdiv.f32 s0, s1, s2
+      {0xEEB10AE0, 14},  // vsqrt.f32 s0, s1
+      {0xEC521A12, 2},   // vmov r1, r2, s4, s5
+      {0xEE001A10, 1},   // vmov s0, r1
+      {0xEDD61A00, 2},   // vldr s3, [r6]
+      {0xEDC61A00, 2},   // vstr s3, [r6]
+      {0xED2D0A04, 5},   // vpush {s0-s3}
+  };
+  // One copy against five, so that what happens once, such as the first floating-point
+  // instruction starting a context, cancels out.
+  for (const auto& x : cases) {
+    EXPECT_EQ(m4f_cycles(x.op, 5) - m4f_cycles(x.op, 1), 4 * x.cycles) << std::hex << x.op;
+  }
+  // What happens once.
+  EXPECT_EQ(m4f_cycles(0xEE300A81, 1) - m4f_cycles(0, 0), 1U);
 }
 
 TEST(Cpu, DirectMemoryGivesTheSameResultsAsTheBus) {

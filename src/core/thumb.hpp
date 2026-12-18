@@ -167,6 +167,23 @@ enum class OpKind : std::uint8_t {
   LdmW,   // b Rn, c kWriteback | kDecrement, imm register list
   StmW,
   Hint,  // A 32-bit hint with no effect, or PLD and PLI.
+  // Floating point (FPv4-SP). S registers are numbered 0 to 31, and D register n is S 2n and
+  // S 2n + 1. Every one of these checks CPACR first.
+  VUdf,          // Undefined, unless the coprocessor is disabled.
+  VArith,        // a Sd, b Sn, c Sm, imm FpOp
+  VUnary,        // a Sd, c Sm, imm 0 VMOV, 1 VABS, 2 VNEG, 3 VSQRT
+  VMovImm,       // a Sd, imm value
+  VCmp,          // a Sd, c Sm, imm bit 0 E (quiet NaNs are invalid too), bit 1 with zero
+  VCvt,          // a Sd, c Sm, imm CvtKind | details, as kCvt* below
+  VMovToCore,    // a Rt, b Sn
+  VMovFromCore,  // a Sn, b Rt
+  VMovPair,      // a Rt, b Rt2, c Sm (and Sm + 1), imm 1 to the core registers
+  VMrs,          // a Rt (15: the flags go to APSR)
+  VMsr,          // b Rt
+  VLdr,          // a Sd, b Rn, c words (1 or 2), imm offset, added
+  VStr,
+  VLdm,  // a first S, b Rn, c kWriteback | kDecrement, imm words
+  VStm,
   // 32-bit forms of 16-bit kinds, with the same operands.
   BW,
   BCondW,
@@ -204,6 +221,30 @@ inline constexpr std::uint8_t kIndex = 32;  // Pre-indexed: the offset applies b
 inline constexpr std::uint8_t kWriteback = 64;
 inline constexpr std::uint8_t kAdd = 128;      // The offset is added, not subtracted.
 inline constexpr std::uint8_t kDecrement = 1;  // LdmW and StmW: decrement before.
+
+// Floating-point arithmetic, for OpKind::VArith.
+enum class FpOp : std::uint8_t {
+  Vmla,
+  Vmls,
+  Vnmla,
+  Vnmls,
+  Vmul,
+  Vnmul,
+  Vadd,
+  Vsub,
+  Vdiv,
+  Vfma,
+  Vfms,
+  Vfnma,
+  Vfnms,
+};
+
+// Conversions, for OpKind::VCvt: the kind in bits 0 to 3, then flags, and fraction bits.
+enum class CvtKind : std::uint8_t { ToFixed, FromFixed, ToHalf, FromHalf };
+inline constexpr std::uint32_t kCvtUnsigned = 1U << 4;       // Or for half precision: the top half.
+inline constexpr std::uint32_t kCvtFpscrRounding = 1U << 5;  // Else to zero, or to nearest.
+inline constexpr std::uint32_t kCvt16 = 1U << 6;             // A 16-bit fixed-point value.
+inline constexpr unsigned kCvtFractionShift = 8;
 
 // Extend kinds, for OpKind::Extend.
 enum class ExtendKind : std::uint8_t { Sxth, Uxth, Sxtb16, Uxtb16, Sxtb, Uxtb };
@@ -245,7 +286,8 @@ constexpr bool is_wide(std::uint32_t first) { return (first & 0xF800) >= 0xE800;
 
 // Decodes an Armv6-M instruction. `second` is used only for 32-bit instructions.
 [[nodiscard]] Op decode_v6m(std::uint32_t first, std::uint32_t second);
-// Decodes an Armv7-M instruction, with the DSP extension if `dsp`.
-[[nodiscard]] Op decode_v7m(std::uint32_t first, std::uint32_t second, bool dsp);
+// Decodes an Armv7-M instruction, with the DSP extension if `dsp`, and single-precision
+// floating point if `fpu`.
+[[nodiscard]] Op decode_v7m(std::uint32_t first, std::uint32_t second, bool dsp, bool fpu = false);
 
 }  // namespace fluffy

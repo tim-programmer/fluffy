@@ -16,7 +16,8 @@ Last updated: 2026-12-18
 | M4 Multi-core and GDB | Done. CI passed. One rare timing difference remains: see Known gaps |
 | M5 Boards, SVD and the C interface | Done. Both exit tests pass |
 | M6 Cortex-M4 integer | Done. Random sequences agree with QEMU |
-| M7 to M12 | Not started |
+| M7 Cortex-M4 FPU and timing | FPU done: random sequences and a system test agree with QEMU. Timing follows the published figures; measuring it needs an M4 board |
+| M8 to M12 | Not started |
 
 ## What exists
 
@@ -33,12 +34,17 @@ Last updated: 2026-12-18
   `CallbackDevice` for devices made of a read and a write function.
 - `Cpu` in `fluffy_core`: the Cortex-M0+ with NVIC, SysTick, MPU, single-cycle I/O port,
   faults and sleep modes. `fluffy run` has the MPU but no I/O port.
-- The same `Cpu` as a Cortex-M4 without FPU: Armv7E-M with the DSP extension, decoded by
+- The same `Cpu` as a Cortex-M4: Armv7E-M with the DSP extension, decoded by
   `thumb2.cpp` and run by `cpu_v7.cpp`. IT blocks, configurable faults with their status
   and address registers, BASEPRI and FAULTMASK, priority grouping, the Armv7 MPU, bit-banding,
   a local exclusive monitor, the system handler registers, STIR and the DWT cycle counter.
   An Armv6-M build of the run loop is kept separate, so the M0+ pays nothing for it.
   The generic board's M4 has 8 priority bits and bit-banding, like QEMU's `mps2-an386`.
+- The Cortex-M4's FPU, FPv4-SP, in `cpu_fp.cpp`: every instruction, `CPACR`, `FPCCR`,
+  `FPCAR`, `FPDSCR` and the `MVFR` registers, exception frames with floating-point state,
+  saved at once or late (lazy stacking), and `EXC_RETURN` values for them. Arithmetic is
+  Fluffy's own bit-exact software floating point in `fpu.cpp`, so results do not depend on
+  the host. `fluffy run --core cortex-m4` and board files with `fpu = true` have it.
 - `fluffy_board` library: `Board`, built from a `BoardSpec` that a board file or code
   describes; readers for board files (a TOML subset) and SVD files (a small XML reader);
   and the loader for vendor model libraries. `GenericBoard` is a built-in description: a
@@ -52,7 +58,8 @@ Last updated: 2026-12-18
   core uses which RAM bank in each cycle. All run from RAM through `hw/capture.sh`, and the
   tests replay the captures of the first three.
 - `tests/firmware/compare_v7m.c`: random Armv7E-M sequences, compared with QEMU. See
-  Verification against QEMU. `tests/firmware/system_v7m.c` checks the M4's system registers.
+  Verification against QEMU. `tests/firmware/system_v7m.c` checks the M4's system registers,
+  and `tests/firmware/fp_v7m.c` the FPU's.
 - `bench`: a build target that measures speed.
 - Unit tests using GoogleTest. Firmware tests need the Arm toolchain. `tests/sample_timer.hpp` is an example vendor peripheral.
 - `libfluffy.so`: the C interface in `include/fluffy/fluffy.h`. It exports only C
@@ -116,6 +123,11 @@ the same area of code:
 | 2026-12-18 | QEMU's `mps2-an386` is the reference for random Armv7E-M sequences | No Cortex-M4 board is attached yet. QEMU runs only as a separate program, and its outputs are kept as captures |
 | 2026-12-18 | Unaligned accesses go to the bus as single bytes | Simple, and right for devices. M7 will time them as the M4 does |
 | 2026-12-18 | `STREX` succeeds only at the address of the last `LDREX` | The architecture allows either. Real cores check, and so does QEMU |
+| 2026-12-18 | Floating point is Fluffy's own software implementation, not the host's | Bit-exact on every host and compiler, with Arm's NaN, flush-to-zero and flag rules. Checked against the host on 800,000 random cases |
+| 2026-12-18 | A new floating-point context takes all of `FPSCR` from `FPDSCR`, so its flags start clear | As QEMU does. Not yet checked on hardware |
+| 2026-12-18 | A fault while saving late leaves `LSPACT` set, so the instruction starts the save again after the fault | As QEMU does, and as TI's Cortex-M4F documentation describes. Not yet checked on hardware |
+| 2026-12-18 | Exception entry clears `CONTROL.FPCA`, and tail-chaining too. The frame's reserved word is not written | Armv7-M's rules. The reserved word's value is not defined |
+| 2026-12-18 | GDB sees D0 to D15 and `FPSCR`, in the standard `org.gnu.gdb.arm.vfp` feature | GDB makes S0 to S31 from them, as for other Cortex-M4 targets |
 
 ## Timing status
 
@@ -138,7 +150,9 @@ Each rule is listed here as published, measured or estimated.
 | Cortex-M0+ | Instruction fetches from memory with wait states | Estimated |
 | Bus | Round robin per bank, and each lost arbitration costs one cycle | Measured on the RP2040 |
 | Cortex-M0+ | Another core's `SEV` ends `WFE` 5 cycles later | Measured. The split into 3 cycles of delay and 2 of waking is estimated |
-| Cortex-M4 | Everything: the M0+ figures, but multiply-accumulate takes one more cycle, division 2 to 12, `LDRD` and `STRD` 3, and loading the PC 2 more | Estimated, until M7 |
+| Cortex-M4 | Everything: the M0+ figures, but multiply-accumulate takes one more cycle, division 2 to 12, `LDRD` and `STRD` 3, and loading the PC 2 more | Estimated. Measuring needs an M4 board |
+| Cortex-M4 | FPU instructions: 1 cycle, but `VMLA` to `VNMLS` and `VFMA` to `VFNMS` 3, `VDIV` and `VSQRT` 14, `VMOV` with two core registers 2, and loads and stores 1 plus 1 per word | Published (Cortex-M4 TRM r0p1, FPU instruction timing). How they overlap other instructions is not modelled |
+| Cortex-M4 | Saving floating-point state: 1 cycle per word, at entry or late | Estimated |
 
 ### How Cortex-M0+ interrupts are timed
 
@@ -206,11 +220,21 @@ about 45% of sequences end in a fault. Seeds 1 to 10 are kept in `tests/captures
 `tests/qemu/capture.sh`, and replayed by the tests. With `qemu-system-arm` installed, the
 tests compare any seed without a capture with QEMU directly.
 
+Built for hard floating point (`qemu-m4f-seed*.txt`), the sequences use the FPU as well:
+arithmetic, conversions of every kind, transfers, `VMRS` and `VMSR`, and loads, stores,
+pushes and pops, on awkward values (zeros, infinities, signalling and quiet NaNs, denormals).
+Each starts with random registers, `FPSCR` modes and flags, `CPACR`, `FPCCR` and
+`CONTROL.FPCA`, so frames saved at once or late are compared too, along with `FPCCR` and
+`FPCAR`. Thirty seeds of 4,096 sequences agree, and seeds 1 to 10 are kept as captures.
+
 `system_v7m.c` also passes on QEMU, except for the cycle counter, which QEMU lacks.
+`fp_v7m.c` passes on both, and the tests run it on QEMU when it is installed.
 
 Found this way:
 
 - After reset, priority grouping splits off bit 0 as subpriority. Fluffy had none.
+- A new floating-point context took only the modes from `FPDSCR`, leaving old flags.
+- A fault while saving late cleared `LSPACT`, so the save was not tried again.
 
 Where QEMU differs from the architecture, so the generator avoids it:
 
@@ -218,6 +242,12 @@ Where QEMU differs from the architecture, so the generator avoids it:
   The random sequences leave `DIV_0_TRP` off, and `system_v7m.c` checks it instead.
 - QEMU checks the exclusive monitor before alignment, so an unaligned `STREX` without a
   `LDREX` fails instead of faulting. Sequences only use `STREX` straight after `LDREX`.
+- QEMU sets `FPCCR` bit 10, Armv8-M's `UFRDY`, which Armv7-M lacks. The hash leaves it out.
+- QEMU clears S0 to S15 and `FPSCR` once exception entry has saved them. Armv7-M leaves them
+  unknown, so they are not compared then.
+- QEMU checks for a new floating-point context once per block of code it translates, at its
+  first floating-point instruction, so it misses one if that instruction is skipped by an
+  `IT` condition. Floating-point instructions go in `IT` blocks only when `FPCA` is set.
 
 ## Performance
 
@@ -237,6 +267,7 @@ cycle at a time.
 first instruction. Then `target remote localhost:3333` in `arm-none-eabi-gdb`. Each core is
 a thread. Breakpoints, hardware watchpoints, stepping, Ctrl-C, `monitor reset` and
 `monitor cycles` work on every core. After `detach`, the firmware runs on as without GDB.
+With an FPU, GDB sees the floating-point registers too: `p $s0`, `p $d1` and `p $fpscr`.
 
 Stopping does not change timing. All cores stop in the same cycle, so a core stopped by
 another core's breakpoint may be part way through an instruction. Its registers can be read
@@ -309,11 +340,8 @@ either would wipe the bootloader.
   over eight minutes each. `Firmware.SeveralCoresByEveryMemoryPath` covers that path.
 - No Cortex-M4 board is attached, so the M4 is compared with QEMU only, and its timing is
   estimated.
-- QEMU is not installed system-wide on the development machine. It was unpacked from the
-  distribution's signed packages to make the captures.
-- The M4's FPU (M7) and the Cortex-M33 (M8 onwards) are not built. Asking for either fails.
-- The M4's `ID_*` feature registers and `CPACR` read as zero. Exceptions do not stack
-  floating-point state, as there is none.
+- The Cortex-M33 (M8 onwards) is not built. Asking for one fails.
+- The M4's `ID_*` feature registers read as zero.
 - An exclusive monitor belongs to its core. A store by another core does not clear it.
 - Bit-band aliases are reached by single loads and stores, not `LDM` and `STM`.
 - The DWT has only the cycle counter. Its comparators, and the ITM, are not modelled.

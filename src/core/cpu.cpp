@@ -166,7 +166,6 @@ Cpu::Cpu(const CoreConfig& config)
   if (config.type == CoreType::CortexM33) {
     throw std::invalid_argument("Cortex-M33 is not implemented yet");
   }
-  if (config.fpu) throw std::invalid_argument("the FPU is not implemented yet");
 }
 
 Cpu::~Cpu() = default;
@@ -191,6 +190,10 @@ void Cpu::reset(Cycle at) {
   cfsr_ = hfsr_ = dfsr_ = mmfar_ = bfar_ = 0;
   demcr_ = dwt_control_ = cycle_count_ = 0;
   counted_from_ = at;
+  s_.fill(0);
+  fpscr_ = cpacr_ = fpcar_ = fpdscr_ = 0;
+  fpccr_ = config_.fpu ? kFpccrAspen | kFpccrLspen : 0;
+  fpca_ = false;
   event_at_ = kNever;
   event_ = sleep_on_exit_ = send_event_on_pend_ = false;
   attention_ = yield_ = uncached_ready_ = false;
@@ -475,7 +478,7 @@ std::uint32_t Cpu::read_special(std::uint32_t number) const {
     case 19:
       return privileged() && faultmask_ ? 1 : 0;
     case 20:
-      return (unprivileged_thread_ ? 1U : 0U) | (process_stack_ ? 2U : 0U);
+      return (unprivileged_thread_ ? 1U : 0U) | (process_stack_ ? 2U : 0U) | (fpca_ ? 4U : 0U);
     default:
       return 0;
   }
@@ -521,6 +524,7 @@ void Cpu::write_special(std::uint32_t number, std::uint32_t value, std::uint32_t
       break;
     case 20:
       unprivileged_thread_ = config_.unprivileged && (value & 1) != 0;
+      fpca_ = config_.fpu && (value & 4) != 0;
       // The word holding the next instruction was fetched with the old privilege.
       prefetched_ = pc_ & ~3U;
       if (!handler_mode()) select_stack((value & 2) != 0);
@@ -839,6 +843,11 @@ void Cpu::finish_transfer() {
       case After::Fetch:
         instruction_it_ = itstate_;
         break;
+      case After::LazyStack:
+        // LSPACT stays set, so the instruction that started the save starts it again once
+        // the fault is handled, as QEMU and TI's description of the Cortex-M4F do. Not yet
+        // checked on hardware.
+        break;
       default:
         break;
     }
@@ -872,6 +881,12 @@ void Cpu::finish_transfer() {
     case After::LoadDual:
       regs_[x.registers & 0xF] = x.data[0];
       regs_[x.registers >> 4] = x.data[1];
+      break;
+    case After::FpLoad:
+      std::copy_n(x.data.begin(), x.count, s_.begin() + x.registers);
+      break;
+    case After::LazyStack:
+      fpccr_ &= ~kFpccrLspact;
       break;
     case After::BitBandLoad:
       loaded(x.registers, x.data[0] >> x.bit & 1, 4, false, 0);
@@ -915,9 +930,10 @@ void Cpu::finish_transfer() {
     case After::Stack: {
       regs_[kSp] = x.addr;
       const bool process = process_stack_;
-      regs_[kLr] = handler_mode() ? kReturnHandler
-                   : process      ? kReturnThreadProcess
-                                  : kReturnThreadMain;
+      regs_[kLr] = (handler_mode() ? kReturnHandler
+                    : process      ? kReturnThreadProcess
+                                   : kReturnThreadMain) &
+                   ~(x.registers != 0 ? kReturnBasicFrame : 0);
       select_stack(false);
       // The fault is then usually taken first, and the original exception stays pending.
       if (x.stacking_fault != Failure::None) {
@@ -955,7 +971,18 @@ void Cpu::finish_transfer() {
     case After::Unstack: {
       const std::uint32_t status = x.data[7];
       const bool to_handler = (x.registers & 8) == 0;
-      const std::uint32_t sp = (x.addr + 32) | ((status & kXpsrAligned) != 0 ? 4U : 0U);
+      const bool fp_frame = (x.registers & kReturnBasicFrame) == 0;
+      const std::uint32_t sp =
+          (x.addr + (fp_frame ? 0x68 : 0x20)) | ((status & kXpsrAligned) != 0 ? 4U : 0U);
+      if (fp_frame) {
+        if (x.count > 8) {
+          std::copy_n(x.data.begin() + 8, 16, s_.begin());
+          fpscr_ = x.data[24] & kFpscrWritable;
+        } else {
+          fpccr_ &= ~kFpccrLspact;  // Never saved, so still in the registers.
+        }
+      }
+      if (config_.fpu) fpca_ = fp_frame;
       ipsr_ = status & (v7_ ? 0x1FFU : 0x3FU);
       if (v7_) {
         itstate_ = static_cast<std::uint8_t>((status >> 25 & 3) | (status >> 10 & 0x3F) << 2);
@@ -1078,12 +1105,33 @@ void Cpu::enter(std::uint32_t return_address) {
   t_ += kEntryDelay;
   // CCR.STKALIGN, always set on the M0+, pads the frame to 8 bytes.
   const bool align = (ccr_ & 0x200) != 0;
-  begin(After::Stack, (sp - 32) & (align ? ~7U : ~3U), 8, true);
+  // With floating-point state, the frame has room for S0 to S15 and FPSCR. They are saved
+  // now, or later if they are used, as FPCCR.LSPEN says.
+  const bool fp_frame = fpca_;
+  const bool lazy = fp_frame && (fpccr_ & kFpccrLspen) != 0;
+  const Addr frame = (sp - (fp_frame ? 0x68 : 0x20)) & (align ? ~7U : ~3U);
+  begin(After::Stack, frame, fp_frame && !lazy ? 25 : 8, true);
   std::copy_n(regs_.begin(), 4, transfer_.data.begin());
   transfer_.data[4] = regs_[12];
   transfer_.data[5] = regs_[kLr];
   transfer_.data[6] = return_address;
   transfer_.data[7] = xpsr() | (align && (sp & 4) != 0 ? kXpsrAligned : 0);
+  transfer_.registers = fp_frame ? 1 : 0;
+  if (lazy) {
+    const auto ready = [&](unsigned number) {
+      return nvic_.enabled(number) && nvic_.group(nvic_.priority(number)) < execution_priority();
+    };
+    fpcar_ = frame + 0x20;
+    fpccr_ = (fpccr_ & ~(kFpccrUser | kFpccrThread | kFpccrHfrdy | kFpccrMmrdy | kFpccrBfrdy)) |
+             kFpccrLspact | (privileged() ? 0 : kFpccrUser) | (handler_mode() ? 0 : kFpccrThread) |
+             (execution_priority() > -1 ? kFpccrHfrdy : 0) |
+             (ready(exception::kMemManage) ? kFpccrMmrdy : 0) |
+             (ready(exception::kBusFault) ? kFpccrBfrdy : 0);
+  } else if (fp_frame) {
+    std::copy_n(s_.begin(), 16, transfer_.data.begin() + 8);
+    transfer_.data[24] = fpscr_;
+  }
+  fpca_ = false;
   itstate_ = 0;
   exclusive_ = false;
 }
@@ -1100,6 +1148,7 @@ void Cpu::fetch_vector(Cycle by) {
 // Goes straight to another handler. The frame stays where it is.
 void Cpu::tail_chain(unsigned number, std::uint32_t return_value, Cycle at) {
   entering_ = number;
+  fpca_ = false;
   regs_[kLr] = return_value;
   t_ = at;
   begin(After::Vector, vtor_ + number * 4, 1, false);
@@ -1124,8 +1173,11 @@ bool Cpu::abandon_return(Cycle by) {
 }
 
 void Cpu::exception_return(std::uint32_t value) {
+  // Bit 4 clear means a frame with floating-point state.
+  const std::uint32_t kind = value | kReturnBasicFrame;
   const bool known =
-      value == kReturnHandler || value == kReturnThreadMain || value == kReturnThreadProcess;
+      (kind == kReturnHandler || kind == kReturnThreadMain || kind == kReturnThreadProcess) &&
+      (kind == value || config_.fpu);
   if (!known) {
     raise(Fault::InvalidPc);
     return;
@@ -1133,7 +1185,7 @@ void Cpu::exception_return(std::uint32_t value) {
   if (v7_) {
     // Returning to Thread mode from a nested handler needs CCR.NONBASETHRDENA.
     if (!nvic_.active(ipsr_) ||
-        (value != kReturnHandler && nvic_.active_count() != 1 && (ccr_ & 1) == 0)) {
+        (kind != kReturnHandler && nvic_.active_count() != 1 && (ccr_ & 1) == 0)) {
       raise(Fault::InvalidPc);
       return;
     }
@@ -1151,7 +1203,7 @@ void Cpu::exception_return(std::uint32_t value) {
     return;
   }
   attention_ = true;
-  if (sleep_on_exit_ && value != kReturnHandler) {
+  if (sleep_on_exit_ && kind != kReturnHandler) {
     // Sleep without restoring the registers.
     const Cycle returned = t_++;
     sync_systick();
@@ -1181,8 +1233,10 @@ void Cpu::wake_from_exit() {
 
 // Starts restoring the registers that exception entry saved.
 void Cpu::restore(std::uint32_t value) {
-  const bool process = value == kReturnThreadProcess;
-  begin(After::Unstack, process ? other_sp_ : regs_[kSp], 8, false);
+  const bool process = (value | kReturnBasicFrame) == kReturnThreadProcess;
+  // Floating-point state never saved is still in the registers.
+  const bool fp_state = (value & kReturnBasicFrame) == 0 && (fpccr_ & kFpccrLspact) == 0;
+  begin(After::Unstack, process ? other_sp_ : regs_[kSp], fp_state ? 25 : 8, false);
   transfer_.registers = value;
   transfer_.extra = kReturnExtra;
 }

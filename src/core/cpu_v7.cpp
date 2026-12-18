@@ -54,6 +54,12 @@ constexpr Addr kDemcr = 0xE000'EDFC;
 constexpr Addr kStir = 0xE000'EF00;
 constexpr Addr kDwtControl = 0xE000'1000;
 constexpr Addr kDwtCycles = 0xE000'1004;
+constexpr Addr kCpacr = 0xE000'ED88;
+constexpr Addr kFpccr = 0xE000'EF34;
+constexpr Addr kFpcar = 0xE000'EF38;
+constexpr Addr kFpdscr = 0xE000'EF3C;
+constexpr Addr kMvfr0 = 0xE000'EF40;
+constexpr Addr kMvfr1 = 0xE000'EF44;
 
 constexpr std::uint32_t kAircrKey = 0x05FA;
 constexpr std::uint32_t kCcrWritable = 0x31B;
@@ -232,6 +238,12 @@ unsigned Cpu::record(Fault cause, Addr addr) {
     case Fault::StackBus:
       cfsr_ |= 1U << 12;
       return exception::kBusFault;
+    case Fault::LazyAccess:
+      cfsr_ |= 1U << 5;  // MLSPERR
+      return exception::kMemManage;
+    case Fault::LazyBus:
+      cfsr_ |= 1U << 13;  // LSPERR
+      return exception::kBusFault;
     case Fault::Breakpoint:
       hfsr_ |= 1U << 31;  // DEBUGEVT
       dfsr_ |= 1U << 1;   // BKPT
@@ -274,6 +286,8 @@ Cpu::Fault Cpu::transfer_fault() const {
       return mpu ? Fault::InstructionAccess : Fault::InstructionBus;
     case After::Unstack:
       return mpu ? Fault::UnstackAccess : Fault::UnstackBus;
+    case After::LazyStack:
+      return mpu ? Fault::LazyAccess : Fault::LazyBus;
     default:
       if (x.failure == Failure::Unaligned) return Fault::Unaligned;
       return mpu ? Fault::DataAccess : Fault::DataBus;
@@ -409,6 +423,10 @@ void Cpu::bit_band(Addr addr, std::uint32_t size, bool write, unsigned reg) {
 void Cpu::execute_v7(const Op& op) {
   const std::uint32_t pc = instruction_ + 4;  // As seen by the instruction.
   if (is_wide_kind(op)) pc_ = instruction_ + 4;
+  if (op.kind >= OpKind::VUdf && op.kind <= OpKind::VStm) {
+    execute_fp(op);
+    return;
+  }
   const auto read = [&](unsigned n) { return n == 15 ? pc : regs_[n]; };
   const auto write = [&](unsigned n, std::uint32_t value) {
     regs_[n] = n == kSp ? value & ~3U : value;
@@ -1098,8 +1116,27 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
     case kDwtCycles:
       return cycle_count();
     default:
-      return 0;
+      break;
   }
+  if (config_.fpu) {
+    switch (addr) {
+      case kCpacr:
+        return cpacr_;
+      case kFpccr:
+        return fpccr_;
+      case kFpcar:
+        return fpcar_;
+      case kFpdscr:
+        return fpdscr_;
+      case kMvfr0:
+        return 0x1011'0021;  // Single precision, with division and square root.
+      case kMvfr1:
+        return 0x1100'0011;  // Fused multiply-add, half precision, denormals and NaNs.
+      default:
+        break;
+    }
+  }
+  return 0;
 }
 
 void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
@@ -1250,6 +1287,24 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
       break;
     default:
       break;
+  }
+  if (config_.fpu) {
+    switch (addr) {
+      case kCpacr:
+        cpacr_ = merge(cpacr_, 0x00F0'0000);  // Coprocessors 10 and 11.
+        break;
+      case kFpccr:
+        fpccr_ = merge(fpccr_, kFpccrWritable);
+        break;
+      case kFpcar:
+        fpcar_ = merge(fpcar_, ~7U);
+        break;
+      case kFpdscr:
+        fpdscr_ = merge(fpdscr_, kFpscrModes);
+        break;
+      default:
+        break;
+    }
   }
 }
 

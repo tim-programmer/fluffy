@@ -1,0 +1,18 @@
+seed 6
+chunk 0 5dc7f416
+chunk 1 b2efb01f
+chunk 2 3d826767
+chunk 3 64da305d
+chunk 4 4d380626
+chunk 5 c35354f0
+chunk 6 4fcdad5c
+chunk 7 ae46eef1
+chunk 8 c803975d
+chunk 9 c76b6f97
+chunk 10 ad32672f
+chunk 11 1ecac39a
+chunk 12 1ae4ce15
+chunk 13 4efc9335
+chunk 14 57f85cef
+chunk 15 4cfa40de
+faults 1715

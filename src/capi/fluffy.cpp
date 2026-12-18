@@ -240,7 +240,6 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
         return f->fail(FLUFFY_ERROR_UNSUPPORTED, std::string(problem).c_str());
       }
     }
-    if (spec.core.fpu) return f->fail(FLUFFY_ERROR_UNSUPPORTED, "the FPU is not implemented yet");
     fluffy_system* self = f.get();
     f->board = std::make_unique<fluffy::Board>(
         spec, fluffy::Board::Options{.uart_output = [self](char c) { self->output(&c, 1); },
@@ -411,6 +410,8 @@ int fluffy_reg_read(fluffy_system* f, uint32_t core, uint32_t reg, uint32_t* val
       *value = cpu.xpsr();
     } else if (const int number = special_number(reg); number >= 0) {
       *value = cpu.special(static_cast<std::uint32_t>(number));
+    } else if (reg >= FLUFFY_REG_S0 && reg <= FLUFFY_REG_FPSCR && cpu.has_fpu()) {
+      *value = reg == FLUFFY_REG_FPSCR ? cpu.fpscr() : cpu.fp_reg(reg - FLUFFY_REG_S0);
     } else {
       return f->fail(FLUFFY_ERROR_ARGUMENT, "no such register");
     }
@@ -434,6 +435,10 @@ int fluffy_reg_write(fluffy_system* f, uint32_t core, uint32_t reg, uint32_t val
       cpu.set_xpsr_flags(value);
     } else if (const int number = special_number(reg); number >= 0) {
       cpu.set_special(static_cast<std::uint32_t>(number), value);
+    } else if (reg == FLUFFY_REG_FPSCR && cpu.has_fpu()) {
+      cpu.set_fpscr(value);
+    } else if (reg >= FLUFFY_REG_S0 && reg < FLUFFY_REG_FPSCR && cpu.has_fpu()) {
+      cpu.set_fp_reg(reg - FLUFFY_REG_S0, value);
     } else {
       return f->fail(FLUFFY_ERROR_ARGUMENT, "no such register");
     }

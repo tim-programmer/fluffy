@@ -23,6 +23,7 @@
 #define VTOR REG(0xE000ED08)
 #define AIRCR REG(0xE000ED0C)
 #define CCR REG(0xE000ED14)
+#define CPACR REG(0xE000ED88)
 #define SHPR(n) REG8(0xE000ED14 + (n))  // The priority of system handler n.
 #define SHCSR REG(0xE000ED24)
 #define CFSR REG(0xE000ED28)
@@ -128,7 +129,12 @@ static void faults_test(void) {
   CCR &= ~(1u << 4);
   expect_fault(undefined, 6, 1u << 16);
   expect_fault(arm_state, 6, 1u << 17);
+  const uint32_t cpacr = CPACR;  // Coprocessors are off, with or without an FPU.
+  CPACR = 0;
+  BARRIER();
   expect_fault(coprocessor, 6, 1u << 19);
+  CPACR = cpacr;
+  BARRIER();
   // Unaligned words are allowed, unless trapped; doublewords and exclusives never.
   uint32_t value;
   __asm volatile("movs %0, #2; ldr %0, [%0]" : "=r"(value));

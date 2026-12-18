@@ -217,10 +217,8 @@ int main(int argc, char** argv) {
     memset(&options, 0, sizeof options);
     options.size = sizeof options;
     options.core_type = FLUFFY_CORTEX_M4;
-    options.features = FLUFFY_FEATURE_FPU;
+    options.features = FLUFFY_FEATURE_MPU | FLUFFY_FEATURE_FPU;
     fluffy_system* f = NULL;
-    CHECK(fluffy_open(&options, &f) == FLUFFY_ERROR_UNSUPPORTED);
-    options.features = FLUFFY_FEATURE_MPU;
     OK(fluffy_open(&options, &f));
     OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
     /* movw r0, #0x1234; movt r0, #0x5678; rbit r1, r0; b . */
@@ -232,6 +230,12 @@ int main(int argc, char** argv) {
     run(f, 0, 3, 0);
     CHECK(reg(f, 0) == 0x56781234u);
     CHECK(reg(f, 1) == 0x2C481E6Au);
+    /* The floating-point registers, as raw bits. FPSCR keeps only what it has. */
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_S0 + 31, 0x3F800000u));
+    CHECK(reg(f, FLUFFY_REG_S0 + 31) == 0x3F800000u);
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_FPSCR, 0xFFFFFFFFu));
+    CHECK(reg(f, FLUFFY_REG_FPSCR) == 0xF7C0009Fu);
+    CHECK(fluffy_reg_write(f, 0, FLUFFY_REG_FPSCR + 1, 0) == FLUFFY_ERROR_ARGUMENT);
     fluffy_close(f);
   }
 
@@ -283,6 +287,7 @@ int main(int argc, char** argv) {
   {
     device d = {0};
     fluffy_system* f = open_system(&d);
+    CHECK(fluffy_reg_write(f, 0, FLUFFY_REG_S0, 0) == FLUFFY_ERROR_ARGUMENT); /* No FPU. */
     OK(fluffy_reg_write(f, 0, FLUFFY_REG_SP, kRam + 0x800));
     OK(fluffy_reg_write(f, 0, FLUFFY_REG_PC, 0x48)); /* Skips the setup: r0 is still 0. */
     OK(fluffy_reg_write(f, 0, 0, kDevice));

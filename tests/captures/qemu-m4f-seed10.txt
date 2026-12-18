@@ -1,0 +1,18 @@
+seed 10
+chunk 0 dd61cfb6
+chunk 1 1e69d2b4
+chunk 2 d2c6b079
+chunk 3 b4074c20
+chunk 4 a427dd73
+chunk 5 540aea97
+chunk 6 2c4cd317
+chunk 7 bae8c67f
+chunk 8 c3b1c8e7
+chunk 9 82b33bc8
+chunk 10 48b83e9b
+chunk 11 58f9a32e
+chunk 12 6176e391
+chunk 13 8a65274a
+chunk 14 d6d3fbe2
+chunk 15 1c217b3d
+faults 1804

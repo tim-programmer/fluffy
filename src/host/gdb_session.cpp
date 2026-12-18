@@ -19,6 +19,9 @@ constexpr std::uint32_t kLongestRead = 0x2000;  // In bytes.
 constexpr unsigned kXpsr = 16;
 constexpr std::array<std::uint32_t, 4> kSpecials{8, 9, 16, 20};  // msp, psp, primask, control.
 constexpr unsigned kRegisters = kXpsr + 1 + static_cast<unsigned>(kSpecials.size());
+// Then, with an FPU, D0 to D15 and FPSCR. GDB makes S0 to S31 from the D registers.
+constexpr unsigned kDoubles = 16;
+constexpr unsigned kFpscr = kRegisters + kDoubles;
 
 constexpr std::string_view kTargetDescription =
     R"(<?xml version="1.0"?><!DOCTYPE target SYSTEM "gdb-target.dtd"><target version="1.0">)"
@@ -31,7 +34,9 @@ constexpr std::string_view kTargetDescription =
     R"(<reg name="lr" bitsize="32"/><reg name="pc" bitsize="32" type="code_ptr"/>)"
     R"(<reg name="xpsr" bitsize="32"/></feature><feature name="org.gnu.gdb.arm.m-system">)"
     R"(<reg name="msp" bitsize="32" type="data_ptr"/><reg name="psp" bitsize="32" type="data_ptr"/>)"
-    R"(<reg name="primask" bitsize="32"/><reg name="control" bitsize="32"/></feature></target>)";
+    R"(<reg name="primask" bitsize="32"/><reg name="control" bitsize="32"/></feature>)";
+constexpr std::string_view kVfpFeature = R"(<feature name="org.gnu.gdb.arm.vfp">)";
+constexpr std::string_view kTargetEnd = "</target>";
 
 constexpr std::string_view kError = "E01";
 
@@ -76,13 +81,6 @@ std::optional<std::vector<std::uint8_t>> from_hex(std::string_view hex) {
   return bytes;
 }
 
-std::optional<std::uint32_t> word_from_hex(std::string_view hex) {
-  const auto bytes = from_hex(hex);
-  if (!bytes || bytes->size() != 4) return std::nullopt;
-  return (*bytes)[0] | std::uint32_t{(*bytes)[1]} << 8 | std::uint32_t{(*bytes)[2]} << 16 |
-         std::uint32_t{(*bytes)[3]} << 24;
-}
-
 // Splits at the first separator. The second part is empty if there is none.
 std::pair<std::string_view, std::string_view> split(std::string_view text, char separator) {
   const std::size_t at = text.find(separator);
@@ -98,7 +96,25 @@ std::string thread_name(std::size_t core) {
 
 }  // namespace
 
-GdbSession::GdbSession(Target target) : target_(std::move(target)) {}
+GdbSession::GdbSession(Target target) : target_(std::move(target)) {
+  fpu_ = !target_.cores.empty() && target_.cores.front().cpu->has_fpu();
+  description_ = kTargetDescription;
+  if (fpu_) {
+    description_ += kVfpFeature;
+    for (unsigned d = 0; d < kDoubles; ++d) {
+      description_ +=
+          "<reg name=\"d" + std::to_string(d) + "\" bitsize=\"64\" type=\"ieee_double\"/>";
+    }
+    description_ += R"(<reg name="fpscr" bitsize="32" group="float"/></feature>)";
+  }
+  description_ += kTargetEnd;
+}
+
+unsigned GdbSession::register_count() const { return fpu_ ? kFpscr + 1 : kRegisters; }
+
+std::size_t GdbSession::register_size(unsigned number) {
+  return number >= kRegisters && number < kFpscr ? 8 : 4;
+}
 
 void GdbSession::reset() {
   target_.reset();
@@ -131,13 +147,18 @@ std::string GdbSession::handle(std::string_view packet, const std::function<bool
       return write_registers(rest);
     case 'p': {
       const auto n = number(rest);
-      return n && *n < kRegisters ? read_register(*n) : std::string(kError);
+      return n && *n < register_count() ? read_register(*n) : std::string(kError);
     }
     case 'P': {
       const auto [name, value] = split(rest, '=');
       const auto n = number(name);
-      const auto word = word_from_hex(value);
-      return std::string(n && word && write_register(*n, *word) ? "OK" : kError);
+      const auto bytes = from_hex(value);
+      if (!n || *n >= register_count() || !bytes || bytes->size() != register_size(*n)) {
+        return std::string(kError);
+      }
+      std::uint64_t word = 0;
+      for (std::size_t i = bytes->size(); i-- > 0;) word = word << 8 | (*bytes)[i];
+      return std::string(write_register(*n, word) ? "OK" : kError);
     }
     case 'm':
       return read_memory(rest);
@@ -217,9 +238,10 @@ std::string GdbSession::query(std::string_view packet) {
     const auto [offset_text, size_text] = split(packet.substr(kFeatures.size()), ',');
     const auto offset = number(offset_text);
     const auto size = number(size_text);
-    if (!offset || !size || *offset > kTargetDescription.size()) return std::string(kError);
-    const std::string_view part = kTargetDescription.substr(*offset, *size);
-    const bool last = *offset + part.size() == kTargetDescription.size();
+    const std::string_view description = description_;
+    if (!offset || !size || *offset > description.size()) return std::string(kError);
+    const std::string_view part = description.substr(*offset, *size);
+    const bool last = *offset + part.size() == description.size();
     return (last ? "l" : "m") + std::string(part);
   }
   return {};
@@ -295,38 +317,52 @@ std::string GdbSession::read_register(unsigned n) {
   if (n == 15) return word_to_hex(cpu.current_instruction());
   if (n < 15) return word_to_hex(cpu.reg(n));
   if (n == kXpsr) return word_to_hex(cpu.xpsr());
-  return word_to_hex(cpu.special(kSpecials[n - kXpsr - 1]));
+  if (n < kRegisters) return word_to_hex(cpu.special(kSpecials[n - kXpsr - 1]));
+  if (n == kFpscr) return word_to_hex(cpu.fpscr());
+  const unsigned s = (n - kRegisters) * 2;  // The low half is the lower S register.
+  return word_to_hex(cpu.fp_reg(s)) + word_to_hex(cpu.fp_reg(s + 1));
 }
 
-bool GdbSession::write_register(unsigned n, std::uint32_t value) {
+bool GdbSession::write_register(unsigned n, std::uint64_t value) {
   Cpu& cpu = *target_.cores[selected_].cpu;
-  if (n >= kRegisters || !cpu.between_instructions()) return false;
+  if (n >= register_count() || !cpu.between_instructions()) return false;
+  const auto low = static_cast<std::uint32_t>(value);
   if (n < 16) {
-    cpu.set_reg(n, value);
+    cpu.set_reg(n, low);
   } else if (n == kXpsr) {
-    cpu.set_xpsr_flags(value);
+    cpu.set_xpsr_flags(low);
+  } else if (n < kRegisters) {
+    cpu.set_special(kSpecials[n - kXpsr - 1], low);
+  } else if (n == kFpscr) {
+    cpu.set_fpscr(low);
   } else {
-    cpu.set_special(kSpecials[n - kXpsr - 1], value);
+    const unsigned s = (n - kRegisters) * 2;
+    cpu.set_fp_reg(s, low);
+    cpu.set_fp_reg(s + 1, static_cast<std::uint32_t>(value >> 32));
   }
   return true;
 }
 
 std::string GdbSession::read_registers() {
   std::string all;
-  for (unsigned n = 0; n < kRegisters; ++n) all += read_register(n);
+  for (unsigned n = 0; n < register_count(); ++n) all += read_register(n);
   return all;
 }
 
 std::string GdbSession::write_registers(std::string_view hex) {
-  if (hex.size() != std::size_t{kRegisters} * 8) return std::string(kError);
-  std::array<std::uint32_t, kRegisters> values{};
-  for (unsigned n = 0; n < kRegisters; ++n) {
-    const auto word = word_from_hex(hex.substr(std::size_t{n} * 8, 8));
-    if (!word) return std::string(kError);
-    values[n] = *word;
+  std::array<std::uint64_t, kFpscr + 1> values{};
+  std::size_t at = 0;
+  for (unsigned n = 0; n < register_count(); ++n) {
+    const std::size_t size = register_size(n);
+    const auto bytes = from_hex(hex.substr(at, size * 2));
+    if (!bytes || bytes->size() != size) return std::string(kError);
+    for (std::size_t i = size; i-- > 0;) values[n] = values[n] << 8 | (*bytes)[i];
+    at += size * 2;
   }
+  if (at != hex.size()) return std::string(kError);
   // Control decides which stack pointer is in use, so it goes first, and sp last.
   if (!write_register(kRegisters - 1, values[kRegisters - 1])) return std::string(kError);
+  for (unsigned n = kRegisters; n < register_count(); ++n) write_register(n, values[n]);
   for (unsigned n = kRegisters - 1; n-- > 0;) write_register(n, values[n]);
   return "OK";
 }

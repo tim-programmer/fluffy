@@ -1,0 +1,18 @@
+seed 5
+chunk 0 3714cd1e
+chunk 1 83676208
+chunk 2 59f6c699
+chunk 3 1fe3bba9
+chunk 4 4b36441b
+chunk 5 33e0443d
+chunk 6 2e3502aa
+chunk 7 e8e31d65
+chunk 8 1b00b00b
+chunk 9 4f2f356e
+chunk 10 be462fa5
+chunk 11 0d184cf0
+chunk 12 aafe8988
+chunk 13 03e07264
+chunk 14 bfb84f27
+chunk 15 dfb854f6
+faults 1777

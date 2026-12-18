@@ -314,10 +314,182 @@ static uint32_t exclusive(void) {
   return load;
 }
 
+#ifdef __ARM_FP
+// Floating-point values, with every awkward kind often.
+static uint32_t fp_value(void) {
+  static const uint32_t edges[] = {
+      0x00000000, 0x80000000, 0x3F800000, 0xBF800000, 0x3F000000, 0x40000000, 0x7F800000,
+      0xFF800000, 0x7FC00000, 0xFFC00000, 0x7F800001, 0xFFBFFFFF, 0x7FC12345, 0x7FA00000,
+      0x00000001, 0x007FFFFF, 0x00800000, 0x80800000, 0x7F7FFFFF, 0xFF7FFFFF, 0x4B000000,
+      0x4F000000, 0xCF000000, 0x4F800000, 0x477FE000, 0x47800000, 0x33800000, 0x3FC00000,
+      0x40400000, 0x3EAAAAAB, 0x00400000, 0x80000001};
+  switch (pick(4)) {
+    case 0:
+      return edges[pick(sizeof edges / sizeof edges[0])];
+    case 1:  // Near 1, with few fraction bits.
+      return (random32() & 0x80000000) | (120 + pick(16)) << 23 | (random32() & 0x7F0000);
+    case 2:  // Small integers, for conversions.
+      return pick(2) ? pick(100) : (uint32_t)-(int32_t)pick(100);
+    default:
+      return random32();
+  }
+}
+
+// Random modes, flags and NZCV.
+static uint32_t fp_status(void) {
+  uint32_t status = random32() & 0xF000009F;
+  status |= pick(4) << 22;               // RMode
+  if (pick(4) == 0) status |= 1u << 24;  // FZ
+  if (pick(4) == 0) status |= 1u << 25;  // DN
+  if (pick(8) == 0) status |= 1u << 26;  // AHP
+  return status;
+}
+
+static uint32_t fp_reg(void) { return pick(32); }
+// A single-precision register in the D, N or M field of a data-processing instruction.
+static uint32_t fp_d(uint32_t s) { return (s & 1) << 22 | (s >> 1) << 12; }
+static uint32_t fp_n(uint32_t s) { return (s & 1) << 7 | (s >> 1) << 16; }
+static uint32_t fp_m(uint32_t s) { return (s & 1) << 5 | (s >> 1); }
+// The two halves of a 32-bit encoding written as one number, first halfword high.
+static uint32_t split(uint32_t encoding) { return wide(encoding >> 16, encoding & 0xFFFF); }
+
+// Floating-point data processing (A6.4).
+static uint32_t fp_data(void) {
+  const uint32_t d = fp_d(fp_reg());
+  const uint32_t m = fp_m(fp_reg());
+  switch (pick(12)) {
+    case 0:
+    case 1:
+    case 2:
+    case 3: {  // Arithmetic: VMLA to VFNMS, and VDIV.
+      static const uint32_t opc1[] = {0x0, 0x1, 0x2, 0x3, 0x8, 0x9, 0xA};
+      const uint32_t o = opc1[pick(7)];
+      const uint32_t op = o == 0x8 ? 0 : pick(2);
+      return split(0xEE000A00 | o << 20 | d | fp_n(fp_reg()) | op << 6 | m);
+    }
+    case 4: {  // VMOV immediate
+      const uint32_t imm = pick(256);
+      return split(0xEEB00A00 | d | (imm >> 4) << 16 | (imm & 15));
+    }
+    case 5:  // VMOV, VABS, VNEG, VSQRT
+      return split(0xEEB00A40 | pick(2) << 16 | d | pick(2) << 7 | m);
+    case 6:  // VCVTB, VCVTT, either way
+      return split(0xEEB20A40 | pick(2) << 16 | d | pick(2) << 7 | m);
+    case 7:  // VCMP, VCMPE, with a register or zero
+      return pick(2) ? split(0xEEB40A40 | d | pick(2) << 7 | m)
+                     : split(0xEEB50A40 | d | pick(2) << 7);
+    case 8:  // VCVT from an integer, signed or not
+      return split(0xEEB80A40 | d | pick(2) << 7 | m);
+    case 9:  // VCVT, VCVTR to an integer, signed or not
+      return split(0xEEBC0A40 | pick(2) << 16 | d | pick(2) << 7 | m);
+    default: {  // VCVT between fixed and floating point, in place
+      const uint32_t size32 = pick(2);
+      const uint32_t imm = pick(size32 ? 32 : 17);
+      return split(0xEEBA0A40 | pick(2) << 18 | pick(2) << 16 | d | size32 << 7 | (imm & 1) << 5 |
+                   imm >> 1);
+    }
+  }
+}
+
+// Transfers between core and floating-point registers (A6.6, A6.7).
+static uint32_t fp_transfer(void) {
+  switch (pick(6)) {
+    case 0:  // VMOV Sn, Rt
+      return split(0xEE000A10 | fp_n(fp_reg()) | source() << 12);
+    case 1:  // VMOV Rt, Sn
+      return split(0xEE100A10 | fp_n(fp_reg()) | target() << 12);
+    case 2: {  // VMOV between half of a D register and Rt
+      const uint32_t to_core = pick(2);
+      return split(0xEE000B10 | to_core << 20 | pick(2) << 21 | pick(16) << 16 |
+                   (to_core ? target() : source()) << 12);
+    }
+    case 3: {  // VMOV between two core registers and two S, or one D, registers
+      const uint32_t to_core = pick(2);
+      const uint32_t rt = to_core ? target() : source();
+      uint32_t rt2 = to_core ? target() : source();
+      if (to_core && rt2 == rt) rt2 = rt == 0 ? 1 : 0;
+      const uint32_t doubles = pick(2);
+      const uint32_t m = doubles ? pick(16) : fp_m(pick(31));
+      return split(0xEC400A10 | to_core << 20 | rt2 << 16 | rt << 12 | doubles << 8 | m);
+    }
+    case 4:  // VMRS, to a register or the flags
+      return split(0xEEF10A10 | (pick(2) ? 15 : target()) << 12);
+    default:  // VMSR
+      return split(0xEEE10A10 | source() << 12);
+  }
+}
+
+// Floating-point loads and stores (A6.5), on r6, the stack or literals.
+static uint32_t fp_memory(void) {
+  const uint32_t doubles = pick(2);
+  switch (pick(4)) {
+    case 0:
+    case 1: {  // VLDR, VSTR
+      const uint32_t load = pick(2);
+      const uint32_t literal = load && pick(4) == 0;
+      const uint32_t first = doubles ? pick(16) : fp_reg();
+      const uint32_t reg = doubles ? (first & 15) << 12 | (first >> 4) << 22 : fp_d(first);
+      return split(0xED000A00 | pick(2) << 23 | load << 20 | (literal ? 15 : DATA_BASE) << 16 |
+                   reg | doubles << 8 | pick(256));
+    }
+    case 2: {  // VLDM, VSTM: increment after, with writeback or not, or decrement before
+      const uint32_t decrement = pick(2);
+      const uint32_t limit = doubles ? 16 : 32;
+      const uint32_t first = pick(limit);
+      const uint32_t count = 1 + pick(limit - first < 8 ? limit - first : 8);
+      const uint32_t reg = doubles ? (first & 15) << 12 | (first >> 4) << 22 : fp_d(first);
+      return split(0xEC000A00 | (decrement ? 1u << 24 : 1u << 23) |
+                   (decrement ? 1 : pick(2)) << 21 | pick(2) << 20 | DATA_BASE << 16 | reg |
+                   doubles << 8 | (doubles ? 2 * count : count));
+    }
+    default: {  // VPUSH, VPOP
+      const uint32_t limit = doubles ? 16 : 32;
+      const uint32_t first = pick(limit);
+      const uint32_t count = 1 + pick(limit - first < 8 ? limit - first : 8);
+      const uint32_t reg = doubles ? (first & 15) << 12 | (first >> 4) << 22 : fp_d(first);
+      return split((pick(2) ? 0xED2D0A00 : 0xECBD0A00) | reg | doubles << 8 |
+                   (doubles ? 2 * count : count));
+    }
+  }
+}
+
+static uint32_t floating_point(void) {
+  switch (pick(8)) {
+    case 0:
+    case 1:
+    case 2:
+    case 3:
+      return fp_data();
+    case 4:
+    case 5:
+      return fp_transfer();
+    default:
+      return fp_memory();
+  }
+}
+#define PLAIN_KINDS 22
+// Whether floating-point instructions may go in IT blocks. QEMU 11.1 checks once per
+// translated block whether a new floating-point context starts, at its first floating-point
+// instruction, so it misses the start if that one is skipped by its condition.
+static uint32_t conditional_fp = 1;
+#else
+#define PLAIN_KINDS 16
+#endif
+
 // One instruction that is neither a branch nor an IT, so that it may go in an IT block.
 static uint32_t plain_16(void);
 static uint32_t plain_instruction(void) {
-  switch (pick(16)) {
+  switch (pick(PLAIN_KINDS)) {
+#ifdef __ARM_FP
+    case 16:
+    case 17:
+    case 18:
+    case 19:
+    case 20:
+    case 21:
+      if (it_left != 0 && !conditional_fp) return plain_16();
+      return floating_point();
+#endif
     case 0:
     case 1:
       return data_processing(0);
@@ -399,6 +571,9 @@ static uint32_t plain_16(void) {
 
 // Instructions that fault. Not in IT blocks.
 static uint32_t faulting(void) {
+#ifdef __ARM_FP
+  if (pick(4) == 0) return wide(0xEE30, 0x0B00 | pick(16) << 12);  // VADD.F64: undefined
+#endif
   switch (pick(3)) {
     case 0:
       return 0xDE00 | pick(256);  // UDF

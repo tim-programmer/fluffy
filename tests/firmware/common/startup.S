@@ -36,6 +36,13 @@
     .thumb_func
     .global reset
 reset:
+#ifdef __ARM_FP
+    ldr r0, =0xE000ED88 // CPACR: give everyone coprocessors 10 and 11, the FPU.
+    ldr r1, =0x00F00000
+    str r1, [r0]
+    dsb
+    isb
+#endif
     ldr r0, =__data_start
     ldr r1, =__data_end
     ldr r2, =__data_load

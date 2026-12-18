@@ -146,6 +146,8 @@ typedef enum fluffy_reg {
   FLUFFY_REG_PSP = 18,
   FLUFFY_REG_PRIMASK = 19,
   FLUFFY_REG_CONTROL = 20,
+  FLUFFY_REG_S0 = 32, /* S0 to S31 are 32 to 63, as raw bits. Only with an FPU. */
+  FLUFFY_REG_FPSCR = 64,
 } fluffy_reg;
 
 /* Writes are allowed between instructions: before or after a run, or in a code hook. */

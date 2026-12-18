@@ -17,8 +17,8 @@
 
 namespace fluffy {
 
-// A CPU core with its private peripherals: a Cortex-M0+ (Armv6-M) or a Cortex-M4 (Armv7E-M
-// without the FPU, so far).
+// A CPU core with its private peripherals: a Cortex-M0+ (Armv6-M) or a Cortex-M4 (Armv7E-M,
+// with or without its single-precision FPU).
 class Cpu final : public Master {
  public:
   // Connections to the rest of the system. All are optional.
@@ -68,6 +68,12 @@ class Cpu final : public Master {
     return number == 15 ? pc_ : regs_[number];
   }
   void set_reg(unsigned number, std::uint32_t value);
+  // Floating-point registers S0 to S31, and FPSCR. Kept even without an FPU.
+  [[nodiscard]] bool has_fpu() const { return config_.fpu; }
+  [[nodiscard]] std::uint32_t fp_reg(unsigned number) const { return s_[number & 31]; }
+  void set_fp_reg(unsigned number, std::uint32_t value) { s_[number & 31] = value; }
+  [[nodiscard]] std::uint32_t fpscr() const { return fpscr_; }
+  void set_fpscr(std::uint32_t value);
   [[nodiscard]] std::uint32_t xpsr() const;
   [[nodiscard]] bool locked_up() const { return phase_ == Phase::LockedUp; }
   [[nodiscard]] std::uint64_t instructions() const { return instructions_; }
@@ -160,6 +166,8 @@ class Cpu final : public Master {
     Table,         // TBB and TBH: branch by the value loaded.
     BitBandLoad,   // Load the bit `bit` of the word.
     BitBandStore,  // Read the word, then write it back with bit `bit` changed.
+    FpLoad,        // Into S registers from `registers` up.
+    LazyStack,     // The floating-point state, saved late. Then the instruction runs again.
   };
 
   // The causes of faults. The Cortex-M0+ makes all of them HardFaults.
@@ -178,6 +186,8 @@ class Cpu final : public Master {
     DataBus,
     StackBus,
     UnstackBus,
+    LazyAccess,  // Saving the floating-point state late.
+    LazyBus,
     Breakpoint,  // BKPT with nothing to handle it.
   };
   // How a transfer failed.
@@ -185,10 +195,24 @@ class Cpu final : public Master {
 
   static constexpr std::uint8_t kNoRegister = 0xFF;
 
+  // The floating-point extension's registers.
+  static constexpr std::uint32_t kFpccrLspact = 1U;  // State to save late, at FPCAR.
+  static constexpr std::uint32_t kFpccrUser = 2U;
+  static constexpr std::uint32_t kFpccrThread = 8U;
+  static constexpr std::uint32_t kFpccrHfrdy = 16U;
+  static constexpr std::uint32_t kFpccrMmrdy = 32U;
+  static constexpr std::uint32_t kFpccrBfrdy = 64U;
+  static constexpr std::uint32_t kFpccrLspen = 1U << 30;  // Save late.
+  static constexpr std::uint32_t kFpccrAspen = 1U << 31;  // Set CONTROL.FPCA automatically.
+  static constexpr std::uint32_t kFpccrWritable = 0xC000'017BU;
+  static constexpr std::uint32_t kFpscrModes = 0x07C0'0000U;  // AHP, DN, FZ and RMode.
+  static constexpr std::uint32_t kFpscrWritable = 0xF7C0'009FU;
+  static constexpr std::uint32_t kReturnBasicFrame = 0x10U;  // EXC_RETURN without FP state.
+
   // A run of bus accesses to rising addresses. Loads are held here until all have
   // finished, so an instruction that faults changes no registers.
   struct Transfer {
-    std::array<std::uint32_t, 16> data{};
+    std::array<std::uint32_t, 32> data{};
     Addr addr = 0;
     std::uint8_t count = 0;
     std::uint8_t index = 0;
@@ -208,10 +232,10 @@ class Cpu final : public Master {
     std::uint32_t written = 0;
     std::uint32_t registers = 0;  // Register to load, or register list.
 
-    // Which word is next. The last one of an exception frame, xPSR, is loaded first.
+    // Which word is next. An exception frame's xPSR, its eighth word, is loaded first.
     [[nodiscard]] std::uint32_t word() const {
-      if (after != After::Unstack) return index;
-      return index == 0 ? count - 1U : index - 1U;
+      if (after != After::Unstack || index > 7) return index;
+      return index == 0 ? 7U : index - 1U;
     }
   };
 
@@ -223,13 +247,19 @@ class Cpu final : public Master {
   const Op* fetch();
   const Op* at_breakpoint();
   [[nodiscard]] Op decode(std::uint32_t first, std::uint32_t second) const {
-    return v7_ ? decode_v7m(first, second, config_.dsp) : decode_v6m(first, second);
+    return v7_ ? decode_v7m(first, second, config_.dsp, config_.fpu) : decode_v6m(first, second);
   }
   bool fetch_word(Addr addr, bool ahead, Action& action);
   template <bool V7>
   [[gnu::always_inline]] inline void execute(const Op& op);
   void execute_it(const Op& op);
   void execute_v7(const Op& op);
+  void execute_fp(const Op& op);
+  bool fp_enabled();
+  bool fp_check();
+  void lazy_stack();
+  void fp_transfer(Addr addr, unsigned words, unsigned first, bool store, unsigned writeback,
+                   std::uint32_t written);
   bool condition(unsigned code) const;
   void host_call(const Op& op);
   // Undoes the start of the current instruction, to run it again.
@@ -395,7 +425,15 @@ class Cpu final : public Master {
   std::uint32_t cycle_count_ = 0;  // DWT_CYCCNT when it last started or stopped counting.
   Cycle counted_from_ = 0;
   bool deep_sleep_ = false;
-  unsigned entering_ = 0;              // Exception being entered.
+  // The floating-point extension.
+  std::array<std::uint32_t, 32> s_{};
+  std::uint32_t fpscr_ = 0;
+  std::uint32_t cpacr_ = 0;
+  std::uint32_t fpccr_ = 0;
+  std::uint32_t fpcar_ = 0;
+  std::uint32_t fpdscr_ = 0;
+  bool fpca_ = false;      // CONTROL.FPCA: the floating-point state belongs to this context.
+  unsigned entering_ = 0;  // Exception being entered.
   std::uint32_t sleeping_return_ = 0;  // EXC_RETURN, if asleep with registers stacked.
   Cycle event_at_ = kNever;            // When another core's event arrives.
   Cycle unmasked_at_ = 0;              // No interrupt is taken before this cycle.

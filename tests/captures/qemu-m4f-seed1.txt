@@ -1,0 +1,18 @@
+seed 1
+chunk 0 169bb36c
+chunk 1 8a092096
+chunk 2 3237c8d2
+chunk 3 4df65fbe
+chunk 4 ecf17363
+chunk 5 de68da08
+chunk 6 1f470df4
+chunk 7 d1bd9eb6
+chunk 8 9e48ec88
+chunk 9 4d66d76c
+chunk 10 3ab9eaa7
+chunk 11 3a8f9001
+chunk 12 e93b2292
+chunk 13 0f38e0fb
+chunk 14 591564e2
+chunk 15 0c7a69ee
+faults 1726

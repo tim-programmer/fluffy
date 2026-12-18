@@ -38,7 +38,7 @@ constexpr const char* kUsage =
     "\n"
     "  --board <file>    the board, described in a TOML file. See docs/BOARDS.md\n"
     "  --core <type>     the generic board's cores: cortex-m0plus (the default) or\n"
-    "                    cortex-m4\n"
+    "                    cortex-m4, which has the FPU\n"
     "  --cores <n>       number of cores on the generic board, from 1 to 8. The first one\n"
     "                    starts the others\n"
     "  --gdb <port>      wait for GDB on this local port, and let it control the run\n"
@@ -137,8 +137,12 @@ int run(const Options& options) {
       // comparing the two easy.
       const CoreType type = options.core.value_or(CoreType::CortexM0Plus);
       const bool m4 = type == CoreType::CortexM4;
-      const CoreConfig core{
-          .type = type, .mpu = true, .dsp = m4, .priority_bits = m4 ? 8U : 0U, .bitband = m4};
+      const CoreConfig core{.type = type,
+                            .mpu = true,
+                            .fpu = m4,
+                            .dsp = m4,
+                            .priority_bits = m4 ? 8U : 0U,
+                            .bitband = m4};
       created = std::make_unique<Board>(GenericBoard::describe({.core = core, .cores = cores}),
                                         std::move(board_options));
     } else {

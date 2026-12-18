@@ -58,13 +58,18 @@ class GdbSession {
   std::string read_registers();
   std::string write_registers(std::string_view hex);
   std::string read_register(unsigned number);
-  bool write_register(unsigned number, std::uint32_t value);
+  bool write_register(unsigned number, std::uint64_t value);
+  // With an FPU, D0 to D15 and FPSCR follow the core's registers.
+  [[nodiscard]] unsigned register_count() const;
+  [[nodiscard]] static std::size_t register_size(unsigned number);
   std::string read_memory(std::string_view arguments);
   std::string write_memory(std::string_view arguments, bool binary);
   std::string change_point(std::string_view packet);
   bool select(std::string_view thread, std::size_t& core) const;
 
   Target target_;
+  bool fpu_ = false;  // Whether the cores have FPUs. They are all of one type.
+  std::string description_;
   std::size_t selected_ = 0;  // Core for register accesses.
   std::size_t stepped_ = 0;   // Core for old-style single steps.
   std::size_t stopped_ = 0;   // Core that stopped last.
