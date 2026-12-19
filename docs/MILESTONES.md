@@ -113,3 +113,45 @@ an STM32H723 to probe instruction behaviour, exception handling and cycle timing
 **Exit:** the same Cortex-M7 test firmware runs on Fluffy and the STM32H723.
 Instruction and exception results agree, and timing probes match cycle for cycle
 under the documented memory and cache settings.
+
+## M14: Cortex-M7 pipeline accuracy and emulator performance
+
+Make the STM32H723 run of [mixed.c](../bench/firmware/mixed.c) reproducible
+with code in ITCM, data in DTCM and both caches off. The initial run took
+about 113 million cycles on the board and 163 million in Fluffy. Use smaller
+probes to isolate dual issue, forwarding, branch prediction, fetch stalls
+and contention between instruction fetches and AXI SRAM writes.
+
+Profile and optimise the host execution loop. Measure guest cycle accuracy
+separately from host throughput. Publish the workload, build settings, median
+wall time, guest instructions per second and guest cycles per second. Compare
+with the time implied by the board's cycle count at 500 MHz, identifying any
+extrapolation.
+
+**Exit:** the same firmware produces the same results on both systems.
+Fluffy's mixed benchmark cycle count falls within the range observed across
+repeated board runs. All M13 timing probes match cycle for cycle, including
+the shared AXI SRAM cases. The optimised build reduces median host time for
+the same work against the M13 baseline on the same host, with results and
+guest timing unchanged from the corrected reference path.
+
+## M15: Extensible RISC-V emulation and ESP32-C6 support
+
+Add a reusable RV32I core with independently selectable instruction set
+extensions. Start with multiplication and division (M), atomics (A) and
+compressed instructions (C). Define how extensions add instructions, control
+and status registers, and timing. Keep the memory map, interrupt routing and
+peripherals in board models so other RISC-V targets can reuse the core.
+
+Start with the [ESP32-C6 high-performance CPU](https://www.espressif.com/sites/default/files/documentation/esp32-c6_datasheet_en.pdf#page=36)
+(RV32IMAC). Support RISC-V ELF loading, reset, traps, interrupts, counters,
+GDB and firmware test reporting. Model the ESP32-C6 memory, timer and UART
+needed to run a bare-metal firmware test. Expose core and extension selection
+through board files and the C interface.
+
+**Exit:** the same test firmware runs on Fluffy and an ESP32-C6 board.
+Instruction results, trap state, timer interrupts and UART output agree.
+Record hardware cycle comparisons and document remaining timing gaps. A
+second RV32 profile runs a matching firmware build with a different extension
+set. Disabled instructions raise illegal-instruction traps. A sample vendor
+extension adds an instruction without changing the base decoder.
