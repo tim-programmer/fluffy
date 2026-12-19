@@ -27,8 +27,8 @@ Last updated: 2026-12-19
 - CMake build with GCC, Clang and sanitizer presets.
 - `fluffy_core` library holding per-core configuration and its validation.
 - `fluffy run`, which exits with the firmware's exit code. `--board` takes a board file,
-  `--core` and `--cores` set the type and number of cores on the generic board, and
-  `--gdb` waits for GDB.
+  `--core` and `--cores` set the type and number of cores on the generic board, `--slice`
+  runs several cores in slices of cycles (see Performance), and `--gdb` waits for GDB.
 - `fluffy svd`, which lists an SVD file's peripherals or writes a C header of one's
   registers. See [BOARDS.md](BOARDS.md).
 - `src/core/bus.hpp`: the contract between a bus master, such as a CPU, and the system.
@@ -97,19 +97,43 @@ Last updated: 2026-12-19
   `MCR`, `MRC`, `MCRR`, `MRRC` and `CDP` and their `2` forms, and `CX1` to `CX3` and `VCX1`
   to `VCX3` with their accumulating and dual forms. A `Coprocessor` attached to a core, or a
   vendor model, does the work. See [BOARDS.md](BOARDS.md).
-- `bench`: a build target that measures speed.
+- `bench`: a build target that measures speed. `bench_dual` runs the same work on two cores
+  at once (`bench/firmware/dual.c`), cycle for cycle and then in slices of 1,000 cycles.
 - Unit tests using GoogleTest. Firmware tests need the Arm toolchain. `tests/sample_timer.hpp` is an example vendor peripheral.
 - `libfluffy.so`: the C interface in `include/fluffy/fluffy.h`. It exports only C
   functions. `include/fluffy/model.h` is the interface for vendor model libraries. Version 2
   of the C interface adds coprocessors, custom instructions and an IDAU, with the coprocessor
-  types in `include/fluffy/coprocessor.h`, shared with `model.h`.
+  types in `include/fluffy/coprocessor.h`, shared with `model.h`. Version 3 adds, for a host
+  that models the rest of a chip itself:
+  - `fluffy_hook_reset_request`, called for `SYSRESETREQ` and lockup. While one is attached,
+    Fluffy resets nothing itself, and the core runs nothing more until `fluffy_reset`.
+  - `fluffy_hook_fault`, called with the cause, address and PC when a fault is raised,
+    before its exception is taken, on every core type.
+  - `FLUFFY_ACCESS_SYSTEM`, which lets an access hook see the system registers, such as a
+    write of `VTOR`, and `fluffy_sysreg_read`, which reads them without side effects.
+  - The PC of the instruction behind each access, in `fluffy_access` and `fluffy_problem`,
+    and from `fluffy_reg_read` of the PC inside any callback.
+  - `fluffy_mmio_fault`, which makes a device callback's access a bus error.
+  - `fluffy_core_options`: cores that differ, each with its own `CPUID`, `SYST_CALIB`,
+    priority bits, M0+ options and single-cycle I/O port, without a board file. Board files
+    take `cpuid` and `systick-calib` too.
+  - `fluffy_mem_map_ex` and `fluffy_mem_map_ptr_ex`, with wait states, and
+    `fluffy_core_set_reset`, which holds or releases a core.
+  - `core_slice_cycles`, which runs several cores in slices of cycles. See Performance.
+- `libfluffy_static.a` (`fluffy::c_static`): the same C interface as a static library. The
+  tests, the benchmark and the `fluffy` program are built only when Fluffy is the top-level
+  project (`FLUFFY_BUILD_TESTS`, `FLUFFY_BUILD_CLI`), and `FLUFFY_BUILD_MODELS=OFF` leaves
+  out loading model libraries. On Windows they are loaded with `LoadLibrary`. A MinGW-w64
+  job in CI builds the C interface and runs its C tests, without the `fluffy` program and
+  its GDB server, which need POSIX sockets.
 - `examples/vendor-timer`: a vendor peripheral from an SVD file and a C model, built
   outside the main source. The tests build it and run firmware that uses it.
 - `examples/vendor-coprocessor`: a sample coprocessor and set of custom instructions as a
   vendor model. The tests build it and check what `coprocessor_v8m.c` prints with it.
 - `System` hooks: access hooks, problem handlers for unmapped, forbidden and unmodelled
   accesses, region permissions, host-owned memory, and map changes during a run. `Cpu` has
-  code hooks, an exception hook and an instruction limit.
+  code hooks, an exception hook, a fault hook, a hook on system register accesses and an
+  instruction limit. `Board` reports reset requests and lockup.
 - GitHub Actions workflow.
 
 ### How a cycle works
@@ -134,7 +158,9 @@ more masters, or wait states, every fetch is a bus access and can lose arbitrati
 None intended. These parts of the design are not built yet, although they belong to
 the same area of code:
 
-- `cycle` and `fast` modes. There is one mode.
+- `cycle` and `fast` modes. There is one mode, but several cores can take turns in slices of
+  cycles (`core_slice_cycles`, `fluffy run --slice`), which is most of `fast` mode's gain for
+  them. Decoding is not yet any faster.
 - Decoding is cached per instruction within 1 KB pages, not as linked blocks.
 - SysTick has no external reference clock. `CLKSOURCE` always reads as one.
 - Vendor registers in the private peripheral space.
@@ -188,6 +214,11 @@ the same area of code:
 | 2026-12-19 | Bus contention for fetches applies to Cortex-M0+ cores only | It is measured only on the RP2040, and on the M33 it made 200 single-core timing probes wrong |
 | 2026-12-19 | The MCXN947 security and floating-point state tests run the images that ran on the chip, kept in `hw/captures` without debug information | They print addresses and stacks that depend on the compiler, and CI's differs from the one the captures were made with |
 | 2026-12-19 | `fluffy_run` steps past `until` only if the last run stopped there at a breakpoint | Runs in slices of cycles could end at `until` and then run one instruction too many |
+| 2026-12-19 | With a reset-request hook attached, Fluffy does not reset the system itself on `SYSRESETREQ` | The chip's reset controller, which the host models, decides what a reset request does |
+| 2026-12-19 | `fluffy_reg_read` of the PC gives the instruction being run, not the next, while a core is part-way through one, in a callback, awaiting reset or locked up | A report names the instruction that made the access |
+| 2026-12-19 | Cores in slices (`core_slice_cycles`) take turns at boundaries that are multiples of the slice, and their fetches never compete for the bus | The same on every run, and about as fast as one core. Exact timing between cores is what is given up |
+| 2026-12-19 | The C interface is also a static library, and only a top-level build makes the tests and the `fluffy` program | A host links one static program, and brings Fluffy in by its release archive, needing no test tools |
+| 2026-12-19 | Where the unit tests are built, GoogleTest is required | Found missing, they had been left out without a word |
 
 ## Timing status
 
@@ -571,9 +602,41 @@ M4 runs at about 76 to 79 million, against 82 for M9's build measured beside it.
 flags alone move it by 3%, so part of that is where the code lands; the rest is the M33's
 checks in the load, store and floating-point paths the two share.
 
-Two busy cores run at about 27 million instructions per second in total, five times slower
-than one. Each core can run ahead only to the other's next step, so they take turns about a
-cycle at a time.
+After C interface version 3, the M0+ runs the program at about 123 to 126 million and the M33
+at about 57 to 59, about 9% slower than the build before it measured beside it; the M4 runs
+as before, at about 75 to 77. Callgrind finds only about 2% more work in the host's
+instructions, in the memory access paths (`Cpu::direct` and `Cpu::transfer`). The rest is where the code lands: the tie-break by exception number in
+`Nvic::next`, which the program never calls, alone costs the M0+ 10% while running fewer
+instructions. Hardware counters (`perf`) are needed to find a placement that avoids it.
+
+Two busy cores, cycle for cycle, run at about 21 million instructions per second in total
+(the M0+) or 26 (the M33), five times slower than one. Each core can run ahead only to the
+other's next step, so they take turns about a cycle at a time.
+
+With `core_slice_cycles`, or `fluffy run --slice`, the cores take turns in slices instead.
+`bench/firmware/dual.c` runs `mixed.c`'s work on both cores of the generic board at once,
+each on its own data, 402 million instructions on the M0+:
+
+| Slice (cycles) | M0+: million instructions per second | M0+ cycles | M33: million instructions per second | M33 cycles |
+|---|---|---|---|---|
+| 0, cycle for cycle | 21 | 284,824,463 | 26 | 167,425,968 |
+| 1 | 23 | 260,838,678 | | |
+| 10 | 63 to 65 | 257,203,919 | 41 | 159,702,166 |
+| 100 | 107 to 108 | 256,955,055 | 55 to 56 | 159,448,186 |
+| 1,000 | 117 to 119 | 256,912,259 | 58 | 159,414,361 |
+| 10,000 | 121 to 124 | 256,907,485 | 57 to 58 | 159,409,972 |
+| 100,000 | 119 to 121 | 256,906,899 | 57 | 159,409,521 |
+
+From about 1,000 cycles, two cores together run as fast as one alone. Every slice gives the
+same counts on every run, and the same result as cycle for cycle. The cycle counts are lower:
+by 10% on the M0+, whose fetches no longer compete for the RAM banks in any slice, and by 5%
+on the M33, whose loads and stores mostly take the direct path when the cores are apart in
+time, and so do not wait at the banks' arbiters.
+
+What a core sees of another is up to a slice early or late. `tests/firmware/cores.c`, which
+gives another core a loop of 200 iterations to wake from `WFE`, passes with slices up to 1,000
+cycles and fails with 10,000. A slice should be well under the shortest time firmware waits
+for another core.
 
 ## Debugging with GDB
 
@@ -582,6 +645,8 @@ first instruction. Then `target remote localhost:3333` in `arm-none-eabi-gdb`. E
 a thread. Breakpoints, hardware watchpoints, stepping, Ctrl-C, `monitor reset` and
 `monitor cycles` work on every core. After `detach`, the firmware runs on as without GDB.
 With an FPU, GDB sees the floating-point registers too: `p $s0`, `p $d1` and `p $fpscr`.
+Word reads of the system registers, from `0xE0000000` to `0xE00FFFFF`, work too, such as
+`x/x 0xE000ED08` for `VTOR`, and change nothing.
 
 Stopping does not change timing. All cores stop in the same cycle, so a core stopped by
 another core's breakpoint may be part way through an instruction. Its registers can be read
@@ -656,11 +721,14 @@ either would wipe the bootloader.
 - Two-core timing differs from the RP2040 in about 1 in 16,000 random pairs. The three cases
   found are all a `WFE` ended by the other core's `SEV` around a SysTick interrupt, and are
   off by 1 to 3 cycles.
-- Two cores run five times slower than one. See Performance.
-- GDB cannot read peripheral registers, or system registers such as the NVIC and SysTick.
-  Nor can `fluffy_mem_read` in the C interface.
-- Access hooks do not see the core's private space (`0xE0000000` and up), and a hook there
-  is not possible.
+- Two cores cycle for cycle run five times slower than one. In slices they run as fast as
+  one, but no longer exactly: see Performance.
+- GDB cannot read peripheral registers, nor can `fluffy_mem_read`. GDB and
+  `fluffy_sysreg_read` read the system registers a word at a time; `fluffy_mem_read` cannot.
+- A hook on the system registers (`FLUFFY_ACCESS_SYSTEM`) makes every system register access
+  of every core wait until the system reaches its cycle, not only those it covers.
+- The M0+ and M33 run about 9% slower since C interface version 3, mostly from where code
+  lands. See Performance.
 - The exception hook is called at the core's cycle, which may be ahead of the system's.
 - A code hook and a GDB breakpoint at the same address: the breakpoint stops, and the hook
   is not called for that instruction. `FLUFFY_RUN_UNTIL` uses a breakpoint, so the same
@@ -669,7 +737,10 @@ either would wipe the bootloader.
 - Systems opened through the C interface are independent, and can run on different
   threads, as `c_api_instances_test.c` checks; one system must not be used by two threads at
   once.
-- Model libraries are loaded with `dlopen`, so only on Linux and similar systems.
+- Model libraries load with `LoadLibrary` on Windows, but that is not tested: the MinGW-w64
+  job builds and tests only the C interface.
+- CI builds with GCC 13, which warns about some things that newer GCC does not, such as a
+  copy in a range-based `for` loop. A build with a newer GCC passing is not enough.
 - The board file's `irqs` key for a core-control peripheral holds one line for all cores.
 - The sanitizer build skips the two-core replays with code-only direct memory, which take
   over eight minutes each. `Firmware.SeveralCoresByEveryMemoryPath` covers that path.

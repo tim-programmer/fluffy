@@ -661,7 +661,7 @@ TEST(Cpu, RejectsOutOfRangeDoubleAndPcThumb2Encodings) {
       {0xEE01, 0x0B90},  // VMOV.32 D17[0], R0 (hw2 bit 7 = 1)
       {0xEC41, 0x0B31},  // VMOV D17, R0, R1 (hw2 bit 5 = 1)
   }};
-  for (const auto [hw1, hw2] : bad_fp) {
+  for (const auto& [hw1, hw2] : bad_fp) {
     const Op op = decode_v7m(hw1, hw2, /*dsp=*/true, /*fpu=*/true, /*v8=*/true);
     EXPECT_EQ(op.kind, OpKind::VUdf) << std::hex << hw1 << " " << hw2;
   }
@@ -671,7 +671,7 @@ TEST(Cpu, RejectsOutOfRangeDoubleAndPcThumb2Encodings) {
       {0xF30F, 0x0007},  // SSAT R0, #8, PC
       {0xF3CF, 0x0007},  // UBFX R0, PC, #0, #8
   }};
-  for (const auto [hw1, hw2] : bad_core) {
+  for (const auto& [hw1, hw2] : bad_core) {
     const Op op = decode_v7m(hw1, hw2, /*dsp=*/true, /*fpu=*/true, /*v8=*/true);
     EXPECT_EQ(op.kind, OpKind::Udf) << std::hex << hw1 << " " << hw2;
   }

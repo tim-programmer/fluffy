@@ -1,5 +1,8 @@
-find_package(GTest QUIET)
-if(GTest_FOUND AND TARGET fluffy_host AND TARGET fluffy)
+# The unit and firmware tests need the fluffy program and its host library, which a build of
+# the C interface alone (such as the MinGW-w64 job) leaves out. Where they are built, GoogleTest
+# is required, so that the tests cannot quietly disappear.
+if(TARGET fluffy_host AND TARGET fluffy)
+find_package(GTest REQUIRED)
 include(GoogleTest)
 
 add_executable(fluffy_tests
@@ -73,6 +76,20 @@ if(ARM_GCC)
     PASS_REGULAR_EXPRESSION "^hello from fluffy: -8/76923077/ok/3.143\n$")
   add_firmware(${CMAKE_CURRENT_SOURCE_DIR}/firmware/exceptions.c 0)
   add_firmware(${CMAKE_CURRENT_SOURCE_DIR}/firmware/cores.c 0 --cores 3)
+  # Two busy cores, cycle for cycle and in slices, which must give the same result. The tests
+  # run 50 rounds; bench_dual below runs the full 1,000.
+  build_firmware(m0plus dual ${PROJECT_SOURCE_DIR}/bench/firmware/dual.c)
+  build_firmware(m0plus dual_short ${PROJECT_SOURCE_DIR}/bench/firmware/dual.c -DROUNDS=50)
+  build_firmware(m33 dual_short_m33 ${PROJECT_SOURCE_DIR}/bench/firmware/dual.c -DROUNDS=50)
+  function(add_dual_test name elf)
+    add_test(NAME firmware_${name} COMMAND ${CMAKE_COMMAND}
+      -D COMMAND=$<TARGET_FILE:fluffy> -D ELF=${CMAKE_CURRENT_BINARY_DIR}/${elf}.elf
+      -D EXPECTED=0 "-D OPTIONS=${ARGN}"
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/run_firmware.cmake)
+  endfunction()
+  add_dual_test(dual dual_short --cores 2)
+  add_dual_test(dual_sliced dual_short --cores 2 --slice 1000)
+  add_dual_test(dual_m33_sliced dual_short_m33 --core cortex-m33 --cores 2 --slice 1000)
   add_firmware(${PROJECT_SOURCE_DIR}/bench/firmware/mixed.c 0)
   foreach(core m4 m4f)
     add_firmware_for(${core} ${CMAKE_CURRENT_SOURCE_DIR}/firmware/hello.c 42)
@@ -331,6 +348,11 @@ if(ARM_GCC)
   add_custom_target(bench
     COMMAND fluffy run --stats ${CMAKE_CURRENT_BINARY_DIR}/mixed.elf
     DEPENDS firmware_mixed USES_TERMINAL VERBATIM)
+  # The same work on two cores at once: cycle for cycle, then in slices of 1,000 cycles.
+  add_custom_target(bench_dual
+    COMMAND fluffy run --stats --cores 2 ${CMAKE_CURRENT_BINARY_DIR}/dual.elf
+    COMMAND fluffy run --stats --cores 2 --slice 1000 ${CMAKE_CURRENT_BINARY_DIR}/dual.elf
+    DEPENDS firmware_dual USES_TERMINAL VERBATIM)
 
   set(minimal ${CMAKE_CURRENT_BINARY_DIR}/minimal.elf)
   add_custom_command(OUTPUT ${minimal}
@@ -451,4 +473,6 @@ if(TARGET fluffy)
   set_tests_properties(cli_rejects_unknown_option PROPERTIES WILL_FAIL TRUE)
   add_test(NAME cli_rejects_unknown_core COMMAND fluffy run --core cortex-m7 none.elf)
   set_tests_properties(cli_rejects_unknown_core PROPERTIES WILL_FAIL TRUE)
+  add_test(NAME cli_rejects_zero_slice COMMAND fluffy run --slice 0 none.elf)
+  set_tests_properties(cli_rejects_zero_slice PROPERTIES WILL_FAIL TRUE)
 endif()

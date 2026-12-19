@@ -744,9 +744,6 @@ class Cpu final : public Master {
   int calling_code_hooks_ = 0;
   bool untouched_ = false;  // Reset, and not yet advanced.
   ExceptionHook exception_hook_;
-  FaultHook fault_hook_;
-  SystemAccessHook system_hook_;
-  bool in_callback_ = false;
   std::uint64_t next_code_hook_ = 1;
   Addr hooked_at_ = kNowhere;  // Its hooks have run, and it has yet to.
   std::uint64_t instruction_limit_ = kNever;
@@ -773,6 +770,12 @@ class Cpu final : public Master {
   Cycle m4_fpu_free_at_ = 0;               // When it can start another instruction.
   Cycle m4_fpscr_ready_at_ = 0;            // When the last one's flags are in FPSCR.
   std::array<Cycle, 32> m4_s_ready_at_{};  // When each S register's new value is ready.
+
+  // Rarely used, so last: members added before the caches above move them, which has cost
+  // the M0+ and M33 several percent.
+  FaultHook fault_hook_;
+  SystemAccessHook system_hook_;
+  bool in_callback_ = false;  // In a fault, system access or lockup hook.
 };
 
 }  // namespace fluffy

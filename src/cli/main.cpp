@@ -44,6 +44,9 @@ constexpr const char* kUsage =
     "                    starts the others\n"
     "  --gdb <port>      wait for GDB on this local port, and let it control the run\n"
     "  --max-cycles <n>  stop after this many cycles, with exit code 124\n"
+    "  --slice <n>       let the cores take turns in slices of <n> cycles, as\n"
+    "                    fluffy_options.core_slice_cycles does: faster, the same on\n"
+    "                    every run, but no longer cycle-exact between cores\n"
     "  --stats           print instruction and cycle counts to standard error\n"
     "\n"
     "fluffy svd lists the peripherals in an SVD file or, given one, writes a C header\n"
@@ -57,6 +60,7 @@ struct Options {
   std::optional<CoreType> core;
   std::optional<std::string> board;
   std::optional<std::uint16_t> gdb_port;
+  Cycle slice = 0;
   bool stats = false;
 };
 
@@ -74,6 +78,8 @@ std::optional<Options> parse(const std::vector<std::string_view>& args) {
       options.stats = true;
     } else if (arg == "--max-cycles" && i + 1 < args.size()) {
       if (!parse_number(args[++i], options.max_cycles.emplace())) return std::nullopt;
+    } else if (arg == "--slice" && i + 1 < args.size()) {
+      if (!parse_number(args[++i], options.slice) || options.slice == 0) return std::nullopt;
     } else if (arg == "--cores" && i + 1 < args.size()) {
       if (!parse_number(args[++i], options.cores.emplace())) return std::nullopt;
     } else if (arg == "--core" && i + 1 < args.size()) {
@@ -161,6 +167,7 @@ int run(const Options& options) {
   }
   Board& board = *created;
   described = &board;
+  if (options.slice != 0) board.system().set_slice(options.slice);
   Semihosting semihosting(board.system(), [](std::string_view text) {
     std::fwrite(text.data(), 1, text.size(), stdout);
   });

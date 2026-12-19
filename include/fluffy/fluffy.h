@@ -153,7 +153,10 @@ typedef struct fluffy_options {
   uint32_t io_port_size;  /* Cortex-M0+ single-cycle I/O port size. 0 for none. */
   /* Version 3: multi-core execution slice in cycles. 0 (the default) interleaves cores
    * cycle-accurately; a positive value lets each core run up to the next slice boundary per
-   * turn for faster, deterministic multi-core execution. */
+   * turn for faster, deterministic multi-core execution. Each core then sees what the others
+   * write, and their events and interrupts, up to a slice early or late, and cores compete
+   * for memory less than they would: instruction fetches not at all. 1,000 runs two busy
+   * cores about five times faster than 0. See docs/AS-BUILT.md, Performance. */
   uint32_t core_slice_cycles;
 } fluffy_options;
 
@@ -325,7 +328,8 @@ FLUFFY_API int fluffy_hook_exception(fluffy_system* f, fluffy_exception_fn hook,
 
 /* Version 3: called when software writes AIRCR.SYSRESETREQ or when a core enters Lockup.
  * While at least one reset-request hook is attached, Fluffy does not reset the system itself;
- * the core waits until the caller invokes fluffy_reset(). */
+ * the core runs nothing more until the caller invokes fluffy_reset(). That cannot be done in
+ * the hook: call fluffy_stop() there, or let the run end, then call fluffy_reset(). */
 typedef enum fluffy_reset_cause {
   FLUFFY_RESET_SYSRESETREQ = 0,
   FLUFFY_RESET_LOCKUP = 1,

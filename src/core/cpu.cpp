@@ -657,13 +657,15 @@ bool Cpu::direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data,
   std::uint8_t* host = w->data + offset;
   if (write) {
     std::memcpy(host, &data, size);
-    const std::uint32_t first_page = offset / DirectWindow::kPageSize;
-    const std::uint32_t last_page = (offset + size - 1) / DirectWindow::kPageSize;
-    for (std::uint32_t p = first_page; p <= last_page; ++p) {
-      std::uint32_t& version = w->versions[p];
+    // Code cached from the page, or the next one for an access that straddles them, is stale.
+    const auto touch = [&](std::uint32_t page) {
+      std::uint32_t& version = w->versions[page];
       ++version;
       if (page_ != nullptr && page_->current_version == &version) page_ = nullptr;
-    }
+    };
+    const std::uint32_t page = offset / DirectWindow::kPageSize;
+    touch(page);
+    if ((offset + size - 1) / DirectWindow::kPageSize != page) [[unlikely]] touch(page + 1);
   } else {
     data = 0;
     std::memcpy(&data, host, size);
@@ -2756,10 +2758,24 @@ bool Cpu::peek_system(Addr addr, std::uint32_t& value) const {
       value = systick_ns_.peek_current(t_);
       return true;
     }
+    // Read as Non-secure state would. Swapping the banked registers twice restores them, but
+    // also forgets what the core keeps between instructions, which a read must not change.
     auto* self = const_cast<Cpu*>(this);
+    const Addr prefetched = prefetched_;
+    const bool attention = attention_;
+    const Addr fetch_low = fetch_low_;
+    const Addr fetch_high = fetch_high_;
+    const std::uint64_t data_low = data_low_;
+    const std::uint64_t data_span = data_span_;
     self->switch_state(false);
     value = self->system_read_v7(mapped);
     self->switch_state(true);
+    self->prefetched_ = prefetched;
+    self->attention_ = attention;
+    self->fetch_low_ = fetch_low;
+    self->fetch_high_ = fetch_high;
+    self->data_low_ = data_low;
+    self->data_span_ = data_span;
     return true;
   }
   auto* self = const_cast<Cpu*>(this);

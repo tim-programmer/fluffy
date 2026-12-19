@@ -41,10 +41,14 @@ Output can use the UART or semihosting. The command exits with the firmware's ex
 124 if it reaches the cycle limit. `tests/firmware` has examples.
 
 `--cores 2` adds a second core, which waits until the first starts it through `CoreControl`
-at `0x4001F000`. `tests/firmware/cores.c` shows how. `--core cortex-m4` makes the cores
-Cortex-M4s with the FPU. Build firmware with `-mcpu=cortex-m4 -mfloat-abi=hard
--mfpu=fpv4-sp-d16`, or `-mfloat-abi=soft` to leave the FPU alone. Hard-float firmware must
-enable the FPU in `CPACR` first, as `tests/firmware/common/startup.S` does.
+at `0x4001F000`. `tests/firmware/cores.c` shows how. Several cores run cycle for cycle, which
+is slow; `--slice 1000` lets them take turns in slices of 1,000 cycles instead, about five
+times faster and still the same on every run, but no longer exact between the cores.
+
+`--core cortex-m4` makes the cores Cortex-M4s with the FPU. Build firmware with
+`-mcpu=cortex-m4 -mfloat-abi=hard -mfpu=fpv4-sp-d16`, or `-mfloat-abi=soft` to leave the FPU
+alone. Hard-float firmware must enable the FPU in `CPACR` first, as
+`tests/firmware/common/startup.S` does.
 
 ```sh
 build/gcc/fluffy run --gdb 3333 firmware.elf
@@ -71,8 +75,17 @@ memory and device callbacks, hook instructions, accesses, problems and exception
 map during a run, and run with limits on cycles, instructions, wall-clock time or an address.
 A Cortex-M33 described through it can have TrustZone with an IDAU, and coprocessors and
 custom instructions that are C functions (`fluffy_coprocessor_attach`).
+Version 3 adds hooks for reset requests, lockup and the cause of each fault, access hooks
+and reads for the system registers, the PC of the instruction behind each access, bus errors
+from device callbacks, cores that differ from one another and their options without a board
+file, memory wait states, and multi-core runs in slices of cycles (`core_slice_cycles`).
 Its shape follows Unicorn's, so device models written for it move over easily.
 [tests/c_api_test.c](tests/c_api_test.c) uses all of it.
+
+The C interface is also a static library, `fluffy::c_static`. Brought in as a subproject,
+Fluffy builds only its libraries: its tests and the `fluffy` program are built only when it is
+the top-level project. `FLUFFY_BUILD_MODELS=OFF` leaves out loading model libraries. It builds
+on Windows with MinGW-w64, without the `fluffy` program and its GDB server.
 
 ## Documents
 
