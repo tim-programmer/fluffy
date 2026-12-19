@@ -320,6 +320,28 @@ for n in (0, 1, 2, 4):
         "dsb", "isb", "ldr r2, [r4, #84]", "subs r0, r2, r1", "bx r11", ".ltorg"],
         ["ldr r2, =0xE000ED04", "mov r3, #1 << 28"], ends=True)
 
+# Check both latency and the stacked PC (bytes from STR). Moving the code
+# by a halfword distinguishes alignment from the instruction sequence.
+for name, body in (
+    ("mov", ["mov r6, r6"] * 2),
+    ("pair", ["nop"] * 5),
+    ("mix", ["nop.w", "mov r6, r6"]),
+    ("load", ["ldr r5, [r4]"]),
+    ("stm", ["stm r4, {r5-r10}"]),
+    ("div", ["udiv r5, r3, r6"]),
+    ("ldm", ["nop", "ldm r4, {r5-r10}"]),
+    ("bar", ["nop.w", "dsb"]),
+):
+    for offset in range(2):
+        setup = rep(offset, "nop") + ["ldr r2, =0xE000ED04", "mov r3, #1 << 28"]
+        code = ["1:", "str r3, [r2]"] + body + rep(6, "nop.w")
+        for result, read in (
+            ("time", ["ldr r2, [r4, #84]"]),
+            ("pc", ["ldr r2, [r4, #88]", "adr r1, 1b"]),
+        ):
+            probe(f"pend_{name}_{result}{offset}", code + read + [
+                "subs r0, r2, r1", "bx r11", ".ltorg"], setup, ends=True)
+
 out = sys.stdout
 out.write("""// SPDX-License-Identifier: Apache-2.0
 //

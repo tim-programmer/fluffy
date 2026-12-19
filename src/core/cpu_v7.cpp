@@ -1545,7 +1545,11 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
       break;
     case kIcsr:
       if ((data >> 31 & 1) != 0 && (!ns_view || bfhfnmins_)) nvic_.pend(exception::kNmi, ready);
-      if ((data >> 28 & 1) != 0) nvic_.pend(own(exception::kPendSv), ready);
+      if ((data >> 28 & 1) != 0) {
+        const unsigned number = own(exception::kPendSv);
+        if (v8_ && !nvic_.pending(number)) m33_pendsv_at_ = ready;
+        nvic_.pend(number, ready);
+      }
       if ((data >> 27 & 1) != 0) nvic_.unpend(own(exception::kPendSv));
       if ((data >> 26 & 1) != 0) nvic_.pend(own(exception::kSysTick), ready);
       if ((data >> 25 & 1) != 0) nvic_.unpend(own(exception::kSysTick));

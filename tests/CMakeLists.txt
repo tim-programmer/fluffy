@@ -248,7 +248,7 @@ if(ARM_GCC)
   endif()
 
   # Cortex-M33 timing: hw/nrf52/timing's probes and hw/mcxn947/timing's, run from RAMX, must
-  # take what they took on an MCXN947, except those listed as open in docs/AS-BUILT.md.
+  # take what they took on an MCXN947, including the PendSV entry probes.
   set(timing ${PROJECT_SOURCE_DIR}/hw/nrf52/timing)
   build_m33(mcxn947_timing mcxn947_timing ${timing}/timing.c ${timing}/probes.S ${timing}/call.S
     ${timing}/exceptions.S ${PROJECT_SOURCE_DIR}/hw/mcxn947/timing/probes33.S
@@ -258,7 +258,6 @@ if(ARM_GCC)
     add_test(NAME mcxn947_timing COMMAND ${CMAKE_COMMAND}
       "-D COMMAND=$<TARGET_FILE:fluffy>;run;--board;${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml"
       -D ELF=${CMAKE_CURRENT_BINARY_DIR}/mcxn947_timing.elf -D EXPECTED_FILE=${capture}
-      "-D IGNORE=pendsv_entry_during_ldm |pendsv_nops4 |pend_n4 |pend_l0 |pend_w3 "
       -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
   endif()
 

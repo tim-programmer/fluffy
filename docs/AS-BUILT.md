@@ -19,7 +19,7 @@ Last updated: 2026-12-19
 | M7 Cortex-M4 FPU and timing | Done. Random sequences agree with an nRF52840 bit for bit, and all 242 timing probes agree cycle for cycle |
 | M8 Cortex-M33 baseline | Done. Random sequences, the system test and FreeRTOS agree with the MCXN947 and with QEMU |
 | M9 TrustZone and extensions | Secure and Non-secure code call each other, illegal accesses fault, and the floating-point state is saved and cleared across the states, as on the MCXN947, line for line. FreeRTOS's TrustZone port runs as on the chip. The coprocessor interface and custom instructions run a sample coprocessor added as a vendor model, or a C function through the C interface |
-| M10 Cortex-M33 timing and multi-core | Both exit tests pass, with four exceptions: 809 of 813 timing probes agree with the MCXN947 cycle for cycle, and a program that starts its second, differing core prints what the chip prints, line for line |
+| M10 Cortex-M33 timing and multi-core | Done. All 846 probe results match the MCXN947 capture. The dual-core image starts CPU1 through both RAM aliases and prints the same output as the board |
 | M11 to M13 | Not started |
 
 ## What exists
@@ -246,7 +246,7 @@ Each rule is listed here as published, measured or estimated.
 | Cortex-M4 | Code fetched from the system bus (`0x20000000`), flash wait states and caches | Not modelled: fetches take no time |
 | Cortex-M4 | Late arrival, preemption, interrupts during long instructions, sleep, SysTick and device interrupts | The M0+ figures. Estimated |
 | Cortex-M33 | Instructions from RAMX through the code bus, as listed under Cortex-M33 timing | Measured on an MCXN947 |
-| Cortex-M33 | Exception entry, return and tail-chaining | Measured on an MCXN947, except a `PendSV` pended just before `LDM` or `DSB` |
+| Cortex-M33 | Exception entry, return and tail-chaining | Measured on an MCXN947 |
 | Cortex-M33 | Code fetched from the system bus, flash wait states and caches, sleep and device interrupts | Not modelled, or the M4's figures. Estimated |
 
 ### Cortex-M4 timing
@@ -313,16 +313,22 @@ listed is as on the Cortex-M4.
   value the core reads, `VMOV` to core registers, `VSTR` and `VSTM`, wait for them. `VCMP`'s
   flags are ready 2 cycles after it issues. `VMOV` of two core registers takes the core 1
   cycle and the FPU 2.
-- Tail-chaining takes 3 cycles. A store to the system registers is acted on 2 cycles later
-  than on the Cortex-M4: a `PendSV` pended by a store is taken 3 cycles after its data
-  phase, and its handler starts 17 cycles after the store.
+- Tail-chaining takes 3 cycles. After a store to ICSR pends `PendSV`, the stacked return
+  address shows two issue cycles, the first overlapping the store's data phase. A paired
+  `NOP` can still finish with the last instruction. A multiple transfer or a long divide
+  that cannot finish restarts after the handler.
+- The handler normally reads the counter 17 cycles after the probe's initial read.
+  It takes 14 when the last instruction issued alone, was 16 bits wide and ended at a
+  word boundary. An immediate data load or interrupted multiple transfer or divide also
+  takes 14, even with a `NOP` paired with the store. Fluffy accounts for the difference
+  by omitting the entry and vector idle cycles and the refill. The probes measure the
+  total latency and the stacked PC. They do not resolve individual bus cycles.
 
-`hw/nrf52/timing`'s 242 probes and `hw/mcxn947/timing/probes33.py`'s 571 more are run on
-the chip by `hw/mcxn947/capture.sh timing`, and the `mcxn947_timing` test compares
-Fluffy's figures with that capture. `pend_w3` is left out, as the chip gives 17 or 18; and
-so are the four cases where the handler starts 14 cycles after the store, not 17: when
-`LDM` follows the store at once, or four 16-bit `NOP`s and `DSB` follow it. Their cause is
-not found.
+`hw/mcxn947/capture.sh timing` runs 241 shared probes from `hw/nrf52/timing` (the M4's
+`pendsv_entry` is replaced on the M33) and 605 from `hw/mcxn947/timing/probes33.py`.
+The `mcxn947_timing` test compares every line, including `pend_w3`, which reports whether
+the handler ran before a load. The last 32 probes check both latency and the stacked PC
+in bytes from the store, shifting the same sequences by a halfword to test alignment.
 
 ### How Cortex-M0+ interrupts are timed
 
@@ -614,6 +620,12 @@ instructions than before, every function in about the same share, and no stall c
 compiler lays the run loop out; aligning the core's hot members to a cache line changes
 nothing.
 
+The PendSV change keeps the interrupt check on the unlikely path and the new state after
+the caches. With GCC, alternating the old and new builds on one host CPU, the median of
+three runs of `mixed.c` went from 62.3 to 62.2 million instructions per second on the M33,
+74.4 to 76.0 on the M4 and 122.7 to 132.7 on the M0+. Instruction and cycle counts stayed
+the same on all three. The M0+ and M4 never execute the M33 handler timing code.
+
 Two busy cores, cycle for cycle, run at about 21 million instructions per second in total
 (the M0+) or 26 (the M33), five times slower than one. Each core can run ahead only to the
 other's next step, so they take turns about a cycle at a time.
@@ -764,9 +776,9 @@ either would wipe the bootloader.
   coprocessor is checked before the FPU's.
 - The MCXN947 forces a HardFault on exception entry when software leaves `SFPA`, `FPCA` and
   `ASPEN` inconsistent, or clears `FPCCR.S` with `FPCA` set. Fluffy does not.
-- Cortex-M33 timing differs from the MCXN947's in four of its probes, where a `PendSV`
-  pended by a store just before `LDM`, or before four `NOP`s and `DSB`, starts 3 cycles
-  sooner on the chip. Fetches from flash and the system bus are not measured.
+- Cortex-M33 timing is measured from RAMX. Fetches from flash and the system bus are
+  unmeasured. In a separate alignment sweep one `PendSV` latency varied between 17 and
+  18 cycles across board runs. Fluffy gives 17 for that sequence.
 - The MCXN947's two cores do not compete for the bus when fetching: that contention is
   measured only on the RP2040's Cortex-M0+, so other cores' fetches take no time even with
   several masters. Their loads and stores still take turns at each memory's arbiters.

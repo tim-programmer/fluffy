@@ -226,6 +226,8 @@ void Cpu::reset(Cycle at) {
   m4_fold_it_at_ = kNever;
   m4_previous_cycles_ = 0;
   m4_s_ready_at_.fill(0);
+  m33_pendsv_at_ = kNever;
+  m33_short_entry_ = false;
   m33_before_ = 0;
   m33_late_ = 0;
   m33_late_at_ = kNever;
@@ -1186,9 +1188,10 @@ void Cpu::finish_transfer() {
       event_ = true;
       pc_ = x.data[0] & ~1U;
       thumb_ = (x.data[0] & 1) != 0;
-      t_ += kVectorExtra;
+      if (!m33_short_entry_) t_ += kVectorExtra;
       update_next_interrupt();
-      refill(kExceptionRefill);
+      if (!m33_short_entry_) refill(kExceptionRefill);
+      m33_short_entry_ = false;
       attention_ = true;
       if (stepping_) stop_next_ = true;
       break;
@@ -1420,7 +1423,11 @@ void Cpu::enter(std::uint32_t return_address) {
   hooked_at_ = kNowhere;
   if (exception_hook_) exception_hook_(entering_, t_);
   const std::uint32_t sp = regs_[kSp];
-  t_ += kEntryDelay;
+  // Account for the measured three-cycle difference in the non-bus cycles of
+  // entry. The eight frame stores and the vector read still use the bus.
+  m33_short_entry_ = m33_short_entry_ && t_ == m33_pendsv_at_ &&
+                     exception::visible(entering_) == exception::kPendSv;
+  if (!m33_short_entry_) t_ += kEntryDelay;
   // CCR.STKALIGN, always set on the M0+, pads the frame to 8 bytes.
   const bool align = (ccr_ & 0x200) != 0;
   // With floating-point state, the frame has room for S0 to S15 and FPSCR. They are saved
@@ -1787,6 +1794,42 @@ Action Cpu::advance(Cycle now, Cycle horizon) {
   }
 }
 
+// The stacked PC on an MCXN947 shows two issue cycles after the store to
+// ICSR. The first overlaps the store's data phase. In the last cycle only
+// the second half of a pair can still issue. See hw/mcxn947/timing.
+[[gnu::cold]] bool Cpu::m33_interrupt_before(const Op& op) {
+  if (next_interrupt_ != m33_pendsv_at_ || itstate_ != 0) {
+    return t_ + abandonable_cycles(op) > next_interrupt_;
+  }
+  const bool alone = (m33_before_ & kM33Alone) != 0;
+  if (t_ + 1 == next_interrupt_) {
+    if (alone && op.kind == OpKind::Nop && op.imm == 0) return false;
+    m33_short_entry_ = alone && (pc_ & 2) == 0;
+    return true;
+  }
+
+  // Multiple transfers and divides restart after the handler. If they
+  // followed the store immediately (including a paired NOP), entry is short.
+  const bool first = (m4_pending_ & kM4Accessed) != 0 && m4_access_end_ == t_;
+  switch (op.kind) {
+    case OpKind::Ldm:
+    case OpKind::Stm:
+    case OpKind::LdmW:
+    case OpKind::StmW:
+    case OpKind::Sdiv:
+    case OpKind::Udiv:
+      m33_short_entry_ = first;
+      return true;
+    case OpKind::Barrier:
+      return false;  // Two cycles on the M33.
+    default:
+      if (m4::kind_of(op) == m4::Kind::Single) {
+        m33_short_entry_ = first || (!is_wide_kind(op) && (pc_ & 2) != 0);
+      }
+      return t_ + abandonable_cycles(op) > next_interrupt_;
+  }
+}
+
 [[gnu::always_inline]] inline void Cpu::m33_before(const Op& op) {
   const std::uint8_t pending = m4_pending_;
   if (pending == 0 && t_ != m33_late_at_) return;
@@ -2030,10 +2073,11 @@ Action Cpu::run(Cycle horizon) {
           if (op == nullptr) continue;
         }
       }
-      if (t_ + kRecognitionDelay > next_interrupt_ &&
-          t_ + abandonable_cycles(*op) > next_interrupt_) {
-        t_ = next_interrupt_;
-        continue;
+      if (t_ + kRecognitionDelay > next_interrupt_) [[unlikely]] {
+        if (M33 ? m33_interrupt_before(*op) : t_ + abandonable_cycles(*op) > next_interrupt_) {
+          t_ = next_interrupt_;
+          continue;
+        }
       }
       // Straight after a refill the next fetch is issued before the instruction is decoded,
       // so even a branch fetches ahead then.

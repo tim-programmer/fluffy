@@ -12590,3 +12590,899 @@ fn_pendsv_nops4:
   subs r0, r2, r1
   bx r11
   .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_mov_time0
+  998: .ascii "pend_mov_time0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_mov_time0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  mov r6, r6
+  mov r6, r6
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_mov_pc0
+  998: .ascii "pend_mov_pc0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_mov_pc0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  mov r6, r6
+  mov r6, r6
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_mov_time1
+  998: .ascii "pend_mov_time1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_mov_time1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  mov r6, r6
+  mov r6, r6
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_mov_pc1
+  998: .ascii "pend_mov_pc1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_mov_pc1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  mov r6, r6
+  mov r6, r6
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_pair_time0
+  998: .ascii "pend_pair_time0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_pair_time0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop
+  nop
+  nop
+  nop
+  nop
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_pair_pc0
+  998: .ascii "pend_pair_pc0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_pair_pc0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop
+  nop
+  nop
+  nop
+  nop
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_pair_time1
+  998: .ascii "pend_pair_time1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_pair_time1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop
+  nop
+  nop
+  nop
+  nop
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_pair_pc1
+  998: .ascii "pend_pair_pc1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_pair_pc1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop
+  nop
+  nop
+  nop
+  nop
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_mix_time0
+  998: .ascii "pend_mix_time0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_mix_time0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop.w
+  mov r6, r6
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_mix_pc0
+  998: .ascii "pend_mix_pc0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_mix_pc0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop.w
+  mov r6, r6
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_mix_time1
+  998: .ascii "pend_mix_time1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_mix_time1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop.w
+  mov r6, r6
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_mix_pc1
+  998: .ascii "pend_mix_pc1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_mix_pc1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop.w
+  mov r6, r6
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_load_time0
+  998: .ascii "pend_load_time0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_load_time0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  ldr r5, [r4]
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_load_pc0
+  998: .ascii "pend_load_pc0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_load_pc0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  ldr r5, [r4]
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_load_time1
+  998: .ascii "pend_load_time1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_load_time1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  ldr r5, [r4]
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_load_pc1
+  998: .ascii "pend_load_pc1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_load_pc1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  ldr r5, [r4]
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_stm_time0
+  998: .ascii "pend_stm_time0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_stm_time0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  stm r4, {r5-r10}
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_stm_pc0
+  998: .ascii "pend_stm_pc0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_stm_pc0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  stm r4, {r5-r10}
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_stm_time1
+  998: .ascii "pend_stm_time1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_stm_time1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  stm r4, {r5-r10}
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_stm_pc1
+  998: .ascii "pend_stm_pc1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_stm_pc1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  stm r4, {r5-r10}
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_div_time0
+  998: .ascii "pend_div_time0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_div_time0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  udiv r5, r3, r6
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_div_pc0
+  998: .ascii "pend_div_pc0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_div_pc0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  udiv r5, r3, r6
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_div_time1
+  998: .ascii "pend_div_time1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_div_time1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  udiv r5, r3, r6
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_div_pc1
+  998: .ascii "pend_div_pc1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_div_pc1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  udiv r5, r3, r6
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_ldm_time0
+  998: .ascii "pend_ldm_time0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_ldm_time0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop
+  ldm r4, {r5-r10}
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_ldm_pc0
+  998: .ascii "pend_ldm_pc0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_ldm_pc0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop
+  ldm r4, {r5-r10}
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_ldm_time1
+  998: .ascii "pend_ldm_time1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_ldm_time1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop
+  ldm r4, {r5-r10}
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_ldm_pc1
+  998: .ascii "pend_ldm_pc1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_ldm_pc1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop
+  ldm r4, {r5-r10}
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_bar_time0
+  998: .ascii "pend_bar_time0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_bar_time0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop.w
+  dsb
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_bar_pc0
+  998: .ascii "pend_bar_pc0"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_bar_pc0:
+  mov r11, lr
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop.w
+  dsb
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_bar_time1
+  998: .ascii "pend_bar_time1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_bar_time1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop.w
+  dsb
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #84]
+  subs r0, r2, r1
+  bx r11
+  .ltorg
+
+  .section .probes, "a"
+  .word fn_pend_bar_pc1
+  998: .ascii "pend_bar_pc1"
+  .space 24 - (. - 998b)
+  .section .probes.text, "ax"
+  .balign 16
+  .thumb_func
+fn_pend_bar_pc1:
+  mov r11, lr
+  nop
+  ldr r2, =0xE000ED04
+  mov r3, #1 << 28
+  ldr r1, [r0]
+1:
+  str r3, [r2]
+  nop.w
+  dsb
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  nop.w
+  ldr r2, [r4, #88]
+  adr r1, 1b
+  subs r0, r2, r1
+  bx r11
+  .ltorg

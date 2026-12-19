@@ -60,6 +60,11 @@ svc_handler:
 pendsv_handler:
   ldr r2, [r0]
   str r2, [r4, #PENDSV_START]
+#ifdef NO_PENDSV_ENTRY
+  // The M33 probes also check where the interrupted code resumes.
+  ldr r2, [sp, #24]
+  str r2, [r4, #88]
+#endif
   bx lr
 
   .macro probe name:req

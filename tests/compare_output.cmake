@@ -1,6 +1,5 @@
 # Runs an image and checks that it prints what it should: the contents of EXPECTED_FILE, or
-# what the image prints under REFERENCE, another emulator. Lines that match IGNORE, a
-# regular expression, are left out of both.
+# what the image prints under REFERENCE, another emulator.
 execute_process(COMMAND ${COMMAND} ${ELF} OUTPUT_VARIABLE output RESULT_VARIABLE result)
 if(NOT result EQUAL 0)
   message(FATAL_ERROR "exit code ${result}\n${output}")
@@ -12,11 +11,6 @@ else()
   if(NOT result EQUAL 0)
     message(FATAL_ERROR "the reference exited with ${result}")
   endif()
-endif()
-if(DEFINED IGNORE)
-  foreach(text output expected)
-    string(REGEX REPLACE "(^|\n)(${IGNORE})[^\n]*" "" ${text} "${${text}}")
-  endforeach()
 endif()
 if(NOT output STREQUAL expected)
   message(FATAL_ERROR "different output\n-- got:\n${output}-- expected:\n${expected}")

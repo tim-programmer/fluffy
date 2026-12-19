@@ -425,6 +425,7 @@ class Cpu final : public Master {
   // Cortex-M33 timing, as measured on an MCXN947: see "Cortex-M33 timing" in
   // docs/AS-BUILT.md. Before each instruction, and after it: from `start`, or `issue` after
   // any overlap with the instruction before, and with the Cortex-M4 state `pending` it had.
+  bool m33_interrupt_before(const Op& op);
   void m33_before(const Op& op);
   void m33_after(const Op& op, Cycle start, Cycle issue, std::uint8_t pending);
   // The same, for instructions that branch, or that need more.
@@ -786,6 +787,8 @@ class Cpu final : public Master {
   FaultHook fault_hook_;
   SystemAccessHook system_hook_;
   bool in_callback_ = false;  // In a fault, system access or lockup hook.
+  Cycle m33_pendsv_at_ = kNever;  // Recognition of a fresh ICSR write.
+  bool m33_short_entry_ = false;
 };
 
 }  // namespace fluffy
