@@ -14,6 +14,17 @@ TEST(CoreConfig, AcceptsM4WithFpu) {
   EXPECT_EQ(validate({.type = CoreType::CortexM4, .mpu = true, .fpu = true, .dsp = true}), "");
 }
 
+TEST(CoreConfig, M7Options) {
+  CoreConfig c{.type = CoreType::CortexM7, .mpu = true, .fpu = true, .dsp = true};
+  c.irq_count = 240;
+  EXPECT_EQ(validate(c), "");
+  c.irq_count = 241;
+  EXPECT_NE(validate(c), "");
+  EXPECT_NE(validate({.type = CoreType::CortexM7}), "");
+  EXPECT_NE(validate({.type = CoreType::CortexM7, .dsp = true, .bitband = true}), "");
+  EXPECT_NE(validate({.type = CoreType::CortexM7, .dsp = true, .trustzone = true}), "");
+}
+
 TEST(CoreConfig, AcceptsFullAndMinimalM33) {
   EXPECT_EQ(validate({.type = CoreType::CortexM33,
                       .mpu = true,

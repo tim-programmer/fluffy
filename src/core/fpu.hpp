@@ -3,9 +3,9 @@
 
 #include <cstdint>
 
-// Single-precision arithmetic as the Armv7-M floating-point extension does it, bit for bit:
+// Arm floating-point arithmetic, bit for bit:
 // results, NaN propagation, flush-to-zero, rounding modes and the cumulative exception flags.
-// Values are IEEE 754 binary32 (or binary16) bit patterns. Every function takes the FPSCR,
+// Values are IEEE 754 binary64, binary32 or binary16 bit patterns. Every function takes the FPSCR,
 // reads its mode bits and sets its flag bits.
 namespace fluffy::fpu {
 
@@ -58,6 +58,41 @@ std::uint32_t min_number(std::uint32_t a, std::uint32_t b, std::uint32_t& fpscr)
 // To and from half precision, IEEE or Arm's alternative format as AHP says.
 std::uint16_t to_half(std::uint32_t a, std::uint32_t& fpscr);
 std::uint32_t from_half(std::uint16_t h, std::uint32_t& fpscr);
+
+namespace binary64 {
+// b is negated for subtraction after any NaN in it has been chosen.
+std::uint64_t add(std::uint64_t a, std::uint64_t b, std::uint32_t& fpscr);
+std::uint64_t sub(std::uint64_t a, std::uint64_t b, std::uint32_t& fpscr);
+std::uint64_t mul(std::uint64_t a, std::uint64_t b, std::uint32_t& fpscr);
+std::uint64_t div(std::uint64_t a, std::uint64_t b, std::uint32_t& fpscr);
+std::uint64_t sqrt(std::uint64_t a, std::uint32_t& fpscr);
+// addend + a * b, rounded once.
+std::uint64_t fused_mul_add(std::uint64_t addend, std::uint64_t a, std::uint64_t b,
+                            std::uint32_t& fpscr);
+// The flags NZCV, in bits 31 to 28. A quiet NaN is an invalid operation only if `signal`.
+std::uint32_t compare(std::uint64_t a, std::uint64_t b, bool signal, std::uint32_t& fpscr);
+
+// To a fixed-point number of `size` bits (16 or 32) with `fraction` fraction bits, which
+// saturates. A 16-bit result is extended to 32 bits as its signedness says.
+std::uint32_t to_fixed(std::uint64_t a, bool is_unsigned, unsigned size, unsigned fraction,
+                       Rounding mode, std::uint32_t& fpscr);
+// From the low `size` bits of `value`.
+std::uint64_t from_fixed(std::uint32_t value, bool is_unsigned, unsigned size, unsigned fraction,
+                         Rounding mode, std::uint32_t& fpscr);
+// FPv5: to an integral value, still in floating point. Inexact only if `exact`, as for
+// VRINTX.
+std::uint64_t round_to_integral(std::uint64_t a, Rounding mode, bool exact, std::uint32_t& fpscr);
+// FPv5: IEEE 754-2008's maxNum and minNum, which prefer a number to a quiet NaN.
+std::uint64_t max_number(std::uint64_t a, std::uint64_t b, std::uint32_t& fpscr);
+std::uint64_t min_number(std::uint64_t a, std::uint64_t b, std::uint32_t& fpscr);
+
+// To and from half precision, IEEE or Arm's alternative format as AHP says.
+std::uint16_t to_half(std::uint64_t a, std::uint32_t& fpscr);
+std::uint64_t from_half(std::uint16_t h, std::uint32_t& fpscr);
+
+std::uint64_t widen(std::uint32_t bits, std::uint32_t& fpscr);
+std::uint32_t narrow(std::uint64_t bits, std::uint32_t& fpscr);
+}  // namespace binary64
 
 // The value of VMOV's 8-bit immediate.
 [[nodiscard]] constexpr std::uint32_t expand_immediate(std::uint32_t imm8) {

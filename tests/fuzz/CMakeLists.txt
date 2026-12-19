@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR NOT FLUFFY_SANITIZE OR WIN32)
+  message(FATAL_ERROR "Fuzzers need Clang, FLUFFY_SANITIZE=ON and a POSIX host")
+endif()
+foreach(lib fluffy_core fluffy_system fluffy_board fluffy_host)
+  target_compile_options(${lib} PRIVATE -fsanitize=fuzzer-no-link)
+endforeach()
+foreach(name decoder elf board gdb)
+  add_executable(fuzz_${name} ${name}.cpp)
+  target_compile_options(fuzz_${name} PRIVATE -fsanitize=fuzzer-no-link)
+  target_link_options(fuzz_${name} PRIVATE -fsanitize=fuzzer)
+  target_link_libraries(fuzz_${name} PRIVATE fluffy_host fluffy_options)
+endforeach()

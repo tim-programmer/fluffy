@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+name = "FreeRTOS on MCXN947"
+board = "mcxn947.toml"
+max-cycles = 50000000
+timeout-ms = 120000
+
+[[test]]
+name = "Secure kernel"
+firmware = "freertos_mcxn947.elf"
+
+[[test]]
+name = "Non-secure kernel with Secure calls"
+firmware = "freertos_tz_mcxn947.elf"

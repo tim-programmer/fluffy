@@ -4,6 +4,8 @@
 // The same image runs on QEMU's mps2-an386 (a Cortex-M4) and on Fluffy's generic board with
 // a Cortex-M4, and both must print the same. See tests/qemu/capture.sh.
 //
+// For TEST_M7, the reference is QEMU's mps2-an500 with FPv5-SP instructions.
+// TEST_M7_DP adds double precision and conversions between the two formats.
 // Every sequence ends in SVC or in a fault, which may be escalated to HardFault. The handler
 // records the registers, the exception frame and the fault status, so faults are compared
 // as thoroughly as anything else. Nothing here depends on timing, which QEMU does not model.

@@ -6,11 +6,13 @@ namespace fluffy {
 std::string_view validate(const CoreConfig& config) noexcept {
   const bool m0plus = config.type == CoreType::CortexM0Plus;
   const bool m4 = config.type == CoreType::CortexM4;
+  const bool m7 = config.type == CoreType::CortexM7;
   const bool m33 = config.type == CoreType::CortexM33;
 
   if (m0plus && config.fpu) return "Cortex-M0+ has no FPU";
   if (m0plus && config.dsp) return "Cortex-M0+ has no DSP extension";
   if (m4 && !config.dsp) return "Cortex-M4 always has the DSP extension";
+  if (m7 && !config.dsp) return "Cortex-M7 always has the DSP extension";
   if (!m33 && config.trustzone) return "TrustZone requires Cortex-M33";
   if (!m33 && config.coprocessors) return "the coprocessor interface requires Cortex-M33";
   if (!m33 && config.custom_instructions) return "custom instructions require Cortex-M33";
@@ -19,6 +21,7 @@ std::string_view validate(const CoreConfig& config) noexcept {
   }
   if (m0plus && config.irq_count > 32) return "Cortex-M0+ supports at most 32 interrupts";
   if (m4 && config.irq_count > 240) return "Cortex-M4 supports at most 240 interrupts";
+  if (m7 && config.irq_count > 240) return "Cortex-M7 supports at most 240 interrupts";
   if (m33 && config.irq_count > 480) return "Cortex-M33 supports at most 480 interrupts";
   if (m0plus && config.priority_bits != 0 && config.priority_bits != 2) {
     return "Cortex-M0+ has 2 priority bits";

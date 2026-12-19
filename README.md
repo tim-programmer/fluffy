@@ -3,10 +3,15 @@
 A cycle-accurate emulator for Arm Cortex-M0+, Cortex-M4 and Cortex-M33 systems,
 including multi-core ones. It is built for testing firmware on the bench and in CI.
 
-**Status:** early development. Fluffy runs Cortex-M0+ firmware with one or more cores, with
-cycle timing measured against an RP2040. Cortex-M4 firmware runs too, with or without the
-FPU, checked against QEMU and an nRF52840, with timing measured on the nRF52840. Boards are text files, vendor peripherals start from
-their SVD files, GDB can debug, and programs can drive it through a C interface. See [AS-BUILT.md](docs/AS-BUILT.md) for what exists today.
+The [1.0 user guide](docs/USER-GUIDE.md) covers installation, FreeRTOS examples,
+debugging and the C and model interfaces. See [performance](docs/PERFORMANCE.md)
+for reproducible measurements and [as-built status](docs/AS-BUILT.md) for
+hardware comparisons, release checks and known timing gaps.
+
+The development tree also has experimental [Cortex-M7 support](hw/stm32h723/README.md).
+Use `--core cortex-m7` for generic firmware. All 192 timing probes match
+the STM32H723 with samples buffered in DTCM and both caches off.
+[Shared AXI SRAM timing](docs/AS-BUILT.md#hardware-comparison) still differs.
 
 ## Aims
 
@@ -49,6 +54,10 @@ times faster and still the same on every run, but no longer exact between the co
 `-mcpu=cortex-m4 -mfloat-abi=hard -mfpu=fpv4-sp-d16`, or `-mfloat-abi=soft` to leave the FPU
 alone. Hard-float firmware must enable the FPU in `CPACR` first, as
 `tests/firmware/common/startup.S` does.
+
+For Cortex-M7 with single and double precision, build with
+`-mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16`. The same CPACR
+setup applies. Run the resulting ELF with `build/gcc/fluffy run --core cortex-m7 firmware.elf`.
 
 ```sh
 build/gcc/fluffy run --gdb 3333 firmware.elf

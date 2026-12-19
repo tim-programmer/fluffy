@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <deque>
@@ -211,8 +212,18 @@ class Analysis {
     for (unsigned core = 0; core < board.cores(); ++core) {
       board.cpu(core).trace_instructions([this, core](Cycle dispatch, Addr pc) {
         if (reports_.trace.is_open()) {
-          reports_.trace << name_ << ',' << dispatch << ',' << core << ",0x" << std::hex << pc
-                         << std::dec << '\n';
+          // Two decimal integers (20 + 10 digits), a 32-bit hex PC and separators.
+          char row[48];
+          char* p = std::to_chars(row, row + 20, dispatch).ptr;
+          *p++ = ',';
+          p = std::to_chars(p, p + 10, core).ptr;
+          *p++ = ',';
+          *p++ = '0';
+          *p++ = 'x';
+          p = std::to_chars(p, p + 8, pc, 16).ptr;
+          *p++ = '\n';
+          reports_.trace << name_ << ',';
+          reports_.trace.write(row, p - row);
         }
         if (reports_.coverage.is_open() || reports_.profile.is_open()) ++hits_[core][pc];
       });

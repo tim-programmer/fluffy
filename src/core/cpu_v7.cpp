@@ -1378,8 +1378,9 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
     case kSystCalib:
       return config_.systick_calib;
     case kCpuid:
-      return config_.cpuid != 0 ? config_.cpuid
-                                : (v8_ ? 0x410F'D214U : 0x410F'C241U);  // M33 r0p4, or M4 r0p1.
+      if (config_.cpuid != 0) return config_.cpuid;
+      if (config_.type == CoreType::CortexM7) return 0x411F'C271U;  // Generic M7 r1p1.
+      return v8_ ? 0x410F'D214U : 0x410F'C241U;  // M33 r0p4, or M4 r0p1.
     case kIcsr: {
       const unsigned next = exception::visible(nvic_.next(Nvic::kThreadPriority));
       const bool to_base = handler_mode() && nvic_.active_count() <= 1;
@@ -1454,11 +1455,13 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
       case kFpdscr:
         return fpdscr_;
       case kMvfr0:
+        if (config_.type == CoreType::CortexM7) return 0x1011'0221;  // FPv5-D16.
         return 0x1011'0021;  // Single precision, with division and square root.
       case kMvfr1:
+        if (config_.type == CoreType::CortexM7) return 0x1200'0011;
         return 0x1100'0011;  // Fused multiply-add, half precision, denormals and NaNs.
       case kMvfr2:
-        return v8_ ? 0x40U : 0U;  // FPv5's VRINT, VSEL, VMAXNM and so on.
+        return (v8_ || config_.type == CoreType::CortexM7) ? 0x40U : 0U;  // FPv5.
       default:
         break;
     }

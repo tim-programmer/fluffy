@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The Cortex-M4's floating-point extension, FPv4-SP, and the Cortex-M33's, FPv5-SP: their
-// instructions, and saving their state late. Exception entry and return are in cpu.cpp, and its registers in cpu_v7.cpp.
+// FPv4-SP (M4), FPv5-SP (M33) and FPv5-D16 (M7) instructions and lazy state saving.
+// See cpu.cpp for exception entry and return and cpu_v7.cpp for system registers.
 #include <algorithm>
 #include <utility>
 
@@ -73,8 +73,7 @@ bool Cpu::fp_check() {
 // FPCCR.TS, has S16 to S31 after a reserved word, as on the MCXN947.
 void Cpu::lazy_stack() {
   again();
-  const bool high =
-      security_ && (fpccr_ & (kFpccrSecure | kFpccrTs)) == (kFpccrSecure | kFpccrTs);
+  const bool high = security_ && (fpccr_ & (kFpccrSecure | kFpccrTs)) == (kFpccrSecure | kFpccrTs);
   const bool user = (lazy_fpccr() & kFpccrUser) != 0;
   begin(After::LazyStack, fpcar_, high ? 34 : 17, true);
   transfer_.extra = 1;  // As measured on an nRF52840.
@@ -242,104 +241,138 @@ void Cpu::m4_fp_done(const Op& op, Cycle issue) {
   m4_fpscr_ready_at_ = issue + latency;
 }
 
-void Cpu::execute_fp(const Op& op) {
-  using fpu::kSign;
-  if (op.kind == OpKind::VUdf) {
-    if (fp_enabled()) raise(Fault::Undefined);
-    return;
-  }
-  if (!fp_check()) return;
-  const Cycle issue = m4_fp_issue(op);  // When the FPU starts it.
-  std::uint32_t& f = fpscr_;
+template <typename Word>
+void Cpu::fp_data(const Op& op) {
+  namespace binary64 = fpu::binary64;
+  using binary64::add;
+  using binary64::compare;
+  using binary64::div;
+  using binary64::fused_mul_add;
+  using binary64::max_number;
+  using binary64::min_number;
+  using binary64::mul;
+  using binary64::round_to_integral;
+  using binary64::sqrt;
+  using binary64::sub;
+  using binary64::to_fixed;
+  using binary64::to_half;
+  using fpu::add;
+  using fpu::compare;
+  using fpu::div;
+  using fpu::fused_mul_add;
+  using fpu::max_number;
+  using fpu::min_number;
+  using fpu::mul;
+  using fpu::round_to_integral;
+  using fpu::sqrt;
+  using fpu::sub;
+  using fpu::to_fixed;
+  using fpu::to_half;
+  constexpr bool dp = sizeof(Word) == 8;
+  constexpr Word kSign = Word{1} << (sizeof(Word) * 8 - 1);
+  auto& f = fpscr_;
+  auto read = [&](unsigned index) -> Word {
+    if constexpr (dp)
+      return s_[index] | (Word{s_[index + 1]} << 32);
+    else
+      return s_[index];
+  };
+  auto write = [&](Word value) {
+    s_[op.a] = static_cast<std::uint32_t>(value);
+    if constexpr (dp) s_[op.a + 1] = static_cast<std::uint32_t>(value >> 32);
+  };
   switch (op.kind) {
     case OpKind::VArith: {
-      const std::uint32_t d = s_[op.a];
-      const std::uint32_t n = s_[op.b];
-      const std::uint32_t m = s_[op.c];
-      std::uint32_t r = 0;
+      const Word d = read(op.a);
+      const Word n = read(op.b);
+      const Word m = read(op.c);
+      Word r = 0;
       switch (static_cast<FpOp>(op.imm)) {
         case FpOp::Vmla:
-          r = fpu::add(d, fpu::mul(n, m, f), f);
+          r = add(d, mul(n, m, f), f);
           break;
         case FpOp::Vmls:
-          r = fpu::add(d, fpu::mul(n, m, f) ^ kSign, f);
+          r = add(d, mul(n, m, f) ^ kSign, f);
           break;
         case FpOp::Vnmla:
-          r = fpu::add(d ^ kSign, fpu::mul(n, m, f) ^ kSign, f);
+          r = add(d ^ kSign, mul(n, m, f) ^ kSign, f);
           break;
         case FpOp::Vnmls:
-          r = fpu::add(d ^ kSign, fpu::mul(n, m, f), f);
+          r = add(d ^ kSign, mul(n, m, f), f);
           break;
         case FpOp::Vmul:
-          r = fpu::mul(n, m, f);
+          r = mul(n, m, f);
           break;
         case FpOp::Vnmul:
-          r = fpu::mul(n, m, f) ^ kSign;
+          r = mul(n, m, f) ^ kSign;
           break;
         case FpOp::Vadd:
-          r = fpu::add(n, m, f);
+          r = add(n, m, f);
           break;
         case FpOp::Vsub:
-          r = fpu::sub(n, m, f);
+          r = sub(n, m, f);
           break;
         case FpOp::Vdiv:
-          r = fpu::div(n, m, f);
+          r = div(n, m, f);
           break;
         case FpOp::Vfma:
-          r = fpu::fused_mul_add(d, n, m, f);
+          r = fused_mul_add(d, n, m, f);
           break;
         case FpOp::Vfms:
-          r = fpu::fused_mul_add(d, n ^ kSign, m, f);
+          r = fused_mul_add(d, n ^ kSign, m, f);
           break;
         case FpOp::Vfnma:
-          r = fpu::fused_mul_add(d ^ kSign, n ^ kSign, m, f);
+          r = fused_mul_add(d ^ kSign, n ^ kSign, m, f);
           break;
         case FpOp::Vfnms:
-          r = fpu::fused_mul_add(d ^ kSign, n, m, f);
+          r = fused_mul_add(d ^ kSign, n, m, f);
           break;
         case FpOp::Vmaxnm:
-          r = fpu::max_number(n, m, f);
+          r = max_number(n, m, f);
           break;
         case FpOp::Vminnm:
-          r = fpu::min_number(n, m, f);
+          r = min_number(n, m, f);
           break;
       }
-      s_[op.a] = r;
+      write(r);
       break;
     }
     case OpKind::VUnary: {
-      const std::uint32_t m = s_[op.c];
+      const Word m = read(op.c);
       switch (op.imm) {
         case 0:
-          s_[op.a] = m;
+          write(m);
           break;
         case 1:
-          s_[op.a] = m & ~kSign;
+          write(m & ~kSign);
           break;
         case 2:
-          s_[op.a] = m ^ kSign;
+          write(m ^ kSign);
           break;
         default:
-          s_[op.a] = fpu::sqrt(m, f);
+          write(sqrt(m, f));
           break;
       }
       break;
     }
     case OpKind::VMovImm:
-      s_[op.a] = op.imm;
+      if constexpr (dp)
+        write(binary64::widen(op.imm, f));
+      else
+        write(op.imm);
       break;
     case OpKind::VSel:
-      s_[op.a] = condition(op.imm) ? s_[op.b] : s_[op.c];
+      write(condition(op.imm) ? read(op.b) : read(op.c));
       break;
     case OpKind::VRint: {
-      const auto mode = (op.imm & kRintFpscr) != 0 ? fpu::rounding(f)
-                                                    : static_cast<fpu::Rounding>(op.imm & 7);
-      s_[op.a] = fpu::round_to_integral(s_[op.c], mode, (op.imm & kRintExact) != 0, f);
+      const auto mode =
+          (op.imm & kRintFpscr) != 0 ? fpu::rounding(f) : static_cast<fpu::Rounding>(op.imm & 7);
+      write(round_to_integral(read(op.c), mode, (op.imm & kRintExact) != 0, f));
       break;
     }
     case OpKind::VCmp: {
-      const std::uint32_t m = (op.imm & 2) != 0 ? 0 : s_[op.c];
-      const std::uint32_t flags = fpu::compare(s_[op.a], m, (op.imm & 1) != 0, f);
+      const Word m = (op.imm & 2) != 0 ? 0 : read(op.c);
+      const std::uint32_t flags = compare(read(op.a), m, (op.imm & 1) != 0, f);
       f = (f & 0x0FFF'FFFF) | flags;
       break;
     }
@@ -349,31 +382,76 @@ void Cpu::execute_fp(const Op& op) {
       const unsigned size = (op.imm & kCvt16) != 0 ? 16 : 32;
       const unsigned fraction = op.imm >> kCvtFractionShift & 0xFF;
       switch (static_cast<CvtKind>(op.imm & 0xF)) {
+        case CvtKind::Widen:
+          if constexpr (dp) write(binary64::widen(s_[op.c], f));
+          break;
+        case CvtKind::Narrow:
+          if constexpr (dp) s_[op.a] = binary64::narrow(read(op.c), f);
+          break;
         case CvtKind::ToFixed: {
           auto mode = by_fpscr ? fpu::rounding(f) : fpu::Rounding::Zero;
           if ((op.imm & kCvtGivenRounding) != 0) {
             mode = static_cast<fpu::Rounding>(op.imm >> kCvtRoundingShift & 7);
           }
-          s_[op.a] = fpu::to_fixed(s_[op.c], flag, size, fraction, mode, f);
+          const auto result = to_fixed(read(op.c), flag, size, fraction, mode, f);
+          s_[op.a] = result;
+          if (op.imm & kCvtPair) s_[op.a + 1] = !flag && (result >> 31) ? ~0U : 0;
+
           break;
         }
-        case CvtKind::FromFixed:
-          s_[op.a] = fpu::from_fixed(s_[op.c], flag, size, fraction,
-                                     by_fpscr ? fpu::rounding(f) : fpu::Rounding::Nearest, f);
-          break;
+        case CvtKind::FromFixed: {
+          auto mode = by_fpscr ? fpu::rounding(f) : fpu::Rounding::Nearest;
+          if constexpr (dp)
+            write(binary64::from_fixed(s_[op.c], flag, size, fraction, mode, f));
+          else
+            write(fpu::from_fixed(s_[op.c], flag, size, fraction, mode, f));
+        } break;
         case CvtKind::ToHalf: {
-          const std::uint32_t half = fpu::to_half(s_[op.c], f);
+          const std::uint32_t half = to_half(read(op.c), f);
           s_[op.a] = flag ? (s_[op.a] & 0xFFFF) | half << 16 : (s_[op.a] & 0xFFFF'0000U) | half;
           break;
         }
         case CvtKind::FromHalf: {
-          const std::uint32_t m = s_[op.c];
-          s_[op.a] = fpu::from_half(static_cast<std::uint16_t>(flag ? m >> 16 : m), f);
+          const std::uint32_t half_pair = s_[op.c];
+          const auto half = static_cast<std::uint16_t>(flag ? half_pair >> 16 : half_pair);
+          if constexpr (dp)
+            write(binary64::from_half(half, f));
+          else
+            write(fpu::from_half(half, f));
           break;
         }
       }
       break;
     }
+    default:
+      break;
+  }
+}
+
+void Cpu::execute_fp(const Op& decoded) {
+  Op op = decoded;
+  const bool dp = (op.a & kDouble) != 0;
+  op.a &= 31;
+  if (op.kind == OpKind::VUdf) {
+    if (fp_enabled()) raise(Fault::Undefined);
+    return;
+  }
+  if (!fp_check()) return;
+  const Cycle issue = m4_fp_issue(op);  // When the FPU starts it.
+  std::uint32_t& f = fpscr_;
+  switch (op.kind) {
+    case OpKind::VArith:
+    case OpKind::VUnary:
+    case OpKind::VMovImm:
+    case OpKind::VSel:
+    case OpKind::VRint:
+    case OpKind::VCmp:
+    case OpKind::VCvt:
+      if (dp)
+        fp_data<std::uint64_t>(op);
+      else
+        fp_data<std::uint32_t>(op);
+      break;
     case OpKind::VMovToCore:
       regs_[op.a] = s_[op.b];
       break;
@@ -428,6 +506,14 @@ void Cpu::execute_fp(const Op& op) {
       break;
   }
   m4_fp_done(op, issue);
+  // Both S registers in a D result become available together.
+  if (dp && op.kind != OpKind::VCmp) {
+    const auto cvt = static_cast<CvtKind>(op.imm & 15);
+    const bool single_dest =
+        op.kind == OpKind::VCvt && (cvt == CvtKind::Narrow || cvt == CvtKind::ToHalf ||
+                                    (cvt == CvtKind::ToFixed && !(op.imm & kCvtPair)));
+    if (!single_dest) m4_s_ready_at_[op.a + 1U] = m4_s_ready_at_[op.a];
+  }
 }
 
 // VLSTM and VLLDM, around a call from Secure to Non-secure code, if the floating-point state is

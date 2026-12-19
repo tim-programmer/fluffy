@@ -17,19 +17,53 @@ find_program(ARM_GCC arm-none-eabi-gcc)
 if(ARM_GCC)
   set(common ${CMAKE_CURRENT_SOURCE_DIR}/firmware/common)
   add_custom_target(test_firmware)
+  # The exact AXI SRAM ELF is also loaded on the STM32H723 by the debugger.
+  set(m7_dir ${PROJECT_SOURCE_DIR}/hw/stm32h723)
+  function(build_m7_probe name base)
+    set(elf ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf)
+    add_custom_command(OUTPUT ${elf}
+      COMMAND ${ARM_GCC} -mcpu=cortex-m7 -mthumb -g -nostdlib -Wl,--defsym=image_base=${base}
+              ${ARGN} -T ${m7_dir}/probe.ld ${m7_dir}/probe.S -o ${elf}
+      DEPENDS ${m7_dir}/probe.ld ${m7_dir}/probe.S ${m7_dir}/batch.S ${m7_dir}/split.inc
+              ${m7_dir}/context.S ${m7_dir}/integer.S ${m7_dir}/frames.S
+              ${m7_dir}/results.inc VERBATIM)
+    add_custom_target(firmware_${name} DEPENDS ${elf})
+    add_dependencies(test_firmware firmware_${name})
+  endfunction()
+  build_m7_probe(stm32h723 0x24000000)
+  build_m7_probe(generic_m7 0)
+  build_m7_probe(stm32h723_dfu 0x24008000 -DPROBE_DFU)
+  build_m7_probe(stm32h723_integer 0x24008000 -DPROBE_DFU -DPROBE_BATCH ${m7_dir}/integer.S)
+  build_m7_probe(stm32h723_context 0x24008000 -DPROBE_DFU -DPROBE_BATCH ${m7_dir}/context.S)
+  function(build_m7_timing name source)
+    build_m7_probe(stm32h723_${name} 0x24008000 -DPROBE_DFU -DPROBE_BATCH
+                   ${ARGN} ${m7_dir}/${source})
+    build_m7_probe(stm32h723_${name}_dtcm 0x24008000 -DPROBE_DFU -DPROBE_BATCH
+                   -DPROBE_DTCM ${ARGN} ${m7_dir}/${source})
+  endfunction()
+  build_m7_timing(batch batch.S)
+  build_m7_timing(split batch.S -DPROBE_SPLIT)
+  build_m7_timing(itcm batch.S -DPROBE_ITCM)
+  build_m7_timing(frames frames.S)
+  add_test(NAME stm32h723 COMMAND fluffy run --board ${m7_dir}/board.toml
+    --max-cycles 100000 ${CMAKE_CURRENT_BINARY_DIR}/stm32h723.elf)
+  add_test(NAME generic_m7 COMMAND fluffy run --core cortex-m7
+    --max-cycles 100000 ${CMAKE_CURRENT_BINARY_DIR}/generic_m7.elf)
+
   # The C runtime's start files, which differ between the cores.
   set(flags_m0plus -mcpu=cortex-m0plus)
   set(flags_m4 -mcpu=cortex-m4 -mfloat-abi=soft)
   set(flags_m4f -mcpu=cortex-m4 -mfloat-abi=hard -mfpu=fpv4-sp-d16)
   set(flags_m33 -mcpu=cortex-m33 -mfloat-abi=hard -mfpu=fpv5-sp-d16)
-  foreach(core m0plus m4 m4f m33)
+  set(flags_m7 -mcpu=cortex-m7 -mfloat-abi=hard -mfpu=fpv5-d16)
+  foreach(core m0plus m4 m4f m33 m7)
     foreach(file rdimon-crt0.o crti.o crtbegin.o crtend.o crtn.o)
       execute_process(COMMAND ${ARM_GCC} ${flags_${core}} -print-file-name=${file}
         OUTPUT_VARIABLE path OUTPUT_STRIP_TRAILING_WHITESPACE)
       list(APPEND crt_${core} ${path})
     endforeach()
   endforeach()
-  # Builds an image for the generic board with Cortex-<core> (m0plus, m4, or m4f and m33 with
+  # Builds an image for the generic board with Cortex-<core> (m0plus, m4, or m4f, m7 and m33 with
   # hard floating point), named <name>.elf.
   # Further arguments go to the compiler.
   function(build_firmware core name source)
@@ -54,12 +88,12 @@ if(ARM_GCC)
       -D EXPECTED=${exit_code} "-D OPTIONS=${ARGN}"
       -P ${CMAKE_CURRENT_SOURCE_DIR}/run_firmware.cmake)
   endfunction()
-  # The same, built for and run on a Cortex-M4 or M33, as <name>_<core> (m4, m4f or m33).
+  # The same, built for and run on a Cortex-M4, M7 or M33, as <name>_<core>.
   function(add_firmware_for core source exit_code)
     cmake_path(GET source STEM name)
     build_firmware(${core} ${name}_${core} ${source})
-    if(core STREQUAL m33)
-      set(cpu cortex-m33)
+    if(core STREQUAL m33 OR core STREQUAL m7)
+      set(cpu cortex-${core})
     else()
       set(cpu cortex-m4)
     endif()
@@ -110,9 +144,11 @@ if(ARM_GCC)
     add_firmware_for(${core} ${PROJECT_SOURCE_DIR}/bench/firmware/mixed.c 0)
     add_firmware_for(${core} ${CMAKE_CURRENT_SOURCE_DIR}/firmware/system_v7m.c 0)
   endforeach()
-  add_firmware_for(m33 ${CMAKE_CURRENT_SOURCE_DIR}/firmware/hello.c 42)
-  add_firmware_for(m33 ${CMAKE_CURRENT_SOURCE_DIR}/firmware/exceptions.c 0)
-  add_firmware_for(m33 ${PROJECT_SOURCE_DIR}/bench/firmware/mixed.c 0)
+  foreach(core m33 m7)
+    add_firmware_for(${core} ${CMAKE_CURRENT_SOURCE_DIR}/firmware/hello.c 42)
+    add_firmware_for(${core} ${CMAKE_CURRENT_SOURCE_DIR}/firmware/exceptions.c 0)
+    add_firmware_for(${core} ${PROJECT_SOURCE_DIR}/bench/firmware/mixed.c 0)
+  endforeach()
   add_test(NAME firmware_hello_m4f_prints COMMAND fluffy run --core cortex-m4
     ${CMAKE_CURRENT_BINARY_DIR}/hello_m4f.elf)
   set_tests_properties(firmware_hello_m4f_prints PROPERTIES
@@ -157,6 +193,25 @@ if(ARM_GCC)
       endif()
     endforeach()
   endforeach()
+
+  # QEMU's AN500 provides an independent Cortex-M7 functional reference.
+  if(QEMU_ARM)
+    foreach(seed RANGE 1 20)
+      set(extra)
+      if(seed GREATER 10)
+        set(extra -DTEST_M7_DP)
+      endif()
+      set(name compare_m7_${seed})
+      build_firmware(m7 ${name} ${CMAKE_CURRENT_SOURCE_DIR}/firmware/compare_v7m.c
+        -DTEST_M7 ${extra} -DSEED=${seed})
+      add_test(NAME ${name}_qemu COMMAND ${CMAKE_COMMAND}
+        "-D COMMAND=$<TARGET_FILE:fluffy>;run;--core;cortex-m7"
+        -D ELF=${CMAKE_CURRENT_BINARY_DIR}/${name}.elf
+        "-D REFERENCE=${QEMU_ARM};-M;mps2-an500;-nographic;-monitor;none;-serial;none;-semihosting-config;enable=on,target=native;-kernel"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/compare_output.cmake)
+      set_tests_properties(${name}_qemu PROPERTIES TIMEOUT 300)
+    endforeach()
+  endif()
 
   # The Cortex-M33, in Secure state with the FPU, running from RAM. Random sequences, with
   # what Armv8-M adds, must give what QEMU's mps2-an505 gave (tests/qemu/capture.sh) on
@@ -303,6 +358,9 @@ if(ARM_GCC)
       DEPENDS ${rtos_sources} ${common}/startup.S ${common}/start_ram.S VERBATIM)
     add_custom_target(firmware_freertos_tz DEPENDS ${tz_elf})
     add_dependencies(test_firmware firmware_freertos_tz)
+    configure_file(${PROJECT_SOURCE_DIR}/examples/freertos/suite.toml freertos-suite.toml COPYONLY)
+    configure_file(${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml mcxn947.toml COPYONLY)
+    add_test(NAME freertos_suite COMMAND fluffy test freertos-suite.toml)
     foreach(test IN ITEMS
         "freertos_an505|freertos_an505|${PROJECT_SOURCE_DIR}/boards/mps2-an505.toml|${CMAKE_CURRENT_SOURCE_DIR}/captures/qemu-m33-freertos.txt"
         "freertos_mcxn947|freertos_mcxn947|${PROJECT_SOURCE_DIR}/hw/mcxn947/board.toml|${PROJECT_SOURCE_DIR}/hw/captures/mcxn947-freertos.txt"
@@ -483,7 +541,7 @@ if(TARGET fluffy)
     PASS_REGULAR_EXPRESSION "fluffy ${PROJECT_VERSION}")
   add_test(NAME cli_rejects_unknown_option COMMAND fluffy --bogus)
   set_tests_properties(cli_rejects_unknown_option PROPERTIES WILL_FAIL TRUE)
-  add_test(NAME cli_rejects_unknown_core COMMAND fluffy run --core cortex-m7 none.elf)
+  add_test(NAME cli_rejects_unknown_core COMMAND fluffy run --core cortex-m99 none.elf)
   set_tests_properties(cli_rejects_unknown_core PROPERTIES WILL_FAIL TRUE)
   add_test(NAME cli_rejects_zero_slice COMMAND fluffy run --slice 0 none.elf)
   set_tests_properties(cli_rejects_zero_slice PROPERTIES WILL_FAIL TRUE)

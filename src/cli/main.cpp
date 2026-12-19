@@ -41,8 +41,8 @@ constexpr const char* kUsage =
     "\n"
     "  --board <file>    the board, described in a TOML file. See docs/BOARDS.md\n"
     "  --core <type>     the generic board's cores: cortex-m0plus (the default),\n"
-    "                    cortex-m4, which has the FPU, or cortex-m33, which has the\n"
-    "                    FPU and the Security extension\n"
+    "                    cortex-m4 or experimental cortex-m7 (single-precision FPU),\n"
+    "                    or cortex-m33 (FPU and Security extension)\n"
     "  --cores <n>       number of cores on the generic board, from 1 to 8. The first one\n"
     "                    starts the others\n"
     "  --gdb <port>      wait for GDB on this local port, and let it control the run\n"
@@ -109,6 +109,8 @@ std::optional<Options> parse(const std::vector<std::string_view>& args) {
         options.core = CoreType::CortexM0Plus;
       } else if (type == "cortex-m4") {
         options.core = CoreType::CortexM4;
+      } else if (type == "cortex-m7") {
+        options.core = CoreType::CortexM7;
       } else if (type == "cortex-m33") {
         options.core = CoreType::CortexM33;
       } else {
@@ -195,18 +197,19 @@ int run(const Options& options) {
   std::unique_ptr<Board> created;
   try {
     if (!options.board) {
-      // An M4 is like the one in QEMU's model of Arm's MPS2 AN386 board, which makes
-      // comparing the two easy. An M33 has all its options, as on QEMU's AN505, and runs in
-      // Secure state.
+      // The generic M4 and M7 match the priority width of QEMU's AN386 and AN500,
+      // so BASEPRI masks the same exceptions. An M33 has all its options, as on
+      // QEMU's AN505, and runs in Secure state.
       const CoreType type = options.core.value_or(CoreType::CortexM0Plus);
       const bool m4 = type == CoreType::CortexM4;
+      const bool m7 = type == CoreType::CortexM7;
       const bool m33 = type == CoreType::CortexM33;
       const CoreConfig core{.type = type,
                             .mpu = true,
-                            .fpu = m4 || m33,
-                            .dsp = m4 || m33,
+                            .fpu = m4 || m7 || m33,
+                            .dsp = m4 || m7 || m33,
                             .trustzone = m33,
-                            .priority_bits = m4 ? 8U : 0U,
+                            .priority_bits = (m4 || m7) ? 8U : 0U,
                             .bitband = m4};
       created = std::make_unique<Board>(GenericBoard::describe({.core = core, .cores = cores}),
                                         std::move(board_options));

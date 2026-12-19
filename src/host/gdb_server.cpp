@@ -125,7 +125,8 @@ std::string frame(std::string_view reply) {
   return "$" + escaped + "#" + hex_byte(checksum(escaped));
 }
 
-void converse(GdbSession& session, Connection& connection) {
+template <class Transport>
+void converse(GdbSession& session, Transport& connection) {
   bool acknowledge = true;
   char c = 0;
   while (!session.finished() && connection.read(c)) {
@@ -150,6 +151,29 @@ void converse(GdbSession& session, Connection& connection) {
 }
 
 }  // namespace
+
+// Exercise the same framing and packet handling as the socket transport.
+std::string replay_gdb(GdbSession& session, std::string_view bytes) {
+  struct Replay {
+    std::string_view input;
+    std::string output;
+
+    bool read(char& c) {
+      if (input.empty()) return false;
+      c = input.front();
+      input.remove_prefix(1);
+      return true;
+    }
+    bool interrupted() const { return true; }
+    bool send(std::string_view reply) {
+      if (output.size() + reply.size() > kLongestPacket * 2) return false;
+      output += reply;
+      return true;
+    }
+  } replay{bytes, {}};
+  converse(session, replay);
+  return replay.output;
+}
 
 bool serve_gdb(GdbSession& session, std::uint16_t port,
                const std::function<void(std::uint16_t)>& listening, std::string& problem) {

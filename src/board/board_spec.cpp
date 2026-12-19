@@ -18,8 +18,8 @@ class Reader {
   Reader(const Reader&) = delete;
   Reader& operator=(const Reader&) = delete;
 
-  ~Reader() noexcept(false) {
-    if (std::uncaught_exceptions() > 0) return;
+  // Validate before transferring ownership of the result to the caller.
+  void finish() const {
     for (const toml::Entry& entry : std::get<toml::Table>(table_.data)) {
       if (std::find(used_.begin(), used_.end(), entry.key) == used_.end()) {
         throw BoardFileError(entry.value.line, "unknown key '" + entry.key + "' in " + where_);
@@ -141,11 +141,12 @@ void read_core(Reader& reader, CoreConfig& core, unsigned& count) {
   reader.choice("type", core.type,
                 {{"cortex-m0plus", CoreType::CortexM0Plus},
                  {"cortex-m4", CoreType::CortexM4},
-                 {"cortex-m33", CoreType::CortexM33}});
+                 {"cortex-m33", CoreType::CortexM33},
+                 {"cortex-m7", CoreType::CortexM7}});
   reader.integer("count", count, 1, 8);
   reader.boolean("mpu", core.mpu);
   reader.boolean("fpu", core.fpu);
-  core.dsp = core.type == CoreType::CortexM4;  // Which always has it.
+  core.dsp = core.type == CoreType::CortexM4 || core.type == CoreType::CortexM7;
   reader.boolean("dsp", core.dsp);
   reader.boolean("trustzone", core.trustzone);
   // Coprocessor numbers, each from 0 to 7.
@@ -171,6 +172,7 @@ void read_core(Reader& reader, CoreConfig& core, unsigned& count) {
   if (std::uint64_t{core.io_port_base} + core.io_port_size > (std::uint64_t{1} << 32)) {
     throw BoardFileError(reader.line(), "[core]: io-port does not fit in 4 GB");
   }
+  reader.finish();
   if (const std::string_view problem = validate(core); !problem.empty()) {
     throw BoardFileError(reader.line(), "[core]: " + std::string(problem));
   }
@@ -199,6 +201,7 @@ MemorySpec read_memory(const toml::Value& table) {
   if (memory.name.empty() || table.find("base") == nullptr || table.find("size") == nullptr) {
     throw BoardFileError(table.line, "[[memory]] needs name, base and size");
   }
+  reader.finish();
   return memory;
 }
 
@@ -244,6 +247,7 @@ PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type
   if (peripheral.type == "model" && peripheral.library.empty()) {
     throw BoardFileError(table.line, "a model peripheral needs library");
   }
+  reader.finish();
   return peripheral;
 }
 
@@ -334,6 +338,7 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
           config.idau.push_back(region);
           any = true;
         };
+        idau.finish();
         add(spec.core);
         for (CoreConfig& config : spec.other_cores) add(config);
         if (!any) {
@@ -348,6 +353,7 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
         spec.peripherals.push_back(read_peripheral(table, name == nullptr ? "" : *name));
       }
     }
+    reader.finish();
   }
 
   // Names are unique, and nothing overlaps.

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+# The fixed RAM windows used by the M7 probe. No flash or vendor devices.
+name = "STM32H723 RAM probe"
+
+[core]
+type = "cortex-m7"
+cpuid = 0x411fc272  # Cortex-M7 r1p2 on the reference STM32H723.
+vector-table = 0x24000000
+mpu = true
+fpu = true
+priority-bits = 4
+
+[[memory]]
+name = "AXI SRAM"
+base = 0x24000000
+size = 0x20000
+
+[[memory]]
+name = "DTCM"
+base = 0x20000000
+size = 0x20000
+
+[[memory]]
+name = "ITCM"
+base = 0
+size = 0x10000

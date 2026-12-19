@@ -178,8 +178,8 @@ Cpu::Cpu(const CoreConfig& config)
       secure_(config.trustzone),
       nvic_(config.irq_count, priority_bits(config), config.trustzone),
       mpu_(config.type == CoreType::CortexM0Plus ? Mpu::Pmsa::V6
-           : config.type == CoreType::CortexM4   ? Mpu::Pmsa::V7
-                                                 : Mpu::Pmsa::V8),
+           : v8_                                 ? Mpu::Pmsa::V8
+                                                 : Mpu::Pmsa::V7),
       security_(config.trustzone),
       pages_(kCachedPages) {
   const std::string_view problem = validate(config);
@@ -219,6 +219,7 @@ void Cpu::reset(Cycle at) {
   // FPCCR.S, set in Secure state, as on the MCXN947.
   fpccr_ = config_.fpu ? kFpccrAspen | kFpccrLspen | (security_ ? kFpccrSecure : 0) : 0;
   fpca_ = sfpa_ = false;
+  m7_ = {};
   m4_access_stored_ = m4_access_private_ = false;
   m4_pending_ = 0;
   m4_access_end_ = m4_fpu_free_at_ = m4_fpscr_ready_at_ = 0;
@@ -895,10 +896,18 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
       }
       ++t_;
       finish_word();
-    } else if (const bool code = x.after == After::Fetch || x.after == After::Vector ||
-                                 x.after == After::Reset;
+    } else if (const bool code =
+                   x.after == After::Fetch || x.after == After::Vector || x.after == After::Reset;
                code ? direct<true>(addr, size, x.write, data)
                     : direct<false>(addr, size, x.write, data)) {
+      // In a full FP frame the H723 transfers S0-S15 as eight pairs in
+      // DTCM. Keep permission checks and wait states for both words. Bus
+      // accesses outside the direct RAM path remain individually timed.
+      if (config_.type == CoreType::CortexM7 &&
+          (x.after == After::Stack || x.after == After::Unstack) && x.index >= 8 && x.index < 24 &&
+          (x.index & 1) && (addr & 7) == 4 && addr >= 0x2000'0000 && addr < 0x2002'0000) {
+        --t_;
+      }
       finish_word();
     } else {
       action = Action::access(t_, {.addr = addr,
@@ -1245,6 +1254,20 @@ void Cpu::finish_transfer() {
         raise(Fault::InvalidPc);
       } else {
         update_next_interrupt();
+        if (config_.type == CoreType::CortexM7) {
+          // The split counter reads are three cycles closer when resuming
+          // in the H723's fixed ITCM window. The handler stays in AXI SRAM.
+          // CONTROL.FPCA distinguishes a deferred save (8 words transferred,
+          // extended EXC_RETURN) from a basic frame. The former returns a
+          // cycle sooner. For a fully saved frame we already timed 25 words.
+          if (x.count > 8) {
+            ++t_;
+          } else {
+            t_ += pc_ < 0x10000 ? 3 : 6;
+            if (!fp_frame) ++t_;
+          }
+          m7_.returning = true;
+        }
         refill(kExceptionRefill);
         attention_ = true;
       }
@@ -1435,6 +1458,8 @@ void Cpu::enter(std::uint32_t return_address) {
   // entry. The eight frame stores and the vector read still use the bus.
   m33_short_entry_ = m33_short_entry_ && t_ == m33_pendsv_at_ &&
                      exception::visible(entering_) == exception::kPendSv;
+  // Additional latency with vectors in AXI SRAM and the frame in DTCM.
+  // The M7 split probes measure entry and return separately.
   if (!m33_short_entry_) t_ += kEntryDelay;
   // CCR.STKALIGN, always set on the M0+, pads the frame to 8 bytes.
   const bool align = (ccr_ & 0x200) != 0;
@@ -1447,6 +1472,9 @@ void Cpu::enter(std::uint32_t return_address) {
   const bool lazy = fp_frame && (fpccr_ & lazy_bits) == lazy_bits;
   // From Secure state with FPCCR.TS, S16 to S31 go after the reserved word, and are cleared
   // too, as on the MCXN947: for a Secure handler as for a Non-secure one.
+  // Deferred preservation moves only the basic frame. For an eager save
+  // the core overlaps the extra transfers with exception entry.
+  if (config_.type == CoreType::CortexM7) t_ += fp_frame && !lazy ? 4 : 12;
   const bool high = fp_frame && fp_high_saved();
   // From Secure state to a Non-secure handler, the additional state context goes below the
   // frame: the integrity signature, a word left as it was, and R4 to R11.
@@ -1763,6 +1791,10 @@ Action Cpu::advance(Cycle now, Cycle horizon) {
     return careful ? run<true, true, false, true>(horizon)
                    : run<false, true, false, true>(horizon);
   }
+  if (config_.type == CoreType::CortexM7) {
+    return careful ? run<true, true, false, false, true>(horizon)
+                   : run<false, true, false, false, true>(horizon);
+  }
   if (v7_) {
     return careful ? run<true, true, false, false>(horizon)
                    : run<false, true, false, false>(horizon);
@@ -1800,6 +1832,101 @@ Action Cpu::advance(Cycle now, Cycle horizon) {
     case m4::Kind::Memory:
       break;
   }
+}
+
+// M7 timing measured on the STM32H723 with caches off. The two integer
+// slots can dispatch together. A dependent operation still has to wait for
+// forwarding, while an independent load can start before that result retires.
+void Cpu::m7_before(const Op& op) {
+  using K = OpKind;
+  // Back-to-back exceptions serialize the first issue after unstack.
+  // The H723 SVC sweep adds 47 cycles per additional SVC (44 in ITCM).
+  if (std::exchange(m7_.returning, false) && op.kind == K::Svc) ++t_;
+  const bool consecutive = t_ == m7_.next;
+  // The ITCM padding sweeps alternate with the number of preceding hints,
+  // counting both narrow and wide NOPs as one issue slot. AXI refills
+  // break this pattern for longer runs. Preserve it for short MUL lead-ins.
+  const bool second_load = std::exchange(m7_.second_load, false);
+  const bool itcm = pc_ < 0x10000;
+  if ((op.kind == K::Nop && !op.imm) || op.kind == K::Hint) {
+    m7_.odd_hints = !m7_.odd_hints;
+    m7_.hint_bytes += op.kind == K::Hint ? 4 : 2;
+  } else {
+    if (op.kind == K::LoadImm || op.kind == K::LoadReg) {
+      m7_.second_load = m7_.odd_hints && (itcm || m7_.hint_bytes <= 10);
+    }
+    m7_.odd_hints = false;
+    m7_.hint_bytes = 0;
+  }
+  if (m4_access_stored_ && m4_access_end_ == t_ && !m4_access_private_) {
+    m7_.store_end = t_;
+  }
+  // A sustained four bytes per cycle can exhaust the initial fetch window
+  // in uncached H723 AXI SRAM. Slower dependent chains hide the refill.
+  // Measure issue bandwidth rather than the number of instructions so that
+  // paired halfwords and full-width operations draw from the same window.
+  if (!consecutive) {
+    // Estimate one 32-byte block of headroom after a recent store,
+    // two when the fetch path has had time to get ahead.
+    m7_.window = t_ >= m7_.store_end && t_ - m7_.store_end <= 4 ? 32 : 64;
+    m7_.stream_start = pc_;
+    m7_.stream_cycle = t_;
+  } else if (pc_ >= 0x2400'0000 && pc_ < 0x2405'0000 && pc_ - m7_.stream_start >= m7_.window &&
+             t_ - m7_.stream_cycle <= m7_.window / 4) {
+    ++t_;
+    m7_.stream_start = pc_;
+    m7_.stream_cycle = t_;
+  }
+  const bool access = (m4_pending_ & kM4Accessed) != 0 && t_ == m4_access_end_;
+  const auto operands_ready = [&](unsigned reads) {
+    Cycle ready = 0;
+    for (unsigned mask = reads & 0xffffU; mask; mask &= mask - 1) {
+      ready = std::max(ready, m7_.ready[static_cast<unsigned>(std::countr_zero(mask))]);
+    }
+    return ready;
+  };
+  const bool wide = (op.kind == K::AddImmW || op.kind == K::SubImmW || op.kind == K::AddWide ||
+                     op.kind == K::SubWide) &&
+                    op.a < 13 && op.b < 13;
+  const bool simple = wide || op.kind == K::AddImm || op.kind == K::SubImm ||
+                      op.kind == K::MovImm || (op.kind == K::Nop && op.imm == 0) ||
+                      op.kind == K::Mul;
+  if (simple && !itstate_) {
+    const auto reads = m33::reads(op);
+    const bool pair = consecutive && m7_.pair && op.kind != K::Mul;
+    const bool overlap = access && (reads & m33::bit(m4_access_loaded_)) == 0 &&
+                         !(second_load && op.kind == K::Mul);
+    const Cycle issue = t_ - (pair || overlap ? 1 : 0);
+    m4_pending_ = 0;
+    const Cycle execute_at = std::max(issue, operands_ready(reads));
+    if (op.kind != K::Nop) {
+      const Cycle ready = execute_at + (op.kind == K::Mul ? 2 : 1);
+      m7_.ready[op.a] = ready;
+      m7_.drain = std::max(m7_.drain, ready);
+    }
+    // execute() will charge one cycle. Only the second slot or the data
+    // phase of the preceding access can absorb that cycle.
+    t_ = std::max(issue, execute_at ? execute_at - 1 : 0);
+    m7_.next = t_ + 1;
+    m7_.pair = !pair && op.kind != K::Mul && !(itcm && second_load && overlap);
+    return;
+  }
+
+  m7_.next = kNever;
+  const bool load = op.kind == K::LoadImm || op.kind == K::LoadReg;
+  if (load && !itstate_ && !system_hook_) {
+    const auto reads = m33::reads(op);
+    const bool independent = !access || (reads & m33::bit(m4_access_loaded_)) == 0;
+    if ((access || consecutive) && independent && operands_ready(reads) < t_) {
+      // An independent M7 load may also overlap across the PPB / DTCM boundary.
+      m4_pending_ = 0;
+      --t_;
+      return;
+    }
+  }
+  t_ = std::max(t_, m7_.drain);
+  if (m4_pending_) m4_before(op);
+  if (op.kind == K::Mrs && !itstate_) t_ += 3;
 }
 
 // The stacked PC on an MCXN947 shows two issue cycles after the store to
@@ -1976,7 +2103,7 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
 // `Careful` adds the timing of fetches, and stopping for a debugger. It is left out when
 // neither is needed, because checking would slow every instruction. `V7` adds IT blocks, and
 // `Secure` the Security extension's checks on where code may run.
-template <bool Careful, bool V7, bool Secure, bool M33>
+template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
 Action Cpu::run(Cycle horizon) {
   Action action;
   for (;;) {
@@ -2107,6 +2234,8 @@ Action Cpu::run(Cycle horizon) {
         if constexpr (M33) {
           m33_before(*op);
           issue = t_;
+        } else if constexpr (M7) {
+          m7_before(*op);
         } else if (m4_pending_ != 0) {
           m4_before(*op);
         }

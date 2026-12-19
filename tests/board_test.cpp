@@ -129,6 +129,24 @@ base = 0x4001_F000
 irqs = [5]
 )";
 
+TEST(BoardFile, RejectsUnusedKeysBeforeReturningAllocatedAliases) {
+  EXPECT_THROW((void)parse_board(R"(
+[[memory]]
+name = "ram"
+base = 0
+size = 4096
+aliases = [8192]
+unknown = true
+)"), BoardFileError);
+}
+
+TEST(Toml, LimitsDottedKeys) {
+  std::string key = "a";
+  for (int i = 1; i < 64; ++i) key += ".a";
+  EXPECT_EQ(error_line(key + " = 1"), 0);
+  EXPECT_EQ(error_line(key + ".a = 1"), 1);
+}
+
 TEST(BoardFile, Reads) {
   const BoardSpec spec = parse_board(kBoard);
   EXPECT_EQ(spec.name, "test");
@@ -200,7 +218,8 @@ TEST(BoardFile, Errors) {
   EXPECT_EQ(board_error("nme = 1\n"), "board:1: unknown key 'nme' in the board file");
   EXPECT_EQ(board_error("[core]\ncount = 9\n"), "board:2: count in [core] must be from 1 to 8");
   EXPECT_EQ(board_error("[core]\ntype = \"m7\"\n"),
-            "board:2: type in [core] must be one of cortex-m0plus, cortex-m4, cortex-m33");
+            "board:2: type in [core] must be one of cortex-m0plus, cortex-m4, cortex-m33, "
+            "cortex-m7");
   EXPECT_EQ(board_error("[[memory]]\nname = \"a\"\nbase = 0\n"),
             "board:1: [[memory]] needs name, base and size");
   EXPECT_EQ(board_error("[[memory]]\nname = \"a\"\nbase = 0\nsize = 8\nspeed = 1\n"),

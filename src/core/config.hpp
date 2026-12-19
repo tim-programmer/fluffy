@@ -7,7 +7,7 @@
 
 namespace fluffy {
 
-enum class CoreType : std::uint8_t { CortexM0Plus, CortexM4, CortexM33 };
+enum class CoreType : std::uint8_t { CortexM0Plus, CortexM4, CortexM33, CortexM7 };
 
 // How a system's implementation-defined attribution unit (IDAU) marks memory for a core with
 // the Security extension. The core's SAU can make an address more secure, never less.
@@ -24,7 +24,7 @@ struct CoreConfig {
   CoreType type = CoreType::CortexM0Plus;
   bool mpu = false;
   bool fpu = false;
-  bool dsp = false;  // Always present on the M4, so must be set there.
+  bool dsp = false;  // Always present on the M4 and M7, so must be set there.
   bool trustzone = false;
   // M33 only: coprocessors 0 to 7 on the coprocessor interface, one bit each, and those of
   // them whose instructions are custom instructions (CDE) instead. CPACR and NSACR keep the

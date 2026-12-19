@@ -161,6 +161,7 @@ class Parser {
       if (peek() != '.') return path;
       ++at_;
       skip_spaces();
+      if (path.size() >= 64) fail("key nested too deeply");
       path.push_back(one_key());
     }
   }

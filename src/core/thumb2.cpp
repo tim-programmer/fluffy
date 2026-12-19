@@ -603,7 +603,7 @@ Op branch_control(std::uint32_t hw1, std::uint32_t hw2) {
 
 // FPv5's unconditional instructions, from 0xFE00: VSEL, VMAXNM, VMINNM, VRINTA, VRINTN,
 // VRINTP, VRINTM and VCVT with those roundings. Single precision only.
-Op floating_point_v8(std::uint32_t hw1, std::uint32_t hw2, std::uint8_t sd, std::uint8_t sn,
+Op floating_point_v5(std::uint32_t hw1, std::uint32_t hw2, std::uint8_t sd, std::uint8_t sn,
                      std::uint8_t sm) {
   constexpr Op kUndefined{.kind = K::VUdf};
   if ((hw1 & 0xFF00) != 0xFE00 || bit(hw2, 8) != 0 || bit(hw2, 4) != 0) {
@@ -638,8 +638,8 @@ Op floating_point_v8(std::uint32_t hw1, std::uint32_t hw2, std::uint8_t sd, std:
                  mode << kCvtRoundingShift};
 }
 
-// Floating point (A6), for coprocessors 10 and 11. FPv4-SP, or with `v8` FPv5-SP.
-Op floating_point(std::uint32_t hw1, std::uint32_t hw2, bool v8) {
+// Floating point (A6), for coprocessors 10 and 11. FPv4-SP, or with `fpv5` FPv5-SP.
+Op floating_point(std::uint32_t hw1, std::uint32_t hw2, bool fpv5) {
   constexpr Op kUndefined{.kind = K::VUdf};
   const std::uint32_t d_bit = bit(hw1, 6);
   const std::uint32_t vd = bits(hw2, 15, 12);
@@ -647,7 +647,7 @@ Op floating_point(std::uint32_t hw1, std::uint32_t hw2, bool v8) {
   const auto sn = u8(bits(hw1, 3, 0) << 1 | bit(hw2, 7));
   const auto sm = u8(bits(hw2, 3, 0) << 1 | bit(hw2, 5));
   if (bit(hw1, 12) != 0) {  // There is no Advanced SIMD.
-    return v8 ? floating_point_v8(hw1, hw2, sd, sn, sm) : kUndefined;
+    return fpv5 ? floating_point_v5(hw1, hw2, sd, sn, sm) : kUndefined;
   }
   const bool doubles = bit(hw2, 8) != 0;
   const auto convert = [](std::uint8_t to, std::uint8_t from, CvtKind kind, std::uint32_t flags) {
@@ -697,13 +697,13 @@ Op floating_point(std::uint32_t hw1, std::uint32_t hw2, bool v8) {
           return convert(sd, sm, opc2 == 3 ? CvtKind::ToHalf : CvtKind::FromHalf,
                          bit7 ? kCvtUnsigned : 0);
         case 0x6:  // FPv5: VRINTR, VRINTZ
-          if (!v8) return kUndefined;
+          if (!fpv5) return kUndefined;
           return {.kind = K::VRint,
                   .a = sd,
                   .c = sm,
                   .imm = bit7 ? static_cast<std::uint32_t>(fpu::Rounding::Zero) : kRintFpscr};
         case 0x7:  // FPv5: VRINTX. With bit 7, a conversion to double precision.
-          if (!v8 || bit7) return kUndefined;
+          if (!fpv5 || bit7) return kUndefined;
           return {.kind = K::VRint, .a = sd, .c = sm, .imm = kRintFpscr | kRintExact};
         case 0x4:  // VCMP, VCMPE
         case 0x5:  // with zero
@@ -793,7 +793,42 @@ Op floating_point(std::uint32_t hw1, std::uint32_t hw2, bool v8) {
           .imm = imm8};
 }
 
-Op decode_wide(std::uint32_t hw1, std::uint32_t hw2, bool dsp, bool fpu, bool v8) {
+// Decode a double operation using the shared FPv5 opcode table. In the double
+// encoding the extension bits select D16-D31, absent on a D16 implementation.
+// Integer and half operands of conversions still address individual S registers.
+Op fp_m7(std::uint32_t hw1, std::uint32_t hw2) {
+  constexpr Op invalid{.kind = K::VUdf};
+  const bool dp = bit(hw2, 8);
+  if ((hw1 & 0xffbf) == 0xeeb7 && (hw2 & 0xd0) == 0xc0) {
+    const auto d = u8(bits(hw2, 15, 12) * 2 + bit(hw1, 6));
+    const auto m = u8(bits(hw2, 3, 0) * 2 + bit(hw2, 5));
+    if ((dp ? m : d) & 1) return invalid;
+    return {.kind = K::VCvt,
+            .a = u8(d | kDouble),
+            .c = m,
+            .imm = static_cast<unsigned>(dp ? CvtKind::Narrow : CvtKind::Widen)};
+  }
+  if (!dp || bits(hw1, 11, 8) != 0xe || bit(hw2, 4)) return floating_point(hw1, hw2, true);
+  auto op = floating_point(hw1, hw2 & ~0x100U, true);
+  bool dest = true, source = true;
+  if (op.kind == K::VUdf) return invalid;
+  if ((op.kind == K::VArith || op.kind == K::VSel) && (op.b & 1)) return invalid;
+  if (op.kind == K::VCvt) {
+    const auto kind = static_cast<CvtKind>(op.imm & 15);
+    const bool in_place = !bit(hw1, 12) && bit(hw1, 3) && bit(hw1, 1);
+    if (!in_place) {
+      dest = kind == CvtKind::FromFixed || kind == CvtKind::FromHalf;
+      source = !dest;
+    } else if (kind == CvtKind::ToFixed) {
+      op.imm |= kCvtPair;
+    }
+  }
+  if ((dest && (op.a & 1)) || (source && (op.c & 1))) return invalid;
+  op.a |= kDouble;
+  return op;
+}
+
+Op decode_wide(std::uint32_t hw1, std::uint32_t hw2, bool dsp, bool fpu, bool v8, bool fpv5) {
   // Coprocessor instructions, from 0xEC00 and 0xFC00.
   if ((hw1 & 0xEC00) == 0xEC00) {
     // VLSTM and VLLDM, which the Security extension has even without an FPU.
@@ -802,7 +837,8 @@ Op decode_wide(std::uint32_t hw1, std::uint32_t hw2, bool dsp, bool fpu, bool v8
       if (rn == 15) return undefined();
       return {.kind = bit(hw1, 4) != 0 ? K::Vlldm : K::Vlstm, .b = rn};
     }
-    if (fpu && (bits(hw2, 11, 8) & 0xE) == 0xA) return floating_point(hw1, hw2, v8);
+    if (fpu && (bits(hw2, 11, 8) & 0xE) == 0xA)
+      return fpv5 && !v8 ? fp_m7(hw1, hw2) : floating_point(hw1, hw2, fpv5);
     // The coprocessor interface and custom instructions, which the core decodes as it runs
     // them, as what each coprocessor number is decides what the instruction means.
     if (v8 && bits(hw2, 11, 8) < 8) return {.kind = K::Coprocessor, .imm = hw1 << 16 | hw2};
@@ -834,9 +870,9 @@ Op decode_wide(std::uint32_t hw1, std::uint32_t hw2, bool dsp, bool fpu, bool v8
 
 }  // namespace
 
-Op decode_v7m(std::uint32_t first, std::uint32_t second, bool dsp, bool fpu, bool v8) {
+Op decode_v7m(std::uint32_t first, std::uint32_t second, bool dsp, bool fpu, bool v8, bool fpv5) {
   if (is_wide(first)) {
-    Op op = decode_wide(first, second, dsp, fpu, v8);
+    Op op = decode_wide(first, second, dsp, fpu, v8, v8 || fpv5);
     if (op.kind == K::Udf) op.imm = 4;
     return op;
   }

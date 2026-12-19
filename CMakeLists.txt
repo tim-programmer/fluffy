@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
-project(fluffy VERSION 0.0.1 LANGUAGES C CXX)
+project(fluffy VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(FLUFFY_BUILD_FUZZERS "Build the Clang libFuzzer tests" OFF)
 option(FLUFFY_SANITIZE "Enable address and undefined-behaviour sanitizers" OFF)
 option(FLUFFY_WERROR "Treat warnings as errors" OFF)
 option(FLUFFY_BUILD_SHARED "Build the shared C library (fluffy_c)" ON)
@@ -16,7 +17,7 @@ option(FLUFFY_BUILD_TESTS "Build Fluffy's test suite" ${PROJECT_IS_TOP_LEVEL})
 # Worth about 40% more speed. Applied only to Fluffy's own C++ targets so mixed C/C++
 # toolchains (e.g. GCC C + Clang C++) and parent projects do not hit LTO bitcode mismatches.
 set(fluffy_ipo OFF)
-if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT FLUFFY_BUILD_FUZZERS)
   include(CheckIPOSupported)
   check_ipo_supported(RESULT ipo_supported OUTPUT ipo_output LANGUAGES CXX)
   set(fluffy_ipo ${ipo_supported})
@@ -62,7 +63,7 @@ if(FLUFFY_BUILD_MODELS AND NOT WIN32)
   target_link_libraries(fluffy_board PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
-if(FLUFFY_BUILD_CLI OR (FLUFFY_BUILD_TESTS AND NOT WIN32))
+if(FLUFFY_BUILD_CLI OR FLUFFY_BUILD_FUZZERS OR (FLUFFY_BUILD_TESTS AND NOT WIN32))
   add_library(fluffy_host STATIC
     src/host/elf.cpp src/host/gdb_server.cpp src/host/gdb_session.cpp src/host/semihosting.cpp
     src/host/bench.cpp src/host/suite.cpp)
@@ -77,9 +78,9 @@ if(FLUFFY_BUILD_SHARED)
   set_target_properties(fluffy_c PROPERTIES OUTPUT_NAME fluffy
     CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
     INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo}
-    VERSION ${PROJECT_VERSION} SOVERSION 0)
+    VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR} EXPORT_NAME c)
   target_compile_definitions(fluffy_c PRIVATE FLUFFY_BUILDING)
-  target_include_directories(fluffy_c PUBLIC include)
+  target_include_directories(fluffy_c PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
   target_link_libraries(fluffy_c PRIVATE fluffy_board fluffy_options)
   # Only the C functions are exported, not the C++ inside.
   if(NOT APPLE)
@@ -90,15 +91,23 @@ endif()
 if(FLUFFY_BUILD_STATIC)
   add_library(fluffy_c_static STATIC src/capi/fluffy.cpp)
   add_library(fluffy::c_static ALIAS fluffy_c_static)
-  set_target_properties(fluffy_c_static PROPERTIES OUTPUT_NAME fluffy_static
-    INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo})
+  set_target_properties(fluffy_c_static PROPERTIES OUTPUT_NAME fluffy_static EXPORT_NAME c_static)
   target_compile_definitions(fluffy_c_static PUBLIC FLUFFY_STATIC)
-  target_include_directories(fluffy_c_static PUBLIC include)
-  target_link_libraries(fluffy_c_static PUBLIC fluffy_board PRIVATE fluffy_options)
-  if(fluffy_ipo)
-    target_link_options(fluffy_c_static INTERFACE
-      $<$<CXX_COMPILER_ID:Clang>:-flto=thin>
-      $<$<CXX_COMPILER_ID:GNU>:-flto=auto>)
+  target_include_directories(fluffy_c_static PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
+  target_link_libraries(fluffy_c_static PRIVATE "$<BUILD_INTERFACE:fluffy_options>")
+  # Ship a self-contained native archive. Compiler-specific LTO objects would
+  # require the downstream application to use the same compiler and linker.
+  foreach(layer fluffy_core fluffy_system fluffy_board)
+    if(fluffy_ipo)
+      target_sources(fluffy_c_static PRIVATE $<TARGET_PROPERTY:${layer},SOURCES>)
+    else()
+      target_sources(fluffy_c_static PRIVATE $<TARGET_OBJECTS:${layer}>)
+    endif()
+  endforeach()
+  target_include_directories(fluffy_c_static PRIVATE src)
+  if(FLUFFY_BUILD_MODELS)
+    target_compile_definitions(fluffy_c_static PRIVATE FLUFFY_WITH_MODELS)
+    target_link_libraries(fluffy_c_static PUBLIC ${CMAKE_DL_LIBS})
   endif()
 endif()
 
@@ -114,4 +123,12 @@ if(FLUFFY_BUILD_TESTS)
   if(BUILD_TESTING)
     add_subdirectory(tests)
   endif()
+endif()
+
+if(FLUFFY_BUILD_FUZZERS)
+  add_subdirectory(tests/fuzz)
+endif()
+
+if(PROJECT_IS_TOP_LEVEL AND NOT FLUFFY_BUILD_FUZZERS)
+  include(cmake/package.cmake)
 endif()

@@ -78,6 +78,9 @@ class GdbSession {
   bool detached_ = false;
 };
 
+// In-memory transport for tests. Returns framed replies, bounded to 128 KiB.
+std::string replay_gdb(GdbSession& session, std::string_view bytes);
+
 // Listens on the local machine only, and serves one GDB connection. Returns false, with a
 // message, if it cannot listen. Calls `listening` with the port once it can be reached; port
 // zero picks a free one.

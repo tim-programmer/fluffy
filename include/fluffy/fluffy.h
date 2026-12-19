@@ -38,8 +38,9 @@ extern "C" {
 /* Bumped when something is added. Older programs keep working. Version 2 adds coprocessors,
  * custom instructions and the IDAU. Version 3 adds reset-request and fault hooks, system-space
  * access hooks and reads, instruction PC on access/problem reports, MMIO bus faults, per-core
- * options and sliced multi-core execution. */
-#define FLUFFY_API_VERSION 3u
+ * options and sliced multi-core execution. Version 4 adds
+ * the experimental Cortex-M7 core type. */
+#define FLUFFY_API_VERSION 4u
 
 typedef struct fluffy_system fluffy_system;
 
@@ -69,6 +70,7 @@ typedef enum fluffy_core_type {
   FLUFFY_CORTEX_M0PLUS = 0,
   FLUFFY_CORTEX_M4 = 1,
   FLUFFY_CORTEX_M33 = 2,
+  FLUFFY_CORTEX_M7 = 3,
 } fluffy_core_type;
 
 #define FLUFFY_FEATURE_MPU 1u

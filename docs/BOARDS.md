@@ -15,7 +15,7 @@ build/gcc/fluffy run --board boards/generic.toml firmware.elf
 
 Board files use [TOML](https://toml.io), except for floating-point numbers and dates.
 Integers may be hexadecimal (`0x4000_0000`), octal or binary, with `_` between digits.
-Unknown keys are errors, which are reported with their line number.
+Dotted keys are limited to 64 components. Unknown keys are errors, which are reported with their line number.
 
 ```toml
 name = "my board"
@@ -23,7 +23,7 @@ unmapped = "fault"     # Or "warn": unmapped accesses read zero and print a warn
 unmodelled = "fault"   # Default for peripherals: "fault", "warn" or "storage".
 
 [core]
-type = "cortex-m0plus" # Or "cortex-m4" or "cortex-m33".
+type = "cortex-m0plus" # Or "cortex-m4", "cortex-m7" or "cortex-m33".
 count = 1              # 1 to 8. Only core 0 runs until a core-control peripheral starts the others.
 mpu = true
 irqs = 32
@@ -72,8 +72,13 @@ appears, as the nRF52840's RAM does at `0x0080_0000` for instruction fetches.
 The other `[core]` keys are `fpu` (the Cortex-M4's FPv4-SP; the M0+ has none), `dsp`, `trustzone`, `slow-multiplier`, `unprivileged`,
 `vtor`, `io-port-base` and `io-port-size`, and for the Cortex-M4 `priority-bits` (3 to 8,
 default 4) and `bitband` (default false), which adds the bit-band aliases at `0x22000000`
-and `0x42000000`. The M4 always has `dsp`. Memories and peripherals may not overlap, and
+and `0x42000000`. The M4 and M7 always have `dsp`. Memories and peripherals may not overlap, and
 names must be unique.
+
+The experimental Cortex-M7 accepts up to 240 external interrupts, with
+3 to 8 priority bits (default 4), an optional Armv7-M MPU and an optional
+FPv5-D16 FPU with single and double precision. Bit-banding and TrustZone are unavailable.
+The [STM32H723 probe](../hw/stm32h723/README.md) uses a RAM-only board.
 
 A Cortex-M33 may also have `coprocessors`, the numbers from 0 to 7 its coprocessor interface
 has, and `custom-instructions`, the numbers whose instructions are custom instructions
@@ -164,8 +169,9 @@ irqs = [3]
 Fluffy's source: an SVD file, a model of about 100 lines of C, a board file, and firmware that
 uses the peripheral. Its CMake file builds it on its own, or as part of Fluffy's tests.
 
-The interface is versioned. Every structure starts with its size, and Fluffy refuses a
-model built for a newer version than it knows.
+The interface is versioned. Every structure starts with its size. The model checks
+the supplied host version and size and returns `FLUFFY_MODEL_ERROR_VERSION` if the
+host lacks required features.
 
 ### Coprocessors
 

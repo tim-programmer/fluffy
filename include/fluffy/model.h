@@ -24,7 +24,7 @@
 extern "C" {
 #endif
 
-/* The version of this interface. Fluffy refuses models built for a newer one. Version 2 adds
+/* The model checks host->version and host->size before using callbacks. Version 2 adds
  * coprocessors. */
 #define FLUFFY_MODEL_VERSION 2u
 

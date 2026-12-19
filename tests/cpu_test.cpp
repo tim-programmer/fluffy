@@ -32,6 +32,29 @@ TEST(Cpu, RejectsUnsupportedConfigurations) {
   EXPECT_NO_THROW(Cpu({.type = CoreType::CortexM4, .dsp = true}));
 }
 
+TEST(Decoder, M7HasFpv5WithoutArmv8M) {
+  // VSELEQ.F32 s0, s0, s0 and SG distinguish the three profiles.
+  EXPECT_EQ(decode_v7m(0xFE00, 0x0A00, true, true).kind, OpKind::VUdf);
+  EXPECT_EQ(decode_v7m(0xFE00, 0x0A00, true, true, false, true).kind, OpKind::VSel);
+  EXPECT_EQ(decode_v7m(0xFE00, 0x0A00, true, true, true).kind, OpKind::VSel);
+  EXPECT_NE(decode_v7m(0xE97F, 0xE97F, true, true, false, true).kind, OpKind::Sg);
+  EXPECT_EQ(decode_v7m(0xE97F, 0xE97F, true, true, true).kind, OpKind::Sg);
+}
+
+TEST(Decoder, OnlyM7HasDoublePrecisionArithmetic) {
+  // VADD.F64 D0,D1,D2. D16-D31 are absent in FPv5-D16.
+  EXPECT_EQ(decode_v7m(0xee31, 0x0b02, true, true).kind, OpKind::VUdf);
+  EXPECT_EQ(decode_v7m(0xee31, 0x0b02, true, true, true).kind, OpKind::VUdf);
+  const auto op = decode_v7m(0xee31, 0x0b02, true, true, false, true);
+  EXPECT_EQ(op.kind, OpKind::VArith);
+  EXPECT_EQ(op.a, kDouble);
+  EXPECT_EQ(op.b, 2);
+  EXPECT_EQ(op.c, 4);
+  EXPECT_EQ(decode_v7m(0xee71, 0x0b02, true, true, false, true).kind, OpKind::VUdf);
+  EXPECT_EQ(decode_v7m(0xee31, 0x0b82, true, true, false, true).kind, OpKind::VUdf);
+  EXPECT_EQ(decode_v7m(0xee31, 0x0b22, true, true, false, true).kind, OpKind::VUdf);
+}
+
 TEST(Decoder, UndefinedEncodings) {
   for (const std::uint32_t op : {0xDE00U, 0xB100U, 0xB900U, 0xBA80U, 0xBF01U, 0xB400U, 0xBC00U}) {
     EXPECT_EQ(decode_v6m(op, 0).kind, OpKind::Undefined) << std::hex << op;

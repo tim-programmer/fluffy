@@ -129,6 +129,97 @@ TEST(Fpu, MatchesTheHostOnNumbers) {
   }
 }
 
+TEST(Fpu, DoubleRoundingAndFlags) {
+  std::mt19937_64 random(723);
+  const auto finite = [&]() {
+    auto word = random();
+    if ((word >> 52 & 0x7ff) == 0x7ff) word ^= 1ULL << 52;
+    return word;
+  };
+  const int modes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    for (unsigned i = 0; i < 50000; ++i) {
+      const auto a = finite(), b = finite(), c = finite();
+      volatile double x = std::bit_cast<double>(a);
+      volatile double y = std::bit_cast<double>(b);
+      volatile double z = std::bit_cast<double>(c);
+      std::fesetround(modes[mode]);
+      std::feclearexcept(FE_ALL_EXCEPT);
+      volatile double expected = 0;
+      switch (i % 6) {
+        case 0:
+          expected = x + y;
+          break;
+        case 1:
+          expected = x - y;
+          break;
+        case 2:
+          expected = x * y;
+          break;
+        case 3:
+          expected = x / y;
+          break;
+        case 4:
+          expected = std::sqrt(x);
+          break;
+        default:
+          expected = std::fma(x, y, z);
+          break;
+      }
+      auto flags = host_flags();
+      std::fesetround(FE_TONEAREST);
+      std::uint32_t f = mode << 22;
+      std::uint64_t result = 0;
+      switch (i % 6) {
+        case 0:
+          result = binary64::add(a, b, f);
+          break;
+        case 1:
+          result = binary64::sub(a, b, f);
+          break;
+        case 2:
+          result = binary64::mul(a, b, f);
+          break;
+        case 3:
+          result = binary64::div(a, b, f);
+          break;
+        case 4:
+          result = binary64::sqrt(a, f);
+          break;
+        default:
+          result = binary64::fused_mul_add(c, a, b, f);
+          break;
+      }
+      if ((result << 1) == (1ULL << 53)) {
+        flags &= ~kUnderflow;
+        f &= ~kUnderflow;
+      }
+      ASSERT_EQ(result, std::isnan(expected) ? 0x7ff8000000000000ULL
+                                             : std::bit_cast<std::uint64_t>(expected))
+          << i;
+      ASSERT_EQ(f & 31, flags) << i;
+    }
+  }
+}
+
+TEST(Fpu, DoubleConversionsAndSpecialValues) {
+  std::uint32_t f = 0;
+  EXPECT_EQ(binary64::widen(0x7f800001, f), 0x7ff8000020000000ULL);
+  EXPECT_EQ(f, kInvalid);
+  f = kDefaultNan;
+  EXPECT_EQ(binary64::narrow(0xfff9000000000000ULL, f), kDefault);
+  f = kFlushToZero;
+  EXPECT_EQ(binary64::mul(1, 0xbff0000000000000ULL, f), 1ULL << 63);
+  EXPECT_EQ(f, kFlushToZero | kInputDenormal);
+  f = 0;
+  EXPECT_EQ(binary64::narrow(0x3ff0000010000000ULL, f), kOne);
+  EXPECT_EQ(f, kInexact);
+  f = 1U << 22;
+  EXPECT_EQ(binary64::narrow(0x3ff0000010000000ULL, f), kOne + 1);
+  EXPECT_EQ(binary64::from_half(0x3c00, f), 0x3ff0000000000000ULL);
+  EXPECT_EQ(binary64::to_half(0x3ff0000000000000ULL, f), 0x3c00);
+}
+
 TEST(Fpu, NaNs) {
   constexpr std::uint32_t kQuiet = 0x7FC0'1234;
   constexpr std::uint32_t kSignalling = 0xFF80'5678;

@@ -400,6 +400,9 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
       case FLUFFY_CORTEX_M4:
         out_core.type = fluffy::CoreType::CortexM4;
         break;
+      case FLUFFY_CORTEX_M7:
+        out_core.type = fluffy::CoreType::CortexM7;
+        break;
       case FLUFFY_CORTEX_M33:
         out_core.type = fluffy::CoreType::CortexM33;
         break;
@@ -415,9 +418,10 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
     }
     out_core.mpu = (c.features & FLUFFY_FEATURE_MPU) != 0;
     out_core.fpu = (c.features & FLUFFY_FEATURE_FPU) != 0;
-    // The M4 always has the DSP extension.
+    // The M4 and M7 always have the DSP extension.
     out_core.dsp = (c.features & FLUFFY_FEATURE_DSP) != 0 ||
-                   out_core.type == fluffy::CoreType::CortexM4;
+                   out_core.type == fluffy::CoreType::CortexM4 ||
+                   out_core.type == fluffy::CoreType::CortexM7;
     out_core.trustzone = (c.features & FLUFFY_FEATURE_TRUSTZONE) != 0;
     out_core.slow_multiplier = (c.features & FLUFFY_FEATURE_SLOW_MULTIPLIER) != 0;
     out_core.vtor = (c.features & FLUFFY_FEATURE_NO_VTOR) == 0;

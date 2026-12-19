@@ -18,11 +18,139 @@ Last updated: 2026-12-19
 | M6 Cortex-M4 integer | Done. Random sequences agree with QEMU |
 | M7 Cortex-M4 FPU and timing | Done. Random sequences agree with an nRF52840 bit for bit, and all 242 timing probes agree cycle for cycle |
 | M8 Cortex-M33 baseline | Done. Random sequences, the system test and FreeRTOS agree with the MCXN947 and with QEMU |
-| M9 TrustZone and extensions | Secure and Non-secure code call each other, illegal accesses fault, and the floating-point state is saved and cleared across the states, as on the MCXN947, line for line. FreeRTOS's TrustZone port runs as on the chip. The coprocessor interface and custom instructions run a sample coprocessor added as a vendor model, or a C function through the C interface |
+| M9 TrustZone and extensions | Done. Secure and Non-secure code call each other, illegal accesses fault, and the floating-point state is saved and cleared across the states, as on the MCXN947, line for line. FreeRTOS's TrustZone port runs as on the chip. The coprocessor interface and custom instructions run a sample coprocessor added as a vendor model, or a C function through the C interface |
 | M10 Cortex-M33 timing and multi-core | Done. All 846 probe results match the MCXN947 capture. The dual-core image starts CPU1 through both RAM aliases and prints the same output as the board |
-| M11 Firmware testing | Implemented. All seven cases in `examples/firmware-tests` pass locally with the same command used in CI. See [TESTING.md](TESTING.md) |
-| M12 Release 1.0 | Not started |
-| M13 Cortex-M7 support | Planned. The STM32H723 is the reference for hardware probes |
+| M11 Firmware testing | Done. All seven cases in `examples/firmware-tests` passed locally and in [CI](https://github.com/tim-programmer/fluffy/actions/runs/50443953109). See [TESTING.md](TESTING.md) |
+| M12 Release 1.0 | Local release candidate. Remote CI and publication pending. See [release checks](#release-checks) |
+| M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
+
+## Cortex-M7 bring-up
+
+The experimental `cortex-m7` target is available in the CLI, TOML and the
+C interface (`FLUFFY_CORTEX_M7`, feature level 4). M7 selects Armv7E-M
+with the v7 MPU, DSP and optional FPv5-D16 without enabling Armv8-M.
+Its default CPUID is 0x411FC271, subject to board override. The generic
+profile uses eight priority bits like QEMU AN500. The H723 probe uses four.
+
+All twenty seeds of the M7 comparison match QEMU mps2-an500, 81,920 sequences
+in total. Each compares integer and floating-point state, exception results
+and memory. The generator uses an explicit UDF.W in place of the M4 test's
+invalid double-precision add, which the M7 can execute. Seeds 11 to 20 add
+double arithmetic, comparisons and conversions with randomly aliased S and D
+registers. The arithmetic uses integer significands with a 128-bit intermediate
+for fused operations. A further 200,000 host comparisons exercise all four
+FPSCR rounding modes and the cumulative arithmetic exception flags.
+
+Three consecutive [USB DFU runs](../hw/stm32h723/README.md#original-single-probe-with-a-hardware-reset)
+on the STM32H723 gave the same [capture](../hw/captures/stm32h723-dfu.txt).
+The H723 board file overrides the generic CPUID with the observed 0x411FC272
+(r1p2). The RAM image runs from 0x24008000 with its stack in DTCM. Both
+caches were disabled (CCR 0x00040200). BOOT0 stayed asserted through
+each software reset. The first firmware revision could lose its last result
+word at reset. The verified version writes a second copy farther along in
+RAM, reads back the first and waits before requesting reset.
+
+`Firmware.Stm32h723Dfu` runs the same image offline through SYSRESETREQ
+and compares SMUAD (23), UDIV (17), SVC IPSR (11), restored r2 (16) and the
+configured CPUID with the capture. It checks all three DWT deltas against the capture.
+The following deltas include counter reads, with the ROM bootloader's clock
+configuration on silicon. The [register capture](../hw/captures/stm32h723-state.csv)
+shows RCC_CR 0x4025, RCC_CFGR 0 and RCC_D1CFGR 0, consistent with the
+undivided internal 64 MHz oscillator. The frequency was not measured externally.
+
+| Probe | STM32H723 cycles | Fluffy cycles |
+|---|---:|---:|
+| Adjacent counter reads | 1 | 1 |
+| 16 dependent additions | 15 | 15 |
+| SVC including handler and return | 48 | 48 |
+
+### Hardware comparison
+
+The [batch runner](../hw/stm32h723/README.md#repeated-measurements-over-usb)
+loads the same RAM image on the board and in Fluffy. It returns to the USB
+bootloader without requiring BOOT0 again. A row must match in all five sweeps.
+
+The ROM leaves CONTROL.FPCA set. The first SVC uses EXC_RETURN 0xFFFFFFE9
+and reserves 104 bytes of DTCM, with FPCCR.LSPACT set inside the handler.
+The GDB and CTest replays set CONTROL to 4 to reproduce this handoff. The
+frame probe explicitly selects each save mode. The handler and vectors stay
+in AXI SRAM, the stack starts at 0x20020000, and both caches are off.
+
+| Functional image | Matching words | Coverage |
+|---|---:|---|
+| [Integer](../hw/captures/stm32h723-integer.csv) | 48/48 | Division, DSP, flags, branches, unaligned and exclusive memory operations |
+| [Context](../hw/captures/stm32h723-context.csv) | 48/48 | MVFR, FPv5-D16, FPSCR, nested SysTick, tail-chained PendSV, deferred and eager FP saves |
+
+The core timing configuration records results at 0x20002000 in DTCM and
+copies them to AXI SRAM only after all measurements. Directly recording each
+sample at 0x24009040 in AXI SRAM adds contention. Both configurations have
+their own captures and offline replay tests.
+
+| Timing image | DTCM results | AXI results | Remaining AXI differences |
+|---|---:|---:|---|
+| [Main](../hw/captures/stm32h723-batch_dtcm.csv) | 48/48 | [43/48](../hw/captures/stm32h723-batch.csv) | Wide ADD, NOP and SVC |
+| [Split SVC](../hw/captures/stm32h723-split_dtcm.csv) | 48/48 | [45/48](../hw/captures/stm32h723-split.csv) | Entry and return |
+| [ITCM code](../hw/captures/stm32h723-itcm_dtcm.csv) | 48/48 | [43/48](../hw/captures/stm32h723-itcm.csv) | Single and consecutive SVC |
+| [FP frames](../hw/captures/stm32h723-frames_dtcm.csv) | 48/48 | [37/48](../hw/captures/stm32h723-frames.csv) | Basic, deferred and eager frames |
+
+The split handler measures the following cycles, including the DWT reads.
+Each pair is stable across all eight instruction offsets with DTCM results.
+
+| Frame | Entry | Return |
+|---|---:|---:|
+| Basic | 27 | 19 |
+| Extended with deferred save | 27 | 18 |
+| Extended with eager save | 28 | 22 |
+
+The M7 model tracks selected paired instructions, register forwarding,
+multiply dependencies, load overlap and the effect of preceding NOPs on
+issue slots. The fetch model estimates the available instruction bytes after
+stores. A return to ITCM saves three cycles in the deferred-frame experiment.
+Direct DTCM transfers of an eager frame charge eight pairs for S0 to S15.
+Indirect bus transfers still serialize each word. Many other instruction
+latencies, including FP arithmetic, inherit M4 estimates.
+
+M13's cycle agreement holds for the documented DTCM recording configuration.
+The shared-AXI tests pin the model's unresolved values so a further regression
+fails CTest. The strict comparison still reports every difference. Timing
+with caches enabled, flash wait states and general AXI arbitration remains
+unverified. The H723 profile models RAM and the core, without vendor peripherals.
+
+## Release checks
+
+The [user guide](USER-GUIDE.md) covers the 1.0.0 Linux packages, extension
+compatibility and the two [FreeRTOS demonstrations](../examples/freertos).
+Both examples run from one suite on the MCXN947 model. CTest also compares
+their serial output against the hardware captures. The shared library uses
+SONAME 1. The static archive includes the core, system and board implementation
+as native objects. The M12 candidate was built with C feature level 3 and model level 2.
+The M13 working tree adds C feature level 4. The package CI job builds a separate consumer against both targets
+after extracting the archive.
+
+The [randomized checks](TESTING.md#local-randomized-tests) run together for
+ten minutes each. An initial board case exposed a leak when a destructor
+rejected an unknown key after constructing the return value. Readers now
+validate keys explicitly before returning. The saved case passed on replay.
+Dotted keys are bounded at 64 components. Two independent runs completed
+without findings after the fix, using Clang 23.1.7 with ASan and UBSan.
+
+| Target | Inputs in the second 601-second run |
+|---|---:|
+| Thumb decoder | 137,361,861 |
+| ELF reader and loader | 50,870,360 |
+| Board parser | 3,356,178 |
+| In-memory GDB session | 1,180,957 |
+
+GCC and Clang each passed 234 tests locally. The sanitizer run passed 230
+of 233 with the three existing slow code-only RP2040 cases skipped. After
+the two-master deadline change, 44 targeted sanitizer tests passed with the
+same three skips. All four saved corpora replayed cleanly on that build.
+Both installed C targets passed the external consumer test. Both demos
+ran and the vendor timer built from the extracted Linux archive.
+
+See [performance and method](PERFORMANCE.md). The earlier timing comparisons
+and the RP2040 exception in [known gaps](#known-gaps) still apply. The
+release excludes M13. The 1.0 tag and public binaries have not been issued.
 
 ## What exists
 

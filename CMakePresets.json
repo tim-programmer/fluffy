@@ -18,9 +18,28 @@
       "name": "sanitize",
       "inherits": "clang",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "FLUFFY_SANITIZE": "ON" }
+    },
+    {
+      "name": "fuzz",
+      "inherits": "sanitize",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g",
+        "FLUFFY_BUILD_FUZZERS": "ON",
+        "FLUFFY_BUILD_TESTS": "OFF",
+        "FLUFFY_BUILD_CLI": "OFF",
+        "FLUFFY_BUILD_SHARED": "OFF",
+        "FLUFFY_BUILD_STATIC": "OFF"
+      }
+    },
+    {
+      "name": "release",
+      "inherits": "gcc",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "FLUFFY_BUILD_TESTS": "OFF" }
     }
   ],
   "buildPresets": [
+    { "name": "fuzz", "configurePreset": "fuzz" },
+    { "name": "release", "configurePreset": "release" },
     { "name": "gcc", "configurePreset": "gcc" },
     { "name": "clang", "configurePreset": "clang" },
     { "name": "sanitize", "configurePreset": "sanitize" }

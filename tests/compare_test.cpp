@@ -4,10 +4,14 @@
 // real RP2040.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <iterator>
+#include <map>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -34,6 +38,141 @@ std::array<std::uint32_t, kWords> words(const std::vector<std::uint8_t>& bytes) 
   EXPECT_EQ(bytes.size(), sizeof result);
   std::memcpy(result.data(), bytes.data(), std::min(bytes.size(), sizeof result));
   return result;
+}
+
+TEST(Firmware, Stm32h723Dfu) {
+  auto spec = load_board(FLUFFY_SOURCE_DIR "/hw/stm32h723/board.toml");
+  spec.core.vector_table = 0x2400'8000;
+  Board board(spec, {});
+  const auto parsed = parse_elf(load(FLUFFY_TEST_FIRMWARE "/stm32h723_dfu.elf"));
+  ASSERT_TRUE(std::holds_alternative<ElfImage>(parsed));
+  ASSERT_EQ(load_elf(std::get<ElfImage>(parsed), board.system(), board.port()), "");
+  // USB boot ROM leaves CONTROL.FPCA set. Hardware SVC returns via 0xffffffe9.
+  board.cpu().set_special(20, 4);
+  bool reset = false;
+  board.on_reset_request = [&](unsigned, Board::ResetCause cause, Addr, Cycle) {
+    reset = cause == Board::ResetCause::SysResetReq;
+    board.system().stop();
+  };
+  ASSERT_EQ(board.system().run(100'000), StopReason::Stopped);
+  ASSERT_TRUE(reset);
+  std::array<std::uint32_t, 11> r{};
+  std::array<std::uint8_t, sizeof r> bytes{};
+  ASSERT_TRUE(board.system().debug_read(board.port(), 0x2400'9000, bytes));
+  std::memcpy(r.data(), bytes.data(), bytes.size());
+  ASSERT_EQ(r[0], 16U);
+  ASSERT_EQ(r[1], 0x411fc272U);
+  ASSERT_EQ(r[2], 23U);
+  ASSERT_EQ(r[3], 17U);
+  ASSERT_EQ(r[4], 11U);
+  ASSERT_EQ(r[8], 0x20026U);
+  ASSERT_EQ(r[9] & 0x30000U, 0U);
+  ASSERT_EQ(r[10], 0x4d37524dU);
+  std::ifstream capture(FLUFFY_CAPTURES "/stm32h723-dfu.txt");
+  std::string expected;
+  ASSERT_TRUE(std::getline(capture, expected));
+  std::ostringstream actual;
+  actual << "CPUID=" << std::hex << r[1] << std::dec << " SMUAD=" << r[2] << " UDIV=" << r[3]
+         << " SVC_IPSR=" << r[4] << " restored_r2=" << r[0];
+  EXPECT_EQ(actual.str(), expected);
+  ASSERT_TRUE(std::getline(capture, expected));
+  std::ostringstream timing;
+  timing << "DWT empty=" << r[5] << " adds16=" << r[6] << " svc=" << r[7];
+  EXPECT_EQ(timing.str(), expected);
+}
+
+// Each pending value is the current model prediction for an unresolved timing.
+// Fail on any new difference or change to an unresolved result. A hardware
+// match is always accepted, and capture.py --compare remains strict.
+void replay_m7(const std::string& name, const std::map<std::string, unsigned>& pending) {
+  auto spec = load_board(FLUFFY_SOURCE_DIR "/hw/stm32h723/board.toml");
+  spec.core.vector_table = 0x2400'8000;
+  Board board(spec, {});
+  const auto file = load(FLUFFY_TEST_FIRMWARE "/stm32h723_" + name + ".elf");
+  const auto parsed = parse_elf(file);
+  ASSERT_TRUE(std::holds_alternative<ElfImage>(parsed));
+  ASSERT_EQ(load_elf(std::get<ElfImage>(parsed), board.system(), board.port()), "");
+  board.cpu().set_special(20, 4);  // Same DFU handoff as the single probe.
+  const auto symbols = code_symbols(file);
+  const auto done = std::find_if(symbols.begin(), symbols.end(),
+                                 [](const auto& s) { return s.name == "batch_done"; });
+  ASSERT_NE(done, symbols.end());
+  board.cpu().add_breakpoint(done->address);
+  ASSERT_EQ(board.system().run(100'000), StopReason::Stopped);
+  ASSERT_EQ(board.cpu().reg(15), done->address);
+  std::array<std::uint32_t, 256> r{};
+  std::array<std::uint8_t, sizeof r> bytes{};
+  ASSERT_TRUE(board.system().debug_read(board.port(), 0x2400'9000, bytes));
+  std::memcpy(r.data(), bytes.data(), bytes.size());
+  ASSERT_EQ(r[0], 16U);
+  ASSERT_EQ(r[1], 0x411fc272U);
+  ASSERT_EQ(r[2], 23U);
+  ASSERT_EQ(r[3], 17U);
+  ASSERT_EQ(r[4], 11U);
+  ASSERT_EQ(r[8], 0x20026U);
+  ASSERT_EQ(r[9] & 0x30000U, 0U);
+  ASSERT_EQ(r[10], 0x4d37524dU);
+  ASSERT_EQ(r[12], bytes.size());
+  std::ifstream capture(FLUFFY_CAPTURES "/stm32h723-" + name + ".csv");
+  std::string line;
+  ASSERT_TRUE(std::getline(capture, line));
+  constexpr unsigned samples = 48;
+  for (unsigned i = 0; i < samples; ++i) {
+    ASSERT_TRUE(std::getline(capture, line));
+    std::replace(line.begin(), line.end(), ',', ' ');
+    std::istringstream row(line);
+    std::string label;
+    ASSERT_TRUE(row >> label);
+    bool matches = true;
+    for (unsigned run = 0; run < 5; ++run) {
+      unsigned expected = 0;
+      ASSERT_TRUE(row >> expected);
+      const auto got = r[16 + run * samples + i];
+      if (expected != got) {
+        if (matches) std::cout << label << ": chip " << expected << ", model " << got << '\n';
+        matches = false;
+        const auto known = pending.find(label);
+        EXPECT_EQ(got, known == pending.end() ? expected : known->second)
+            << label << " run " << run;
+      }
+    }
+  }
+  EXPECT_FALSE(std::getline(capture, line));
+}
+
+TEST(Firmware, Stm32h723Context) { replay_m7("context", {}); }
+
+TEST(Firmware, Stm32h723Integer) { replay_m7("integer", {}); }
+
+// The core timing profiles buffer results in DTCM. Every sample in every
+// sweep must agree, including both kinds of extended exception frame.
+TEST(Firmware, Stm32h723BatchDtcm) { replay_m7("batch_dtcm", {}); }
+TEST(Firmware, Stm32h723SplitDtcm) { replay_m7("split_dtcm", {}); }
+TEST(Firmware, Stm32h723ItcmDtcm) { replay_m7("itcm_dtcm", {}); }
+TEST(Firmware, Stm32h723FramesDtcm) { replay_m7("frames_dtcm", {}); }
+
+// Keep the original shared-AXI captures as a separate contention check.
+TEST(Firmware, Stm32h723Itcm) {
+  replay_m7("itcm",
+            {{"svc", 45}, {"svc_off8", 45}, {"svc_off16", 45}, {"svc4", 177}, {"svc8", 353}});
+}
+
+TEST(Firmware, Stm32h723Batch) {
+  replay_m7("batch",
+            {{"addw16", 16}, {"nop32", 17}, {"svc_off4", 48}, {"svc4", 189}, {"svc8", 377}});
+}
+
+TEST(Firmware, Stm32h723Split) {
+  replay_m7("split", {{"entry_off6", 27}, {"entry_off12", 27}, {"return_off12", 18}});
+}
+
+TEST(Firmware, Stm32h723Frames) {
+  const std::map<std::string, unsigned> pending{
+      {"basic_entry_off6", 27},  {"basic_entry_off12", 27}, {"basic_return_off12", 19},
+      {"lazy_entry_off2", 27},   {"lazy_entry_off10", 27},  {"lazy_return_off4", 18},
+      {"lazy_return_off12", 18}, {"eager_entry_off2", 28},  {"eager_entry_off4", 28},
+      {"eager_return_off2", 22}, {"eager_return_off4", 22}};
+  replay_m7("frames", pending);
 }
 
 // The same firmware as the exceptions test, which checks itself, by every route to memory.

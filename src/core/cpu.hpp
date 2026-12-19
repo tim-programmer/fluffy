@@ -324,13 +324,14 @@ class Cpu final : public Master {
   // Execution.
   // `M33` times instructions as the Cortex-M33 does, and `Secure` checks the Security
   // extension's rules, which only the Cortex-M33 has.
-  template <bool Careful, bool V7, bool Secure, bool M33>
+  template <bool Careful, bool V7, bool Secure, bool M33, bool M7 = false>
   Action run(Cycle horizon);
   template <bool Secure>
   const Op* fetch();
   const Op* at_breakpoint();
   [[nodiscard]] Op decode(std::uint32_t first, std::uint32_t second) const {
-    return v7_ ? decode_v7m(first, second, config_.dsp, config_.fpu, v8_)
+    return v7_ ? decode_v7m(first, second, config_.dsp, config_.fpu, v8_,
+                            config_.type == CoreType::CortexM7)
                : decode_v6m(first, second);
   }
   bool fetch_word(Addr addr, bool ahead, Action& action);
@@ -339,6 +340,8 @@ class Cpu final : public Master {
   void execute_it(const Op& op);
   void execute_v7(const Op& op);
   void execute_fp(const Op& op);
+  template <typename Word>
+  void fp_data(const Op& op);
   bool fp_enabled();
   bool fp_check();
   bool coprocessor_enabled(unsigned number);
@@ -411,6 +414,7 @@ class Cpu final : public Master {
   // Cortex-M4 timing, as measured on an nRF52840: see "Cortex-M4 timing" in docs/AS-BUILT.md.
   // Before each instruction, applies what the instruction before it allows, if anything.
   void m4_before(const Op& op);
+  void m7_before(const Op& op);
   // Whether this load or store's address phase may be in the last one's data phase.
   bool m4_pipelines(Addr addr) {
     if ((m4_pending_ & kM4Pipelining) == 0) return false;
@@ -629,6 +633,21 @@ class Cpu final : public Master {
   Cycle m4_access_end_ = 0;               // When the last single load or store finished.
   Cycle m4_fold_it_at_ = kNever;          // An IT that starts in this cycle takes none.
   Cycle m4_previous_cycles_ = 0;          // What the instruction before took.
+  // M7 integer issue and forwarding. A pair can leave a result in flight.
+  struct M7Pipeline {
+    Cycle next = kNever;
+    Cycle drain = 0;
+    std::array<Cycle, 16> ready{};
+    Cycle store_end = kNever;
+    unsigned window = 0;
+    Addr stream_start = 0;
+    Cycle stream_cycle = 0;
+    unsigned hint_bytes = 0;
+    bool odd_hints = false;
+    bool second_load = false;
+    bool returning = false;
+    bool pair = false;
+  } m7_;
   // Cortex-M33 timing, with the Cortex-M4's state above.
   // What the instruction before was, as kM33* bits.
   static constexpr std::uint8_t kM33Alone = 1;      // 16-bit, issued alone, and no branch.

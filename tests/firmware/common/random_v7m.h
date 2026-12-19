@@ -491,10 +491,10 @@ static uint32_t fp_memory(void) {
   }
 }
 
-#ifdef __ARM_ARCH_8M_MAIN__
-// FPv5 (Armv8-M): VSEL, VMAXNM, VMINNM, and VRINT and VCVT with a rounding mode given, may not
+#if defined(__ARM_ARCH_8M_MAIN__) || defined(TEST_M7)
+// FPv5: VSEL, VMAXNM, VMINNM, and VRINT and VCVT with a rounding mode given, may not
 // be conditional, so in IT blocks only VRINTR, VRINTZ and VRINTX.
-static uint32_t fp_v8(void) {
+static uint32_t fp_v5(void) {
   const uint32_t d = fp_d(fp_reg());
   const uint32_t m = fp_m(fp_reg());
   switch (it_left != 0 ? 4 : pick(5)) {
@@ -512,7 +512,49 @@ static uint32_t fp_v8(void) {
 }
 #endif
 
+#ifdef TEST_M7_DP
+// FPv5-D16. Both halves of a random double alias the same S registers that
+// single-precision operations, transfers and exception frames use.
+static uint32_t fp_double(void) {
+  const uint32_t d = pick(16) << 12;
+  const uint32_t n = pick(16) << 16;
+  const uint32_t m = pick(16);
+  switch (pick(12)) {
+    case 0:
+    case 1:
+    case 2:
+    case 3: {
+      static const uint32_t opcode[] = {0, 1, 2, 3, 8, 9, 10};
+      const uint32_t o = opcode[pick(7)];
+      return split(0xEE000B00 | o << 20 | d | n | (o == 8 ? 0 : pick(2) << 6) | m);
+    }
+    case 4: // VMOV, VABS, VNEG, VSQRT
+      return split(0xEEB00B40 | pick(2) << 16 | d | pick(2) << 7 | m);
+    case 5: // VCMP, VCMPE
+      return split(0xEEB40B40 | d | pick(2) << 7 | m);
+    case 6: // Narrow or widen
+      return pick(2) ? split(0xEEB70BC0 | fp_d(fp_reg()) | m)
+                     : split(0xEEB70AC0 | d | fp_m(fp_reg()));
+    case 7:
+      return split(0xEEB80B40 | d | pick(2) << 7 | fp_m(fp_reg()));
+    case 8:
+      return split(0xEEBC0B40 | pick(2) << 16 | fp_d(fp_reg()) | pick(2) << 7 | m);
+    case 9:
+      return split(0xEEB00B00 | d | n | m);
+    case 10:
+      if (!it_left) return split(0xFE800B00 | d | n | pick(2) << 6 | m);
+      return split(0xEEB70B40 | d | m);
+    default:
+      if (!it_left) return split(0xFE000B00 | pick(4) << 20 | d | n | m);
+      return split(0xEEB60B40 | d | pick(2) << 7 | m);
+  }
+}
+#endif
+
 static uint32_t floating_point(void) {
+#ifdef TEST_M7_DP
+  if (pick(3) == 0) return fp_double();
+#endif
   switch (pick(8)) {
     case 0:
     case 1:
@@ -542,6 +584,8 @@ static uint32_t acquire_release(void) {
   if (pick(2)) return wide(0xE8D0 | DATA_BASE, target() << 12 | 0xF0F | (8 + size) << 4);
   return wide(0xE8C0 | DATA_BASE, source() << 12 | 0xF0F | (8 + size) << 4);
 }
+#elif defined(TEST_M7)
+#define PLAIN_KINDS (PLAIN_KINDS_V7 + 1)
 #else
 #define PLAIN_KINDS PLAIN_KINDS_V7
 #endif
@@ -556,10 +600,14 @@ static uint32_t plain_instruction(void) {
     case PLAIN_KINDS_V7 + 1:
 #ifdef __ARM_FP
       if (it_left != 0 && !conditional_fp) return plain_16();
-      return fp_v8();
+      return fp_v5();
 #else
       return acquire_release();
 #endif
+#elif defined(TEST_M7)
+    case PLAIN_KINDS_V7:
+      if (it_left != 0 && !conditional_fp) return plain_16();
+      return fp_v5();
 #endif
 #ifdef __ARM_FP
     case 16:
@@ -652,7 +700,10 @@ static uint32_t plain_16(void) {
 
 // Instructions that fault. Not in IT blocks.
 static uint32_t faulting(void) {
-#ifdef __ARM_FP
+#ifdef TEST_M7
+  // VADD.F64 is valid on a double-precision M7. Use an explicit UDF.W here.
+  if (pick(4) == 0) return wide(0xF7F0, 0xA000 | pick(16));
+#elif defined(__ARM_FP)
   if (pick(4) == 0) return wide(0xEE30, 0x0B00 | pick(16) << 12);  // VADD.F64: undefined
 #endif
   switch (pick(3)) {

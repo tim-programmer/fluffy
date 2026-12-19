@@ -15,6 +15,19 @@ uses one ELF for seven cases. It checks a serial handshake, a switch, an interru
 waking a sleeping core, a RAM bit flip, a bus fault, RAM retention across reset and
 a nonzero exit. The input pins select the scenario at boot.
 
+## Cortex-M7 reference tests
+
+With Arm GCC and QEMU installed, build the complete preset and run
+`ctest --preset gcc -R 'Stm32h723|compare_m7_'`. The AN500 comparisons use
+twenty seeds, including ten with FPv5 double precision. The STM32H723 tests
+use saved hardware measurements and require no attached device.
+
+For strict comparisons with the [WeAct board](../hw/stm32h723/README.md),
+run `hw/stm32h723/check.sh --serial SERIAL`. Use `--local` for offline replay.
+These checks require arm-none-eabi-gdb and libusb development files. The
+timing runs buffer results in DTCM. The additional shared-AXI contention
+experiments are tracked separately in [AS-BUILT](AS-BUILT.md#hardware-comparison).
+
 ## Writing a suite
 
 Suite files use the same TOML subset as [boards](BOARDS.md). Board and ELF paths
@@ -114,3 +127,22 @@ when ahead and runs without sleeping when behind. The guest clock never skips
 cycles to catch up. `run --timeout-ms N` returns 124 on host timeout, as does
 `--max-cycles` on its guest limit. Pacing, host timeouts and the terminal cannot be
 combined with `--gdb`.
+
+## Local randomized tests
+
+Use Clang with libFuzzer, Ninja, CMake and arm-none-eabi-gcc. From the repository root run
+
+```sh
+cmake --preset fuzz
+cmake --build --preset fuzz --parallel 6
+tests/fuzz/run.sh build/fuzz 600
+```
+
+The runner starts the decoder, ELF loader, board reader and in-memory GDB session in
+parallel. The limit is 600 seconds **per target**. Each writes a separate
+`build/fuzz/tests/fuzz/<name>/run.log` and retains its corpus for the next run.
+The command fails if any child fails. Check for four completion summaries.
+To repeat just one target, append its name, for example `board`. Save the
+previous log first. The release check uses ASan and UBSan with recovery off.
+The board reader only parses configuration, the ELF loader does not execute its
+input and the debugger uses an in-process transport without a listening socket.

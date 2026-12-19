@@ -308,6 +308,26 @@ int main(int argc, char** argv) {
   }
   CHECK(fluffy_version() >= FLUFFY_API_VERSION);
 
+  /* A caller built with a shorter options record cannot set later fields. */
+  {
+    fluffy_system* f = NULL;
+    fluffy_options options = {0};
+    options.size = offsetof(fluffy_options, features);
+    options.core_type = FLUFFY_CORTEX_M0PLUS;
+    options.features = FLUFFY_FEATURE_FPU;
+    OK(fluffy_open(&options, &f));
+    if (f) fluffy_close(f);
+  }
+
+  {
+    fluffy_system* f = NULL;
+    fluffy_options options = {0};
+    options.size = sizeof options;
+    options.core_type = FLUFFY_CORTEX_M7;
+    OK(fluffy_open(&options, &f));
+    if (f) fluffy_close(f);
+  }
+
   /* Errors are codes, with a message. */
   {
     fluffy_system* f = (fluffy_system*)1;

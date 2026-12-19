@@ -338,8 +338,13 @@ StopReason System::run(Cycle until) {
     const auto index = static_cast<std::size_t>(ready - ports_.begin());
     Cycle horizon = std::min(until, events_.next());
     if (slice_ == 0) {
-      for (std::size_t i = 0; i < ports_.size(); ++i) {
-        if (i != index) horizon = std::min(horizon, add_saturating(ports_[i].at, 1));
+      // With two masters the only other deadline is known without a scan.
+      if (ports_.size() == 2) {
+        horizon = std::min(horizon, add_saturating(ports_[1 - index].at, 1));
+      } else {
+        for (std::size_t i = 0; i < ports_.size(); ++i) {
+          if (i != index) horizon = std::min(horizon, add_saturating(ports_[i].at, 1));
+        }
       }
     } else {
       for (std::size_t i = 0; i < ports_.size(); ++i) {

@@ -89,6 +89,10 @@ class Gdb : public testing::Test {
   GdbSession session_;
 };
 
+TEST_F(Gdb, ReplaysFraming) {
+  EXPECT_EQ(replay_gdb(session_, "$?#00$?#3f"), "-+$T05thread:1;#d7");
+}
+
 TEST_F(Gdb, DescribesTheTarget) {
   EXPECT_NE(send("qSupported:multiprocess+").find("qXfer:features:read+"), std::string::npos);
   EXPECT_EQ(send("qfThreadInfo"), "m1,2");
