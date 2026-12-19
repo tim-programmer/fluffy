@@ -371,8 +371,12 @@ class Cpu final : public Master {
   const DirectWindow* window(Addr addr);
   // The window, if instructions may be fetched from it directly.
   const DirectWindow* code_window(Addr addr);
-  bool direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data,
-              bool instruction = false);
+  // `Code` for instruction fetches and vectors, which need execute permission.
+  template <bool Code = false>
+  bool direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data);
+  // An unaligned write by direct() that went on into the next page: code cached from it is
+  // stale too.
+  [[gnu::cold, gnu::noinline]] void wrote_next_page(const DirectWindow& w, std::uint32_t page);
   // Whether the MPU applies to what the core is doing now.
   [[nodiscard]] bool protection_on() const {
     return mpu_.enabled() && (mpu_.covers_faults() || execution_priority() >= 0);
@@ -746,6 +750,12 @@ class Cpu final : public Master {
   ExceptionHook exception_hook_;
   std::uint64_t next_code_hook_ = 1;
   Addr hooked_at_ = kNowhere;  // Its hooks have run, and it has yet to.
+  // How many instructions had run then. Once another has, hooked_at_'s hooks are due again,
+  // so the run loop need not clear it after every instruction.
+  std::uint64_t hooked_instructions_ = 0;
+  [[nodiscard]] bool hooks_ran() const {
+    return pc_ == hooked_at_ && instructions_ == hooked_instructions_;
+  }
   std::uint64_t instruction_limit_ = kNever;
   [[nodiscard]] bool hooked(Addr addr) const;
   // Calls the hooks for the instruction at pc_, then returns it, decoded, or null if the

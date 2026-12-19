@@ -325,6 +325,7 @@ bool Cpu::hooked(Addr addr) const {
 const Op* Cpu::run_code_hooks() {
   const Addr at = pc_;
   hooked_at_ = at;
+  hooked_instructions_ = instructions_;
   // A hook may add hooks, which wait for the next instruction, or remove them, which happens
   // afterwards.
   struct Guard {
@@ -643,29 +644,28 @@ const DirectWindow* Cpu::window(Addr addr) {
 
 // Makes an aligned access in cycle `t_` without the bus, if that is sure to be
 // equivalent. On success, advances `t_` as the bus would have.
-bool Cpu::direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data, bool instruction) {
+template <bool Code>
+bool Cpu::direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data) {
   if (!direct_data_) return false;
   const DirectWindow* w = window(addr);
   if (w == nullptr || t_ + 1 + w->wait_states >= horizon_) return false;
   const std::uint32_t offset = addr - w->base;
   Arbiter& arbiter = w->arbiter(offset);
   if (t_ < arbiter.free_at) return false;
-  const bool allowed = instruction ? w->executable : (write ? w->writable : w->readable);
+  const bool allowed = Code ? w->executable : (write ? w->writable : w->readable);
   if (offset + std::uint64_t{size} > w->size || !allowed) {
     return false;
   }
   std::uint8_t* host = w->data + offset;
   if (write) {
     std::memcpy(host, &data, size);
-    // Code cached from the page, or the next one for an access that straddles them, is stale.
-    const auto touch = [&](std::uint32_t page) {
-      std::uint32_t& version = w->versions[page];
-      ++version;
-      if (page_ != nullptr && page_->current_version == &version) page_ = nullptr;
-    };
     const std::uint32_t page = offset / DirectWindow::kPageSize;
-    touch(page);
-    if ((offset + size - 1) / DirectWindow::kPageSize != page) [[unlikely]] touch(page + 1);
+    std::uint32_t& version = w->versions[page];
+    ++version;
+    if (page_ != nullptr && page_->current_version == &version) page_ = nullptr;
+    if ((offset + size - 1) / DirectWindow::kPageSize != page) [[unlikely]] {
+      wrote_next_page(*w, page + 1);
+    }
   } else {
     data = 0;
     std::memcpy(&data, host, size);
@@ -673,6 +673,15 @@ bool Cpu::direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data,
   arbiter.last_granted = w->port;
   t_ += 1 + w->wait_states;
   return true;
+}
+
+template bool Cpu::direct<false>(Addr, std::uint32_t, bool, std::uint32_t&);
+template bool Cpu::direct<true>(Addr, std::uint32_t, bool, std::uint32_t&);
+
+void Cpu::wrote_next_page(const DirectWindow& w, std::uint32_t page) {
+  std::uint32_t& version = w.versions[page];
+  ++version;
+  if (page_ != nullptr && page_->current_version == &version) page_ = nullptr;
 }
 
 // Spends the time to fetch a word of instructions, starting in cycle `t_`. Fetching ahead
@@ -878,7 +887,8 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
       finish_word();
     } else if (const bool code = x.after == After::Fetch || x.after == After::Vector ||
                                  x.after == After::Reset;
-               direct(addr, size, x.write, data, code)) {
+               code ? direct<true>(addr, size, x.write, data)
+                    : direct<false>(addr, size, x.write, data)) {
       finish_word();
     } else {
       action = Action::access(t_, {.addr = addr,
@@ -2000,7 +2010,7 @@ Action Cpu::run(Cycle horizon) {
       if (op->kind >= OpKind::Breakpoint) [[unlikely]] {
         if (op->kind == OpKind::Hooked) {
           hooked = true;
-          if (pc_ != hooked_at_) {
+          if (!hooks_ran()) {
             if (t_ != advance_start_) return Action::yield(t_);  // Show the system this cycle.
             op = run_code_hooks();
             if (op == nullptr) continue;
@@ -2066,7 +2076,7 @@ Action Cpu::run(Cycle horizon) {
         execute<false>(*op);
       }
       const bool ran = instructions_ != count;  // Otherwise it has to wait for the system.
-      if ((hooked || hooked_at_ == instruction_) && ran) [[unlikely]] {
+      if (hooked && ran) [[unlikely]] {
         hooked_at_ = kNowhere;  // So that its hooks run again next time.
         if (phase_ == Phase::Running) yield_ = true;  // In case a hook has stopped the system.
       }
@@ -2221,7 +2231,7 @@ template <bool Secure>
       std::find(breakpoints_.begin(), breakpoints_.end(), pc_) != breakpoints_.end()) {
     return &kBreakpointOp;
   }
-  if (!code_hooks_.empty() && pc_ != hooked_at_ && hooked(pc_)) {
+  if (!code_hooks_.empty() && !hooks_ran() && hooked(pc_)) {
     return &kHookedOp;
   }
 

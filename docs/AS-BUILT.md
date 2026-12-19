@@ -602,12 +602,17 @@ M4 runs at about 76 to 79 million, against 82 for M9's build measured beside it.
 flags alone move it by 3%, so part of that is where the code lands; the rest is the M33's
 checks in the load, store and floating-point paths the two share.
 
-After C interface version 3, the M0+ runs the program at about 123 to 126 million and the M33
-at about 57 to 59, about 9% slower than the build before it measured beside it; the M4 runs
-as before, at about 75 to 77. Callgrind finds only about 2% more work in the host's
-instructions, in the memory access paths (`Cpu::direct` and `Cpu::transfer`). The rest is where the code lands: the tie-break by exception number in
-`Nvic::next`, which the program never calls, alone costs the M0+ 10% while running fewer
-instructions. Hardware counters (`perf`) are needed to find a placement that avoids it.
+C interface version 3 first slowed the M0+ and M33 by about 9%. Measured with `perf` on a
+Ryzen 5 5600X, two causes were found and fixed: a check after every instruction for code
+hooks that must run again (now found from the instruction count, only where hooks are), and
+`Cpu::direct` saving a register more than before (whether it serves a fetch is now a
+template parameter, and a write straddling two pages is handled out of line). The M33 and M4
+now run as before, at about 64 and 76 to 78 million, and the M0+ at about 128 to 131, against
+134 to 139 before version 3. The rest is not in any one place: the M0+ now runs 1% fewer host
+instructions than before, every function in about the same share, and no stall counter
+(store forwarding, dispatch, fetch, branches, caches) has grown. What is left is how the
+compiler lays the run loop out; aligning the core's hot members to a cache line changes
+nothing.
 
 Two busy cores, cycle for cycle, run at about 21 million instructions per second in total
 (the M0+) or 26 (the M33), five times slower than one. Each core can run ahead only to the
@@ -727,8 +732,8 @@ either would wipe the bootloader.
   `fluffy_sysreg_read` read the system registers a word at a time; `fluffy_mem_read` cannot.
 - A hook on the system registers (`FLUFFY_ACCESS_SYSTEM`) makes every system register access
   of every core wait until the system reaches its cycle, not only those it covers.
-- The M0+ and M33 run about 9% slower since C interface version 3, mostly from where code
-  lands. See Performance.
+- The M0+ runs about 5% slower than before C interface version 3, from how the run loop is
+  laid out. See Performance.
 - The exception hook is called at the core's cycle, which may be ahead of the system's.
 - A code hook and a GDB breakpoint at the same address: the breakpoint stops, and the hook
   is not called for that instruction. `FLUFFY_RUN_UNTIL` uses a breakpoint, so the same

@@ -333,6 +333,20 @@ TEST_F(Hooks, CodeHookAndBreakpointWorkWithoutDirectMemory) {
   EXPECT_GT(hits, 0U);
 }
 
+// Without direct memory the hooked instruction is fetched over the bus after its hooks run,
+// and they must still run again each time the loop comes back to it.
+TEST_F(Hooks, CodeHookRunsOnEveryPassWithoutDirectMemory) {
+  for (const auto path : {Cpu::Direct::None, Cpu::Direct::Code, Cpu::Direct::CodeAndData}) {
+    cpu().use_direct_memory(system().direct_memory(board_.port()), path);
+    board_.reset();
+    unsigned hits = 0;
+    const auto id = cpu().add_code_hook(kLoop, kLoop + 2, [&](Addr) { ++hits; });
+    EXPECT_EQ(run_loop(), StopReason::Stopped);
+    EXPECT_EQ(hits, 10U) << static_cast<int>(path);
+    cpu().remove_code_hook(id);
+  }
+}
+
 TEST_F(Hooks, UnmappingCodeInsideHookFaultsInsteadOfRunningZero) {
   std::vector<unsigned> taken;
   cpu().on_exception([&](unsigned number, Cycle) { taken.push_back(number); });
