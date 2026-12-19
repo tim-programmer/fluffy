@@ -71,11 +71,49 @@ std::variant<ElfImage, ElfError> parse_elf(std::span<const std::uint8_t> file) {
       return ElfError{"loadable segments exceed the size of the file"};
     }
     const auto contents = file.subspan(static_cast<std::size_t>(offset), file_size);
-    image.segments.push_back(
-        {.load_addr = load_addr, .bytes = {contents.begin(), contents.end()}});
+    image.segments.push_back({.load_addr = load_addr, .bytes = {contents.begin(), contents.end()}});
   }
   if (image.segments.empty()) return ElfError{"nothing to load"};
   return image;
+}
+
+std::vector<CodeSymbol> code_symbols(std::span<const std::uint8_t> file) {
+  std::vector<CodeSymbol> symbols;
+  if (file.size() < kHeaderSize || read16(file, 46) != 40) return symbols;
+  const std::uint64_t table = read32(file, 32);
+  const unsigned count = read16(file, 48);
+  if (table + count * 40 > file.size()) return symbols;
+  auto section = [&](unsigned index) -> std::span<const std::uint8_t> {
+    if (index >= count) return {};
+    const auto header = static_cast<std::size_t>(table) + index * 40;
+    const std::uint64_t offset = read32(file, header + 16);
+    const unsigned length = read32(file, header + 20);
+    if (offset + length > file.size()) return {};
+    return file.subspan(static_cast<std::size_t>(offset), length);
+  };
+  for (unsigned i = 0; i < count; ++i) {
+    const auto header = static_cast<std::size_t>(table) + i * 40;
+    if (read32(file, header + 4) != 2 || read32(file, header + 36) != 16) continue;  // SHT_SYMTAB
+    const auto strings = section(read32(file, header + 24));
+    auto entries = section(i);
+    while (entries.size() >= 16) {
+      const auto sym = entries.first(16);
+      entries = entries.subspan(16);
+      const unsigned index = read16(sym, 14);
+      if (index == 0 || index >= count ||
+          (read32(file, static_cast<std::size_t>(table) + 40 * index + 8) & 4) == 0)
+        continue;
+      const unsigned name = read32(sym, 0);
+      if (name >= strings.size() || strings[name] == '$') continue;
+      auto text = strings.subspan(name, std::min<std::size_t>(strings.size() - name, 1024));
+      const auto end = std::find(text.begin(), text.end(), 0);
+      if (end == text.end() || end == text.begin()) continue;
+      symbols.push_back({read32(sym, 4) & ~1U, read32(sym, 8), (sym[12] & 15) == 2,
+                         std::string(text.begin(), end)});
+    }
+    break;
+  }
+  return symbols;
 }
 
 std::string load_elf(const ElfImage& image, System& system, PortId port) {

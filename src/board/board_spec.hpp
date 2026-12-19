@@ -31,7 +31,7 @@ struct MemorySpec {
 
 struct PeripheralSpec {
   std::string name;
-  std::string type;  // uart, core-control, registers, svd or model, or one the host adds.
+  std::string type;  // uart, gpio, core-control, registers, svd or model, or one the host adds.
   Addr base = 0;
   std::uint32_t size = 0x1000;
   // Interrupt lines for the peripheral's outputs, in order, raised on each listed core.

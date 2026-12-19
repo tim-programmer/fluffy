@@ -9,6 +9,7 @@
 
 #include "board/mcxn_cpu_control.hpp"
 #include "board/svd.hpp"
+#include "board/gpio.hpp"
 #include "board/uart.hpp"
 
 namespace fluffy {
@@ -121,6 +122,10 @@ MadePeripheral Board::make(const PeripheralSpec& spec) {
     MadePeripheral made = found->second(*this, spec);
     if (made.device == nullptr) throw BoardFileError(spec.table.line, spec.name + " was not made");
     return made;
+  }
+  if (spec.type == "gpio") {
+    auto& gpio = system_.add_device<Gpio>(spec.wait_states);
+    return {&gpio, &gpio, {}};
   }
   if (spec.type == "uart") {
     auto& uart = system_.add_device<Uart>(options_.uart_output, spec.wait_states);

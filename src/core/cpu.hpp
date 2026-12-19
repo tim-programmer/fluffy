@@ -68,6 +68,8 @@ class Cpu final : public Master {
 
   // Interrupt inputs, for events and bus accesses to call. `now` is the current cycle.
   void set_irq(unsigned irq, bool level, Cycle now);
+  // Pend an external interrupt without changing the peripheral line.
+  void pend_irq(unsigned irq, Cycle now);
   void set_nmi(Cycle now);
   // An event from another core, for WFE.
   void receive_event(Cycle now);
@@ -116,6 +118,12 @@ class Cpu final : public Master {
   // Ends the run with HaltReason::InstructionLimit once instructions() reaches `total`.
   // Running with a limit is slower. kNever removes it.
   void set_instruction_limit(std::uint64_t total);
+
+  // Passive instruction trace. Unlike code hooks this never synchronizes the
+  // system or yields. The observer must not inspect or change guest state.
+  // The timestamp is the core cycle before resolving pipeline overlap.
+  using InstructionTrace = std::function<void(Cycle, Addr)>;
+  void trace_instructions(InstructionTrace trace) { trace_ = std::move(trace); }
 
   // Calls `hook` with the address of each instruction in [begin, end) just before it runs,
   // with the system at that cycle. The hook may read and write registers and memory, change
@@ -789,6 +797,7 @@ class Cpu final : public Master {
   bool in_callback_ = false;  // In a fault, system access or lockup hook.
   Cycle m33_pendsv_at_ = kNever;  // Recognition of a fresh ICSR write.
   bool m33_short_entry_ = false;
+  InstructionTrace trace_;
 };
 
 }  // namespace fluffy

@@ -86,12 +86,52 @@ TEST(Elf, RejectsBadFiles) {
   }
 }
 
+TEST(Elf, CodeSymbolsCheckSectionAndStringBounds) {
+  Bytes file = sample();
+  file.resize(268);
+  put32(file, 32, 88);
+  file[46] = 40;
+  file[48] = 4;
+  put32(file, 128 + 8, 4); // Executable section.
+  put32(file, 168 + 4, 2); // Symbol table.
+  put32(file, 168 + 16, 248);
+  put32(file, 168 + 20, 16);
+  put32(file, 168 + 24, 3);
+  put32(file, 168 + 36, 16);
+  put32(file, 208 + 16, 264); // String table.
+  put32(file, 208 + 20, 4);
+  put32(file, 248, 1);
+  put32(file, 252, 0x101);
+  file[260] = 2;
+  file[262] = 1;
+  file[265] = 'o';
+  file[266] = 'k';
+  const auto symbols = code_symbols(file);
+  ASSERT_EQ(symbols.size(), 1U);
+  EXPECT_EQ(symbols.front().name, "ok");
+  EXPECT_EQ(symbols.front().address, 0x100U);
+  EXPECT_TRUE(symbols.front().function);
+  file[267] = 'x';
+  EXPECT_TRUE(code_symbols(file).empty());
+  file[267] = 0;
+  for (const auto at : {32, 184, 188, 192, 224, 228, 248}) {
+    auto bad = file;
+    put32(bad, static_cast<std::size_t>(at), 0xFFFF'FFFF);
+    EXPECT_TRUE(code_symbols(bad).empty());
+  }
+  while (!file.empty()) {
+    file.pop_back();
+    EXPECT_TRUE(code_symbols(file).empty());
+  }
+}
+
 TEST(Elf, SurvivesCorruption) {
   std::mt19937 random(1);
   for (int i = 0; i < 20'000; ++i) {
     Bytes file = sample();
     for (int n = 0; n < 4; ++n) file[random() % file.size()] = static_cast<std::uint8_t>(random());
     (void)parse_elf(file);
+    (void)code_symbols(file);
   }
 }
 

@@ -20,7 +20,9 @@ Last updated: 2026-12-19
 | M8 Cortex-M33 baseline | Done. Random sequences, the system test and FreeRTOS agree with the MCXN947 and with QEMU |
 | M9 TrustZone and extensions | Secure and Non-secure code call each other, illegal accesses fault, and the floating-point state is saved and cleared across the states, as on the MCXN947, line for line. FreeRTOS's TrustZone port runs as on the chip. The coprocessor interface and custom instructions run a sample coprocessor added as a vendor model, or a C function through the C interface |
 | M10 Cortex-M33 timing and multi-core | Done. All 846 probe results match the MCXN947 capture. The dual-core image starts CPU1 through both RAM aliases and prints the same output as the board |
-| M11 to M13 | Not started |
+| M11 Firmware testing | Implemented. All seven cases in `examples/firmware-tests` pass locally with the same command used in CI. See [TESTING.md](TESTING.md) |
+| M12 Release 1.0 | Not started |
+| M13 Cortex-M7 support | Planned. The STM32H723 is the reference for hardware probes |
 
 ## What exists
 
@@ -29,6 +31,14 @@ Last updated: 2026-12-19
 - `fluffy run`, which exits with the firmware's exit code. `--board` takes a board file,
   `--core` and `--cores` set the type and number of cores on the generic board, `--slice`
   runs several cores in slices of cycles (see Performance), and `--gdb` waits for GDB.
+- `fluffy test` runs TOML suites with fresh boards, semihosting, symbol or UART results,
+  guest and host limits, and JUnit XML. Scheduled events drive UARTs and GPIO, pend
+  interrupts, flip memory bits, inject bus errors and reset the board. `--hz` paces
+  either command. `fluffy run --terminal` connects one UART to a raw pseudo-terminal.
+- CSV traces, address coverage and instruction profiles use a passive observer in the
+  debugger-capable run loop. Ordinary code hooks yield to synchronize with the system,
+  which would prevent paired issue on the M33. The CLI test checks that profiling
+  preserves all 846 lines of the MCXN947 timing capture.
 - `fluffy svd`, which lists an SVD file's peripherals or writes a C header of one's
   registers. See [BOARDS.md](BOARDS.md).
 - `src/core/bus.hpp`: the contract between a bus master, such as a CPU, and the system.
@@ -626,6 +636,15 @@ three runs of `mixed.c` went from 62.3 to 62.2 million instructions per second o
 74.4 to 76.0 on the M4 and 122.7 to 132.7 on the M0+. Instruction and cycle counts stayed
 the same on all three. The M0+ and M4 never execute the M33 handler timing code.
 
+At M11 the trace callback runs only in the debugger-capable loop. The suite runner
+and pacing code build with the other host tools in `fluffy_host`. Linking them directly
+into the CLI instead changed the layout of the run loops under GCC link-time optimisation
+and cost about 4% on the M33 and M4 in one comparison. With the host library, alternating
+M10 and M11 builds on one host CPU, the median of three runs of `mixed.c` went from 62.6
+to 63.9 million instructions per second on the M33, 78.2 to 76.9 on the M4 and 132.3 to
+130.4 on the M0+. The ranges overlap on the M33 and M0+. The M4 difference is under
+2%. Guest instruction and cycle counts agree exactly on all three.
+
 Two busy cores, cycle for cycle, run at about 21 million instructions per second in total
 (the M0+) or 26 (the M33), five times slower than one. Each core can run ahead only to the
 other's next step, so they take turns about a cycle at a time.
@@ -734,6 +753,11 @@ The board has no built-in debugger. Do not use `nrfjprog --recover` or a mass er
 either would wipe the bootloader.
 
 ## Known gaps
+
+- Coverage counts instruction addresses. The profile counts instructions per ELF function
+  and groups unsized or unnamed code under `<unknown>`. There is no source-line report.
+- Real-time pacing can fall behind the host. Timeouts are checked between batches of at
+  most 16,384 guest cycles and cannot interrupt a blocked host callback.
 
 - Two-core timing differs from the RP2040 in about 1 in 16,000 random pairs. The three cases
   found are all a `WFE` ended by the other core's `SEV` around a SysTick interrupt, and are

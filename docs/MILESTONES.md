@@ -105,12 +105,11 @@ guide and packages.
 **Exit:** fuzzers run for an agreed period with no findings, performance is published
 with its method, and no milestone criteria remain open.
 
-## M13: nRF52840 register model
+## M13: Cortex-M7 support
 
-A full model of the nRF52840's on-chip peripheral registers, built from Nordic's SVD
-file with Fluffy's SVD import and checked against the product specification
-(`~/Documents/IC data/Nordic/nRF52840_PS_v1.11.pdf`). It tests how well Fluffy supports
-a whole vendor device, and serves as the reference example of adding one.
+Add the Arm Cortex-M7 as a target for firmware tests. Use the attached board with
+an STM32H723 to probe instruction behaviour, exception handling and cycle timing.
 
-**Exit:** a worked example shows a complete device's registers integrated through the
-SVD import, and firmware for the nRF52840 that uses them runs on Fluffy.
+**Exit:** the same Cortex-M7 test firmware runs on Fluffy and the STM32H723.
+Instruction and exception results agree, and timing probes match cycle for cycle
+under the documented memory and cache settings.

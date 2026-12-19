@@ -57,6 +57,17 @@ arm-none-eabi-gdb firmware.elf -ex 'target remote localhost:3333'
 
 GDB shows each core as a thread. [AS-BUILT.md](docs/AS-BUILT.md) lists what it can do.
 
+## Firmware suites
+
+Run the [example suite](examples/firmware-tests) after building with the Arm GNU toolchain.
+
+```sh
+build/gcc/fluffy test build/gcc/tests/suite.toml --junit results.xml
+```
+
+[Testing firmware](docs/TESTING.md) covers scripted inputs, fault injection, pass and
+fail conditions, trace, profiling, coverage, host terminals and real-time pacing.
+
 ## Boards and vendor peripherals
 
 ```sh

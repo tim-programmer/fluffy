@@ -14,9 +14,11 @@
 
 #include "board/board.hpp"
 #include "board/svd.hpp"
+#include "host/bench.hpp"
 #include "host/elf.hpp"
 #include "host/gdb_session.hpp"
 #include "host/semihosting.hpp"
+#include "host/suite.hpp"
 
 namespace {
 
@@ -30,6 +32,7 @@ constexpr int kFirmwareStuck = 126;
 
 constexpr const char* kUsage =
     "usage: fluffy run [options] <firmware.elf>\n"
+    "       fluffy test [options] <suite.toml>\n"
     "       fluffy svd <file.svd> [<peripheral> [<prefix>]] [-o <header.h>]\n"
     "       fluffy --version | --help\n"
     "\n"
@@ -44,10 +47,19 @@ constexpr const char* kUsage =
     "                    starts the others\n"
     "  --gdb <port>      wait for GDB on this local port, and let it control the run\n"
     "  --max-cycles <n>  stop after this many cycles, with exit code 124\n"
+    "  --timeout-ms <n> stop after this much host time, with exit code 124\n"
+    "  --terminal <uart> expose a UART as a host pseudo-terminal\n"
+    "  --hz <n>          pace guest cycles at this frequency (run or test)\n"
     "  --slice <n>       let the cores take turns in slices of <n> cycles, as\n"
     "                    fluffy_options.core_slice_cycles does: faster, the same on\n"
     "                    every run, but no longer cycle-exact between cores\n"
     "  --stats           print instruction and cycle counts to standard error\n"
+    "\n"
+    "fluffy test runs a firmware suite. See docs/TESTING.md. Optional reports:\n"
+    "  --junit <file>    JUnit XML results\n"
+    "  --trace <file>    CSV instruction trace\n"
+    "  --coverage <file> CSV instruction hit counts\n"
+    "  --profile <file>  CSV function instruction counts\n"
     "\n"
     "fluffy svd lists the peripherals in an SVD file or, given one, writes a C header\n"
     "declaring its registers for include/fluffy/model.h. Names start with <prefix>, which\n"
@@ -62,6 +74,7 @@ struct Options {
   std::optional<std::uint16_t> gdb_port;
   Cycle slice = 0;
   bool stats = false;
+  BenchOptions bench;
 };
 
 template <typename T>
@@ -78,6 +91,14 @@ std::optional<Options> parse(const std::vector<std::string_view>& args) {
       options.stats = true;
     } else if (arg == "--max-cycles" && i + 1 < args.size()) {
       if (!parse_number(args[++i], options.max_cycles.emplace())) return std::nullopt;
+    } else if (arg == "--hz" && i + 1 < args.size()) {
+      if (!parse_number(args[++i], options.bench.hz) || !options.bench.hz) return std::nullopt;
+    } else if (arg == "--timeout-ms" && i + 1 < args.size()) {
+      if (!parse_number(args[++i], options.bench.timeout_ms) || !options.bench.timeout_ms)
+        return std::nullopt;
+    } else if (arg == "--terminal" && i + 1 < args.size()) {
+      options.bench.terminal = args[++i];
+      if (options.bench.terminal.empty()) return std::nullopt;
     } else if (arg == "--slice" && i + 1 < args.size()) {
       if (!parse_number(args[++i], options.slice) || options.slice == 0) return std::nullopt;
     } else if (arg == "--cores" && i + 1 < args.size()) {
@@ -104,9 +125,38 @@ std::optional<Options> parse(const std::vector<std::string_view>& args) {
       return std::nullopt;
     }
   }
+  if (options.gdb_port &&
+      (options.bench.hz || options.bench.timeout_ms || !options.bench.terminal.empty()))
+    return std::nullopt;
   if (options.path.empty() || ((options.cores || options.core) && options.board)) {
     return std::nullopt;
   }
+  return options;
+}
+
+std::optional<SuiteOptions> parse_suite(const std::vector<std::string_view>& args) {
+  SuiteOptions options;
+  for (std::size_t i = 1; i < args.size(); ++i) {
+    const auto arg = args[i];
+    if (!arg.starts_with('-') && options.suite.empty()) {
+      options.suite = arg;
+      continue;
+    }
+    if (++i >= args.size() || args[i].empty()) return std::nullopt;
+    if (arg == "--hz") {
+      if (!parse_number(args[i], options.hz) || !options.hz) return std::nullopt;
+    } else if (arg == "--junit")
+      options.junit = args[i];
+    else if (arg == "--trace")
+      options.trace = args[i];
+    else if (arg == "--coverage")
+      options.coverage = args[i];
+    else if (arg == "--profile")
+      options.profile = args[i];
+    else
+      return std::nullopt;
+  }
+  if (options.suite.empty()) return std::nullopt;
   return options;
 }
 
@@ -140,6 +190,8 @@ int run(const Options& options) {
                          static_cast<unsigned>(p.size), p.addr,
                          described == nullptr ? "?" : described->describe(p.addr).c_str());
           }};
+  Bench bench(options.bench);
+  bench.connect(board_options);
   std::unique_ptr<Board> created;
   try {
     if (!options.board) {
@@ -214,11 +266,11 @@ int run(const Options& options) {
   }
 
   const Cycle start = board.system().now();
-  const Cycle until =
-      !options.max_cycles || *options.max_cycles >= kNever - start ? kNever
-                                                                   : start + *options.max_cycles;
+  const Cycle until = !options.max_cycles || *options.max_cycles >= kNever - start
+                          ? kNever
+                          : start + *options.max_cycles;
   const auto started = std::chrono::steady_clock::now();
-  const StopReason reason = board.system().run(until);
+  const RunEnd reason = bench.run(board, until);
   const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - started;
   std::fflush(stdout);
 
@@ -232,10 +284,14 @@ int run(const Options& options) {
                  static_cast<unsigned long long>(instructions),
                  static_cast<unsigned long long>(board.system().now()), mips);
   }
+  if (reason == RunEnd::Timeout) {
+    std::fprintf(stderr, "fluffy: host timeout at pc 0x%08X\n", cpu.reg(15));
+    return kLimitReached;
+  }
   if (const auto code = semihosting.exit_code()) {
     return *code != 0 && (*code & 0xFF) == 0 ? 1 : static_cast<int>(*code & 0xFF);
   }
-  if (reason == StopReason::Limit) {
+  if (reason == RunEnd::Limit) {
     std::fprintf(stderr, "fluffy: cycle limit reached at pc 0x%08X\n", cpu.reg(15));
     return kLimitReached;
   }
@@ -320,15 +376,15 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (!args.empty() && args[0] == "svd") return svd({args.begin() + 1, args.end()});
-  if (!args.empty() && args[0] == "run") {
-    if (const auto options = parse({args.begin() + 1, args.end()})) {
-      try {
-        return run(*options);
-      } catch (const std::exception& e) {
-        std::fprintf(stderr, "fluffy: %s\n", e.what());
-        return kCannotRun;
-      }
+  try {
+    if (!args.empty() && args[0] == "test") {
+      if (const auto options = parse_suite(args)) return run_suite(*options);
+    } else if (!args.empty() && args[0] == "run") {
+      if (const auto options = parse({args.begin() + 1, args.end()})) return run(*options);
     }
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "fluffy: %s\n", e.what());
+    return kCannotRun;
   }
   std::fputs(kUsage, stderr);
   return 2;

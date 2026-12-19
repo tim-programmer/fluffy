@@ -69,6 +69,19 @@ if(ARM_GCC)
       -P ${CMAKE_CURRENT_SOURCE_DIR}/run_firmware.cmake)
   endfunction()
 
+  # A complete suite, with the same board, firmware and command on the bench and in CI.
+  set(bench_example ${PROJECT_SOURCE_DIR}/examples/firmware-tests)
+  build_firmware(m0plus bench_test ${bench_example}/firmware.c)
+  foreach(file board.toml suite.toml)
+    configure_file(${bench_example}/${file} ${file} COPYONLY)
+  endforeach()
+  add_test(NAME firmware_suite COMMAND fluffy test suite.toml --junit results.xml)
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME firmware_suite_cli COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/firmware_suite.py $<TARGET_FILE:fluffy> ${PROJECT_SOURCE_DIR})
+  endif()
+
   add_firmware(${CMAKE_CURRENT_SOURCE_DIR}/firmware/hello.c 42)
   # Output through newlib and semihosting. The exit code is checked above.
   add_test(NAME firmware_hello_prints COMMAND fluffy run ${CMAKE_CURRENT_BINARY_DIR}/hello.elf)

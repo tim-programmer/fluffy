@@ -204,7 +204,7 @@ MemorySpec read_memory(const toml::Value& table) {
 
 PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type) {
   // Types the host adds may have keys of their own, so only built-in types are strict.
-  const bool built_in = type == "uart" || type == "core-control" || type == "registers" ||
+  const bool built_in = type == "uart" || type == "gpio" || type == "core-control" || type == "registers" ||
                         type == "svd" || type == "model" || type == "mcxn-cpu-control";
   PeripheralSpec peripheral;
   peripheral.table = table;

@@ -1,0 +1,116 @@
+# Firmware tests
+
+Use the same suite and board on a developer machine and in CI. The example needs
+the Arm GNU toolchain. It runs entirely on Fluffy.
+
+```sh
+cmake --preset gcc
+cmake --build --preset gcc --target fluffy firmware_bench_test
+cd build/gcc/tests
+../fluffy test suite.toml --junit results.xml
+```
+
+CTest runs this command as `firmware_suite`. The [example](../examples/firmware-tests)
+uses one ELF for seven cases. It checks a serial handshake, a switch, an interrupt
+waking a sleeping core, a RAM bit flip, a bus fault, RAM retention across reset and
+a nonzero exit. The input pins select the scenario at boot.
+
+## Writing a suite
+
+Suite files use the same TOML subset as [boards](BOARDS.md). Board and ELF paths
+are relative to the suite file. Report paths are relative to the working directory.
+Each test starts with a new board at cycle zero. Test names must be unique.
+
+```toml
+name = "Serial"
+board = "board.toml"
+firmware = "bench_test.elf"
+max-cycles = 100000
+timeout-ms = 5000
+
+[[test]]
+name = "accept"
+pass-uart = "OK\n"
+fail-uart = "FAIL"
+events = [{ at = 20000, action = "uart", text = "y" }]
+
+[[test]]
+name = "reject"
+pass-uart = "FAIL"
+fail-uart = "OK\n"
+events = [{ at = 20000, action = "uart", text = "n" }]
+```
+
+Omit `board` to use the generic single-core M0+ board. The suite name defaults to
+the filename stem. Each test may override `firmware`, `max-cycles` and `timeout-ms`.
+The defaults are 100 million guest cycles and 10 seconds of host execution time.
+Both limits must be positive. Host time includes pacing and trace generation during
+execution. Fluffy checks the clock between runs of at most 16,384 guest cycles.
+It cannot interrupt a blocked host callback.
+
+Choose one pass condition per test.
+
+| Key | Meaning |
+|---|---|
+| `exit` | Match the full unsigned semihosting exit code. Defaults to zero. |
+| `pass-symbol` | Stop before a core executes the named ELF code symbol. Keep the ELF symbol table. |
+| `pass-uart` | Stop on a literal substring of transmitted bytes. Set `uart` to select a device, default `uart0`. |
+
+Optional `fail-symbol` and `fail-uart` stop the test on failure. The first condition
+reached wins, with failure first on a simultaneous match. An exit before a required
+UART or symbol match fails. A timeout, lockup or sleep with nothing to wake the
+system also fails. Subsequent cases still run. The command returns 0 for success,
+1 for failed cases, 2 for invalid command syntax and 125 for a suite or report error.
+
+## Inputs and faults
+
+Each entry in `events` has an absolute guest cycle `at` and an `action`. Cycle zero
+sets initial conditions after ELF loading. Later events run before the cores at
+that cycle, in file order for ties. The cycle limit is exclusive.
+
+| Action | Fields and effects |
+|---|---|
+| `uart` | Queue `text` on `device` (default `uart0`). Reception takes ten bit times per byte once enabled. |
+| `gpio` | Drive the input register of `device` (default `gpio0`) with `value`. Optional `mask` selects the bits to change. |
+| `irq` | Pend external interrupt `irq` on `core` (default 0). NVIC enables, priorities and masks still apply. |
+| `flip` | XOR the byte at memory `address` with `mask` (1 through 255). Uses the first core's memory map. |
+| `bus-error` | Deny reads, writes and fetches for all cores at the mapped `address` for `size` bytes (default 4). Both must be word aligned. This changes the map for the rest of the test, including across resets. Other aliases keep their permissions. |
+| `reset` | Reset cores and peripherals, retaining memory and future events. Firmware startup may clear RAM. |
+
+## Reports
+
+```sh
+../fluffy test suite.toml --junit results.xml --trace trace.csv \
+  --coverage coverage.csv --profile profile.csv
+```
+
+All reports are optional. JUnit includes elapsed host seconds, failures and up to
+64 KiB of combined UART and semihosting output per case. Binary output outside
+printable ASCII is shown as hex escapes, except tabs and newlines.
+
+CSV files identify the test and core. The trace records the PC and core cycle at
+instruction dispatch before pipeline overlap. A restarted instruction can appear
+again. Coverage counts visits to each executed PC. The profile groups instruction
+counts by sized ELF function, with `<unknown>` for unattributed addresses. Stripped
+images still support trace and address coverage. These reports require no changes
+to firmware. A long trace can consume substantial disk space.
+
+## Interactive bench
+
+From the same build directory, start the UART example with a paced clock.
+
+```sh
+../fluffy run --board board.toml --terminal uart0 --hz 1000000 bench_test.elf
+```
+
+Open the printed pseudo-terminal path in a serial terminal, for example
+`picocom /dev/pts/5` with the actual path. Send `y` to receive `OK`. Output also
+goes to standard output. The terminal is raw and bidirectional. Read it regularly
+to avoid filling the host buffer. Live input depends on host timing. Use scripted
+events for reproducible runs.
+
+`--hz` on `run` or `test` sets a target in guest cycles per host second. Fluffy waits
+when ahead and runs without sleeping when behind. The guest clock never skips
+cycles to catch up. `run --timeout-ms N` returns 124 on host timeout, as does
+`--max-cycles` on its guest limit. Pacing, host timeouts and the terminal cannot be
+combined with `--gdb`.

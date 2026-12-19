@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+name = "Bench & CI"
+board = "board.toml"
+firmware = "bench_test.elf"
+max-cycles = 100000
+timeout-ms = 5000
+
+[[test]]
+name = "serial handshake"
+pass-uart = "OK\n"
+fail-uart = "FAIL"
+events = [{ at = 20000, action = "uart", text = "y" }]
+
+[[test]]
+name = "switch input"
+pass-symbol = "passed"
+fail-symbol = "failed"
+events = [
+  { at = 0, action = "gpio", value = 1 },
+  { at = 20000, action = "gpio", value = 256, mask = 256 },
+]
+
+[[test]]
+name = "wake from WFI"
+events = [
+  { at = 0, action = "gpio", value = 2 },
+  { at = 20000, action = "irq", irq = 3 },
+]
+
+[[test]]
+name = "RAM bit flip"
+events = [
+  { at = 0, action = "gpio", value = 3 },
+  { at = 20000, action = "flip", address = 0x20010000, mask = 1 },
+]
+
+[[test]]
+name = "bus error reaches HardFault"
+pass-symbol = "passed"
+fail-symbol = "failed"
+events = [
+  { at = 0, action = "gpio", value = 4 },
+  { at = 1, action = "bus-error", address = 0x20010000 },
+]
+
+[[test]]
+name = "RAM survives reset"
+events = [
+  { at = 0, action = "gpio", value = 5 },
+  { at = 20000, action = "reset" },
+  { at = 20000, action = "gpio", value = 6 },
+]
+
+[[test]]
+name = "nonzero exit"
+exit = 42
+events = [{ at = 0, action = "gpio", value = 7 }]

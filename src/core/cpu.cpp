@@ -274,6 +274,14 @@ void Cpu::set_irq(unsigned irq, bool level, Cycle now) {
   if (hooks_.wake) hooks_.wake();
 }
 
+void Cpu::pend_irq(unsigned irq, Cycle now) {
+  if (irq >= config_.irq_count) return;
+  nvic_.pend(exception::kFirstIrq + irq, now + kRecognitionDelay);
+  attention_ = true;
+  if (send_event_on_pend_) event_ = true;
+  if (hooks_.wake) hooks_.wake();
+}
+
 void Cpu::set_nmi(Cycle now) {
   nvic_.pend(exception::kNmi, now + kRecognitionDelay);
   attention_ = true;
@@ -1747,7 +1755,7 @@ Action Cpu::advance(Cycle now, Cycle horizon) {
     fetches_take_time_ = memory_ != nullptr && memory_->fetches_take_time(!v7_);
   }
   const bool careful = fetches_take_time_ || stepping_ || stop_next_ || !breakpoints_.empty() ||
-                       instruction_limit_ != kNever;
+                       instruction_limit_ != kNever || trace_;
   if (security_) {
     return careful ? run<true, true, true, true>(horizon) : run<false, true, true, true>(horizon);
   }
@@ -2090,6 +2098,8 @@ Action Cpu::run(Cycle horizon) {
       }
       const bool ahead = Careful && std::exchange(fetched_ahead_, false);
       const std::uint64_t count = instructions_;
+      [[maybe_unused]] const Cycle dispatch = t_;
+      [[maybe_unused]] const Addr address = pc_;
       if constexpr (V7) {
         const Cycle start = t_;  // Before any overlap with the instruction before.
         [[maybe_unused]] const std::uint8_t pending = m4_pending_;
@@ -2120,6 +2130,7 @@ Action Cpu::run(Cycle horizon) {
         execute<false>(*op);
       }
       const bool ran = instructions_ != count;  // Otherwise it has to wait for the system.
+      if (Careful && ran && trace_) trace_(dispatch, address);
       if (hooked && ran) [[unlikely]] {
         hooked_at_ = kNowhere;  // So that its hooks run again next time.
         if (phase_ == Phase::Running) yield_ = true;  // In case a hook has stopped the system.

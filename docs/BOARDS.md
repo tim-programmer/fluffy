@@ -101,6 +101,7 @@ cores with `trustzone`.
 | Type | What it is | Keys of its own |
 |---|---|---|
 | `uart` | CMSDK UART. Outputs: receive, transmit | |
+| `gpio` | 32 read-only inputs at offset 0 and 32 read-write outputs at offset 4. Both reset to zero. [Test events](TESTING.md) drive the inputs. | |
 | `core-control` | Starts, stops and interrupts cores. See `src/board/core_control.hpp` | `irqs` must hold one line, raised on whichever core is signalled |
 | `mcxn-cpu-control` | The part of NXP's MCXN94x SYSCON that starts the second core: `CPUCTRL`, `CPBOOT` and `CPUSTAT`. See `src/board/mcxn_cpu_control.hpp` | Needs a board with two cores |
 | `registers` | Plain storage, for a block nothing reads back specially | |
