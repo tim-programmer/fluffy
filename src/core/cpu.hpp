@@ -328,6 +328,8 @@ class Cpu final : public Master {
   Action run(Cycle horizon);
   template <bool Secure>
   const Op* fetch();
+  template <bool Secure>
+  const Op* fetch_miss();
   const Op* at_breakpoint();
   [[nodiscard]] Op decode(std::uint32_t first, std::uint32_t second) const {
     return v7_ ? decode_v7m(first, second, config_.dsp, config_.fpu, v8_,
@@ -370,6 +372,7 @@ class Cpu final : public Master {
   void fp_transfer(Addr addr, unsigned words, unsigned first, bool store, unsigned writeback,
                    std::uint32_t written);
   bool condition(unsigned code) const;
+  bool branch_condition(unsigned code) const;
   void host_call(const Op& op);
   // Undoes the start of the current instruction, to run it again.
   void again() {
@@ -379,7 +382,12 @@ class Cpu final : public Master {
   }
 
   // Memory.
-  const DirectWindow* window(Addr addr);
+  const DirectWindow* window(Addr addr) {
+    DirectWindow& cached = windows_[addr >> 29];
+    if (cached.data != nullptr && addr - cached.base < cached.size) return &cached;
+    return fill_window(addr, cached);
+  }
+  const DirectWindow* fill_window(Addr addr, DirectWindow& cached);
   // The window, if instructions may be fetched from it directly.
   const DirectWindow* code_window(Addr addr);
   // `Code` for instruction fetches and vectors, which need execute permission.

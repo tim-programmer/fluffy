@@ -1,7 +1,8 @@
 # Fluffy 1.0 user guide
 
 Fluffy runs Arm Cortex-M0+, Cortex-M4 and Cortex-M33 firmware on a host CPU.
-Start with an ELF file built for the memory map of the board you select.
+Cortex-M7 support is experimental. Start with an ELF file built for the
+memory map of the board you select.
 
 ## Install on Linux
 
@@ -66,6 +67,13 @@ Use `--core cortex-m33` for an M33 on this map. The second command uses a
 `arm-none-eabi-gdb firmware.elf`, then use `target remote localhost:3333`,
 `info threads`, `break main` and `continue`. Each core appears as a thread.
 
+For Cortex-M7, use `--core cortex-m7` or select `cortex-m7` in the board
+file. Compile FPv5-D16 code with
+`-mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16` and enable the FPU in CPACR before using it. The
+[STM32H723 measurements](AS-BUILT.md#hardware-comparison) cover RAM
+execution with both caches disabled. Shared AXI SRAM has known timing
+differences. The H723 board file omits vendor peripherals.
+
 A firmware exit returns its exit code. Exit 124 indicates a cycle limit.
 For a fault at startup check the vector table, initial stack pointer, Thumb
 reset address and the ELF load addresses against the board map. Only use
@@ -107,8 +115,9 @@ New fields go at the end. A breaking change requires a new library major.
 Internal C++ classes have no ABI guarantee.
 
 The shared library has SONAME libfluffy.so.1. The CLI version names the
-release. `fluffy_version()` returns the C feature level (3 in M12, 4 with the experimental M7 core). Model hosts
-advertise level 2. A model exports `fluffy_model_create`, checks host version
+release. `fluffy_version()` returns C feature level 4, which includes
+`FLUFFY_CORTEX_M7`. Model hosts advertise level 2. A model exports
+`fluffy_model_create`, checks host version
 and size before using optional callbacks and returns FLUFFY_MODEL_ERROR_VERSION
 when required features are missing. See the installed examples/vendor-timer
 and examples/vendor-coprocessor directories. To build the timer run

@@ -8,7 +8,7 @@ debugging and the C and model interfaces. See [performance](docs/PERFORMANCE.md)
 for reproducible measurements and [as-built status](docs/AS-BUILT.md) for
 hardware comparisons, release checks and known timing gaps.
 
-The development tree also has experimental [Cortex-M7 support](hw/stm32h723/README.md).
+Fluffy 1.0 includes experimental [Cortex-M7 support](hw/stm32h723/README.md).
 Use `--core cortex-m7` for generic firmware. All 192 timing probes match
 the STM32H723 with samples buffered in DTCM and both caches off.
 [Shared AXI SRAM timing](docs/AS-BUILT.md#hardware-comparison) still differs.

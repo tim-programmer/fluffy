@@ -461,26 +461,13 @@ TEST(Cpu, InterruptIsTakenBeforeLeavingSleep) {
   }
 }
 
-// Runs `count` copies of an instruction on a Cortex-M4 with an FPU, after code that enables
-// the FPU, and returns the cycles taken until a BKPT after them.
-Cycle m4f_cycles(std::uint32_t instruction, unsigned count) {
-  std::vector<std::uint16_t> code{
-      0xF64E, 0x5088, 0xF2CE, 0x0000,  // movw r0, #0xED88; movt r0, #0xE000: CPACR
-      0xF44F, 0x0170, 0x6001,          // mov.w r1, #0x00F00000; str r1, [r0]
-      0xF3BF, 0x8F4F, 0xF3BF, 0x8F6F,  // dsb; isb
-      0xF1AD, 0x0640,                  // sub.w r6, sp, #64
-      0xBF00,                          // nop, so that what follows is word-aligned
-  };
-  for (unsigned i = 0; i < count; ++i) {
-    code.push_back(static_cast<std::uint16_t>(instruction >> 16));
-    code.push_back(static_cast<std::uint16_t>(instruction));
-  }
+Cycle cycles_to_bkpt(CoreType type, std::vector<std::uint16_t> code) {
   code.push_back(0xBE00);  // bkpt #0
   std::array<std::uint32_t, 2> vectors{kRam + 0x1000, kRam + 0x101};
   std::vector<std::uint8_t> image(0x1000);
   std::memcpy(image.data(), vectors.data(), sizeof vectors);
   std::memcpy(image.data() + 0x100, code.data(), code.size() * 2);
-  Cpu cpu({.type = CoreType::CortexM4, .fpu = true, .dsp = true, .vector_table = kRam});
+  Cpu cpu({.type = type, .fpu = true, .dsp = true, .vector_table = kRam});
   System system;
   const PortId port = system.add_master(cpu);
   system.map(port, kRam, 0x1000, system.add_device<Memory>(0x1000));
@@ -499,6 +486,35 @@ Cycle m4f_cycles(std::uint32_t instruction, unsigned count) {
                .send_event = {}});
   EXPECT_EQ(system.run(10'000), StopReason::Stopped);
   return stopped;
+}
+
+TEST(Cpu, M33ConditionalBranchToFallThrough) {
+  // Even when both paths reach the same PC, a taken branch refills the pipeline.
+  // MOVS sets Z and can pair with the narrow branch when it is not taken.
+  constexpr CoreType m33 = CoreType::CortexM33;
+  EXPECT_EQ(cycles_to_bkpt(m33, {0x2000, 0xD0FF}),  // movs r0,#0; beq.n next
+            cycles_to_bkpt(m33, {0x2001, 0xD0FF}) + 2);
+  EXPECT_EQ(cycles_to_bkpt(m33, {0x2001, 0xD1FF}),  // movs r0,#1; bne.n next
+            cycles_to_bkpt(m33, {0x2000, 0xD1FF}) + 2);
+  EXPECT_EQ(cycles_to_bkpt(m33, {0x2000, 0xF000, 0x8000}),  // movs r0,#0; beq.w next
+            cycles_to_bkpt(m33, {0x2001, 0xF000, 0x8000}) + 1);
+}
+
+// Runs `count` copies of an instruction on a Cortex-M4 with an FPU, after code that enables
+// the FPU, and returns the cycles taken until a BKPT after them.
+Cycle m4f_cycles(std::uint32_t instruction, unsigned count) {
+  std::vector<std::uint16_t> code{
+      0xF64E, 0x5088, 0xF2CE, 0x0000,  // movw r0, #0xED88; movt r0, #0xE000: CPACR
+      0xF44F, 0x0170, 0x6001,          // mov.w r1, #0x00F00000; str r1, [r0]
+      0xF3BF, 0x8F4F, 0xF3BF, 0x8F6F,  // dsb; isb
+      0xF1AD, 0x0640,                  // sub.w r6, sp, #64
+      0xBF00,                          // nop, so that what follows is word-aligned
+  };
+  for (unsigned i = 0; i < count; ++i) {
+    code.push_back(static_cast<std::uint16_t>(instruction >> 16));
+    code.push_back(static_cast<std::uint16_t>(instruction));
+  }
+  return cycles_to_bkpt(CoreType::CortexM4, std::move(code));
 }
 
 // Cycles for FPU instructions in a row with nothing to wait for, as measured on an nRF52840.
@@ -663,14 +679,16 @@ TEST(Cpu, DirectMemoryGivesTheSameResultsAsTheBus) {
   }
 }
 
-TEST(Cpu, DirectMemoryGivesTheSameResultsAsTheBusOnM4) {
-  constexpr CoreType kM4 = CoreType::CortexM4;
-  for (unsigned seed = 0; seed < 30; ++seed) {
-    for (const std::size_t cores : {1U, 2U}) {
-      const Outcome reference = run_cores(seed, cores, false, 0, kM4);
-      EXPECT_GT(reference.cycles[0], 100U);
-      EXPECT_TRUE(run_cores(seed, cores, true, 0, kM4) == reference) << seed << " on " << cores;
-      EXPECT_TRUE(run_cores(seed, cores, true, 13, kM4) == reference) << seed << " on " << cores;
+TEST(Cpu, DirectMemoryGivesTheSameResultsAsTheBusOnThumb2Cores) {
+  for (const auto type : {CoreType::CortexM4, CoreType::CortexM33, CoreType::CortexM7}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    for (unsigned seed = 0; seed < 30; ++seed) {
+      for (const std::size_t cores : {1U, 2U}) {
+        const Outcome reference = run_cores(seed, cores, false, 0, type);
+        EXPECT_GT(reference.cycles[0], 100U);
+        EXPECT_TRUE(run_cores(seed, cores, true, 0, type) == reference) << seed << " on " << cores;
+        EXPECT_TRUE(run_cores(seed, cores, true, 13, type) == reference) << seed << " on " << cores;
+      }
     }
   }
 }

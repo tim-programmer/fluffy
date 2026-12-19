@@ -503,6 +503,12 @@ std::uint32_t Cpu::add(std::uint32_t a, std::uint32_t b, std::uint32_t carry) {
   return result;
 }
 
+// EQ and NE only need the saved zero result. Avoid a second switch in the branch path.
+inline bool Cpu::branch_condition(unsigned code) const {
+  if (code < 2) return (flag_z_ == 0) == (code == 0);
+  return condition(code);
+}
+
 bool Cpu::condition(unsigned code) const {
   const bool n = (flag_n_ >> 31) != 0;
   const bool z = flag_z_ == 0;
@@ -643,9 +649,7 @@ void Cpu::map_changed() {
   fetch_timing_known_ = false;
 }
 
-const DirectWindow* Cpu::window(Addr addr) {
-  DirectWindow& cached = windows_[addr >> 29];
-  if (cached.data != nullptr && addr - cached.base < cached.size) return &cached;
+const DirectWindow* Cpu::fill_window(Addr addr, DirectWindow& cached) {
   if (memory_ == nullptr) return nullptr;
   const DirectWindow found = memory_->window(addr);
   if (found.data == nullptr) return nullptr;
@@ -668,8 +672,17 @@ bool Cpu::direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data)
     return false;
   }
   std::uint8_t* host = w->data + offset;
+  // Constant lengths let the compiler emit unaligned loads and stores directly.
+  const auto copy = [size](void* dst, const void* src) {
+    if (size == 4)
+      std::memcpy(dst, src, 4);
+    else if (size == 2)
+      std::memcpy(dst, src, 2);
+    else
+      std::memcpy(dst, src, 1);
+  };
   if (write) {
-    std::memcpy(host, &data, size);
+    copy(host, &data);
     const std::uint32_t page = offset / DirectWindow::kPageSize;
     std::uint32_t& version = w->versions[page];
     ++version;
@@ -679,7 +692,7 @@ bool Cpu::direct(Addr addr, std::uint32_t size, bool write, std::uint32_t& data)
     }
   } else {
     data = 0;
-    std::memcpy(&data, host, size);
+    copy(&data, host);
   }
   arbiter.last_granted = w->port;
   t_ += 1 + w->wait_states;
@@ -2039,7 +2052,11 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
   if ((traits & m33::kBranch) != 0) {
     taken = true;
   } else if ((traits & m33::kCond) != 0) {
-    taken = condition(op.a);
+    // Reuse the execution result unless the target equals the fall-through
+    // address or the instruction was conditional on an IT block.
+    const unsigned length = (traits & m33::kWide) != 0 ? 4U : 2U;
+    taken = instruction_it_ != 0 || op.imm + 4U == length ? condition(op.a)
+                                                         : pc_ != instruction_ + length;
   } else if ((traits & m33::kCbz) != 0) {
     taken = (regs_[op.a] == 0) == (op.c == 0);
   } else {
@@ -2104,7 +2121,7 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
 // neither is needed, because checking would slow every instruction. `V7` adds IT blocks, and
 // `Secure` the Security extension's checks on where code may run.
 template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
-Action Cpu::run(Cycle horizon) {
+[[gnu::noinline]] Action Cpu::run(Cycle horizon) {
   Action action;
   for (;;) {
     switch (phase_) {
@@ -2326,6 +2343,18 @@ template <bool Secure>
       return nullptr;
     }
   }
+  constexpr std::uint32_t kPage = DirectWindow::kPageSize;
+  const std::uint32_t offset = pc_ % kPage;
+  if (page_ != nullptr && page_->number == pc_ / kPage && offset < page_->bytes) {
+    const Op& op = page_->ops[offset / 2];
+    if (op.kind != OpKind::NotDecoded) return &op;
+  }
+  return fetch_miss<Secure>();
+}
+
+// Keep page lookup and decoding out of each specialised instruction loop.
+template <bool Secure>
+[[gnu::noinline]] const Op* Cpu::fetch_miss() {
   constexpr std::uint32_t kPage = DirectWindow::kPageSize;
   const Addr number = pc_ / kPage;
   if (page_ == nullptr || page_->number != number) {
@@ -2669,7 +2698,7 @@ template <bool V7>
       branch(pc + op.imm);
       break;
     case OpKind::BCond:
-      if (condition(op.a)) branch(pc + op.imm);
+      if (branch_condition(op.a)) branch(pc + op.imm);
       break;
     case OpKind::Bl:
       regs_[kLr] = (pc_ + 2) | 1;

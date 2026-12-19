@@ -3,7 +3,7 @@
 What exists today, and where it differs from [DESIGN.md](DESIGN.md). Update this with
 every change that affects behaviour, structure, accuracy or known gaps.
 
-Last updated: 2026-12-19
+Last updated: 2026-12-20
 
 ## Status
 
@@ -21,7 +21,7 @@ Last updated: 2026-12-19
 | M9 TrustZone and extensions | Done. Secure and Non-secure code call each other, illegal accesses fault, and the floating-point state is saved and cleared across the states, as on the MCXN947, line for line. FreeRTOS's TrustZone port runs as on the chip. The coprocessor interface and custom instructions run a sample coprocessor added as a vendor model, or a C function through the C interface |
 | M10 Cortex-M33 timing and multi-core | Done. All 846 probe results match the MCXN947 capture. The dual-core image starts CPU1 through both RAM aliases and prints the same output as the board |
 | M11 Firmware testing | Done. All seven cases in `examples/firmware-tests` passed locally and in [CI](https://github.com/tim-programmer/fluffy/actions/runs/50443953109). See [TESTING.md](TESTING.md) |
-| M12 Release 1.0 | Local release candidate. Remote CI and publication pending. See [release checks](#release-checks) |
+| M12 Release 1.0 | 1.0.0 includes experimental M7. [CI results](https://github.com/tim-programmer/fluffy/actions/workflows/ci.yml) track release validation. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
 
 ## Cortex-M7 bring-up
@@ -123,9 +123,9 @@ compatibility and the two [FreeRTOS demonstrations](../examples/freertos).
 Both examples run from one suite on the MCXN947 model. CTest also compares
 their serial output against the hardware captures. The shared library uses
 SONAME 1. The static archive includes the core, system and board implementation
-as native objects. The M12 candidate was built with C feature level 3 and model level 2.
-The M13 working tree adds C feature level 4. The package CI job builds a separate consumer against both targets
-after extracting the archive.
+as native objects. The candidate includes experimental Cortex-M7 support
+at C feature level 4 and model level 2. The package CI job builds a
+separate consumer against both targets after extracting the archive.
 
 The [randomized checks](TESTING.md#local-randomized-tests) run together for
 ten minutes each. An initial board case exposed a leak when a destructor
@@ -141,16 +141,26 @@ without findings after the fix, using Clang 23.1.7 with ASan and UBSan.
 | Board parser | 3,356,178 |
 | In-memory GDB session | 1,180,957 |
 
-GCC and Clang each passed 234 tests locally. The sanitizer run passed 230
-of 233 with the three existing slow code-only RP2040 cases skipped. After
+On the original pre-M7 candidate, GCC and Clang each passed 234 tests locally. The sanitizer
+run passed 230 of 233 with the three existing slow code-only RP2040 cases skipped. After
 the two-master deadline change, 44 targeted sanitizer tests passed with the
 same three skips. All four saved corpora replayed cleanly on that build.
 Both installed C targets passed the external consumer test. Both demos
 ran and the vendor timer built from the extracted Linux archive.
 
+The 1.0.0 build passed the GCC and Clang suites with the M7
+comparisons enabled. The direct-memory differential test now covers M33 and
+M7 as well as M0+ and M4. A targeted M33 test checks the timing of narrow and
+wide conditional branches whose target is the next instruction. The Linux
+TGZ and ZIP archives passed checksum, shared and static consumer tests and
+the M7 mixed workload. Both FreeRTOS demos ran and the timer model built
+from the extracted ZIP.
+
 See [performance and method](PERFORMANCE.md). The earlier timing comparisons
 and the RP2040 exception in [known gaps](#known-gaps) still apply. The
-release excludes M13. The 1.0 tag and public binaries have not been issued.
+[release workflow](../.github/workflows/ci.yml) runs on main. Verify all
+jobs on the candidate commit before tagging it. The 1.0 scope includes
+experimental M7 with the AXI timing gaps tracked under M14.
 
 ## What exists
 
@@ -721,6 +731,16 @@ Where QEMU differs from the architecture, so the generator avoids it:
   `IT` condition. Floating-point instructions go in `IT` blocks only when `FPCA` is set.
 
 ## Performance
+
+For current numbers use [the 1.0 measurements](PERFORMANCE.md). The 1.0
+build keeps each specialised execution loop separate from `advance`
+and moves page misses and decoding out of those loops. Direct memory uses
+constant-width copies for byte, halfword and word accesses. EQ and NE
+branches test the saved zero result directly. The M33 timing path normally
+reuses the resulting PC to determine whether a branch was taken. It still
+evaluates the condition for IT blocks and branches to the next instruction.
+
+### Earlier measurements
 
 `cmake --build --preset gcc --target bench` runs about 135 to 139 million instructions per
 second on the development machine, down from about 145 at milestone 3. The cause is not yet
