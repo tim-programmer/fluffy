@@ -8,6 +8,9 @@ include(GoogleTest)
 add_executable(fluffy_tests
   board_test.cpp config_test.cpp cpu_test.cpp elf_test.cpp fpu_test.cpp gdb_test.cpp hooks_test.cpp
   peripheral_test.cpp system_test.cpp)
+if(FLUFFY_DBT)
+  target_sources(fluffy_tests PRIVATE dbt_test.cpp)
+endif()
 set_target_properties(fluffy_tests PROPERTIES INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo})
 target_link_libraries(fluffy_tests PRIVATE fluffy_board fluffy_host fluffy_options GTest::gtest_main)
 target_compile_definitions(fluffy_tests PRIVATE FLUFFY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

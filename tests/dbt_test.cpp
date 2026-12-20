@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "core/dbt.hpp"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#include "core/cpu.hpp"
+#include "system/system.hpp"
+
+namespace fluffy {
+namespace {
+
+TEST(Dbt, ArithmeticFlagsAndAliasedOperands) {
+  using K = OpKind;
+  std::mt19937 random(707);
+  constexpr std::array<std::uint32_t, 6> edges{0, 1, 2, 0x7fffffff, 0x80000000, 0xffffffff};
+  unsigned budget = 1;
+  for (auto kind : {K::AddReg, K::SubReg, K::CmpReg}) {
+    dbt::Page page(budget);
+    dbt::Page::Ops ops{};
+    ops[0] = {kind, 0, 0, 1};
+    ops[1] = {K::BCond, 0, 0, 0, 6};  // BEQ
+    const dbt::Block* block = nullptr;
+    for (int i = 0; i < 16; ++i) block = page.lookup(ops, 0);
+    ASSERT_NE(block, nullptr);
+    EXPECT_EQ(budget, 0u);
+    for (unsigned i = 0; i < 1024; ++i) {
+      const std::uint32_t a = i < 36 ? edges[i / 6] : static_cast<std::uint32_t>(random());
+      const std::uint32_t b = i < 36 ? edges[i % 6] : static_cast<std::uint32_t>(random());
+      const bool add = kind == K::AddReg;
+      const auto result = add ? a + b : a - b;
+      const auto sa = static_cast<std::int64_t>(static_cast<std::int32_t>(a));
+      const auto sb = static_cast<std::int64_t>(static_cast<std::int32_t>(b));
+      const auto wide = add ? sa + sb : sa - sb;
+      std::array<std::uint32_t, 15> regs{a, b};
+      dbt::Results flags{};
+      EXPECT_EQ(block->run(regs.data(), flags, nullptr), result == 0);
+      EXPECT_EQ(regs[0], kind == K::CmpReg ? a : result);
+      EXPECT_EQ(regs[1], b);
+      EXPECT_EQ(flags.nz, result);
+      EXPECT_EQ(flags.carry, add ? result < a : a >= b);
+      EXPECT_EQ(flags.overflow, wide < INT32_MIN || wide > INT32_MAX);
+    }
+  }
+  EXPECT_EQ(budget, 1u);
+}
+
+TEST(Dbt, BranchUsesLastZeroResultAndRetainsArithmeticOverflow) {
+  // ADDS sets overflow. EORS consumes the ADD result as its second
+  // operand and replaces NZ. A later ADD without S must leave both alone.
+  dbt::Page::Ops ops{};
+  ops[0] = {OpKind::AddImm, 0, 0, 0, 1};
+  ops[1] = {OpKind::Eor, 1, 1, 0};
+  ops[2] = {OpKind::AddHigh, 2, 2, 1};
+  ops[3] = {OpKind::BCond, 0, 0, 0, 6};
+  unsigned budget = 1;
+  dbt::Page page(budget);
+  const dbt::Block* block = nullptr;
+  for (unsigned i = 0; i < 16; ++i) block = page.lookup(ops, 0);
+  ASSERT_NE(block, nullptr);
+  for (unsigned bit : {0u, 1u}) {
+    std::array<std::uint32_t, 15> regs{0x7fffffff, 0x80000000u + bit, 42};
+    dbt::Results flags{};
+    EXPECT_EQ(block->run(regs.data(), flags, nullptr), bit == 0);
+    EXPECT_EQ(regs[1], bit);
+    EXPECT_EQ(regs[2], 42 + bit);
+    EXPECT_EQ(flags.nz, bit);
+    EXPECT_EQ(flags.carry, 0);
+    EXPECT_EQ(flags.overflow, 1);
+  }
+}
+
+TEST(Dbt, RegisterPressureAndSpills) {
+  // Six values remain live across other definitions. The last two
+  // cannot fit in R8-R11 and must be read from the guest register file.
+  dbt::Page::Ops ops{};
+  for (std::uint8_t r = 0; r < 6; ++r) {
+    ops[r] = {OpKind::AddImm, r, r, 0, 1};
+    ops[6 + r] = {OpKind::AddReg, 6, 6, r, 0};
+  }
+  for (std::uint8_t r = 0; r < 4; ++r)
+    ops[12 + r] = {OpKind::SubReg, r, 6, static_cast<std::uint8_t>(r + 2), 0};
+  unsigned budget = 1;
+  dbt::Page page(budget);
+  const dbt::Block* block = nullptr;
+  for (unsigned i = 0; i < 16; ++i) block = page.lookup(ops, 0);
+  ASSERT_NE(block, nullptr);
+  ASSERT_EQ(block->count, 16u);
+  std::array<std::uint32_t, 15> regs{0, 1, 2, 3, 4, 5, 6};
+  dbt::Results flags{};
+  EXPECT_FALSE(block->run(regs.data(), flags, nullptr));
+  const std::array<std::uint32_t, 15> expected{24, 23, 22, 21, 5, 6, 27};
+  EXPECT_EQ(regs, expected);
+  EXPECT_EQ(flags.nz, 21u);
+  EXPECT_EQ(flags.carry, 1);
+  EXPECT_EQ(flags.overflow, 0);
+}
+
+TEST(Dbt, RegisterAllocationMatchesStraightLineArithmetic) {
+  using K = OpKind;
+  constexpr std::array kinds{K::AddReg, K::SubReg, K::And, K::Orr, K::Eor, K::EorShift};
+  std::mt19937 random(812);
+  for (unsigned trial = 0; trial < 256; ++trial) {
+    dbt::Page::Ops ops{};
+    std::array<std::uint32_t, 15> regs{};
+    for (auto& value : regs) value = static_cast<std::uint32_t>(random());
+    auto expected = regs;
+    unsigned count = 0;
+    unsigned half = 0;
+    std::uint32_t nz = 0;
+    const auto reg = [&] { return static_cast<std::uint8_t>(random() % 8); };
+    for (; count < 16; ++count) {
+      const auto kind = count == 0 ? K::AddReg : kinds[random() % kinds.size()];
+      const auto a = reg(), b = reg(), c = reg();
+      const auto x = expected[b], y = expected[c];
+      ops[half++] = {kind, a, b, c, 0};
+      switch (kind) {
+        case K::AddReg:
+          nz = x + y;
+          break;
+        case K::SubReg:
+          nz = x - y;
+          break;
+        case K::And:
+          nz = x & y;
+          break;
+        case K::Orr:
+          nz = x | y;
+          break;
+        case K::Eor:
+          nz = x ^ y;
+          break;
+        case K::EorShift:
+          ops[half - 1] = {kind, a, b, 0, static_cast<unsigned>(c) | (3U << 16)};
+          ++half;
+          expected[a] = x ^ (y << 3);
+          continue;
+        default:
+          FAIL();
+      }
+      expected[a] = nz;
+    }
+    unsigned budget = 1;
+    dbt::Page page(budget);
+    const dbt::Block* block = nullptr;
+    for (unsigned n = 0; n < 16; ++n) block = page.lookup(ops, 0);
+    ASSERT_NE(block, nullptr);
+    ASSERT_EQ(block->count, count);
+    dbt::Results flags{};
+    EXPECT_FALSE(block->run(regs.data(), flags, nullptr));
+    ASSERT_EQ(regs, expected) << "trial " << trial;
+    ASSERT_EQ(flags.nz, nz) << "trial " << trial;
+  }
+}
+
+TEST(Dbt, RejectsPageCrossingAndUnsupportedOperations) {
+  unsigned budget = 1;
+  dbt::Page page(budget);
+  dbt::Page::Ops ops{};
+  ops.back() = {OpKind::AddImm, 0, 0, 0, 1};
+  ops[0] = ops.back();
+  ops[1] = {OpKind::LoadW};
+  ops[2] = {OpKind::MovHigh, 0, 0, 15};
+  ops[3] = ops.back();
+  for (int n = 0; n < 16; ++n) {
+    EXPECT_EQ(page.lookup(ops, 0), nullptr);
+    EXPECT_EQ(page.lookup(ops, 2), nullptr);
+    EXPECT_EQ(page.lookup(ops, static_cast<unsigned>(ops.size() - 1)), nullptr);
+  }
+  EXPECT_EQ(budget, 1u);
+}
+
+TEST(Dbt, HotLoopMatchesTracedInterpreter) {
+  constexpr Addr base = 0x20000000;
+  constexpr std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};
+  // MOVS r0,#0; MOVS r1,#32; ADDS r0,#3; SUBS r1,#1; BNE -8; WFI.
+  constexpr std::array<std::uint16_t, 6> code{0x2000, 0x2120, 0x3003, 0x3901, 0xd1fc, 0xbf30};
+  std::vector<std::uint8_t> image(4096);
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 256, code.data(), sizeof code);
+  Cycle elapsed = 0;
+  std::uint32_t xpsr = 0;
+  for (bool trace : {true, false}) {
+    Cpu cpu({.type = CoreType::CortexM4, .dsp = true, .vector_table = base});
+    System system;
+    const auto port = system.add_master(cpu);
+    system.map(port, base, 4096, system.add_device<Memory>(4096));
+    ASSERT_TRUE(system.debug_write(port, base, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+    if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+    ASSERT_EQ(system.run(1000), StopReason::Asleep);
+    EXPECT_EQ(cpu.reg(0), 96u);
+    EXPECT_EQ(cpu.reg(1), 0u);
+    EXPECT_EQ(cpu.instructions(), 99u);
+    EXPECT_EQ(system.now(), cpu.cycle());
+    if (trace) {
+      elapsed = cpu.cycle();
+      xpsr = cpu.xpsr();
+      EXPECT_EQ(cpu.translated_instructions(), 0u);
+    } else {
+      EXPECT_EQ(cpu.cycle(), elapsed);
+      EXPECT_EQ(cpu.xpsr(), xpsr);
+      EXPECT_GT(cpu.translated_instructions(), 60u);
+    }
+  }
+}
+
+class DbtWord : public ::testing::Test {
+ protected:
+  static constexpr Addr base = 0x20000000;
+  static constexpr Addr data = base + 0x800;
+  Cpu cpu{CoreConfig{.type = CoreType::CortexM4, .dsp = true, .vector_table = base}};
+  System system;
+  PortId port = system.add_master(cpu);
+
+  void SetUp() override {
+    auto& ram = system.add_device<Memory>(4096);
+    system.map(port, base, 4096, ram);
+    system.map(port, base + 4096, 4096, ram);
+    system.map(port, base + 12288, 4096, system.add_device<Memory>(4096), 0, kPermitRead);
+    // LDR r1,=data; MOVS r0,#32; loop: LDR r2,[r1]; ADDS r2,#3;
+    // STR r2,[r1]; SUBS r0,#1; BNE loop; WFI.
+    constexpr std::array<std::uint16_t, 8> code{0x4904, 0x2020, 0x680a, 0x3203,
+                                                0x600a, 0x3801, 0xd1fa, 0xbf30};
+    constexpr std::array<std::uint32_t, 4> vectors{base + 4096, base + 257, 0, base + 0x181};
+    std::vector<std::uint8_t> image(4096);
+    std::memcpy(image.data(), vectors.data(), sizeof vectors);
+    std::memcpy(image.data() + 0x100, code.data(), sizeof code);
+    std::memcpy(image.data() + 0x114, &data, sizeof data);
+    image[0x180] = 0x30;  // HardFault: WFI
+    image[0x181] = 0xbf;
+    ASSERT_TRUE(system.debug_write(port, base, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+  }
+
+  void warm() {
+    ASSERT_EQ(system.run(110), StopReason::Limit);
+    while (system.now() < 130 && cpu.reg(15) != base + 0x104)
+      ASSERT_EQ(system.run(system.now() + 1), StopReason::Limit);
+    ASSERT_EQ(cpu.reg(15), base + 0x104);
+    ASSERT_GT(cpu.translated_words(), 0u);
+  }
+
+  std::uint32_t word(Addr addr) {
+    std::array<std::uint8_t, 4> bytes{};
+    EXPECT_TRUE(system.debug_read(port, addr, bytes));
+    std::uint32_t value;
+    std::memcpy(&value, bytes.data(), sizeof value);
+    return value;
+  }
+};
+
+TEST_F(DbtWord, NativeLoadStoreAndVersion) {
+  auto window = system.direct_memory(port).window(data);
+  const auto version = window.versions[2];
+  ASSERT_EQ(system.run(1000), StopReason::Asleep);
+  EXPECT_EQ(cpu.translated_words(), 50u);
+  EXPECT_EQ(word(data), 96u);
+  EXPECT_EQ(window.versions[2], version + 32);
+  EXPECT_EQ(cpu.instructions(), 163u);
+}
+
+TEST_F(DbtWord, WatchpointAfterWarmup) {
+  ASSERT_NO_FATAL_FAILURE(warm());
+  const auto before = cpu.translated_words();
+  const auto value = word(data);
+  cpu.add_watchpoint(data, 4, Cpu::Watch::Write);
+  EXPECT_EQ(system.run(1000), StopReason::Stopped);
+  EXPECT_EQ(cpu.halt_reason(), Cpu::HaltReason::Watchpoint);
+  EXPECT_EQ(cpu.watched_address(), data);
+  EXPECT_EQ(cpu.translated_words(), before);
+  EXPECT_EQ(word(data), value + 3);
+}
+
+TEST_F(DbtWord, UnalignedAddressAfterWarmup) {
+  ASSERT_NO_FATAL_FAILURE(warm());
+  const auto before = cpu.translated_words();
+  const auto remaining = cpu.reg(0);
+  cpu.set_reg(1, data + 9);
+  ASSERT_EQ(system.run(1000), StopReason::Asleep);
+  EXPECT_EQ(cpu.translated_words(), before);
+  EXPECT_EQ(word(data + 9), remaining * 3);
+}
+
+TEST_F(DbtWord, WaitStatesAfterWarmup) {
+  ASSERT_NO_FATAL_FAILURE(warm());
+  const auto before = cpu.translated_words();
+  const auto remaining = cpu.reg(0);
+  system.map(port, base + 8192, 4096,
+             system.add_device<Memory>(4096, Memory::Options{.wait_states = 2}));
+  cpu.set_reg(1, base + 8192);
+  ASSERT_EQ(system.run(1000), StopReason::Asleep);
+  EXPECT_EQ(cpu.translated_words(), before);
+  EXPECT_EQ(word(base + 8192), remaining * 3);
+}
+
+TEST_F(DbtWord, ReadOnlyStoreFaultsAfterWarmup) {
+  ASSERT_NO_FATAL_FAILURE(warm());
+  const auto before = cpu.translated_words();
+  cpu.set_reg(1, base + 12288);
+  ASSERT_EQ(system.run(1000), StopReason::Asleep);
+  EXPECT_EQ(cpu.xpsr() & 511, 3u);
+  EXPECT_EQ(cpu.translated_words(), before);
+  EXPECT_EQ(word(base + 12288), 0u);
+}
+
+TEST_F(DbtWord, BusyBankDelaysLoad) {
+  ASSERT_NO_FATAL_FAILURE(warm());
+  const auto before = cpu.translated_words();
+  const auto value = word(data);
+  auto window = system.direct_memory(port).window(data);
+  window.arbiter(data - window.base).free_at = system.now() + 12;
+  ASSERT_EQ(system.run(system.now() + 9), StopReason::Limit);
+  EXPECT_EQ(cpu.translated_words(), before);
+  EXPECT_EQ(word(data), value);
+  ASSERT_EQ(system.run(1000), StopReason::Asleep);
+  EXPECT_EQ(word(data), 96u);
+}
+
+TEST_F(DbtWord, NativeStoreChangesBranchThroughAlias) {
+  ASSERT_NO_FATAL_FAILURE(warm());
+  const auto before = cpu.translated_words();
+  // Increment BNE's offset by three halfwords through a second mapping.
+  // The next fetch must see a branch to SUBS, skipping all later stores.
+  cpu.set_reg(1, base + 4096 + 0x10c);
+  ASSERT_EQ(system.run(1000), StopReason::Asleep);
+  EXPECT_EQ(cpu.translated_words(), before + 2);
+  EXPECT_EQ(word(base + 0x10c), 0xbf30d1fdu);
+  EXPECT_EQ(cpu.reg(0), 0u);
+}
+
+TEST(Dbt, StoreCannotUseStaleIndex) {
+  dbt::Page::Ops ops{};
+  ops[0] = {OpKind::AddImm, 1, 1, 0, 4};
+  ops[1] = {OpKind::AddImm, 2, 2, 0, 8};
+  ops[2] = {OpKind::StoreReg, 0, 1, 4, 2};
+  unsigned budget = 1;
+  dbt::Page page(budget);
+  const dbt::Block* block = nullptr;
+  for (unsigned i = 0; i < 16; ++i) block = page.lookup(ops, 0);
+  ASSERT_NE(block, nullptr);
+  EXPECT_EQ(block->count, 2u);
+  EXPECT_FALSE(block->store);
+}
+}  // namespace
+}  // namespace fluffy

@@ -3,7 +3,7 @@
 What exists today, and where it differs from [DESIGN.md](DESIGN.md). Update this with
 every change that affects behaviour, structure, accuracy or known gaps.
 
-Last updated: 2026-12-20
+Last updated: 2026-12-21
 
 ## Status
 
@@ -24,6 +24,69 @@ Last updated: 2026-12-20
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
 | M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. Mixed benchmark now reproducible on silicon and in Fluffy. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
+| M16 Dynamic binary translation | In progress. The experimental Linux x86-64 backend runs selected M4 register operations, branches and SRAM word transfers. See [dynamic translation](#cortex-m4-dynamic-translation). |
+
+## Cortex-M4 dynamic translation
+
+The optional `FLUFFY_DBT` CMake setting enables an experimental M4 engine
+in the CLI and libraries on Linux x86-64. It defaults to off. The M0+,
+M33 and M7 continue to use their existing interpreters. See
+[performance and build instructions](PERFORMANCE.md#cortex-m4-dynamic-translation).
+
+On the eighth visit to a halfword address in the fast M4 path, the CPU
+tries to translate a run of two to sixteen already decoded instructions
+within the current 1 KiB code page. The front end in `src/core/dbt.cpp`
+lowers a subset of moves, arithmetic, compares, logical operations,
+shifted XOR and bitfield extraction to register operations. A narrow B,
+BEQ or BNE can finish a block. Conditional branches require flags set
+within the block. The emitter in `src/core/dbt_x64.cpp` produces a native
+function that updates the register file and returns flags and a branch
+decision. All branch targets stay in guest space. The emitter reuses
+the previous result in EAX where possible, keeps the value used by a
+conditional branch in ECX and writes only the last live NZ and CV
+results. These pairs can come from different instructions.
+
+Within each block, the emitter assigns repeated input values and
+intermediate results to R8D through R11D. A slot becomes available
+after its last read. The emitter skips stores of overwritten values
+unless a later read needs the value and no slot is available. In that
+case the guest register file serves as spill storage. All final values
+are written back by block exit. Allocation adds no per-core state.
+
+Each CPU has a budget of 256 live translations. Each uses one 4 KiB
+mapping, writable during emission and read-only executable afterwards.
+The cache releases mappings on decode-page replacement or refresh.
+Unavailable executable mappings, unsupported starts and exhausted budgets
+fall back to interpretation. A failed start is retried only after page
+refresh. Cold code, code hooks, breakpoints and undecoded slots terminate
+translation. The interpreter handles IT blocks, tracing, stepping,
+instruction limits, timed fetches, MPU-enabled execution, DSP, floating
+point and exceptions.
+
+A block can start with a word load and end with a word store. If both
+are present they use the same address and have at least one intervening
+register operation. A store ends its block even when the following
+instruction is already decoded. The translator checks that earlier
+operations cannot change the base or index used for a store. PC, SP,
+writeback and privilege overrides are excluded.
+
+At entry the CPU resolves the address using the current registers.
+Only aligned 32-bit transfers in 0x20000000–0x21ffffff with a direct
+data window, appropriate permissions, a free bank and zero wait states
+can run natively. Watchpoints, pipelined memory accesses and failed
+checks use the interpreter. The emitter receives a checked pointer
+for this invocation only. The CPU records the bus grant and increments
+the written page's version. A write through an alias of the current
+code page forces a fresh fetch before the next instruction.
+
+The regular M4 pipeline model applies first-instruction alignment and
+overlap. The CPU enters native code only with enough time before the next
+interrupt and scheduler horizon for the whole run plus a possible branch
+refill. Each instruction costs one cycle plus one data cycle per word
+transfer. The CPU records the final instruction and its timing for subsequent
+IT folding and branch refill logic. Native code cannot call a device or
+change interrupt state. Additional transfer sizes and addressing modes,
+block chaining and other host architectures remain open.
 
 ## Cortex-M7 bring-up
 

@@ -19,6 +19,10 @@
 
 namespace fluffy {
 
+namespace dbt {
+struct Block;
+}
+
 namespace m7 {
 struct Issue;
 }
@@ -98,6 +102,10 @@ class Cpu final : public Master {
     return phase_ == Phase::Sleeping || phase_ == Phase::WaitingEvent;
   }
   [[nodiscard]] std::uint64_t instructions() const { return instructions_; }
+#ifdef FLUFFY_DBT
+  [[nodiscard]] std::uint64_t translated_words() const { return translated_words_; }
+  [[nodiscard]] std::uint64_t translated_instructions() const { return translated_; }
+#endif
   [[nodiscard]] Cycle cycle() const { return t_; }
 
   // --- For a debugger ---
@@ -324,6 +332,9 @@ class Cpu final : public Master {
   };
 
   struct CodePage;
+#ifdef FLUFFY_DBT
+  bool run_native(const dbt::Block& block, Cycle start);
+#endif
 
   // Execution.
   // `M33` times instructions as the Cortex-M33 does, and `Secure` checks the Security
@@ -823,6 +834,11 @@ class Cpu final : public Master {
 
   // Caches.
   std::array<DirectWindow, 8> windows_{};  // By the top three address bits.
+#ifdef FLUFFY_DBT
+  unsigned native_budget_ = 256;  // Live mappings. Must outlive pages_.
+  std::uint64_t translated_ = 0;
+  std::uint64_t translated_words_ = 0;
+#endif
   std::vector<std::unique_ptr<CodePage>> pages_;
   CodePage* page_ = nullptr;  // The page being executed, if known to be current.
   Op uncached_op_;

@@ -155,3 +155,28 @@ Record hardware cycle comparisons and document remaining timing gaps. A
 second RV32 profile runs a matching firmware build with a different extension
 set. Disabled instructions raise illegal-instruction traps. A sample vendor
 extension adds an instruction without changing the base decoder.
+
+## M16: Dynamic binary translation
+
+Start with Cortex-M4 on Linux x86-64. Keep the interpreter as the
+reference and as the fallback for unsupported operations and hosts.
+
+1. Define a small register-based intermediate representation, emit native
+   code and bound the translation cache. Invalidate it with the decode cache.
+2. Translate integer operations and branches. Compare architectural
+   state, guest instructions and guest cycles with the interpreter.
+3. Preserve interrupt timing, scheduler deadlines, debugging, code hooks
+   and visibility of code writes from every master.
+4. Add eligible direct memory accesses with correct permissions, timing,
+   watchpoints, bus arbitration and restart behavior.
+5. Expand DSP and floating-point coverage and profile the resulting system.
+
+**Exit:** Both engines pass the architectural and timing suites. Differential
+tests agree at scheduler and interrupt boundaries, including after code
+changes. Measure five alternating runs of the M4 mixed ELF on the reference
+Ryzen 5 5600X, including initial translation. Target 200 guest MIPS with
+identical instruction counts, cycle totals, return value and RAM digest.
+Report the results for MPU-enabled, memory, DSP and floating-point workloads
+separately before considering wider deployment.
+
+See the [M16 experiment plan and speed targets](PERFORMANCE.md#m16-future-experiments-and-speed-targets) for the next profiling and optimisation steps.

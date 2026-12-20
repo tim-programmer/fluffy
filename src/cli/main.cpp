@@ -286,6 +286,18 @@ int run(const Options& options) {
     std::fprintf(stderr, "%llu instructions, %llu cycles, %.1f million instructions per second\n",
                  static_cast<unsigned long long>(instructions),
                  static_cast<unsigned long long>(board.system().now()), mips);
+#ifdef FLUFFY_DBT
+    for (unsigned i = 0; i < board.cores(); ++i) {
+      const auto& core = board.cpu(i);
+      if (core.config().type == CoreType::CortexM4) {
+        std::fprintf(stderr,
+                     "core %u translated %llu of %llu guest instructions (%llu word transfers)\n",
+                     i, static_cast<unsigned long long>(core.translated_instructions()),
+                     static_cast<unsigned long long>(core.instructions()),
+                     static_cast<unsigned long long>(core.translated_words()));
+      }
+    }
+#endif
   }
   if (reason == RunEnd::Timeout) {
     std::fprintf(stderr, "fluffy: host timeout at pc 0x%08X\n", cpu.reg(15));

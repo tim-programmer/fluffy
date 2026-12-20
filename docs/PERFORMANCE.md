@@ -487,3 +487,414 @@ refills and load overlap. Exercise breakpoints, hook changes, IT folding,
 code writes by the CPU and other masters, page crossings, and MPU or
 privilege changes. Block metadata must follow decoded-page invalidation,
 and a fault or bus wait must preserve the exact restart PC and cycle.
+
+## Cortex-M4 instruction fusion experiment
+
+An instrumented run at `2ad6f95` counted consecutive decoded operations
+in the mixed workload. Of 25,355,010 narrow conditional branches,
+23,475,592 (92.6%) immediately followed one of four operation kinds.
+
+| Preceding operation | Conditional branches |
+|---|---:|
+| Shifted XOR | 8,192,000 |
+| Register compare | 7,711,620 |
+| DSP multiply | 4,096,000 |
+| Wide immediate add | 3,475,972 |
+
+These are dynamic counts before checking eligibility. Some first
+instructions leave the flags unchanged, so the branch must read the
+architectural flags even when an earlier instruction produced them.
+
+Three prototypes executed a second operation without returning to the
+top of the interpreter loop. Each retained separate guest instruction
+counts, PC updates and cycle charges. They required a decoded successor
+on the same page, outside IT blocks, with the MPU disabled, no hook on
+the first operation and time remaining before the scheduler horizon and
+next interrupt. A breakpoint or hook marker on the second operation
+prevented a match. Tracing and stepping used the ordinary interpreter.
+
+* **Branch** checked the four preceding operations above for a following
+  narrow conditional branch.
+* **Multiple pairs** also considered narrow immediate adds and signed
+  bitfield extracts as first operations, and AND and wide immediate
+  compares as successors. The mixed image executed 8,192,000 SBFX/AND
+  pairs and 4,096,000 ADD/CMP.W pairs.
+* **Inline** moved the checks into selected instruction handlers and
+  reused the main loop's timing bookkeeping for the second operation.
+  This variant also considered unsigned bitfield extraction.
+
+The table reports median MIPS for five alternating runs pinned to CPU 3.
+The baseline and prototypes use the same GCC and LTO settings. The last
+two Fluffy columns use the same PGO training workloads. Compare each
+prototype with the baseline in its own build configuration.
+
+| Workload | Baseline | Branch | Multiple pairs | Inline | PGO baseline | PGO branch | Unicorn |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mixed integer | 83.54 | 88.67 | 85.05 | 93.58 | 97.48 | 100.34 | 324.83 |
+| ALU and branches | 92.51 | 93.34 | 90.73 | 89.85 | 107.92 | 107.29 | 1,260.84 |
+| Scattered memory | 97.23 | 95.53 | 89.86 | 87.85 | 107.62 | 100.57 | 220.98 |
+| DSP multiply-accumulate | 97.77 | 95.56 | 95.37 | 91.30 | 119.45 | 111.92 | 603.97 |
+| Floating point | 28.29 | 28.43 | 28.39 | 28.46 | 33.01 | 32.70 | 212.36 |
+
+Inline fusion improved mixed throughput by 12.0% but slowed scattered
+memory by 9.6% and DSP by 6.6%. The two latter kernels contain no
+matching pairs in their steady-state loops. They still pay for checking
+possible matches. Compiler code layout may also affect the results.
+Host speeds varied between sessions, including for Unicorn, so the
+earlier cached block measurements are unsuitable as a baseline here.
+
+A separate PGO comparison included the inline variant. It used the
+same training inputs and five alternating runs of the three builds.
+
+| Workload | PGO baseline | PGO branch | PGO inline | Unicorn |
+|---|---:|---:|---:|---:|
+| Mixed integer | 101.80 | 106.35 | 110.04 | 346.72 |
+| ALU and branches | 120.96 | 114.86 | 115.04 | 1,369.07 |
+| Scattered memory | 111.68 | 105.76 | 107.70 | 233.63 |
+| DSP multiply-accumulate | 124.75 | 119.14 | 121.94 | 660.66 |
+| Floating point | 36.42 | 35.54 | 36.13 | 235.75 |
+
+The PGO inline variant gained 8.1% on mixed code. Its ALU, memory
+and DSP throughput fell by 4.9%, 3.6% and 2.3% respectively. The
+floating-point difference was under 1%. These results do not justify
+enabling fusion by default. A future implementation could identify
+matching pairs when a code page warms up, then measure whether the
+saved lookups outweigh the extra cache storage and invalidation work.
+
+### Checks for instruction fusion
+
+All candidates matched Fluffy's instruction and cycle totals on each
+of the five workloads. Return values and RAM digests matched Unicorn.
+
+The separate `bench/compare-m4-boundaries.py` check runs a short loop
+from a fresh system at every possible cycle limit through sleep. It
+raises IRQ 0 at the limit, drops the line five cycles later and runs
+to WFI. It compares R0 through R15, xPSR, the stop reason, cycle count,
+instruction count and bus access count at each stop. Five additional
+placements add IT and move the loop across a decode page boundary.
+The check also installs a code hook at either instruction of each of
+six pairs after warming the cache, removes the hook, and replaces the
+loop branch with a NOP.
+
+The three ordinary prototypes and both PGO prototypes matched the
+baseline at all 2,725 cycle limits and in all 12 hook cases. Both PGO
+prototypes also passed 123 CLI and shared-library regression tests. These
+checks cover the test loop and leave other firmware and timing
+interactions to the wider regression suite.
+
+Run the check with Python, pyelftools and GNU Arm Embedded binutils.
+Pass the baseline shared library first and one or more candidate
+libraries afterwards. For example, compare the standard and PGO builds
+from the repository root with the following command.
+
+```sh
+python3 bench/compare-m4-boundaries.py build/gcc/libfluffy.so build/pgo/build/libfluffy.so
+```
+
+## Cortex-M4 fusion in the decode cache
+
+The mixed profile contained 35,763,592 adjacent pairs matching the
+inline prototype's rules, out of 131,877,722 instructions. This is an
+upper bound of 27.1% fewer trips through the instruction loop. A pair
+is eligible only after both instructions have been decoded and the
+execution conditions allow both to run.
+
+Three experimental builds at `2ad6f95` stored the second operation's
+kind alongside the first instruction in the code page. Decoding an
+instruction checked for a match at its own address and at the preceding
+two halfword addresses. This handles both decode orders and both Thumb
+widths. The link stays within one page, expires with the decoded
+operations and leaves both instructions individually addressable.
+The additional array costs 512 bytes per allocated 1 KiB code page,
+up to 512 KiB per CPU at the 1,024-page cache limit. The experimental
+layout reserves this space on all core types. Only M4 uses the links.
+
+* **Late lookup** reads the link in eligible instruction handlers.
+* **Fetch lookup** reads it alongside the decoded instruction on a cache
+  hit and passes it to the handlers. Decode misses run individually.
+* **Loop dispatch** reads the link at fetch and executes the second
+  instruction in the main loop after the first handler returns.
+
+Each version retains the execution-time checks for MPU enablement,
+IT state, scheduler horizon and interrupt readiness. The debugger
+and trace paths continue to run instructions individually.
+
+### Ordinary builds
+
+Each table reports median MIPS from five alternating runs pinned to
+logical CPU 3. Compare within rows, since host throughput varied between
+runs. The inline column uses the earlier runtime pair matching code.
+
+| Workload | Baseline | Inline | Late lookup | Fetch lookup | Unicorn |
+|---|---:|---:|---:|---:|---:|
+| Mixed integer | 88.31 | 101.45 | 100.90 | 101.37 | 342.45 |
+| ALU and branches | 96.99 | 92.65 | 97.93 | 98.19 | 1,284.54 |
+| Scattered memory | 103.50 | 95.43 | 97.55 | 103.07 | 239.57 |
+| DSP multiply-accumulate | 104.25 | 96.60 | 104.89 | 104.61 | 625.56 |
+| Floating point | 29.84 | 29.84 | 30.75 | 30.40 | 232.47 |
+
+A repeat compared fetch lookup with the simpler loop dispatch variant.
+
+| Workload | Baseline | Fetch lookup | Loop dispatch | Unicorn |
+|---|---:|---:|---:|---:|
+| Mixed integer | 92.86 | 100.73 | 103.03 | 348.18 |
+| ALU and branches | 92.60 | 96.68 | 95.62 | 1,299.61 |
+| Scattered memory | 98.13 | 96.66 | 96.35 | 227.54 |
+| DSP multiply-accumulate | 104.33 | 101.48 | 98.67 | 629.87 |
+| Floating point | 31.08 | 31.60 | 31.67 | 244.29 |
+
+Fetch lookup improved mixed throughput by 14.8% and 8.5% in the two
+comparisons. It reduced the memory and DSP penalties observed with
+inline matching, although in the repeat those kernels still lost
+1.5% and 2.7% against the baseline. Loop dispatch gave the highest
+mixed rate in the repeat and lost 5.4% on DSP. Fetch lookup was
+selected for further testing.
+
+### Profile-guided builds
+
+| Workload | PGO baseline | PGO inline | PGO fetch lookup | Unicorn |
+|---|---:|---:|---:|---:|
+| Mixed integer | 99.47 | 111.53 | 112.81 | 341.82 |
+| ALU and branches | 108.03 | 105.83 | 110.90 | 1,218.94 |
+| Scattered memory | 109.80 | 105.29 | 108.50 | 234.94 |
+| DSP multiply-accumulate | 125.85 | 115.30 | 118.78 | 621.67 |
+| Floating point | 36.93 | 36.97 | 36.64 | 243.37 |
+
+The fetch variant gained 13.4% over the PGO baseline on mixed code,
+including a 1.1% gain over inline matching. It lost 5.6% against the
+baseline on DSP and 1.2% on memory. With the MPU enabled, five
+alternating runs of the mixed MPU image measured 75.48 MIPS on the
+PGO baseline and 77.32 MIPS with fetch lookup. The samples overlapped
+and fusion was disabled by the MPU, so these runs show no clear MPU
+speedup. Both executed 131,877,737 instructions in 169,707,734 cycles.
+
+All three prototypes passed the boundary and hook checks. The fetch
+variant also passed the full 287-test GCC suite, the 123 PGO CLI and
+shared-library tests and the boundary checks with PGO. Benchmark return
+values, RAM digests and Fluffy instruction and cycle totals matched.
+
+Fusion remains experimental. The mixed gain merits further work, but
+the DSP regression and per-page memory cost make this layout unsuitable
+as a default. A smaller M4-only table allocated on the first matching
+pair would avoid allocating storage on other cores and on pages without
+matches. Its extra indirection would need benchmarking.
+
+## Cortex-M4 dynamic translation
+
+M16 starts with an opt-in Linux x86-64 backend. The first implementation
+translates selected register operations and branches within a single
+decode page. See [AS-BUILT.md](AS-BUILT.md#cortex-m4-dynamic-translation)
+for eligibility, timing and cache limits.
+
+### Build and compare
+
+Use a separate build directory for each configuration. The following
+commands assume the GCC preset and firmware test dependencies are
+available. The comparison scripts use pyelftools. The speed comparison
+also needs Unicorn 2.1.4.
+
+```sh
+cmake --preset gcc
+cmake --build --preset gcc -j6
+cmake --preset gcc -B build/dbt -DFLUFFY_DBT=ON
+cmake --build build/dbt -j6
+ctest --test-dir build/dbt -j6 --output-on-failure
+build/dbt/fluffy run --stats --core cortex-m4 build/dbt/tests/mixed_m4.elf
+python3 bench/compare-m4-boundaries.py build/gcc/libfluffy.so build/dbt/libfluffy.so
+taskset -c 3 python3 bench/compare-unicorn.py build/gcc/libfluffy.so build/dbt/libfluffy.so
+```
+
+The DBT build adds a line to `--stats` for each M4 core showing the
+number of guest instructions executed in native blocks and the number
+of native word transfers. The boundary
+comparison also replaces a branch with a NOP after 210 cycles without
+installing hooks, so only the host write invalidates the cached code.
+The test with hooks attaches them after 180 cycles to allow translations
+to warm up.
+
+### Initial register-only measurements
+
+The direct ELF comparison uses the same GCC, LTO, pinned host CPU and
+five alternating runs described above, without PGO. Both engines start
+cold. Native code generation is included in the elapsed times.
+
+| Workload | Interpreter MIPS | DBT MIPS | Change | Unicorn MIPS |
+|---|---:|---:|---:|---:|
+| Mixed integer | 88.55 | 107.12 | +21.0% | 340.45 |
+| ALU and branches | 101.69 | 106.90 | +5.1% | 1,355.97 |
+| Scattered memory | 100.37 | 126.96 | +26.5% | 235.30 |
+| DSP multiply-accumulate | 108.07 | 120.96 | +11.9% | 646.60 |
+| Floating point | 30.85 | 30.10 | −2.4% | 244.16 |
+| Mixed with MPU | 65.95 | 62.08 | −5.9% | — |
+
+On the mixed image, both Fluffy builds retired 131,877,722 instructions
+in 169,707,716 cycles. Median host time fell from 1.489293 to 1.231110
+seconds. The M16 target of 200 MIPS remains open. The memory and DSP
+kernels benefit from translated register operations around the loads,
+stores and multiplies. That initial build interpreted the memory accesses and DSP multiplies. Floating point and MPU-enabled execution remain areas to
+profile for overhead in the fallback path. The MPU comparison runs
+only in Fluffy because it requires the system MPU.
+
+Separate CLI runs include firmware startup. The mixed workload used
+native code for 72,831,314 of 131,882,661 instructions (55.2%). The
+combined kernel image used it for 56,005,732 of 108,014,396 (51.9%).
+The MPU image translated just 1,025 of 131,882,676 instructions, with
+the fast path unavailable once the MPU was enabled.
+
+The enabled GCC build passed all 290 tests and the Clang sanitizer
+build passed 22 focused CPU and translation tests. The ordinary and
+DBT shared libraries matched at 2,725 cycle limits, 12 hook sites and
+the independent warm-code replacement check. Generated machine code
+itself is outside compiler sanitizer instrumentation.
+
+### Native SRAM words and register reuse
+
+The next M16 build adds guarded word transfers to the translator and
+reuses register results in the x86-64 emitter. A separate five-run
+comparison of the word-transfer build before and after register reuse
+and flag-store elimination measured 113.40 and 118.39 MIPS respectively
+on the mixed workload.
+
+The table compares the ordinary interpreter, the initial translator,
+and the updated translator in the same five-run session. The settings
+match the initial comparison. Each column includes cold startup of the
+execution loop. All Fluffy instruction and cycle counts matched across
+builds. The return values and RAM digests matched Unicorn on the five
+workloads run on both engines.
+
+| Workload | Interpreter MIPS | Register-only DBT | Updated DBT | Unicorn MIPS |
+|---|---:|---:|---:|---:|
+| Mixed integer | 93.75 | 110.73 | 122.81 | 351.13 |
+| ALU and branches | 102.86 | 120.31 | 124.15 | 1,371.86 |
+| Scattered memory | 107.63 | 143.08 | 275.19 | 246.22 |
+| DSP multiply-accumulate | 113.55 | 123.89 | 133.67 | 664.43 |
+| Floating point | 32.15 | 30.49 | 30.38 | 248.23 |
+| Mixed with MPU | 67.93 | 62.08 | 67.82 | — |
+
+Mixed throughput increased 10.9% over register-only DBT and 31.0% over
+the interpreter. The scattered memory loop loads and stores the same
+word with register arithmetic between them. This matches the native
+transfer path particularly well and ran 11.8% faster than Unicorn in
+this session. Unicorn remained 2.86 times faster on mixed code. The
+floating-point workload was 5.5% slower than the interpreter, while
+the MPU-enabled results were within 0.2% of the interpreter.
+
+With firmware startup included, the mixed CLI run translated 81,594,441
+of 131,882,661 instructions (61.9%), including 6,050,326 native word
+transfers. The combined kernel image executed 7,999,986 native word
+transfers. The MPU image executed none.
+
+The updated GCC build passed 299 tests. Clang with address and undefined
+behaviour sanitizers passed 31 focused CPU and translation tests. A new
+load/add/store loop in the boundary comparison adds 472 cycle limits,
+bringing the total to 3,197. The harness compares the SRAM word as well
+as the registers, status flags, stop reason, counters and timing. Unit
+tests cover bank contention, wait states, watchpoints, read-only faults,
+unaligned accesses and a guest store that modifies an upcoming branch
+through a second mapping of the same page.
+
+### Block-local register allocation
+
+The baseline here is the preceding SRAM translator with EAX forwarding
+and redundant flag stores removed. The new emitter uses R8D through R11D
+for repeated inputs and live intermediate results. It can omit a store
+when the block overwrites a result before exit.
+
+A temporary instrumented build counted register-file memory operands
+in both versions of each native block, weighted by its execution count.
+Reads include input preloads and arithmetic with a memory operand.
+The counts exclude guest SRAM, flags, dispatch and interpreter work.
+They measure generated accesses to the guest register array. They cannot
+tell us how many accesses missed the host cache or reached DRAM.
+
+| Workload | Reads before → after | Stores before → after | Total reduction |
+|---|---:|---:|---:|
+| Mixed integer | 77,546,110 → 53,325,563 | 56,793,398 → 46,551,433 | 25.7% |
+| ALU and branches | 19,999,965 → 15,999,972 | 7,999,986 → 7,999,986 | 14.3% |
+| Scattered memory | 44,004,005 → 20,004,047 | 27,999,951 → 19,999,965 | 44.4% |
+| DSP multiply-accumulate | 15,999,972 → 11,999,979 | 7,999,986 → 7,999,986 | 16.7% |
+
+Two timing comparisons used the direct ELF harness on a pinned CPU.
+The first selected either emitter inside one library at translation
+time to keep the surrounding interpreter identical. The second compared
+independently built libraries and Unicorn. Values are median guest MIPS
+from six alternating runs for the first comparison and five for the second.
+
+| Workload | Same library before → after | Separate builds before → after | Unicorn |
+|---|---:|---:|---:|
+| Mixed integer | 105.53 → 109.31 | 113.59 → 113.30 | 326.32 |
+| ALU and branches | 111.10 → 111.65 | 110.20 → 109.38 | 1,189.54 |
+| Scattered memory | 257.85 → 262.06 | 246.75 → 254.93 | 215.99 |
+| DSP multiply-accumulate | 119.91 → 120.01 | 120.05 → 111.18 | 593.42 |
+| Floating point | 28.26 → 28.29 | 26.68 → 28.02 | 214.31 |
+
+Mixed code saved 34,462,512 register-array accesses across 23,878,059
+native block executions, about 1.44 per block. Mixed throughput rose
+3.6% in one comparison and fell 0.3% in the other. Scattered memory
+improved in both (+1.6% and +3.3%). The separate builds showed a 7.4%
+DSP regression that needs a repeat on an idle host. The floating-point
+kernel ran entirely interpreted and still varied by 5.0% between builds.
+These runs establish fewer register accesses but leave the overall speed
+benefit uncertain.
+
+The GCC build passed 301 tests and Clang sanitizers passed 33 focused
+tests. New cases exercise six simultaneously live values and compare
+256 generated arithmetic blocks against scalar results. The interpreter
+and both DBT versions agreed at 3,197 cycle limits, 12 hook sites and
+the independent code replacement check.
+
+### M16 future experiments and speed targets
+
+At 113.30 MIPS the mixed workload takes 1.164 seconds. Reaching 200 MIPS
+for 131,877,722 instructions requires 0.659 seconds, about 43% less host
+time. Use the following order until a profile suggests a better one.
+
+1. **Measure where blocks end.** In a profiling build, record a histogram
+   of executed block lengths, the next guest opcode after each exit, and
+   the fraction of exits followed immediately by another native block.
+   Count failed lookups separately from deadline, pending timing and
+   memory guard failures in `Cpu::run_native`. Rank causes by dynamic
+   frequency and sample host time in dispatch, translation and fallback.
+   Remove counters from timed builds. A high frequency alone does not
+   establish that a check is expensive.
+2. **Reduce dispatch for hot successors.** If native blocks frequently
+   follow one another, try a cached same-page successor index for one
+   common fall-through or taken edge. Start with register-only blocks.
+   Recheck the page version, hooks, pending M4 timing, interrupt and
+   scheduler horizon before each successor. Fall back on a mismatch.
+   Measure dispatches per guest instruction and mixed MIPS. Test code
+   replacement through aliases and IRQ arrival at each edge.
+3. **Extend the common short blocks.** If unsupported opcodes dominate,
+   implement the highest-frequency safe integer operation first. Measure
+   native coverage and average block length. For DSP, isolate multiply
+   and accumulate forms and test signed results, overflow and any Q flag
+   effects against the interpreter. For SRAM, profile rejected word
+   transfers before widening access. Preserve bank timing, permissions,
+   watchpoints and store invalidation.
+4. **Test the allocator independently.** Compare EAX forwarding alone,
+   result caching and input caching in one binary. Track spills, moves,
+   generated bytes and register-array operands per executed block.
+   Try loading repeated inputs on first use so they occupy slots for
+   less time. Prioritise this if longer blocks show frequent spills.
+   Repeat the DSP comparison before expanding the allocator.
+5. **Profile workloads that stay interpreted.** Measure lookup overhead
+   on floating-point code and permission checks with the MPU enabled.
+   Compare DBT on and off. Try skipping repeated translation attempts
+   for unsupported sequences if the profile shows wasted work. Keep
+   MPU checks active and verify permission changes and fault addresses.
+   Treat native FP as a separate experiment requiring FPSCR, rounding,
+   NaN and exception tests.
+
+For each experiment, change one variable and follow the build and
+comparison procedure above. Include cold translation in five alternating
+pinned runs on the reference Ryzen 5 5600X. Save individual times, medians,
+compiler options and the baseline revision. Repeat on an idle host if the
+gain is within run-to-run variation or reverses between builds. Report
+mixed, ALU, memory, DSP, FP and MPU results separately. Use Unicorn for
+throughput context and Fluffy's interpreter for architectural comparisons.
+
+Keep a speed change only when the improvement repeats on its intended
+workload and other regressions are understood. Require identical guest
+instruction and cycle totals, return values and RAM digests. Run the
+boundary harness, full suite and focused sanitizers before combining
+experiments. Leave DBT opt-in while the M16 exit criteria remain open.

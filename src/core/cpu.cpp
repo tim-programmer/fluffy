@@ -16,6 +16,9 @@
 #include <utility>
 
 #include "core/arm_shift.hpp"
+#ifdef FLUFFY_DBT
+#include "core/dbt.hpp"
+#endif
 #include "core/m33_timing.hpp"
 #include "core/m4_timing.hpp"
 #include "core/m7_timing.hpp"
@@ -169,6 +172,9 @@ struct Cpu::CodePage {
   std::uint32_t version = 0;
   std::uint32_t bytes = 0;  // Less than a full page at the end of a memory.
   std::array<Op, DirectWindow::kPageSize / 2> ops{};
+#ifdef FLUFFY_DBT
+  std::unique_ptr<dbt::Page> native;
+#endif
   using Timing = std::array<m7::Issue, DirectWindow::kPageSize / 2>;
   std::unique_ptr<Timing> timing;  // M7 only. Refreshed together with each decoded op.
 };
@@ -2165,6 +2171,70 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
   }
 }
 
+#ifdef FLUFFY_DBT
+// The first instruction has already paid any alignment or overlap
+// adjustment. Validate the entire block before changing any guest state.
+[[gnu::always_inline]] inline bool Cpu::run_native(const dbt::Block& block, Cycle start) {
+  const unsigned words = unsigned(block.load) + unsigned(block.store);
+  const Cycle deadline = std::min(horizon_, next_interrupt_);
+  if (t_ >= deadline || deadline - t_ < block.count + words + kBranchExtra) return false;
+
+  const DirectWindow* w = nullptr;
+  Addr addr = 0;
+  unsigned offset = 0;
+  if (words) {
+    // Restrict native accesses to aligned SRAM below the bit-band alias.
+    // Let access_v7 handle pipelined loads, wait states and watchpoints.
+    if (!direct_data_ || watching_ || m4_pending_ != 0) return false;
+    addr = block.word.address(regs_.data());
+    if (addr - 0x2000'0000U >= 0x0200'0000U || (addr & 3)) return false;
+    w = window(addr);
+    if (!w || w->wait_states || (block.load && !w->readable) || (block.store && !w->writable))
+      return false;
+    offset = addr - w->base;
+    if (std::uint64_t{offset} + 4 > w->size) return false;
+    // Both operations, if present, use the same bank. No other master
+    // can intervene before the horizon. Check the earliest data phase.
+    const Cycle first = t_ + (block.load ? 1U : block.count);
+    if (first < w->arbiter(offset).free_at) return false;
+  }
+
+  dbt::Results flags{};
+  const bool taken = block.run(regs_.data(), flags, w ? w->data + offset : nullptr);
+  if (block.nz) set_nz(flags.nz);
+  if (block.cv) {
+    flag_c_ = flags.carry != 0;
+    flag_v_ = flags.overflow != 0;
+  }
+  instruction_ = pc_ + block.last_offset;
+  pc_ += block.bytes;
+  instructions_ += block.count;
+  translated_ += block.count;
+  if (taken) {
+    pc_ += block.displacement;
+    // In a two-instruction block the first instruction can have
+    // alignment, overlap or load latency before the branch.
+    if (block.count > 2 || (!block.load && t_ <= start)) m4_pending_ |= kM4CheckTarget;
+  }
+  t_ += block.count + words + (taken ? kBranchExtra : 0);
+  if (w) {
+    translated_words_ += words;
+    w->arbiter(offset).last_granted = w->port;
+    if (block.store) {
+      // A store always ends the block. Match direct() even for aliases.
+      auto& version = w->versions[offset / DirectWindow::kPageSize];
+      ++version;
+      if (page_->current_version == &version) page_ = nullptr;
+      m4_accessed(true, addr, kNoRegister);
+    }
+  }
+  m4_previous_cycles_ = 1 + unsigned(block.store) + (taken ? kBranchExtra : 0);
+  m4_previous_end_ = t_;
+  m4_previous_kind_ = block.last;
+  return true;
+}
+#endif
+
 // `Careful` adds the timing of fetches, and stopping for a debugger. It is left out when
 // neither is needed, because checking would slow every instruction. `V7` adds IT blocks, and
 // `Secure` the Security extension's checks on where code may run.
@@ -2308,6 +2378,15 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
           m4_before(*op);
         }
         instruction_it_ = itstate_;
+#ifdef FLUFFY_DBT
+        if constexpr (!Careful && !M33 && !M7) {
+          if (page_ && !hooked && !itstate_ && !mpu_.enabled() && op != &uncached_op_) {
+            const unsigned index = (pc_ % DirectWindow::kPageSize) / 2;
+            const auto* block = page_->native->lookup(page_->ops, index);
+            if (block && run_native(*block, start)) continue;
+          }
+        }
+#endif
         if (itstate_ != 0) [[unlikely]] {
           execute_it(*op);
         } else {
@@ -2456,6 +2535,10 @@ template <bool Secure>
         slot->version = *version;
         slot->bytes = static_cast<std::uint32_t>(std::min<std::uint64_t>(kPage, w->size - start));
         slot->ops.fill({});
+#ifdef FLUFFY_DBT
+        if (config_.type == CoreType::CortexM4)
+          slot->native = std::make_unique<dbt::Page>(native_budget_);
+#endif
       }
       // A page the current state may run only some of is not cached, and is fetched as
       // memory without a direct window is.
