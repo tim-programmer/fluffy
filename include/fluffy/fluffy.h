@@ -418,7 +418,8 @@ typedef enum fluffy_stop_reason {
   FLUFFY_STOP_HOST_TIME = 2,
   FLUFFY_STOP_UNTIL = 3,
   FLUFFY_STOP_REQUESTED = 4, /* fluffy_stop. */
-  FLUFFY_STOP_ASLEEP = 5,    /* Every core is asleep, and nothing can wake them. */
+  FLUFFY_STOP_ASLEEP = 5,    /* Every core is asleep, and nothing can wake them. The clock
+                             * has reached the sleep cycle of the last core. */
 } fluffy_stop_reason;
 
 /* Runs until a limit is reached. Options may be null, to run until stopped. */

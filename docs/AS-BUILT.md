@@ -21,7 +21,7 @@ Last updated: 2026-12-20
 | M9 TrustZone and extensions | Done. Secure and Non-secure code call each other, illegal accesses fault, and the floating-point state is saved and cleared across the states, as on the MCXN947, line for line. FreeRTOS's TrustZone port runs as on the chip. The coprocessor interface and custom instructions run a sample coprocessor added as a vendor model, or a C function through the C interface |
 | M10 Cortex-M33 timing and multi-core | Done. All 846 probe results match the MCXN947 capture. The dual-core image starts CPU1 through both RAM aliases and prints the same output as the board |
 | M11 Firmware testing | Done. All seven cases in `examples/firmware-tests` passed locally and in [CI](https://github.com/tim-programmer/fluffy/actions/runs/50443953109). See [TESTING.md](TESTING.md) |
-| M12 Release 1.0 | 1.0.0 includes experimental M7. [CI results](https://github.com/tim-programmer/fluffy/actions/workflows/ci.yml) track release validation. See [release checks](#release-checks) |
+| M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
 
 ## Cortex-M7 bring-up
@@ -158,9 +158,18 @@ from the extracted ZIP.
 
 See [performance and method](PERFORMANCE.md). The earlier timing comparisons
 and the RP2040 exception in [known gaps](#known-gaps) still apply. The
-[release workflow](../.github/workflows/ci.yml) runs on main. Verify all
-jobs on the candidate commit before tagging it. The 1.0 scope includes
-experimental M7 with the AXI timing gaps tracked under M14.
+[release workflow](../.github/workflows/ci.yml) passed all jobs on commit
+`964b823` before the annotated `v1.0.0` tag was pushed. The 1.0 scope
+includes experimental M7 with the AXI timing gaps tracked under M14.
+
+After 1.0.0, the scheduler was corrected to retain the cycle at which a
+master sleeps until system time reaches that cycle. Returning
+`FLUFFY_STOP_ASLEEP` now reports elapsed guest time correctly through
+`fluffy_get_stats`, including instructions executed using direct memory
+before WFI. Repeating a run while all masters remain asleep keeps the
+clock at the same cycle. The regression tests cover host IRQ delivery
+after 0, 100 and 1000 NOPs, multiple masters, event ordering and cycle
+limits.
 
 ## What exists
 

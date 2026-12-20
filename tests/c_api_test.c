@@ -125,6 +125,62 @@ static fluffy_stats stats(fluffy_system* f) {
   return s;
 }
 
+static void record_irq_write(fluffy_system* f, uint32_t offset, uint32_t bytes, uint32_t value,
+                             void* user) {
+  CHECK(offset == 0 && bytes == 4 && value == 1);
+  *(uint64_t*)user = stats(f).cycles;
+  OK(fluffy_stop(f));
+}
+
+/* Enable IRQ0, run a variable number of NOPs and sleep. The elapsed time
+ * from a host interrupt to the handler's MMIO write must be independent
+ * of the work performed before WFI. */
+static void check_sleep_clock(void) {
+  const unsigned nop_counts[] = {0, 100, 1000};
+  uint64_t first_sleep = 0;
+  uint64_t first_latency = 0;
+  for (unsigned i = 0; i < sizeof nop_counts / sizeof nop_counts[0]; ++i) {
+    fluffy_options options = {0};
+    options.size = sizeof options;
+    options.core_type = FLUFFY_CORTEX_M0PLUS;
+    fluffy_system* f = NULL;
+    OK(fluffy_open(&options, &f));
+    if (!f) exit(1);
+    OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+    OK(fluffy_mem_map(f, kRam, 0x1000, FLUFFY_PERM_ALL));
+    uint64_t irq_write = 0;
+    OK(fluffy_mmio_map(f, kDevice, 4, NULL, NULL, record_irq_write, &irq_write));
+    const uint32_t vectors[17] = {[0] = kRam + 0x1000, [1] = 0x101, [16] = 0x901};
+    uint16_t program[1003];
+    program[0] = 0x6001; /* str r1, [r0] (NVIC ISER) */
+    for (unsigned n = 0; n < nop_counts[i]; ++n) program[1 + n] = 0xBF00;
+    program[1 + nop_counts[i]] = 0xBF30; /* wfi */
+    program[2 + nop_counts[i]] = 0xE7FE; /* b . */
+    const uint16_t handler[] = {0x6011, 0xE7FE}; /* str r1, [r2]; b . */
+    OK(fluffy_mem_write(f, kFlash, vectors, sizeof vectors));
+    OK(fluffy_mem_write(f, 0x100, program, (nop_counts[i] + 3) * sizeof program[0]));
+    OK(fluffy_mem_write(f, 0x900, handler, sizeof handler));
+    OK(fluffy_reset(f));
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_R0, 0xE000E100u));
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_R0 + 1, 1));
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_R0 + 2, kDevice));
+    CHECK(run(f, 10000, 0, 0) == FLUFFY_STOP_ASLEEP);
+    const uint64_t slept = stats(f).cycles;
+    CHECK(run(f, 10000, 0, 0) == FLUFFY_STOP_ASLEEP);
+    CHECK(stats(f).cycles == slept);
+    OK(fluffy_irq_set(f, 0, 0, 1));
+    CHECK(run(f, 10000, 0, 0) == FLUFFY_STOP_REQUESTED);
+    CHECK(irq_write > slept);
+    if (i == 0) {
+      first_sleep = slept;
+      first_latency = irq_write - slept;
+    }
+    CHECK(slept == first_sleep + nop_counts[i]);
+    CHECK(irq_write - slept == first_latency);
+    fluffy_close(f);
+  }
+}
+
 /* --- Hooks --- */
 
 typedef struct counts {
@@ -307,6 +363,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   CHECK(fluffy_version() >= FLUFFY_API_VERSION);
+  check_sleep_clock();
 
   /* A caller built with a shorter options record cannot set later fields. */
   {

@@ -385,7 +385,9 @@ StopReason System::run(Cycle until) {
           p.at = p.wake_at;
         } else {
           p.state = State::Asleep;
-          p.at = kNever;
+          // The master may have run ahead of the system clock. Keep its
+          // sleep cycle as a deadline until the scheduler reaches it.
+          if (action.at == now_) p.at = kNever;
         }
         break;
     }
@@ -393,13 +395,17 @@ StopReason System::run(Cycle until) {
   return StopReason::Stopped;
 }
 
-// Every master with work in this cycle is now waiting on a request. Grants one per
-// device and moves the rest to when that device is next free, where they compete
-// again with any newcomers.
+// No ready masters remain in this cycle. Retire sleep deadlines and grant one
+// request per device, moving the rest to when that device is next free.
 void System::arbitrate() {
   for (std::size_t i = 0; i < ports_.size(); ++i) {
     // Granting may hold or release other ports, so check each one afresh.
-    if (ports_[i].state != State::Requesting || ports_[i].at != now_) continue;
+    if (ports_[i].at != now_) continue;
+    if (ports_[i].state == State::Asleep) {
+      ports_[i].at = kNever;
+      continue;
+    }
+    if (ports_[i].state != State::Requesting) continue;
     if (ports_[i].device == nullptr) {
       grant(i);
       continue;

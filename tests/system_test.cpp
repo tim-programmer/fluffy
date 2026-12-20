@@ -172,8 +172,58 @@ TEST(System, RunsPrivatelyUpToTheHorizon) {
   System system;
   system.add_master(m);
   system.run();
-  EXPECT_EQ(system.now(), 0U);
+  EXPECT_EQ(system.now(), 1'000'000U);
   EXPECT_EQ(m.advances, 1);
+}
+
+TEST(System, LastSleeperDeterminesClock) {
+  for (const Cycle slice : {Cycle{0}, Cycle{100}}) {
+    ScriptedMaster a({Delay{40}, Sleep{}, read(kRam)});
+    ScriptedMaster b({Delay{10}});
+    System system;
+    const PortId pa = system.add_master(a);
+    system.add_master(b);
+    system.set_slice(slice);
+    system.map_all(kRam, 4, system.add_device<Memory>(4));
+    EXPECT_EQ(system.run(100), StopReason::Asleep);
+    EXPECT_EQ(system.now(), 40U);
+    EXPECT_EQ(system.run(200), StopReason::Asleep);
+    EXPECT_EQ(system.now(), 40U);
+    system.wake(pa);
+    EXPECT_EQ(system.run(), StopReason::Asleep);
+    EXPECT_EQ(grants(a), (std::vector<Cycle>{41}));
+    EXPECT_EQ(system.now(), 42U);
+  }
+}
+
+TEST(System, SleepPreservesEarlierEventAndCycleLimit) {
+  ScriptedMaster m({Delay{40}});
+  System system;
+  system.add_master(m);
+  Cycle event_at = kNever;
+  Event event([&] { event_at = system.now(); });
+  system.schedule(event, 20);
+  EXPECT_EQ(system.run(30), StopReason::Limit);
+  EXPECT_EQ(system.now(), 30U);
+  EXPECT_EQ(event_at, 20U);
+  EXPECT_EQ(system.run(100), StopReason::Asleep);
+  EXPECT_EQ(system.now(), 40U);
+}
+
+TEST(System, PendingSleepRespectsLimitAfterEarlyStop) {
+  ScriptedMaster a({Delay{40}});
+  ScriptedMaster b({Delay{10}, write(kDevice, 0)});
+  System system;
+  system.add_master(a);
+  system.add_master(b);
+  system.set_slice(100);
+  system.map_all(kDevice, 4, system.add_device<Trigger>([&] { system.stop(); }));
+  EXPECT_EQ(system.run(100), StopReason::Stopped);
+  EXPECT_EQ(system.now(), 10U);
+  EXPECT_EQ(system.run(30), StopReason::Limit);
+  EXPECT_EQ(system.now(), 30U);
+  EXPECT_EQ(system.run(100), StopReason::Asleep);
+  EXPECT_EQ(system.now(), 40U);
 }
 
 TEST(System, TimerInterruptWakesMaster) {
