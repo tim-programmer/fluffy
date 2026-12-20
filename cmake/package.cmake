@@ -23,6 +23,8 @@ install(FILES LICENSE.md README.md DESTINATION ${data})
 install(DIRECTORY docs boards examples DESTINATION ${data} USE_SOURCE_PERMISSIONS)
 install(FILES tests/c_api_test.c DESTINATION ${data}/tests)
 install(FILES hw/mcxn947/board.toml DESTINATION ${data}/hw/mcxn947)
+install(FILES bench/firmware/mixed.c DESTINATION ${data}/bench/firmware)
+install(DIRECTORY hw/captures/ DESTINATION ${data}/hw/captures FILES_MATCHING PATTERN "stm32h723-*.csv")
 install(DIRECTORY hw/stm32h723 DESTINATION ${data}/hw USE_SOURCE_PERMISSIONS)
 install(DIRECTORY tests/firmware/common tests/firmware/freertos
         DESTINATION ${data}/tests/firmware USE_SOURCE_PERMISSIONS)

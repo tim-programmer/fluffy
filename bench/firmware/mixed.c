@@ -38,14 +38,58 @@ static int32_t c[16][16];
 static int32_t values[512];
 static char text[256];
 
+#ifdef MIXED_CAPTURE
+volatile uint32_t mixed_checksum;
+#endif
+
+// This separate diagnostic image accumulates DWT deltas for each phase.
+// The timing reads and stores alter the code layout, so compare the same
+// instrumented image on hardware and in Fluffy.
+#ifdef MIXED_PHASES
+volatile uint32_t phase_cycles[4];
+#define DWT (*(volatile uint32_t*)0xe0001004u)
+#define START_PHASE() uint32_t started = DWT
+#define END_PHASE(i)                    \
+  do {                                  \
+    uint32_t now = DWT;                  \
+    phase_cycles[i] += now - started;    \
+    started = DWT;                      \
+  } while (0)
+#else
+#define START_PHASE() ((void)0)
+#define END_PHASE(i) ((void)0)
+#endif
+
+#ifdef MIXED_MPU
+static void enable_mpu(void) {
+  volatile uint32_t* const mpu = (volatile uint32_t*)0xe000ed90u;
+  // The generic board has 4 MiB each of flash and RAM. Cover both
+  // explicitly, with read-only executable flash and non-executable RAM.
+  mpu[2] = 0;
+  mpu[3] = 0;
+  mpu[4] = (6u << 24) | (21u << 1) | 1u;
+  mpu[2] = 1;
+  mpu[3] = 0x20000000u;
+  mpu[4] = (1u << 28) | (3u << 24) | (21u << 1) | 1u;
+  mpu[1] = 1;
+  __asm__ volatile("dsb\n\tisb" ::: "memory");
+}
+#endif
+
 int main(void) {
+#ifdef MIXED_MPU
+  enable_mpu();
+#endif
   uint32_t total = 0;
   for (int round = 0; round < 1000; ++round) {
+    START_PHASE();
     for (int i = 0; i < 512; ++i) values[i] = (int32_t)random32();
+    END_PHASE(0);
     sort(values, 0, 511);
     for (int i = 1; i < 512; ++i) {
       if (values[i - 1] > values[i]) return 1;
     }
+    END_PHASE(1);
     for (int i = 0; i < 256; ++i) ((int16_t*)a)[i] = ((int16_t*)b)[i] = (int16_t)random32();
     for (int i = 0; i < 16; ++i) {
       for (int j = 0; j < 16; ++j) {
@@ -54,8 +98,13 @@ int main(void) {
         c[i][j] = sum;
       }
     }
+    END_PHASE(2);
     memset(text, 'a' + round % 26, sizeof text - 1);
     total += crc((const uint8_t*)c, sizeof c) + (uint32_t)strlen(text);
+    END_PHASE(3);
   }
+#ifdef MIXED_CAPTURE
+  mixed_checksum = total;
+#endif
   return total == 0x0 ? 2 : 0;
 }

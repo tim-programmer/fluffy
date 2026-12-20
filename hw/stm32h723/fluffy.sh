@@ -22,7 +22,7 @@ else
   set --
 fi
 port=${PORT:-3334}
-"$build/fluffy" run --board "$board" --gdb "$port" --max-cycles 100000 "$elf" &
+"$build/fluffy" run --board "$board" --gdb "$port" --max-cycles "${MAX_CYCLES:-100000}" "$elf" &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 arm-none-eabi-gdb -nx -batch "$elf" -ex "target remote localhost:$port" "$@" -x "$script"

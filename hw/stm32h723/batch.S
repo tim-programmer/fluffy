@@ -36,6 +36,10 @@ repeat:
 
 #ifdef PROBE_SPLIT
 #include "split.inc"
+#elif defined(PROBE_PIPELINE)
+#include "pipeline.inc"
+#elif defined(PROBE_FLOW)
+#include "flow.inc"
 #else
     sample empty, 0, "nop"
     sample add1, 1, "adds r2, #1"

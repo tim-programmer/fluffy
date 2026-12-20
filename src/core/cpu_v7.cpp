@@ -13,7 +13,9 @@
 #include <cstring>
 #include <utility>
 
+#include "core/arm_shift.hpp"
 #include "core/m33_timing.hpp"
+#include "core/m4_timing.hpp"
 #include "core/cpu.hpp"
 
 namespace fluffy {
@@ -100,37 +102,6 @@ constexpr std::int32_t low_half(std::uint32_t value) {
 }
 constexpr std::int32_t high_half(std::uint32_t value) {
   return static_cast<std::int16_t>(value >> 16);
-}
-
-struct Shifted {
-  std::uint32_t value;
-  bool carry;
-};
-
-// Shift_C, for an amount from 0 to 255. Type 4 is RRX.
-Shifted shift_c(std::uint32_t value, unsigned type, std::uint32_t amount, bool carry) {
-  if (amount == 0 && type != 4) return {value, carry};
-  switch (type) {
-    case 0:
-      if (amount < 32) return {value << amount, (value >> (32 - amount) & 1) != 0};
-      return {0, amount == 32 && (value & 1) != 0};
-    case 1:
-      if (amount < 32) return {value >> amount, (value >> (amount - 1) & 1) != 0};
-      return {0, amount == 32 && (value >> 31) != 0};
-    case 2: {
-      const auto s = static_cast<std::int32_t>(value);
-      if (amount < 32) {
-        return {static_cast<std::uint32_t>(s >> amount), (value >> (amount - 1) & 1) != 0};
-      }
-      return {static_cast<std::uint32_t>(s >> 31), (value >> 31) != 0};
-    }
-    case 3: {
-      const std::uint32_t rotated = std::rotr(value, static_cast<int>(amount % 32));
-      return {rotated, (rotated >> 31) != 0};
-    }
-    default:
-      return {(carry ? 0x8000'0000U : 0U) | value >> 1, (value & 1) != 0};
-  }
 }
 
 // Signed saturation to a width from 1 to 32 bits.
@@ -379,6 +350,7 @@ void Cpu::loaded(unsigned reg, std::uint32_t data, std::uint32_t size, bool sign
   branch_exchange(data);
 }
 
+template <bool M4>
 void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg, unsigned writeback,
                     std::uint32_t written) {
   const bool write = (flags & kWrite) != 0;
@@ -389,18 +361,20 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
     raise(Fault::Unaligned);
     return;
   }
-  if (writeback == kSp && below_stack_limit(written)) [[unlikely]] return;
-  if (!data_known(addr) && !data_allowed(addr)) [[unlikely]] {
-    ++t_;
-    raise(Fault::AttributionViolation, addr);
-    return;
-  }
-  if (!aligned && size > 1) {
-    const Addr last = addr + size - 1;
-    if (!data_known(last) && !data_allowed(last)) [[unlikely]] {
+  if constexpr (!M4) {
+    if (writeback == kSp && below_stack_limit(written)) [[unlikely]] return;
+    if (!data_known(addr) && !data_allowed(addr)) [[unlikely]] {
       ++t_;
-      raise(Fault::AttributionViolation, last);
+      raise(Fault::AttributionViolation, addr);
       return;
+    }
+    if (!aligned && size > 1) {
+      const Addr last = addr + size - 1;
+      if (!data_known(last) && !data_allowed(last)) [[unlikely]] {
+        ++t_;
+        raise(Fault::AttributionViolation, last);
+        return;
+      }
     }
   }
   // Its address phase is in the data phase of the load or store before it.
@@ -415,7 +389,7 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
   if (is_private(addr)) {
     // This may reset the whole system or fire a system-space hook, so synchronize time first.
     const bool aircr =
-        write && ((addr & ~3U) == kAircr || (security_ && (addr & ~3U) == kAircr + 0x2'0000));
+        write && ((addr & ~3U) == kAircr || (!M4 && security_ && (addr & ~3U) == kAircr + 0x2'0000));
     if ((aircr || system_hook_) && t_ - 1 != advance_start_) {
       --t_;
       again();
@@ -464,10 +438,22 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
     return;
   }
   if (direct(addr, size, write, data)) {
+    if (!M4 && config_.type == CoreType::CortexM7) {
+      // Aligned DTCM loads to opposite word banks can use both load
+      // ports. Only consecutive direct loads can share a transfer cycle.
+      const bool banked = instruction_ < 0x10000 && addr - 0x2000'0000 < 0x20000 &&
+                          aligned && !write && overlappable;
+      const bool pair = banked && m7_.bank_available_at == m4_access_end_ &&
+                        t_ == m4_access_end_ + 1 &&
+                        ((m7_.last_load ^ addr) & 4) != 0;
+      if (pair) --t_;
+      m7_.bank_available_at = banked && !pair ? t_ : kNever;
+      m7_.last_load = addr;
+    }
     // Made as aligned pieces: two halfwords, or a byte, a halfword and a byte, for a word;
     // two bytes for a halfword.
     if (!aligned) {
-      if (v8_ && !write) {
+      if (!M4 && v8_ && !write) {
         t_ += (addr & 3) + size > 4 ? 1 : 0;  // The Cortex-M33 loads each word touched.
       } else {
         t_ += size == 4 && (addr & 1) != 0 ? 2 : 1;
@@ -493,6 +479,9 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
     for (unsigned i = 0; i < size; ++i) transfer_.data[i] = data >> (8 * i) & 0xFF;
   }
 }
+
+template void Cpu::access_v7<false>(Addr, std::uint32_t, unsigned, unsigned, unsigned, std::uint32_t);
+template void Cpu::access_v7<true>(Addr, std::uint32_t, unsigned, unsigned, unsigned, std::uint32_t);
 
 // An access to a bit-band alias: each word there stands for one bit of the region below.
 // The bit is read, or read, changed and written back, with an access of the same size.
@@ -644,7 +633,10 @@ void Cpu::execute_v7(const Op& op) {
       }
       break;
     case OpKind::It:
-      if (t_ - 1 == m4_fold_it_at_) --t_;  // Folded into the instruction before.
+      if (!v8_ && t_ - 1 == m4_previous_end_ && m4_previous_cycles_ == 1 &&
+          m4::kFoldsIt[static_cast<unsigned>(m4_previous_kind_)]) {
+        --t_;  // Folded into the instruction before.
+      }
       itstate_ = static_cast<std::uint8_t>(op.imm);
       break;
     case OpKind::CpsV7:
@@ -696,8 +688,7 @@ void Cpu::execute_v7(const Op& op) {
     case OpKind::MvnImm:
     case OpKind::TstImm:
     case OpKind::TeqImm:
-    case OpKind::CmnImmW:
-    case OpKind::CmpImmW: {
+    case OpKind::CmnImmW: {
       const bool carry = (op.c & kCarry) != 0 ? (op.imm >> 31) != 0 : flag_c_;
       data_processing(static_cast<unsigned>(op.kind) - static_cast<unsigned>(OpKind::AndImm),
                       read(op.b), op.imm, carry);
@@ -707,7 +698,6 @@ void Cpu::execute_v7(const Op& op) {
     case OpKind::BicShift:
     case OpKind::OrrShift:
     case OpKind::OrnShift:
-    case OpKind::EorShift:
     case OpKind::AddShift:
     case OpKind::AdcShift:
     case OpKind::SbcShift:
@@ -772,15 +762,6 @@ void Cpu::execute_v7(const Op& op) {
       if (saturated) flag_q_ = true;
       break;
     }
-    case OpKind::Sbfx:
-    case OpKind::Ubfx: {
-      const std::uint32_t lsb = op.imm & 0xFF;
-      const std::uint32_t width = op.imm >> 8;
-      const std::uint32_t field =
-          width == 32 ? regs_[op.b] : regs_[op.b] >> lsb & ((1U << width) - 1);
-      regs_[op.a] = op.kind == OpKind::Sbfx ? sign_extend(field, width) : field;
-      break;
-    }
     case OpKind::Bfi: {
       const std::uint32_t lsb = op.imm & 0xFF;
       const std::uint32_t width = (op.imm >> 8) - lsb + 1;
@@ -830,15 +811,6 @@ void Cpu::execute_v7(const Op& op) {
       break;
     }
 
-    case OpKind::MulW:
-      regs_[op.a] = regs_[op.b] * regs_[op.c];
-      break;
-    case OpKind::Mla:  // One cycle, as measured on an nRF52840, though the TRM gives two.
-      regs_[op.a] = regs_[op.b] * regs_[op.c] + regs_[op.imm];
-      break;
-    case OpKind::Mls:
-      regs_[op.a] = regs_[op.imm] - regs_[op.b] * regs_[op.c];
-      break;
     case OpKind::LongMul: {
       const unsigned high = op.imm & 0xFF;
       const auto kind = static_cast<LongKind>(op.imm >> 8 & 0xFF);
@@ -1031,25 +1003,6 @@ void Cpu::execute_v7(const Op& op) {
       access_v7(read(op.b) + (op.imm != 0 ? index * 2 : index), op.imm != 0 ? 2 : 1, kTable, 15);
       break;
     }
-    case OpKind::LoadW:
-    case OpKind::StoreW:
-    case OpKind::LoadRegW:
-    case OpKind::StoreRegW: {
-      const bool store = op.kind == OpKind::StoreW || op.kind == OpKind::StoreRegW;
-      unsigned flags = store ? kWrite : 0;
-      if ((op.c & kSigned) != 0) flags |= kSignExtend;
-      if ((op.c & kUser) != 0) flags |= kUnprivileged;
-      const std::uint32_t size = op.c & 7;
-      if (op.kind == OpKind::LoadRegW || op.kind == OpKind::StoreRegW) {
-        access_v7(regs_[op.b] + (regs_[op.imm & 0xF] << (op.imm >> 8)), size, flags, op.a);
-        break;
-      }
-      const std::uint32_t base = op.b == 15 ? pc & ~3U : regs_[op.b];
-      const std::uint32_t offset = (op.c & kAdd) != 0 ? base + op.imm : base - op.imm;
-      access_v7((op.c & kIndex) != 0 ? offset : base, size, flags, op.a,
-                (op.c & kWriteback) != 0 ? op.b : kNoRegister, offset);
-      break;
-    }
     case OpKind::LoadDual:
     case OpKind::StoreDual: {
       const bool store = op.kind == OpKind::StoreDual;
@@ -1205,6 +1158,11 @@ void Cpu::execute_v7(const Op& op) {
       if (op.b == kSp && (op.c & kWriteback) != 0 &&
           below_stack_limit(down ? start : base + count * 4)) {
         break;
+      }
+      // Fixed-base LDM/STM can issue the address with the first transfer.
+      if (config_.type == CoreType::CortexM7 && instruction_ < 0x10000 &&
+          start - 0x2000'0000 < 0x20000 && !(op.c & kWriteback)) {
+        --t_;
       }
       if (op.kind == OpKind::StmW) {
         begin(After::StoreMultiple, start, count, true);

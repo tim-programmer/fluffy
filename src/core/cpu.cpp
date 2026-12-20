@@ -15,8 +15,10 @@
 #include <string>
 #include <utility>
 
+#include "core/arm_shift.hpp"
 #include "core/m33_timing.hpp"
 #include "core/m4_timing.hpp"
+#include "core/m7_timing.hpp"
 
 namespace fluffy {
 namespace {
@@ -167,6 +169,8 @@ struct Cpu::CodePage {
   std::uint32_t version = 0;
   std::uint32_t bytes = 0;  // Less than a full page at the end of a memory.
   std::array<Op, DirectWindow::kPageSize / 2> ops{};
+  using Timing = std::array<m7::Issue, DirectWindow::kPageSize / 2>;
+  std::unique_ptr<Timing> timing;  // M7 only. Refreshed together with each decoded op.
 };
 
 constexpr std::size_t kCachedPages = 1024;
@@ -220,11 +224,13 @@ void Cpu::reset(Cycle at) {
   fpccr_ = config_.fpu ? kFpccrAspen | kFpccrLspen | (security_ ? kFpccrSecure : 0) : 0;
   fpca_ = sfpa_ = false;
   m7_ = {};
+  if (config_.type == CoreType::CortexM7) m7_.directions.fill(1);
   m4_access_stored_ = m4_access_private_ = false;
   m4_pending_ = 0;
   m4_access_end_ = m4_fpu_free_at_ = m4_fpscr_ready_at_ = 0;
   m4_access_loaded_ = kNoRegister;
-  m4_fold_it_at_ = kNever;
+  m4_previous_end_ = kNever;
+  m4_previous_kind_ = OpKind::It;
   m4_previous_cycles_ = 0;
   m4_s_ready_at_.fill(0);
   m33_pendsv_at_ = kNever;
@@ -913,13 +919,13 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
                    x.after == After::Fetch || x.after == After::Vector || x.after == After::Reset;
                code ? direct<true>(addr, size, x.write, data)
                     : direct<false>(addr, size, x.write, data)) {
-      // In a full FP frame the H723 transfers S0-S15 as eight pairs in
-      // DTCM. Keep permission checks and wait states for both words. Bus
-      // accesses outside the direct RAM path remain individually timed.
-      if (config_.type == CoreType::CortexM7 &&
-          (x.after == After::Stack || x.after == After::Unstack) && x.index >= 8 && x.index < 24 &&
-          (x.index & 1) && (addr & 7) == 4 && addr >= 0x2000'0000 && addr < 0x2002'0000) {
-        --t_;
+      // DTCM bursts use both word banks. Keep permission checks and wait
+      // states for every word. A full FP frame pairs only S0 through S15.
+      if (config_.type == CoreType::CortexM7 && addr - 0x2000'0000 < 0x20000) {
+        const bool fp = (x.after == After::Stack || x.after == After::Unstack) &&
+                        x.index >= 8 && x.index < 24 && (addr & 7) == 4;
+        const bool burst = restartable && instruction_ < 0x10000 && x.count > 1;
+        if ((fp || burst) && (x.index & 1)) --t_;
       }
       finish_word();
     } else {
@@ -1049,9 +1055,11 @@ void Cpu::finish_transfer() {
   if (x.writeback != kNoRegister) regs_[x.writeback] = x.written;
   const bool multiple = x.after == After::LoadMultiple || x.after == After::StoreMultiple ||
                         x.after == After::Pop;
-  if (v8_ && (x.count > 1 || multiple) && is_data(x.after) &&
+  const bool m7_burst = config_.type == CoreType::CortexM7 && instruction_ < 0x10000 &&
+                        x.addr - 0x2000'0000 < 0x20000 && multiple;
+  if ((v8_ || m7_burst) && (x.count > 1 || multiple) && is_data(x.after) &&
       !(x.after == After::Pop && (x.registers >> 15) != 0)) {
-    // On the Cortex-M33, the next may overlap the last word's data phase.
+    // A following independent operation can overlap the final data phase.
     const Addr last = x.addr + (x.count - 1U) * 4U;
     unsigned reg = kNoRegister;
     if (x.after == After::LoadDual) {
@@ -1795,7 +1803,10 @@ Action Cpu::advance(Cycle now, Cycle horizon) {
     // Competing for the bus to fetch is measured only on the Cortex-M0+.
     fetches_take_time_ = memory_ != nullptr && memory_->fetches_take_time(!v7_);
   }
-  const bool careful = fetches_take_time_ || stepping_ || stop_next_ || !breakpoints_.empty() ||
+  // Breakpoints are already marked at decode. Only stepping over one
+  // requires tracking resume_at_ after each instruction.
+  const bool passing = !breakpoints_.empty() && resume_at_ != kNowhere;
+  const bool careful = fetches_take_time_ || stepping_ || stop_next_ || passing ||
                        instruction_limit_ != kNever || trace_;
   if (security_) {
     return careful ? run<true, true, true, true>(horizon) : run<false, true, true, true>(horizon);
@@ -1850,16 +1861,15 @@ Action Cpu::advance(Cycle now, Cycle horizon) {
 // M7 timing measured on the STM32H723 with caches off. The two integer
 // slots can dispatch together. A dependent operation still has to wait for
 // forwarding, while an independent load can start before that result retires.
-void Cpu::m7_before(const Op& op) {
+[[gnu::noinline]] void Cpu::m7_frontend(const Op& op, bool consecutive) {
   using K = OpKind;
   // Back-to-back exceptions serialize the first issue after unstack.
   // The H723 SVC sweep adds 47 cycles per additional SVC (44 in ITCM).
   if (std::exchange(m7_.returning, false) && op.kind == K::Svc) ++t_;
-  const bool consecutive = t_ == m7_.next;
+
   // The ITCM padding sweeps alternate with the number of preceding hints,
   // counting both narrow and wide NOPs as one issue slot. AXI refills
   // break this pattern for longer runs. Preserve it for short MUL lead-ins.
-  const bool second_load = std::exchange(m7_.second_load, false);
   const bool itcm = pc_ < 0x10000;
   if ((op.kind == K::Nop && !op.imm) || op.kind == K::Hint) {
     m7_.odd_hints = !m7_.odd_hints;
@@ -1871,9 +1881,7 @@ void Cpu::m7_before(const Op& op) {
     m7_.odd_hints = false;
     m7_.hint_bytes = 0;
   }
-  if (m4_access_stored_ && m4_access_end_ == t_ && !m4_access_private_) {
-    m7_.store_end = t_;
-  }
+  if (itcm) return;
   // A sustained four bytes per cycle can exhaust the initial fetch window
   // in uncached H723 AXI SRAM. Slower dependent chains hide the refill.
   // Measure issue bandwidth rather than the number of instructions so that
@@ -1890,30 +1898,45 @@ void Cpu::m7_before(const Op& op) {
     m7_.stream_start = pc_;
     m7_.stream_cycle = t_;
   }
+}
+
+[[gnu::always_inline]] inline void Cpu::m7_before(const Op& op, const m7::Issue* cached) {
+  using K = OpKind;
+  const bool itcm = pc_ < 0x10000;
+  const bool consecutive = t_ == m7_.next;
+  const bool second_load = m7_.second_load;
+  if (m4_access_stored_ && m4_access_end_ == t_ && !m4_access_private_) m7_.store_end = t_;
+  if (!itcm || m7_.hint_bytes || m7_.returning || second_load || op.kind == K::Nop ||
+      op.kind == K::Hint) [[unlikely]] {
+    m7_.second_load = false;
+    m7_frontend(op, consecutive);
+  }
   const bool access = (m4_pending_ & kM4Accessed) != 0 && t_ == m4_access_end_;
-  const auto operands_ready = [&](unsigned reads) {
-    Cycle ready = 0;
-    for (unsigned mask = reads & 0xffffU; mask; mask &= mask - 1) {
-      ready = std::max(ready, m7_.ready[static_cast<unsigned>(std::countr_zero(mask))]);
-    }
-    return ready;
-  };
-  const bool wide = (op.kind == K::AddImmW || op.kind == K::SubImmW || op.kind == K::AddWide ||
-                     op.kind == K::SubWide) &&
-                    op.a < 13 && op.b < 13;
-  const bool simple = wide || op.kind == K::AddImm || op.kind == K::SubImm ||
-                      op.kind == K::MovImm || (op.kind == K::Nop && op.imm == 0) ||
-                      op.kind == K::Mul;
-  if (simple && !itstate_) {
-    const auto reads = m33::reads(op);
-    const bool pair = consecutive && m7_.pair && op.kind != K::Mul;
-    const bool overlap = access && (reads & m33::bit(m4_access_loaded_)) == 0 &&
-                         !(second_load && op.kind == K::Mul);
+  using m7::Unit;
+  // Fetch supplies metadata for the cached instruction. Decode misses,
+  // hooks and resumed breakpoints can instead supply a temporary Op.
+  const auto info = cached ? *cached : m7::describe(op, itcm);
+  const auto unit = info.unit;
+  const auto ready_at = std::max(m7_.ready[info.first], m7_.ready[info.second]);
+  if (unit >= Unit::Alu && !itstate_) {
+    const bool multiply = unit == Unit::Multiply;
+    const bool delayed = info.latency > 1 || unit == Unit::Shift;
+    const bool pair = consecutive && m7_.pair && !multiply;
+    const bool forwarded = itcm && !m4_access_private_ && !delayed;
+    const bool overlap = access && (forwarded || !info.uses(m4_access_loaded_)) &&
+                         !(second_load && multiply);
     const Cycle issue = t_ - (pair || overlap ? 1 : 0);
     m4_pending_ = 0;
-    const Cycle execute_at = std::max(issue, operands_ready(reads));
-    if (op.kind != K::Nop) {
-      const Cycle ready = execute_at + (op.kind == K::Mul ? 2 : 1);
+    Cycle execute_at = std::max(issue, ready_at);
+    // A shifted register is consumed a stage earlier than the plain
+    // operand. Forward the ALU result independently of that shift.
+    if (unit == Unit::Shift) {
+      execute_at = std::max(execute_at, m7_.ready[op.imm & 15] + 1);
+    }
+    if (overlap && info.uses(m4_access_loaded_))
+      execute_at = std::max(execute_at, t_);
+    if (unit != Unit::NoWrite) {
+      const Cycle ready = execute_at + info.latency;
       m7_.ready[op.a] = ready;
       m7_.drain = std::max(m7_.drain, ready);
     }
@@ -1921,19 +1944,44 @@ void Cpu::m7_before(const Op& op) {
     // phase of the preceding access can absorb that cycle.
     t_ = std::max(issue, execute_at ? execute_at - 1 : 0);
     m7_.next = t_ + 1;
-    m7_.pair = !pair && op.kind != K::Mul && !(itcm && second_load && overlap);
+    m7_.pair = !pair && (!multiply || itcm) &&
+               !(itcm && overlap && (second_load || !m4_access_private_));
     return;
   }
 
   m7_.next = kNever;
-  const bool load = op.kind == K::LoadImm || op.kind == K::LoadReg;
-  if (load && !itstate_ && !system_hook_) {
-    const auto reads = m33::reads(op);
-    const bool independent = !access || (reads & m33::bit(m4_access_loaded_)) == 0;
-    if ((access || consecutive) && independent && operands_ready(reads) < t_) {
+  if (unit == Unit::Branch && !itstate_) {
+    // Predict direction only. A correctly predicted branch can use the
+    // second issue slot. Redirecting after a miss drains the front end.
+    const bool taken = op.kind == K::B || branch_condition(op.a);
+    auto& counter = m7_.directions[(pc_ >> 1) & 255];
+    const bool predicted = counter >= 2;
+    if (taken && counter < 3) ++counter;
+    if (!taken && counter > 0) --counter;
+    m4_pending_ = 0;
+    if (taken != predicted) t_ = std::max(t_, m7_.drain) + 4;
+    if (consecutive && m7_.pair) {
+      --t_;
+    } else if (taken && predicted) {
+      // The predicted target can start a memory address phase alongside
+      // an unpaired branch. A paired branch already occupies both slots.
+      m7_.next = t_ + 1;
+      m7_.pair = false;
+    }
+    return;
+  }
+  if ((unit == Unit::Load || (unit == Unit::Store && consecutive)) && !itstate_ && !system_hook_) {
+    const bool independent = !access || !info.uses(m4_access_loaded_);
+    if ((access || consecutive) && independent && ready_at < t_) {
       // An independent M7 load may also overlap across the PPB / DTCM boundary.
       m4_pending_ = 0;
       --t_;
+      return;
+    }
+    // Load and store addresses can issue before unrelated multiplies finish.
+    if (itcm && !access) {
+      t_ = std::max(t_, ready_at);
+      m4_pending_ = 0;
       return;
     }
   }
@@ -2198,11 +2246,13 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
         raise(Fault::InvalidState);
         continue;
       }
-      const Op* op = fetch<Secure>();
+      const m7::Issue* timing = nullptr;
+      const Op* op = fetch<Secure, M7>(timing);
       if (op == nullptr) continue;
       bool at_stop = false;
       bool hooked = false;
       if (op->kind >= OpKind::Breakpoint) [[unlikely]] {
+        timing = nullptr;
         if (op->kind == OpKind::Hooked) {
           hooked = true;
           if (!hooks_ran()) {
@@ -2213,9 +2263,9 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
             op = at_breakpoint();
             if (op == nullptr) continue;
           }
-        } else if (Careful) {
+        } else {
           at_stop = true;
-          if (pc_ != resume_at_) {
+          if (!Careful || pc_ != resume_at_) {
             if (t_ != advance_start_) return Action::yield(t_);
             stepping_ = false;
             halt_reason_ = HaltReason::Breakpoint;
@@ -2252,7 +2302,8 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
           m33_before(*op);
           issue = t_;
         } else if constexpr (M7) {
-          m7_before(*op);
+          m7_before(*op, timing);
+          issue = t_;
         } else if (m4_pending_ != 0) {
           m4_before(*op);
         }
@@ -2260,7 +2311,15 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
         if (itstate_ != 0) [[unlikely]] {
           execute_it(*op);
         } else {
-          execute<true>(*op);
+          execute<true, !M33 && !M7>(*op);
+        }
+        if constexpr (M7) {
+          // Prediction above accounts for redirects. Remove the M4 refill
+          // only if execution actually charged it (interrupts can clip it).
+          if (address < 0x10000 && instruction_it_ == 0 &&
+              (op->kind == OpKind::BCond || op->kind == OpKind::B) && t_ > issue + 1) {
+            --t_;
+          }
         }
         if constexpr (M33) {
           if (instructions_ != count) m33_after(*op, start, issue, pending);
@@ -2268,10 +2327,10 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
         // An IT after a 16-bit instruction that took a cycle of its own, outside an IT
         // block, takes none, as measured on an nRF52840. MULS is the exception.
         m4_previous_cycles_ = t_ - start;
-        m4_fold_it_at_ = !M33 && m4_previous_cycles_ == 1 && instruction_it_ == 0 &&
-                                 m4::kFoldsIt[static_cast<unsigned>(op->kind)]
-                             ? t_
-                             : kNever;
+        if constexpr (!M33) {
+          m4_previous_end_ = t_;
+          m4_previous_kind_ = instruction_it_ == 0 ? op->kind : OpKind::It;
+        }
       } else {
         execute<false>(*op);
       }
@@ -2317,7 +2376,10 @@ bool Cpu::fetch_permitted() {
   if (pc_ - prefetched_ >= 4) prefetched_ = kNotPrefetched;
   if (!allowed(pc_)) return false;
   if (pc_ % 4 == 0) return true;
-  // A wide instruction could end somewhere else.
+  // Both halves have the same MPU permissions within a granule, unless
+  // the first half was prefetched with the previous privilege.
+  if (pc_ - prefetched_ >= 4 && pc_ % Mpu::kGranule != Mpu::kGranule - 2) return true;
+  // A wide instruction could cross the permission boundary.
   const DirectWindow* w = window(pc_);
   if (w == nullptr) return true;  // Fetched over the bus, which checks each half.
   std::uint16_t first = 0;
@@ -2328,8 +2390,8 @@ bool Cpu::fetch_permitted() {
 }
 
 // Returns the instruction at `pc_`, or null if it is not ready or cannot be fetched.
-template <bool Secure>
-[[gnu::always_inline]] inline const Op* Cpu::fetch() {
+template <bool Secure, bool M7>
+[[gnu::always_inline]] inline const Op* Cpu::fetch(const m7::Issue*& timing) {
   // With the Security extension, whether the current state may run code from here is checked
   // before the MPU, and otherwise only when the page changes: page_ is kept only while all of
   // it may be run, so the check costs nothing until then.
@@ -2347,7 +2409,10 @@ template <bool Secure>
   const std::uint32_t offset = pc_ % kPage;
   if (page_ != nullptr && page_->number == pc_ / kPage && offset < page_->bytes) {
     const Op& op = page_->ops[offset / 2];
-    if (op.kind != OpKind::NotDecoded) return &op;
+    if (op.kind != OpKind::NotDecoded) {
+      if constexpr (M7) timing = &(*page_->timing)[offset / 2];
+      return &op;
+    }
   }
   return fetch_miss<Secure>();
 }
@@ -2377,7 +2442,11 @@ template <bool Secure>
     const DirectWindow* w = code_window(pc_);
     if (w != nullptr) {
       std::unique_ptr<CodePage>& slot = pages_[number % kCachedPages];
-      if (slot == nullptr) slot = std::make_unique<CodePage>();
+      if (slot == nullptr) {
+        slot = std::make_unique<CodePage>();
+        if (config_.type == CoreType::CortexM7)
+          slot->timing = std::make_unique<CodePage::Timing>();
+      }
       const std::uint32_t start = number * kPage - w->base;
       const std::uint32_t* version = &w->versions[start / kPage];
       if (slot->number != number || slot->current_version != version || slot->version != *version) {
@@ -2416,12 +2485,10 @@ template <bool Secure>
       return &op;
     }
     const std::uint32_t first = half(offset);
-    if (!is_wide(first)) {
-      op = decode(first, 0);
-      return &op;
-    }
-    if (offset + 2 < page_->bytes) {
-      op = decode(first, half(offset + 2));
+    const bool wide = is_wide(first);
+    if (!wide || offset + 2 < page_->bytes) {
+      op = decode(first, wide ? half(offset + 2) : 0);
+      if (page_->timing) (*page_->timing)[offset / 2] = m7::describe(op, pc_ < 0x10000);
       return &op;
     }
     // The second half is on another page, so it cannot be cached here.
@@ -2515,7 +2582,7 @@ void Cpu::host_call(const Op& op) {
   if (!hooks_.breakpoint || !hooks_.breakpoint(op.imm)) raise(Fault::Breakpoint);
 }
 
-template <bool V7>
+template <bool V7, bool M4>
 [[gnu::always_inline]] inline void Cpu::execute(const Op& op) {
   instruction_ = pc_;
   const std::uint32_t pc = pc_ + 4;  // As seen by the instruction.
@@ -2709,42 +2776,42 @@ template <bool V7>
 
     case OpKind::LdrLiteral:
       if constexpr (V7) {
-        access_v7((pc & ~3U) + op.imm, 4, 0, op.a);
+        access_v7<M4>((pc & ~3U) + op.imm, 4, 0, op.a);
       } else {
         access_one((pc & ~3U) + op.imm, 4, false, false, op.a);
       }
       break;
     case OpKind::StoreReg:
       if constexpr (V7) {
-        access_v7(regs_[op.b] + regs_[op.imm], op.c, kWrite, op.a);
+        access_v7<M4>(regs_[op.b] + regs_[op.imm], op.c, kWrite, op.a);
       } else {
         access_one(regs_[op.b] + regs_[op.imm], op.c, true, false, op.a);
       }
       break;
     case OpKind::LoadReg:
       if constexpr (V7) {
-        access_v7(regs_[op.b] + regs_[op.imm], op.c, 0, op.a);
+        access_v7<M4>(regs_[op.b] + regs_[op.imm], op.c, 0, op.a);
       } else {
         access_one(regs_[op.b] + regs_[op.imm], op.c, false, false, op.a);
       }
       break;
     case OpKind::LoadSignedReg:
       if constexpr (V7) {
-        access_v7(regs_[op.b] + regs_[op.imm], op.c, kSignExtend, op.a);
+        access_v7<M4>(regs_[op.b] + regs_[op.imm], op.c, kSignExtend, op.a);
       } else {
         access_one(regs_[op.b] + regs_[op.imm], op.c, false, true, op.a);
       }
       break;
     case OpKind::StoreImm:
       if constexpr (V7) {
-        access_v7(regs_[op.b] + op.imm, op.c, kWrite, op.a);
+        access_v7<M4>(regs_[op.b] + op.imm, op.c, kWrite, op.a);
       } else {
         access_one(regs_[op.b] + op.imm, op.c, true, false, op.a);
       }
       break;
     case OpKind::LoadImm:
       if constexpr (V7) {
-        access_v7(regs_[op.b] + op.imm, op.c, 0, op.a);
+        access_v7<M4>(regs_[op.b] + op.imm, op.c, 0, op.a);
       } else {
         access_one(regs_[op.b] + op.imm, op.c, false, false, op.a);
       }
@@ -2878,6 +2945,79 @@ template <bool V7>
         refetch(V7 && v8_ ? 1 : kSpecialExtra);
       } else if (v8_) {
         ++t_;  // The Cortex-M33's DSB and DMB take 2 cycles.
+      }
+      break;
+    // These common Thumb-2 operations have the same one-cycle execution
+    // cost as the narrow ALU and memory instructions. Decode them through
+    // the same dispatch instead of entering the extended-instruction switch.
+    case OpKind::Sbfx:
+    case OpKind::Ubfx:
+      if constexpr (V7) {
+        pc_ += 2;
+        const unsigned lsb = op.imm & 0xFF;
+        const unsigned width = op.imm >> 8;
+        const std::uint32_t field = regs_[op.b] << (32 - lsb - width);
+        regs_[op.a] = op.kind == OpKind::Sbfx
+                          ? static_cast<std::uint32_t>(static_cast<std::int32_t>(field) >> (32 - width))
+                          : field >> (32 - width);
+      }
+      break;
+    case OpKind::MulW:
+      if constexpr (V7) {
+        pc_ += 2;
+        regs_[op.a] = regs_[op.b] * regs_[op.c];
+      }
+      break;
+    case OpKind::Mla:
+      if constexpr (V7) {
+        pc_ += 2;
+        regs_[op.a] = regs_[op.b] * regs_[op.c] + regs_[op.imm];
+      }
+      break;
+    case OpKind::Mls:
+      if constexpr (V7) {
+        pc_ += 2;
+        regs_[op.a] = regs_[op.imm] - regs_[op.b] * regs_[op.c];
+      }
+      break;
+    case OpKind::CmpImmW:
+      if constexpr (V7) {
+        pc_ += 2;
+        add(read(op.b), ~op.imm, 1);
+      }
+      break;
+    case OpKind::EorShift:
+      if constexpr (V7) {
+        pc_ += 2;
+        const Shifted m = shift_c(regs_[op.imm & 0xF], op.imm >> 8 & 0xFF, op.imm >> 16, flag_c_);
+        if (op.a == kSp && below_stack_limit(m.value & ~3U)) break;
+        const std::uint32_t value = read(op.b) ^ m.value;
+        if ((op.c & kS) != 0) {
+          set_nz(value);
+          flag_c_ = m.carry;
+        }
+        regs_[op.a] = op.a == kSp ? value & ~3U : value;
+      }
+      break;
+    case OpKind::LoadW:
+    case OpKind::StoreW:
+    case OpKind::LoadRegW:
+    case OpKind::StoreRegW:
+      if constexpr (V7) {
+        pc_ += 2;
+        const bool store = op.kind == OpKind::StoreW || op.kind == OpKind::StoreRegW;
+        unsigned flags = store ? kWrite : 0;
+        if ((op.c & kSigned) != 0) flags |= kSignExtend;
+        if ((op.c & kUser) != 0) flags |= kUnprivileged;
+        const std::uint32_t size = op.c & 7;
+        if (op.kind == OpKind::LoadRegW || op.kind == OpKind::StoreRegW) {
+          access_v7<M4>(regs_[op.b] + (regs_[op.imm & 0xF] << (op.imm >> 8)), size, flags, op.a);
+          break;
+        }
+        const std::uint32_t base = op.b == 15 ? pc & ~3U : regs_[op.b];
+        const std::uint32_t offset = (op.c & kAdd) != 0 ? base + op.imm : base - op.imm;
+        access_v7<M4>((op.c & kIndex) != 0 ? offset : base, size, flags, op.a,
+                  (op.c & kWriteback) != 0 ? op.b : kNoRegister, offset);
       }
       break;
     case OpKind::Breakpoint:

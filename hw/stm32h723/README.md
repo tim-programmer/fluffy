@@ -39,6 +39,10 @@ uses the same build files for all profiles, so run only one at a time.
 | `--split` | Separate timestamps for SVC entry and return |
 | `--itcm` | Main timing code copied to ITCM at 0x00008000, with vectors and handler in AXI SRAM |
 | `--frames` | Basic, deferred and eager exception entry and return at eight offsets |
+| `--pipeline` | ITCM integer issue, forwarding, DTCM loads and branch prediction |
+| `--flow` | Loop alignment and DTCM load, store and stack bursts |
+| `--mixed` | Whole integer benchmark with code in ITCM and data in DTCM |
+| `--mixed-phases` | Separate mixed image with DWT totals for each benchmark phase |
 
 ### Timing configuration
 
@@ -73,6 +77,52 @@ three shared-AXI timing differences. Raw board data goes to
 requested. Use `--dump FILE` with the same options to decode it again.
 After a complete test build, `ctest --preset gcc -R Stm32h723 -V` replays
 the images offline and lists the outstanding shared-AXI values.
+
+### Pipeline and mixed benchmark (M14)
+
+The pipeline and flow profiles buffer their five sweeps in DTCM. Both are
+experimental timing measurements. The strict comparisons currently report
+differences, while CTest requires all previously verified probes to match.
+
+```sh
+hw/stm32h723/capture.py --serial SERIAL --pipeline > pipeline.csv
+hw/stm32h723/capture.py --serial SERIAL --flow > flow.csv
+hw/stm32h723/capture.py --local --pipeline --compare
+hw/stm32h723/capture.py --local --flow --compare
+hw/stm32h723/capture.py --serial SERIAL --mixed --repeat 5 > mixed.csv
+hw/stm32h723/capture.py --local --mixed --compare
+hw/stm32h723/capture.py --serial SERIAL --mixed-phases --repeat 5 > mixed-phases.csv
+hw/stm32h723/capture.py --local --mixed-phases --compare
+```
+
+The mixed image uses `bench/firmware/mixed.c`, linked with instructions and
+read-only data at 0x8000 in ITCM and writable data and BSS at 0x20002000 in
+DTCM. The AXI SRAM startup copies both sections and clears BSS. The stack
+starts at 0x20020000. The runner checks the captured CCR on every run
+to confirm that both caches are disabled. The compiler uses `-O2`,
+`-fwrapv`, `-mfloat-abi=hard` and `-mfpu=fpv5-d16`. Wrapping the signed
+matrix accumulators makes their results independent of signed overflow
+optimisations. The result contains a DWT delta around the benchmark,
+its exit code, and its checksum. Each independent board run returns to DFU.
+
+The [five reference runs](../captures/stm32h723-mixed.csv) agree at
+114,446,418 cycles, exit code zero and checksum 0x75076540. The CSV includes
+the SHA-256 of the RAM image. Use the same Arm compiler to reproduce that
+image. The local mixed comparison checks the digest and results against
+the capture and exits 1 if the simulated cycles fall outside the measured
+range. A live `--serial SERIAL --mixed --compare` compares against the newly
+measured board range. `--repeat` applies to the two mixed profiles.
+
+The phase image adds DWT reads and accumulates four deltas per iteration.
+Its code layout differs from the regular mixed image. The comparison
+checks the total and each phase against the
+[independent captures](../captures/stm32h723-mixed-phases.csv).
+
+For host throughput without a debugger, build the test preset and run
+`build/gcc/tests/fluffy_h723 hw/stm32h723/board.toml build/gcc/tests/stm32h723_mixed.elf`.
+The driver checks the result and stops at `batch_done`. See the
+[performance measurements](../../docs/PERFORMANCE.md#m14-cortex-m7-throughput)
+for the cross-version comparison.
 
 ### Extend the batch
 

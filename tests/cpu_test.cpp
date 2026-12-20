@@ -798,6 +798,87 @@ TEST(Cpu, PmsaV7MpuAliasesMapCorrectly) {
   EXPECT_EQ(mpu.read(0x18), 0x0300'001FU);
 }
 
+TEST(Cpu, MpuPermissionCacheTracksRegionChanges) {
+  for (const auto pmsa : {Mpu::Pmsa::V6, Mpu::Pmsa::V7, Mpu::Pmsa::V8}) {
+    Mpu mpu(pmsa);
+    mpu.write(4, 1);
+    mpu.write(8, 0);
+    const bool v8 = pmsa == Mpu::Pmsa::V8;
+    mpu.write(12, kRam | (v8 ? 2U : 0U));
+    mpu.write(16, v8 ? (kRam + 0xFE0) | 1U : 0x0300'0017U);
+    const auto check = [&] {
+      for (Addr offset = 0; offset < 0x1100; offset += Mpu::kGranule) {
+        for (auto access : {Mpu::Access::Read, Mpu::Access::Write, Mpu::Access::Execute}) {
+          for (bool privileged : {false, true}) {
+            EXPECT_EQ(mpu.permits(kRam + offset, access, privileged),
+                      mpu.allows(kRam + offset, access, privileged));
+          }
+        }
+      }
+    };
+    check();
+    EXPECT_TRUE(mpu.permits(kRam + 0xFE0, Mpu::Access::Write, false));
+    EXPECT_TRUE(mpu.permits(kRam + 0x20, Mpu::Access::Execute, true));
+    // Shrink the region, allow only privileged reads and deny execution.
+    mpu.write(12, kRam | (v8 ? 5U : 0U));
+    mpu.write(16, v8 ? (kRam + 0xE0) | 1U : 0x1500'000FU);
+    EXPECT_FALSE(mpu.permits(kRam + 0xFE0, Mpu::Access::Write, false));
+    EXPECT_FALSE(mpu.permits(kRam + 0x20, Mpu::Access::Execute, true));
+    EXPECT_TRUE(mpu.permits(kRam + 0x20, Mpu::Access::Read, true));
+    EXPECT_FALSE(mpu.permits(kRam + 0x20, Mpu::Access::Read, false));
+    check();
+    mpu.reset();
+    mpu.write(4, 1);
+    check();
+  }
+}
+
+TEST(Cpu, MpuChecksBothHalvesOfWideInstructionAtBoundary) {
+  for (const CoreType type : {CoreType::CortexM0Plus, CoreType::CortexM4}) {
+    Cpu cpu({.type = type, .mpu = true, .dsp = type == CoreType::CortexM4,
+             .vector_table = kRam});
+    System system;
+    const PortId port = system.add_master(cpu);
+    system.map(port, kRam, 0x1000, system.add_device<Memory>(0x1000));
+    cpu.use_direct_memory(system.direct_memory(port), Cpu::Direct::CodeAndData);
+
+    // Configure a full address space region, then override a 256-byte
+    // region at kRam+0x200 with XN. Branch to the final halfword before it.
+    const std::array<std::uint16_t, 8> setup{
+        0x6001, 0x6042, 0x6083,  // RNR, RBAR, RASR for region zero.
+        0x6004, 0x6045, 0x6086,  // RNR, RBAR, RASR for region one.
+        0x603C,                  // str r4, [r7] (MPU CTRL)
+        0xE076,                  // b kRam+0x1fe
+    };
+    const std::array<std::uint16_t, 2> crossing{0xF000, 0xF800};  // BL
+    std::vector<std::uint8_t> image(0x1000);
+    std::memcpy(image.data() + 0x100, setup.data(), sizeof setup);
+    std::memcpy(image.data() + 0x1FE, crossing.data(), sizeof crossing);
+    ASSERT_TRUE(system.debug_write(port, kRam, image));
+    ASSERT_TRUE(cpu.skip_reset_vectors());
+    cpu.set_reg(15, kRam + 0x100);
+    cpu.set_reg(13, kRam + 0x1000);
+    cpu.set_reg(0, 0xE000'ED98);
+    cpu.set_reg(1, 0);
+    cpu.set_reg(2, 0);
+    cpu.set_reg(3, 0x0300'003F);
+    cpu.set_reg(4, 1);
+    cpu.set_reg(5, kRam + 0x200);
+    cpu.set_reg(6, 0x1300'000F);
+    cpu.set_reg(7, 0xE000'ED94);
+    bool faulted = false;
+    cpu.on_fault([&](Cpu::Fault cause, Addr, Addr pc, Cycle) {
+      EXPECT_EQ(cause, Cpu::Fault::InstructionAccess);
+      EXPECT_EQ(pc, kRam + 0x1FE);
+      faulted = true;
+      cpu.halt();
+      system.stop();
+    });
+    EXPECT_EQ(system.run(1000), StopReason::Stopped);
+    EXPECT_TRUE(faulted);
+  }
+}
+
 TEST(Cpu, NvicPrisAndBankedExceptionTieBreaking) {
   Nvic nvic(32, 4, true);
   nvic.set_pris(true);

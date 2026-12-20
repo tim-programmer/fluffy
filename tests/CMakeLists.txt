@@ -26,7 +26,7 @@ if(ARM_GCC)
               ${ARGN} -T ${m7_dir}/probe.ld ${m7_dir}/probe.S -o ${elf}
       DEPENDS ${m7_dir}/probe.ld ${m7_dir}/probe.S ${m7_dir}/batch.S ${m7_dir}/split.inc
               ${m7_dir}/context.S ${m7_dir}/integer.S ${m7_dir}/frames.S
-              ${m7_dir}/results.inc VERBATIM)
+              ${m7_dir}/results.inc ${m7_dir}/flow.inc ${m7_dir}/pipeline.inc VERBATIM)
     add_custom_target(firmware_${name} DEPENDS ${elf})
     add_dependencies(test_firmware firmware_${name})
   endfunction()
@@ -35,6 +35,21 @@ if(ARM_GCC)
   build_m7_probe(stm32h723_dfu 0x24008000 -DPROBE_DFU)
   build_m7_probe(stm32h723_integer 0x24008000 -DPROBE_DFU -DPROBE_BATCH ${m7_dir}/integer.S)
   build_m7_probe(stm32h723_context 0x24008000 -DPROBE_DFU -DPROBE_BATCH ${m7_dir}/context.S)
+  build_m7_probe(stm32h723_pipeline 0x24008000 -DPROBE_DFU -DPROBE_BATCH
+                 -DPROBE_ITCM -DPROBE_DTCM -DPROBE_PIPELINE ${m7_dir}/batch.S)
+  build_m7_probe(stm32h723_flow 0x24008000 -DPROBE_DFU -DPROBE_BATCH
+                 -DPROBE_ITCM -DPROBE_DTCM -DPROBE_FLOW ${m7_dir}/batch.S)
+  set(mixed_probe ${CMAKE_CURRENT_BINARY_DIR}/stm32h723_mixed.elf)
+  add_custom_command(OUTPUT ${mixed_probe}
+    COMMAND sh ${m7_dir}/build-mixed.sh ${mixed_probe} ${ARM_GCC}
+    DEPENDS ${m7_dir}/build-mixed.sh ${m7_dir}/mixed.S ${m7_dir}/mixed.ld
+            ${m7_dir}/probe.S ${PROJECT_SOURCE_DIR}/bench/firmware/mixed.c VERBATIM)
+  add_custom_target(firmware_stm32h723_mixed DEPENDS ${mixed_probe})
+  add_executable(fluffy_h723 ${PROJECT_SOURCE_DIR}/bench/h723.cpp)
+  set_target_properties(fluffy_h723 PROPERTIES INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo})
+  target_link_libraries(fluffy_h723 PRIVATE fluffy_board fluffy_host fluffy_options)
+  add_dependencies(fluffy_h723 firmware_stm32h723_mixed)
+  add_test(NAME stm32h723_mixed COMMAND fluffy_h723 ${m7_dir}/board.toml ${mixed_probe})
   function(build_m7_timing name source)
     build_m7_probe(stm32h723_${name} 0x24008000 -DPROBE_DFU -DPROBE_BATCH
                    ${ARGN} ${m7_dir}/${source})
@@ -138,6 +153,14 @@ if(ARM_GCC)
   add_dual_test(dual_sliced dual_short --cores 2 --slice 1000)
   add_dual_test(dual_m33_sliced dual_short_m33 --core cortex-m33 --cores 2 --slice 1000)
   add_firmware(${PROJECT_SOURCE_DIR}/bench/firmware/mixed.c 0)
+  foreach(core m0plus m4)
+    build_firmware(${core} mixed_mpu_${core} ${PROJECT_SOURCE_DIR}/bench/firmware/mixed.c -DMIXED_MPU)
+    add_test(NAME firmware_mixed_mpu_${core} COMMAND fluffy run --core cortex-${core}
+      ${CMAKE_CURRENT_BINARY_DIR}/mixed_mpu_${core}.elf)
+  endforeach()
+  build_firmware(m4f m4_kernels ${PROJECT_SOURCE_DIR}/bench/firmware/m4_kernels.c -ffp-contract=off)
+  add_test(NAME firmware_m4_kernels COMMAND fluffy run --core cortex-m4
+    ${CMAKE_CURRENT_BINARY_DIR}/m4_kernels.elf)
   foreach(core m4 m4f)
     add_firmware_for(${core} ${CMAKE_CURRENT_SOURCE_DIR}/firmware/hello.c 42)
     add_firmware_for(${core} ${CMAKE_CURRENT_SOURCE_DIR}/firmware/exceptions.c 0)

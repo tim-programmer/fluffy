@@ -21,7 +21,7 @@ namespace fluffy {
 class Mpu {
  public:
   enum class Pmsa : std::uint8_t { V6, V7, V8 };
-  explicit Mpu(Pmsa pmsa = Pmsa::V6) : pmsa_(pmsa) {}
+  explicit Mpu(Pmsa pmsa = Pmsa::V6) : pmsa_(pmsa) { invalidate_allowed(); }
 
   // Permissions never change within this many bytes, so one answer covers them all.
   static constexpr std::uint32_t kGranule = 32;
@@ -48,9 +48,11 @@ class Mpu {
 
   // Only for use while enabled.
   [[nodiscard]] bool permits(Addr addr, Access access, bool privileged) {
-    // Remembers the last granule allowed for each kind of access.
-    Addr& known = allowed_[(static_cast<std::size_t>(access) * 2) + (privileged ? 1 : 0)];
+    // Keep recent permitted granules separately for each access and
+    // privilege. Instructions, stack and array accesses often alternate.
     const Addr granule = addr / kGranule;
+    auto& entries = allowed_[(static_cast<std::size_t>(access) * 2) + (privileged ? 1 : 0)];
+    Addr& known = entries[granule % entries.size()];
     if (known == granule) return true;
     if (!check(addr, access, privileged)) return false;
     known = granule;
@@ -91,7 +93,7 @@ class Mpu {
     }
   }
   void write(std::uint32_t offset, std::uint32_t value) {
-    allowed_.fill(kNothing);
+    invalidate_allowed();
     if (pmsa_ == Pmsa::V8) {
       write_v8(offset, value);
       return;
@@ -119,6 +121,11 @@ class Mpu {
 
  private:
   static constexpr Addr kNothing = ~Addr{0};  // Not the number of any granule.
+  static constexpr unsigned kCacheEntries = 64;
+
+  void invalidate_allowed() {
+    for (auto& entries : allowed_) entries.fill(kNothing);
+  }
 
   // For PMSAv8, `base` is RBAR and `attributes` is RLAR.
   struct Region {
@@ -228,7 +235,7 @@ class Mpu {
   std::uint32_t number_ = 0;
   std::array<Region, 8> regions_{};
   std::array<std::uint32_t, 2> mair_{};
-  std::array<Addr, 6> allowed_{kNothing, kNothing, kNothing, kNothing, kNothing, kNothing};
+  std::array<std::array<Addr, kCacheEntries>, 6> allowed_{};
 };
 
 }  // namespace fluffy

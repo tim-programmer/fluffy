@@ -23,6 +23,7 @@ Last updated: 2026-12-20
 | M11 Firmware testing | Done. All seven cases in `examples/firmware-tests` passed locally and in [CI](https://github.com/tim-programmer/fluffy/actions/runs/50443953109). See [TESTING.md](TESTING.md) |
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
+| M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. Mixed benchmark now reproducible on silicon and in Fluffy. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
 
 ## Cortex-M7 bring-up
 
@@ -115,6 +116,89 @@ The shared-AXI tests pin the model's unresolved values so a further regression
 fails CTest. The strict comparison still reports every difference. Timing
 with caches enabled, flash wait states and general AXI arbitration remains
 unverified. The H723 profile models RAM and the core, without vendor peripherals.
+
+### Cortex-M7 pipeline work
+
+The experimental M14 model extends ITCM dual issue to logical operations,
+flag-setting comparisons, shifts, bit extraction and multiply variants.
+It records register readiness, including the earlier operand needed by
+shifts. Aligned direct DTCM loads can issue to opposite word banks, and
+fixed-base multiple transfers can use both banks. Direct branches in
+ITCM use a 256-entry two-bit direction predictor and an estimated
+four-cycle redirect penalty. These predictor parameters are modelling
+choices. The hardware's exact predictor organisation and fetch behaviour
+remain unverified.
+
+The mixed firmware now has a RAM-only DFU image with ITCM code, DTCM data
+and stack, and a checksum. Five separate board runs produced 114,446,418
+DWT cycles, exit zero and checksum 0x75076540. The reference capture
+identifies the exact image by SHA-256. The host runner checks the same
+result and stops before the firmware returns to USB DFU.
+
+Two additional 48-probe captures cover execution units, forwarding,
+branch alignment and multiple transfers. The strict comparison currently
+matches 19/48 pipeline probes and 16/48 flow probes across all five
+sweeps. All original M13 DTCM comparisons still match. The CTest replays
+require the verified new probes to remain exact and report the other
+differences. The unresolved branch first-use and alignment effects,
+stack transfer turnaround, and AXI timing differences prevent M14 from
+meeting its accuracy exit criterion. The strict scripts report them as
+failures.
+
+The host performance model caches four bytes of timing metadata per
+decoded halfword in M7 code pages. The interpreter uses metadata obtained
+during fetch, and decodes temporary operations from breakpoints, code
+hooks and uncached paths as needed. The optimization avoids redundant
+lookups without changing the modeled cycles. See the measured rates in
+[PERFORMANCE.md](PERFORMANCE.md#m14-cortex-m7-throughput).
+
+A separate [instrumented mixed image](../hw/captures/stm32h723-mixed-phases.csv)
+isolates the timing error by phase. Five board runs showed cycle totals
+between 112,980,673 and 112,980,699. Fluffy's local GDB replay took
+117,255,422 cycles with the same checksum. Generating values and sorting
+are currently too slow in the model, while matrix multiplication is too
+fast. CRC and string processing agree to within 0.44%. The phase image
+uses additional DWT reads and stores, so its cycle totals are compared
+only against runs of that same image.
+
+### MPU performance
+
+The MPU caches allowed permissions for 64 recent granules per access kind
+and privilege, instead of one granule per combination. Every MPU register
+write invalidates these entries. The core can skip the execution priority
+scan for the fault-handler exemption on cores without the Security
+extension, using FAULTMASK and the active HardFault and NMI bits. With the
+MPU enabled, fetches only need a separate check for a wide instruction's
+second half when it crosses a permission granule or the first half can
+use the privilege of a prefetched word.
+
+The `mixed_mpu_m0plus` and `mixed_mpu_m4` firmware tests enable the MPU
+with read-only executable flash and writable non-executable RAM. The
+[performance results](PERFORMANCE.md#cortex-m0-and-cortex-m4-mpu-profiling)
+show substantial throughput gains for these workloads with unchanged
+guest cycles and instruction counts. Tests also cover cached permission
+invalidation and wide instructions that cross into an execute-never
+region.
+
+### Cortex-M4 interpreter performance
+
+The common Thumb-2 ALU and single-memory operations now use the main
+instruction dispatch. M4 loads and stores can use a specialized
+instantiation of the Armv7-M memory execution function. The specialization
+omits ARMv8-M security attribution and stack-limit checks and the M7 banked
+DTCM timing logic. The MPU, bit-band aliases, memory permissions,
+watchpoints, peripheral accesses and modeled bus cycles still apply.
+The IT instruction evaluates whether it can fold into the preceding
+instruction when it executes, using the recorded instruction kind and
+cycles.
+
+The [Cortex-M4 benchmark comparison](PERFORMANCE.md#cortex-m4-comparison-with-unicorn)
+uses identical function entry points and initialized RAM on Fluffy and
+Unicorn. The comparison checks the return register and RAM digests, and
+requires the Fluffy builds to agree on guest instruction and cycle
+counts. Separate arithmetic, memory, DSP and FP kernels supplement the
+existing mixed workload. Profile-guided GCC compilation is available
+as an optional local benchmark build.
 
 ## Release checks
 

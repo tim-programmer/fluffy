@@ -1,6 +1,27 @@
-# Fluffy 1.0 performance
+# Fluffy performance
 
-## Release comparison with experimental M7 included
+## Idle-host release verification
+
+The comparison below was repeated on 2026-12-20 after the other local
+test jobs finished. These are medians over three runs, pinned to logical CPU 3 of
+the Ryzen 5 5600X. All builds used the same guest images. The package
+column uses the release preset. The others use the GCC preset.
+
+| Workload | M11 e9d496a | M13 code 249ea48 | 1.0 964b823 | 1.0 package |
+|---|---:|---:|---:|---:|
+| M0+ MIPS | 139.4 | 131.5 | 143.5 | 143.4 |
+| M4 MIPS | 78.9 | 76.2 | 82.1 | 80.2 |
+| M33 MIPS | 64.4 | 65.0 | 67.2 | 67.9 |
+| Two M0+, cycle by cycle, MIPS | 21.9 | 21.4 | 22.9 | 22.8 |
+| Two M0+, 1,000-cycle slices, MIPS | 135.2 | 127.5 | 139.0 | 136.2 |
+| FreeRTOS trace, seconds | 1.825 | 0.973 | 0.967 | 1.006 |
+
+The M33 slowdown seen on the original M12 candidate did not recur.
+All five CPU workloads exceeded M11 throughput and the trace took 47%
+less time with the GCC preset. Instruction counts, cycle counts and output
+agreed across all four builds.
+
+## Release comparison under load
 
 Measured on 2026-12-20 using the host and toolchains below. The comparison
 uses the GCC preset for all three builds. The middle column is the M13
@@ -21,9 +42,7 @@ These are **loaded-host measurements**. The sanitizer suite ran on other
 cores with CPU 3 and its sibling excluded. The cores still shared a power
 budget and caches. Compare builds within a row. The earlier idle-host
 figures below are a separate experiment. The three single-core rates
-improved by 6.3%, 4.7% and 3.0% against 249ea48. The small differences from
-M11 on M4 and on the cycle-by-cycle dual workload warrant an idle-host
-recheck before drawing conclusions about sustained throughput.
+improved by 6.3%, 4.7% and 3.0% against 249ea48. The idle-host check above resolves the small M4 and dual-core differences.
 
 Profiling the M33 workload with `perf record -e cycles:u` attributed 55%
 of the samples to `Cpu::advance`, including inlined execution loops. Keeping
@@ -101,3 +120,313 @@ The runner also reports wall-clock MIPS and millions of guest cycles per
 second, calculated from the guest counts and median process wall time.
 The optional `--m7` case uses generic RAM. It does not reproduce the
 STM32H723 ITCM and DTCM layout. M11 predates M7 support.
+
+## M14 Cortex-M7 throughput
+
+Measured on 2026-12-20, using the Ryzen 5 5600X, Linux, GCC 16.2.1
+with `-O2 -g -flto=auto`, and Arm GNU 15.3.1. The guest is the single
+RAM image built by `hw/stm32h723/build-mixed.sh`, described in the
+[H723 probe guide](../hw/stm32h723/README.md#pipeline-and-mixed-benchmark-m14).
+The SHA-256 of its binary is
+`8effe5b6903e4db7d3a5572dcdd7452f363e3caa52927a7ae3f98a8138fe0812`.
+All three host runners use the identical ELF, board specification and
+stop address. They verify the exit code and checksum. The timed host
+interval starts after loading the image and ends at `batch_done`. It
+includes guest startup and the result publication. The DWT interval
+measures the benchmark body.
+
+Five runs per version, alternating the order on the same logical CPU 3,
+gave the following medians. No other local test or build jobs ran during
+this comparison.
+
+| Build | Wall seconds | Guest MIPS | Guest Mcycles/s | Benchmark DWT cycles |
+|---|---:|---:|---:|---:|
+| M13 (20e5ee1) | 3.346760 | 39.11 | 50.24 | 168,123,163 |
+| M14 revised timing, before fetch optimization | 2.909580 | 44.98 | 40.30 | 117,225,193 |
+| M14 revised timing, optimized | 2.679360 | 48.85 | 43.76 | 117,225,193 |
+| STM32H723 hardware | | | | 114,446,418 |
+
+Each host run executed 130,876,352 instructions and produced checksum
+0x75076540. System time was 168,142,587 cycles for M13 and 117,244,617
+for both M14 versions. With the revised timing model, the fetch metadata
+optimization cut median wall time by 7.9% while preserving the guest
+instruction count, DWT count and system cycle count. The optimized build
+also took 19.9% less host time than M13. The guest cycle rate differs
+between M13 and M14 because the timing model changed.
+
+The board ran five independent DFU captures, all with the same DWT count
+and checksum. Its clock register state was consistent with 64 MHz HSI.
+At 500 MHz the captured benchmark count would imply 0.228893 seconds.
+This is an extrapolation assuming the same memory and pipeline cycle
+behaviour. The optimized emulator's whole-run median is approximately
+11.7 times that duration. Its benchmark-body cycle prediction is still
+2.43% high. See the [remaining timing differences](AS-BUILT.md#cortex-m7-pipeline-work).
+
+After the MPU changes described below, the five-run comparison was
+repeated on the same host. In this run M13 took 2.973410 seconds, the
+revised timing reference took 2.564070 seconds and the final optimized
+build took 2.383420 seconds (54.91 MIPS, 49.19 million guest cycles/s).
+The final build reduced wall time by 19.8% against M13 and 7.0% against
+the revised timing reference. Counts and checksum were unchanged from
+the first comparison. Compared with the extrapolated 500 MHz time, the
+final host run is about 10.4 times longer.
+
+The local GDB comparison reports 117,225,200 cycles. An otherwise
+identical standalone run with one-million-cycle calls to `System::run`
+reports 117,225,199. The uninterrupted benchmark driver reports
+117,225,193. Direct memory accesses close to the scheduler horizon can
+fall back to the bus path, which can affect pipeline timing. The small
+slice-dependent difference remains an accuracy gap.
+
+The separately instrumented mixed image reports the following accumulated
+phase timings. The board column is the median of five captures. The
+instrumentation alters both code layout and instruction count, so this
+comparison uses a separate image throughout.
+
+| Phase | Board cycles | Fluffy cycles | Error |
+|---|---:|---:|---:|
+| Generate values | 1,038,014 | 1,550,004 | +49.3% |
+| Quicksort and verification | 49,680,864 | 55,297,637 | +11.3% |
+| Matrix preparation and multiplication | 19,885,036 | 17,835,022 | -10.3% |
+| CRC and string processing | 42,348,061 | 42,532,011 | +0.4% |
+
+The remaining difference includes the DWT reads, accumulation stores and
+loop overhead outside the timed phases. These results locate substantial
+opposing errors in the model, with sorting and matrix multiplication the
+largest absolute differences.
+
+A `perf record -e cycles:u` profile of the revised model attributed 72.5%
+of samples to the M7 interpreter loop, including its inlined timing and
+decode cache operations. Timing metadata is now returned with a cached
+instruction in the hot fetch path, avoiding a second page and slot lookup.
+The earlier changes cache operand dependencies at decode and avoid the
+debug stepping loop for ordinary breakpoint stops. Trials that moved the
+branch refill adjustment, packed the front-end flags or skipped register
+readiness checks using the pipeline drain cycle did not improve median
+wall time consistently, so those changes were discarded.
+
+### Reproduce the H723 measurement
+
+From the repository root, build the current test preset. Build M13's
+host libraries in a separate checkout at 20e5ee1 with the same preset,
+using `-DFLUFFY_BUILD_TESTS=OFF`. Link the current benchmark driver
+against those libraries. The example assumes that checkout is in
+`/tmp/fluffy-m13`.
+
+```sh
+cmake --preset gcc
+cmake --build --preset gcc --parallel 4
+m13=/tmp/fluffy-m13
+g++ -O2 -g -std=c++20 -flto=auto -Wall -Wextra -Werror \
+  -I"$m13/src" -I"$m13/include" bench/h723.cpp -L"$m13/build/gcc" \
+  -lfluffy_host -lfluffy_board -lfluffy_system -lfluffy_core -ldl \
+  -o /tmp/fluffy-m13-h723
+taskset -c 3 python3 bench/measure-h723.py \
+  /tmp/fluffy-m13-h723 build/gcc/tests/fluffy_h723
+```
+
+Use `--same-cycles` when comparing builds of the same timing model. The
+runner compares instruction count and checksum across builds, and requires
+cycle counts to be stable across repeated runs of each build. It prints
+each measurement followed by median wall time and guest rates.
+
+## Cortex-M0+ and Cortex-M4 MPU profiling
+
+The optional `MIXED_MPU` firmware variant uses two MPU regions on the
+generic board: executable read-only flash and non-executable read/write
+RAM. Protection is enabled before the mixed workload begins. This
+exercises both instruction and data permissions and leaves their guest
+timing visible in the ordinary CLI statistics.
+
+On the same Ryzen 5 5600X and GCC preset, a profile of the original MPU
+implementation showed the following proportions of host cycles.
+
+| Function | M0+ | M4 |
+|---|---:|---:|
+| Instruction fetch permission check | 24.8% | 20.8% |
+| MPU region lookup | 8.4% | 6.9% |
+| Execution priority calculation | 7.0% | 5.4% |
+
+For cores without the Security extension, the MPU fault-handler exemption
+now checks the active NMI and HardFault bits and FAULTMASK directly.
+Instruction permission checks need only inspect a wide instruction's
+second half when it can cross a permission granule or the first half was
+prefetched before a privilege change. The MPU retains 64 recent allowed
+32-byte granules for each access kind and privilege, with all permissions
+invalidated by MPU register writes. This adds 1,512 bytes to each MPU
+instance. The full Security extension priority calculation continues to
+apply.
+
+The following are medians of three alternating runs with CPU 3 pinned,
+using the same images for every version. The baseline incorporates the
+earlier M14 fetch metadata optimization. Rates are guest instructions per
+wall-clock second.
+
+| Workload | Before, MIPS | Optimized, MIPS | Change |
+|---|---:|---:|---:|
+| M0+, MPU disabled | 133.90 | 130.66 | -2.4% |
+| M4, MPU disabled | 77.30 | 77.61 | +0.4% |
+| M33, MPU disabled | 65.50 | 66.70 | +1.8% |
+| M0+, MPU enabled | 51.05 | 74.32 | +45.6% |
+| M4, MPU enabled | 41.00 | 52.97 | +29.2% |
+| Two M0+, cycle by cycle | 19.57 | 20.70 | +5.8% |
+| Two M0+, 1,000-cycle slices | 125.88 | 123.47 | -1.9% |
+
+The MPU-enabled M0+ run executes 198,168,904 instructions and takes
+254,075,281 guest cycles. The MPU-enabled M4 run executes 131,882,676
+instructions and takes 169,717,071 guest cycles. All totals, all other
+workload outputs and both FreeRTOS demo cycle totals matched before and
+after. The measured improvement is concentrated in MPU-enabled firmware.
+
+An additional code-page bounds-check optimization and a separate
+instruction-only permission cache were tested and discarded because
+their results offered no consistent improvement across the workloads.
+
+Build the GCC test preset and use the existing comparison script with
+`--mpu` to reproduce these workloads with two or more saved CLIs.
+
+```sh
+taskset -c 3 python3 bench/measure.py --mpu /tmp/fluffy-before build/gcc/fluffy
+```
+
+## Cortex-M4 comparison with Unicorn
+
+The comparison runs the same Armv7E-M ELF function in Fluffy's C API and
+Unicorn 2.1.4, with the Cortex-M4 CPU model. Both engines start with the
+same initialized data, zero-filled BSS, memory map, stack pointer and
+return address. Both stop on return from the function. Memory loading,
+engine creation and result verification are outside the timed interval.
+The Unicorn runs include translation of the initially cold instruction
+blocks. No per-instruction callbacks run in either timed interval.
+
+The return register and SHA-256 of all ELF loadable RAM segments must
+match across engines. Fluffy's guest cycle and instruction totals must
+also match across its builds. We estimate Unicorn MIPS by dividing the
+Fluffy instruction count in millions by Unicorn's elapsed seconds. This
+avoids an instruction tracing callback that would change its throughput.
+Unicorn uses QEMU's
+translation-block mechanism, described in its
+[FAQ](https://github.com/unicorn-engine/unicorn/blob/master/docs/FAQ.md).
+The comparison measures architectural execution throughput. Fluffy also
+accounts for guest pipeline and bus cycles, which the Unicorn benchmark
+does not measure.
+
+The initial workload calls `main` from `mixed_m4.elf` directly, without
+the C runtime startup or semihosting. The additional `m4_kernels.elf`
+image has separate entry points for ALU and branch operations, scattered
+RAM loads and stores, dual multiply-accumulate DSP operations, and
+single-precision floating-point arithmetic. The floating-point kernel
+enables CPACR in Fluffy. For Unicorn, the host maps the CPACR page as
+ordinary writable memory because the benchmark exercises its CPU engine
+without a system-device model.
+
+### Results
+
+Measured on 2026-12-20 on the Ryzen 5 5600X, pinned to logical CPU 3.
+Fluffy uses GCC 16.2.1, `-O2` and LTO. The optional PGO build uses the
+same settings with GCC profile-use data. Unicorn is the 2.1.4 Linux
+x86-64 Python wheel, with the reported times measured inside its native
+emulation call. Each column is the median of five alternating runs.
+Return values, RAM digests and Fluffy cycle totals matched. Both GCC
+and Clang passed the full 287-test suite. The focused sanitizer run
+passed 42 tests, and the PGO CLI and shared library passed 123 tests.
+
+| Workload | Before MIPS | Optimized MIPS | Optimized PGO MIPS | Unicorn MIPS |
+|---|---:|---:|---:|---:|
+| Mixed integer | 81.08 | 95.84 | 109.56 | 357.35 |
+| ALU and branches | 90.50 | 103.43 | 123.48 | 1,376.82 |
+| Scattered memory | 86.99 | 110.41 | 119.62 | 246.15 |
+| DSP multiply-accumulate | 95.86 | 114.60 | 136.64 | 510.78 |
+| Floating point | 30.51 | 32.23 | 38.51 | 249.93 |
+
+The mixed workload executed 131,877,722 instructions and 169,707,716
+guest cycles in each Fluffy build. Its median wall time was 1.626589
+seconds before optimization, 1.376016 seconds afterwards, 1.203660
+seconds with PGO and 0.369048 seconds with Unicorn. The interpreter
+changes improved throughput by 18.2%, and PGO increased the total gain
+to 35.1%. Unicorn remained about 3.3 times faster than the PGO build
+on this workload. Its largest advantage was on the tight ALU loop,
+with a smaller factor on scattered memory accesses.
+
+| Workload | Fluffy instructions | Fluffy cycles |
+|---|---:|---:|
+| Mixed integer | 131,877,722 | 169,707,716 |
+| ALU and branches | 36,000,006 | 44,000,008 |
+| Scattered memory | 40,008,203 | 48,012,304 |
+| DSP multiply-accumulate | 28,000,009 | 36,000,014 |
+| Floating point | 4,000,016 | 5,000,021 |
+
+### Interpreter changes
+
+The Cortex-M4 timing loop defers the eligibility check for folding an IT
+instruction until an IT instruction is executed. It retains the previous
+instruction kind, elapsed cycles and end cycle. The interpreter's main
+dispatch now executes common Thumb-2 operations directly, including
+bitfield extraction, multiply and accumulate, immediate comparisons,
+shifted XOR and wide single-word memory operations. The other extended
+instructions use the existing Armv7-M execution path. An M4-specific
+load/store instantiation allows the compiler to remove checks that apply
+only to Armv8-M security, stack limits and M7 DTCM banks. MPU, bit-band,
+fault, watchpoint, device and bus timing handling remains in this path.
+
+A compile-time lookup table for the M4 timing classification was also
+tested. Its effect was within measurement variation, so the original
+classification remains.
+
+### Shared interpreter regression measurements
+
+The ordinary CLI workloads were repeated three times per build on the
+same host, alternating the order. These comparisons include runtime
+startup and use the CLI's link layout. They therefore have slightly
+different throughput from the direct shared-library measurements.
+
+| Workload | Before | Optimized | Optimized PGO |
+|---|---:|---:|---:|
+| M0+ MIPS | 141.36 | 144.52 | 157.87 |
+| M4 MIPS | 79.26 | 85.34 | 108.06 |
+| M33 MIPS | 68.34 | 75.13 | 87.62 |
+| M7 MIPS | 50.43 | 56.10 | 67.28 |
+| M0+ MPU MIPS | 81.20 | 80.56 | 105.58 |
+| M4 MPU MIPS | 56.46 | 58.59 | 79.92 |
+| Dual M0+, exact scheduling, MIPS | 20.53 | 20.59 | 17.90 |
+| Dual M0+, sliced, MIPS | 134.49 | 137.79 | 135.72 |
+| FreeRTOS trace, seconds | 0.968705 | 1.065535 | 1.227808 |
+
+Guest instruction and cycle counts and normal output matched across
+the builds. The ordinary compiler settings increased throughput across
+all four single-core images without the MPU. The PGO training focused on
+single-core execution, and its exact dual-core scheduling and trace
+throughput regressed. Both builds took longer for the trace workload
+than the baseline. The PGO build is therefore an optional performance
+configuration, with workload-dependent results.
+
+### Reproduce
+
+Build the GCC test preset, then install the optional Python dependencies
+`unicorn==2.1.4` and `pyelftools` in an isolated Python environment. From
+the repository root, run the following commands with the CPU number
+adjusted for the host. The extra library paths are optional and can
+refer to saved builds for comparison.
+
+```sh
+taskset -c 3 python3 bench/compare-unicorn.py build/gcc/libfluffy.so
+for entry in m4_alu m4_memory m4_dsp; do
+  taskset -c 3 python3 bench/compare-unicorn.py \
+    --elf build/gcc/tests/m4_kernels.elf --entry "$entry" build/gcc/libfluffy.so
+done
+taskset -c 3 python3 bench/compare-unicorn.py \
+  --elf build/gcc/tests/m4_kernels.elf --entry m4_fp --fpu build/gcc/libfluffy.so
+```
+
+The optional GCC profile-guided build trains the shared library and CLI
+on mixed workloads for all four supported architectures, the two MPU
+workloads, and the M4 kernels. It uses a new profile directory for each
+build and keeps the standard build untouched. The training driver needs
+the existing firmware images and `pyelftools`. Unicorn is only needed
+for the comparison.
+
+```sh
+python3 bench/build-pgo.py build/pgo --jobs 4
+taskset -c 3 python3 bench/compare-unicorn.py \
+  build/gcc/libfluffy.so build/pgo/build/libfluffy.so
+```

@@ -19,6 +19,10 @@
 
 namespace fluffy {
 
+namespace m7 {
+struct Issue;
+}
+
 // A CPU core with its private peripherals: a Cortex-M0+ (Armv6-M), a Cortex-M4 (Armv7E-M,
 // with or without its single-precision FPU) or a Cortex-M33 (Armv8-M Mainline, with or
 // without the DSP extension, FPv5 and the Security extension). A core with the Security
@@ -326,8 +330,8 @@ class Cpu final : public Master {
   // extension's rules, which only the Cortex-M33 has.
   template <bool Careful, bool V7, bool Secure, bool M33, bool M7 = false>
   Action run(Cycle horizon);
-  template <bool Secure>
-  const Op* fetch();
+  template <bool Secure, bool M7>
+  const Op* fetch(const m7::Issue*& timing);
   template <bool Secure>
   const Op* fetch_miss();
   const Op* at_breakpoint();
@@ -337,7 +341,7 @@ class Cpu final : public Master {
                : decode_v6m(first, second);
   }
   bool fetch_word(Addr addr, bool ahead, Action& action);
-  template <bool V7>
+  template <bool V7, bool M4 = false>
   [[gnu::always_inline]] inline void execute(const Op& op);
   void execute_it(const Op& op);
   void execute_v7(const Op& op);
@@ -398,13 +402,18 @@ class Cpu final : public Master {
   [[gnu::cold, gnu::noinline]] void wrote_next_page(const DirectWindow& w, std::uint32_t page);
   // Whether the MPU applies to what the core is doing now.
   [[nodiscard]] bool protection_on() const {
-    return mpu_.enabled() && (mpu_.covers_faults() || execution_priority() >= 0);
+    if (!mpu_.enabled()) return false;
+    if (mpu_.covers_faults()) return true;
+    if (security_) return execution_priority() >= 0;
+    // Outside TrustZone only NMI, HardFault and FAULTMASK can lower the
+    // execution priority below zero. Avoid scanning all active interrupts.
+    return !faultmask_ && !nvic_.active(exception::kNmi) && !nvic_.active(exception::kHardFault);
   }
   [[nodiscard]] bool permitted(Addr addr, Mpu::Access access) {
     return permitted(addr, access, privileged());
   }
   [[nodiscard]] bool permitted(Addr addr, Mpu::Access access, bool privileged) {
-    return !mpu_.enabled() || !protection_on() || mpu_.permits(addr, access, privileged);
+    return !protection_on() || mpu_.permits(addr, access, privileged);
   }
   bool fetch_permitted();
   void access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsigned reg);
@@ -416,13 +425,15 @@ class Cpu final : public Master {
   static constexpr unsigned kTable = 16;   // TBB and TBH.
   // A single load or store for Armv7-M, which may be unaligned, bit-banded, unprivileged or
   // load the PC, and may write `written` back to `writeback` afterwards.
+  template <bool M4 = false>
   void access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
                  unsigned writeback = kNoRegister, std::uint32_t written = 0);
   void loaded(unsigned reg, std::uint32_t data, std::uint32_t size, bool sign, unsigned flags);
   // Cortex-M4 timing, as measured on an nRF52840: see "Cortex-M4 timing" in docs/AS-BUILT.md.
   // Before each instruction, applies what the instruction before it allows, if anything.
   void m4_before(const Op& op);
-  void m7_before(const Op& op);
+  void m7_before(const Op& op, const m7::Issue* cached);
+  void m7_frontend(const Op& op, bool consecutive);
   // Whether this load or store's address phase may be in the last one's data phase.
   bool m4_pipelines(Addr addr) {
     if ((m4_pending_ & kM4Pipelining) == 0) return false;
@@ -639,13 +650,18 @@ class Cpu final : public Master {
   bool m4_access_private_ = false;        // To the private peripheral bus.
   std::uint8_t m4_access_loaded_ = 0xFF;  // The core register it loaded, if any.
   Cycle m4_access_end_ = 0;               // When the last single load or store finished.
-  Cycle m4_fold_it_at_ = kNever;          // An IT that starts in this cycle takes none.
+  Cycle m4_previous_end_ = kNever;
+  OpKind m4_previous_kind_ = OpKind::It;  // A previous operation inside IT cannot fold into IT.
   Cycle m4_previous_cycles_ = 0;          // What the instruction before took.
   // M7 integer issue and forwarding. A pair can leave a result in flight.
   struct M7Pipeline {
+    // Two-bit direction counters for direct ITCM branches, initially weakly untaken.
+    std::array<std::uint8_t, 256> directions{};
+    Addr last_load = 0;
+    Cycle bank_available_at = kNever;
     Cycle next = kNever;
     Cycle drain = 0;
-    std::array<Cycle, 16> ready{};
+    std::array<Cycle, 17> ready{};
     Cycle store_end = kNever;
     unsigned window = 0;
     Addr stream_start = 0;
