@@ -3,18 +3,24 @@
 
 #include <cstddef>
 #include <cstring>
+#ifdef FLUFFY_DBT_PROFILE
+#include <unistd.h>
+
+#include <cstdio>
+#endif
 
 #include "core/dbt.hpp"
 
 namespace fluffy::dbt {
 namespace {
 constexpr std::size_t kCapacity = 4096;
-static_assert(offsetof(Results, nz) == 0 && offsetof(Results, carry) == 4 &&
-              offsetof(Results, overflow) == 5);
+static_assert(offsetof(Results, n) == 0 && offsetof(Results, z) == 4 &&
+              offsetof(Results, carry) == 8 && offsetof(Results, overflow) == 9);
 
 // System V x86-64. RDI points to the guest registers and RSI to Results.
-// RDX is the checked data pointer for a word operation.
-// EAX holds the last result. ECX preserves the result tested by BEQ/BNE.
+// RDX points to the checked host pointers of the block's loads and stores.
+// RCX holds one of them during its access.
+// EAX holds the last result. A conditional branch reads the flags from Results.
 // No guest address is a host code pointer.
 class Writer {
  public:
@@ -97,8 +103,7 @@ class Writer {
   void immediate(std::uint32_t value) {
     for (unsigned i = 0; i < 32; i += 8) bytes.push_back(static_cast<std::uint8_t>(value >> i));
   }
-  void operation(const Operation& op, bool nz, bool cv, bool conditional,
-                 std::span<const Operation> rest) {
+  void operation(const Operation& op, bool nz, bool cv, std::span<const Operation> rest) {
     const auto offset = [](unsigned r) { return static_cast<std::uint8_t>(r * 4); };
     const auto operand = [&](std::uint8_t opcode, unsigned r) {
       for (unsigned i = 0; i < live.size(); ++i) {
@@ -111,6 +116,9 @@ class Writer {
     };
     const auto load = [&](unsigned r) {
       if (r != cached) operand(0x8b, r);
+    };
+    const auto pointer = [&](std::uint32_t slot) {
+      put({0x48, 0x8b, 0x4a, static_cast<std::uint8_t>((slot & 255) * 8)});  // mov rcx,[rdx+slot*8]
     };
     const auto binary = [&](std::uint8_t reg, std::uint8_t imm) {
       if (op.kind != Kind::Sub && op.rhs != kNone && op.rhs == cached) {
@@ -126,13 +134,32 @@ class Writer {
       }
     };
     switch (op.kind) {
-      case Kind::LoadWord:
-        put({0x8b, 0x02});  // mov eax,[rdx]
+      case Kind::Load: {
+        pointer(op.imm);
+        const unsigned width = op.imm >> 8 & 7;
+        if (width == 4) {
+          put({0x8b, 0x01});  // mov eax,[rcx]
+        } else {
+          // movzx or movsx eax, byte or word [rcx]
+          const unsigned opcode = (op.imm & kSignedLoad ? 0xbe : 0xb6) + (width == 2 ? 1 : 0);
+          put({0x0f, static_cast<std::uint8_t>(opcode), 0x01});
+        }
         break;
-      case Kind::StoreWord:
+      }
+      case Kind::Store: {
         load(op.lhs);
-        put({0x89, 0x02});  // mov [rdx],eax
+        // Later operations may follow a store, so keep the bookkeeping
+        // that result() does for the others.
+        cached = op.lhs;
+        for (auto& slot : live) {
+          if (slot.last_use == &op) slot = {};
+        }
+        pointer(op.imm);
+        const unsigned width = op.imm >> 8 & 7;
+        if (width == 2) put({0x66});
+        put({static_cast<std::uint8_t>(width == 1 ? 0x88 : 0x89), 0x01});  // mov [rcx],eax/ax/al
         return;
+      }
       case Kind::Move:
         if (op.rhs == kNone) {
           put({0xb8});
@@ -172,24 +199,55 @@ class Writer {
              static_cast<std::uint8_t>(32 - width)});
         break;
       }
-      case Kind::Equal:
-      case Kind::NotEqual:
-        put({0x31, 0xc0, 0x85, 0xc9});  // xor eax,eax; test ecx,ecx
-        put({0x0f, static_cast<std::uint8_t>(op.kind == Kind::Equal ? 0x94 : 0x95), 0xc0});
+      case Kind::Branch: {
+        // Conditions pair up as a test and its inverse.
+        const auto zero = [&](std::uint8_t setcc) {
+          put({0x31, 0xc0, 0x83, 0x7e, 0x04, 0x00});  // xor eax,eax; cmp dword [rsi+4],0
+          put({0x0f, setcc, 0xc0});                   // sete/setne al
+        };
+        const auto negative_is_overflow = [&] {
+          put({0x8b, 0x06, 0xc1, 0xe8, 0x1f});  // mov eax,[rsi]; shr eax,31
+          put({0x32, 0x46, 0x09, 0x83, 0xf0, 0x01});  // xor al,[rsi+9]; xor eax,1
+        };
+        switch (op.imm >> 1) {
+          case 0:  // EQ
+            zero(0x94);
+            break;
+          case 1:  // CS
+            put({0x0f, 0xb6, 0x46, 0x08});  // movzx eax,byte [rsi+8]
+            break;
+          case 2:  // MI
+            put({0x8b, 0x06, 0xc1, 0xe8, 0x1f});
+            break;
+          case 3:  // VS
+            put({0x0f, 0xb6, 0x46, 0x09});
+            break;
+          case 4:  // HI
+            zero(0x95);
+            put({0x22, 0x46, 0x08});  // and al,[rsi+8]
+            break;
+          case 5:  // GE
+            negative_is_overflow();
+            break;
+          default:  // GT
+            negative_is_overflow();
+            put({0x83, 0x7e, 0x04, 0x00, 0x0f, 0x95, 0xc1});  // cmp dword [rsi+4],0; setne cl
+            put({0x20, 0xc8});                                // and al,cl
+            break;
+        }
+        if (op.imm & 1) put({0x83, 0xf0, 0x01});  // xor eax,1
         return;
+      }
       case Kind::Jump:
         put({0xb8, 1, 0, 0, 0});
         return;
     }
     result(op, rest);
-    if (nz) {
-      put({0x89, 0x06});                   // mov [rsi],eax
-      if (conditional) put({0x89, 0xc1});  // mov ecx,eax
-    }
+    if (nz) put({0x89, 0x06, 0x89, 0x46, 0x04});  // mov [rsi],eax; mov [rsi+4],eax
     if (cv) {
       // ARM subtraction records no borrow. MOV and SETcc preserve EFLAGS.
-      put({0x0f, static_cast<std::uint8_t>(op.kind == Kind::Sub ? 0x93 : 0x92), 0x46, 4});
-      put({0x0f, 0x90, 0x46, 5});  // seto [rsi+5]
+      put({0x0f, static_cast<std::uint8_t>(op.kind == Kind::Sub ? 0x93 : 0x92), 0x46, 8});
+      put({0x0f, 0x90, 0x46, 9});  // seto [rsi+9]
     }
   }
 };
@@ -199,7 +257,8 @@ Block::Code emit(std::span<const Operation> operations) {
   Writer writer;
   writer.put({0xf3, 0x0f, 0x1e, 0xfa});  // endbr64
   writer.inputs(operations);
-  // No operation reads status flags except a terminal conditional branch.
+  // No operation reads status flags except a terminal conditional branch,
+  // which follows every flag store.
   // Logical instructions can replace NZ while leaving an earlier CV live.
   const Operation* nz = nullptr;
   const Operation* cv = nullptr;
@@ -208,12 +267,11 @@ Block::Code emit(std::span<const Operation> operations) {
     if (op.flags == Flags::NZCV) cv = &op;
   }
   const auto last = operations.back().kind;
-  const bool conditional = last == Kind::Equal || last == Kind::NotEqual;
   for (std::size_t i = 0; i < operations.size(); ++i) {
     const auto& op = operations[i];
-    writer.operation(op, &op == nz, &op == cv, conditional, operations.subspan(i + 1));
+    writer.operation(op, &op == nz, &op == cv, operations.subspan(i + 1));
   }
-  if (last != Kind::Jump && last != Kind::Equal && last != Kind::NotEqual)
+  if (last != Kind::Jump && last != Kind::Branch)
     writer.put({0x31, 0xc0});  // fall through
   writer.put({0xc3});
   if (writer.bytes.size() > kCapacity) return nullptr;
@@ -225,6 +283,19 @@ Block::Code emit(std::span<const Operation> operations) {
     munmap(mapping, kCapacity);
     return nullptr;
   }
+#ifdef FLUFFY_DBT_PROFILE
+  ++profile.translations;
+  profile.bytes += writer.bytes.size();
+  // Let perf attribute samples in generated code.
+  char name[64];
+  std::snprintf(name, sizeof name, "/tmp/perf-%d.map", static_cast<int>(getpid()));
+  if (std::FILE* map = std::fopen(name, "a")) {
+    std::fprintf(map, "%llx %zx dbt_block\n",
+                 static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(mapping)),
+                 writer.bytes.size());
+    std::fclose(map);
+  }
+#endif
   return reinterpret_cast<Block::Code>(mapping);
 }
 

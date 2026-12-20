@@ -37,14 +37,16 @@ On the eighth visit to a halfword address in the fast M4 path, the CPU
 tries to translate a run of two to sixteen already decoded instructions
 within the current 1 KiB code page. The front end in `src/core/dbt.cpp`
 lowers a subset of moves, arithmetic, compares, logical operations,
-shifted XOR and bitfield extraction to register operations. A narrow B,
-BEQ or BNE can finish a block. Conditional branches require flags set
-within the block. The emitter in `src/core/dbt_x64.cpp` produces a native
+shifted XOR and bitfield extraction to register operations. A narrow B
+or a narrow conditional branch on any of the 14 conditions can finish a
+block. The emitter in `src/core/dbt_x64.cpp` produces a native
 function that updates the register file and returns flags and a branch
-decision. All branch targets stay in guest space. The emitter reuses
-the previous result in EAX where possible, keeps the value used by a
-conditional branch in ECX and writes only the last live NZ and CV
-results. These pairs can come from different instructions.
+decision. All branch targets stay in guest space. The CPU passes in the
+flags at entry and copies them back afterwards. The emitter reuses
+the previous result in EAX where possible and writes only the last live
+NZ and CV results. These pairs can come from different instructions.
+A conditional branch tests the final flags, whether the block set them
+or they arrived from earlier code.
 
 Within each block, the emitter assigns repeated input values and
 intermediate results to R8D through R11D. A slot becomes available
@@ -63,30 +65,37 @@ translation. The interpreter handles IT blocks, tracing, stepping,
 instruction limits, timed fetches, MPU-enabled execution, DSP, floating
 point and exceptions.
 
-A block can start with a word load and end with a word store. If both
-are present they use the same address and have at least one intervening
-register operation. A store ends its block even when the following
-instruction is already decoded. The translator checks that earlier
-operations cannot change the base or index used for a store. PC, SP,
-writeback and privilege overrides are excluded.
+A block can hold up to four single loads and stores, anywhere in it.
+They can be bytes, halfwords or words, with sign extension, an immediate
+offset, a shifted register index, or immediate writeback before or after
+the access. Each address must come from registers as they are at block
+entry, so an access whose base or index was written earlier in the block
+starts a new block. PC, SP, privilege overrides and writeback to the
+loaded or stored register are excluded.
 
-At entry the CPU resolves the address using the current registers.
-Only aligned 32-bit transfers in 0x20000000–0x21ffffff with a direct
-data window, appropriate permissions, a free bank and zero wait states
-can run natively. Watchpoints, pipelined memory accesses and failed
-checks use the interpreter. The emitter receives a checked pointer
-for this invocation only. The CPU records the bus grant and increments
-the written page's version. A write through an alias of the current
-code page forces a fresh fetch before the next instruction.
+At entry the CPU resolves every address using the current registers.
+Only aligned transfers in 0x20000000–0x21ffffff with a direct data
+window, appropriate permissions, a free bank at their data phase and
+zero wait states can run natively. Watchpoints, an access pipelined with
+the instruction before the block and failed checks use the interpreter
+for the whole block. The emitter receives checked pointers for this
+invocation only. The CPU records each bus grant and increments each
+written page's version. Only a block's last instruction may store to the
+code page being run, through any alias, and that forces a fresh fetch.
+Earlier stores to it use the interpreter.
 
 The regular M4 pipeline model applies first-instruction alignment and
 overlap. The CPU enters native code only with enough time before the next
 interrupt and scheduler horizon for the whole run plus a possible branch
-refill. Each instruction costs one cycle plus one data cycle per word
-transfer. The CPU records the final instruction and its timing for subsequent
+refill. The translator fixes each block's cycles when it makes it, using
+the interpreter's rules: a load or store takes an address and a data
+cycle, its address cycle overlaps the data cycle of one before it, and
+any other instruction runs in a store's data cycle. The CPU records the final instruction and its timing for subsequent
 IT folding and branch refill logic. Native code cannot call a device or
-change interrupt state. Additional transfer sizes and addressing modes,
-block chaining and other host architectures remain open.
+change interrupt state. After a block, the CPU runs a following block on
+the same page directly, repeating the instruction loop's checks between
+them. Additional transfer sizes and addressing modes, jumps between
+native blocks and other host architectures remain open.
 
 ## Cortex-M7 bring-up
 

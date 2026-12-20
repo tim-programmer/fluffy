@@ -25,7 +25,33 @@ entry:
 .ifdef word_loop
     ldr r5, =0x20000200
 .endif
+.ifdef memory_loop
+    ldr r5, =0x20000200
+    add.w r8, r5, #128
+    add.w r9, r5, #128
+    mov.w r10, #0
+.endif
 loop:
+.ifdef memory_loop
+    @ Each size, sign extension, both writebacks, a register index, and
+    @ loads and stores that follow one another or an ALU operation.
+    ldr r3, [r5]
+    ldrh.w r2, [r5, r10, lsl #1]
+    ldrsb.w r12, [r8], #1
+    adds r3, r3, r2
+    add r3, r12
+    add r3, r7
+    strb.w r3, [r9, #1]!
+    strh r3, [r5, #6]
+    add.w r10, r10, #1
+    str r3, [r5]
+    ldr r2, [r5, #4]
+    eors r3, r2
+    ldrsh.w r12, [r5, #6]
+    str r3, [r5, #8]
+    add r3, r12
+    str r3, [r5]
+.endif
 .ifdef word_loop
     ldr r3, [r5]
     adds r3, #3

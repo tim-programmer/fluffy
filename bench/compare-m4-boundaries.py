@@ -51,6 +51,8 @@ def sample(lib, image, cut, address=None, patch=False):
                 regs.append(r.value)
             word = U32()
             ok(lib.fluffy_mem_read(f, RAM_BASE + 0x200, ct.byref(word), 4))
+            data = ct.create_string_buffer(256)
+            ok(lib.fluffy_mem_read(f, RAM_BASE + 0x200, data, 256))
             return (
                 reason.value,
                 st.cycles,
@@ -58,6 +60,7 @@ def sample(lib, image, cut, address=None, patch=False):
                 st.bus_accesses,
                 regs,
                 word.value,
+                data.raw,
             )
 
         a = run(cut)
@@ -105,7 +108,7 @@ def sample(lib, image, cut, address=None, patch=False):
         lib.fluffy_close(f)
 
 
-def assemble(offset, word_loop=False):
+def assemble(offset, variant=None):
     source = Path(__file__).with_name("firmware") / "m4_pairs.s"
     with tempfile.TemporaryDirectory() as tmp:
         obj = Path(tmp) / "pairs.o"
@@ -115,7 +118,7 @@ def assemble(offset, word_loop=False):
                 "arm-none-eabi-as",
                 "--defsym",
                 f"start_address={offset}",
-                *(["--defsym", "word_loop=1"] if word_loop else []),
+                *(["--defsym", f"{variant}=1"] if variant else []),
                 "-o",
                 obj,
                 source,
@@ -177,12 +180,16 @@ def main():
     # wide instruction straddling it. Start each cycle limit from reset.
     for offset in (256, 984, 990, 996, 1006, 1014):
         check_limits(libs, offset)
-    check_limits(libs, 256, word_loop=True)
+    check_limits(libs, 256, "word_loop")
+    check_limits(libs, 256, "memory_loop")
+    check_limits(libs, 990, "memory_loop")
 
 
-def check_limits(libs, offset, word_loop=False):
-    image = assemble(offset, word_loop)
-    for cut in range(1, 600):
+def check_limits(libs, offset, variant=None):
+    image = assemble(offset, variant)
+    word_loop = variant == "word_loop"
+    limit = 1200 if variant == "memory_loop" else 600
+    for cut in range(1, limit):
         states = compare(libs, image, cut)
         if states[-1][0] != ASLEEP or states[-1][4][0] != 23:
             raise RuntimeError(f"Loop did not finish at {offset:#x}, limit {cut}")
@@ -191,11 +198,11 @@ def check_limits(libs, offset, word_loop=False):
         if cut == 100 and states[-1][4][6] != 1:
             raise RuntimeError("Expected one IRQ handler invocation in R6")
         if len(states) == 1:
-            label = "Word loop" if word_loop else f"Entry {offset:#x}"
+            label = f"{variant} at {offset:#x}" if variant else f"Entry {offset:#x}"
             print(f"{label} passed {cut} cycle limits")
             break
     else:
-        raise RuntimeError(f"Loop at {offset:#x} exceeded 599 cycles")
+        raise RuntimeError(f"Loop at {offset:#x} exceeded {limit - 1} cycles")
 
 
 if __name__ == "__main__":

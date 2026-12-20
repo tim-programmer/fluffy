@@ -2,39 +2,75 @@
 #include "core/dbt.hpp"
 
 #include <optional>
+#ifdef FLUFFY_DBT_PROFILE
+#include <cstdio>
+#endif
+
+#include "core/m4_timing.hpp"
 
 namespace fluffy::dbt {
 namespace {
 
-// Word transfers without PC, SP, writeback, sign extension or a
-// privilege override. All other addressing modes stay in access_v7.
-std::optional<Word> word_address(const Op& op) {
+// A single load or store, with what the translator adds around it.
+struct Single {
+  Access access;
+  bool sign = false;
+  bool writeback = false;
+  std::uint32_t delta = 0;  // Added to the base register by writeback.
+};
+
+// Loads and stores of one core register without PC, SP or a privilege
+// override. All other forms stay in access_v7.
+std::optional<Single> single(const Op& op) {
   using K = OpKind;
-  if ((op.c & 7) != 4 || op.a >= 15 || op.a == 13 || op.b >= 15 || op.b == 13) return {};
-  Word word{op.b};
+  const auto general = [](unsigned r) { return r < 13 || r == 14; };
+  Single s;
+  auto& access = s.access;
+  access.size = op.c & 7;
+  if ((access.size != 1 && access.size != 2 && access.size != 4) || !general(op.a) ||
+      !general(op.b))
+    return {};
+  access.word.base = op.b;
+  access.loaded = op.a;
   switch (op.kind) {
-    case K::LoadImm:
     case K::StoreImm:
-      word.offset = op.imm;
+    case K::LoadImm:
+      access.store = op.kind == K::StoreImm;
+      access.word.offset = op.imm;
       break;
-    case K::LoadW:
     case K::StoreW:
-      if ((op.c & (kIndex | kSigned | kUser | kWriteback)) != kIndex) return {};
-      word.offset = (op.c & kAdd) ? op.imm : 0U - op.imm;
+    case K::LoadW: {
+      access.store = op.kind == K::StoreW;
+      if (op.c & kUser) return {};
+      const std::uint32_t offset = (op.c & kAdd) ? op.imm : 0U - op.imm;
+      if (op.c & kIndex) {
+        access.word.offset = offset;
+      } else if (!(op.c & kWriteback)) {
+        return {};
+      }
+      if (op.c & kWriteback) {
+        if (op.a == op.b) return {};
+        s.writeback = true;
+        s.delta = offset;
+      }
+      s.sign = (op.c & kSigned) != 0;
       break;
-    case K::LoadReg:
+    }
     case K::StoreReg:
-    case K::LoadRegW:
     case K::StoreRegW:
-      if (op.c != 4 || (op.imm >> 8) > 3) return {};
-      word.index = static_cast<std::uint8_t>(op.imm & 15);
-      if (word.index == 13 || word.index == 15) return {};
-      word.shift = static_cast<std::uint8_t>(op.imm >> 8);
+    case K::LoadReg:
+    case K::LoadSignedReg:
+    case K::LoadRegW:
+      access.store = op.kind == K::StoreReg || op.kind == K::StoreRegW;
+      if ((op.c & ~(7 | kSigned)) || (op.imm >> 8) > 3 || !general(op.imm & 15)) return {};
+      access.word.index = static_cast<std::uint8_t>(op.imm & 15);
+      access.word.shift = static_cast<std::uint8_t>(op.imm >> 8);
+      s.sign = op.kind == K::LoadSignedReg || (op.c & kSigned) != 0;
       break;
     default:
       return {};
   }
-  return word;
+  return s;
 }
 
 // Only register operations with a fixed one-cycle cost. SP and PC have
@@ -83,8 +119,8 @@ std::optional<Operation> lower(const Op& op) {
       return Operation{
           op.kind == K::Sbfx ? Kind::ExtractSigned : Kind::Extract, Flags::Keep, a, b, kNone, imm};
     case K::BCond:
-      if (a > 1) return {};
-      return Operation{a == 0 ? Kind::Equal : Kind::NotEqual, Flags::Keep, kNone, kNone, kNone, 0};
+      if (a >= 14) return {};
+      return Operation{Kind::Branch, Flags::Keep, kNone, kNone, kNone, a};
     case K::B:
       return Operation{Kind::Jump, Flags::Keep, kNone, kNone, kNone, 0};
     default:
@@ -94,6 +130,43 @@ std::optional<Operation> lower(const Op& op) {
 
 }  // namespace
 
+#ifdef FLUFFY_DBT_PROFILE
+Profile profile;
+Profile::~Profile() {
+  const auto line = [](const char* name, std::uint64_t value) {
+    std::fprintf(stderr, "dbt %s %llu\n", name, static_cast<unsigned long long>(value));
+  };
+  const auto table = [](const char* name, const std::uint64_t* values, unsigned size) {
+    for (unsigned i = 0; i < size; ++i) {
+      if (values[i])
+        std::fprintf(stderr, "dbt %s %u %llu\n", name, i,
+                     static_cast<unsigned long long>(values[i]));
+    }
+  };
+  table("length", lengths, 17);
+  table("finished", finished, 256);
+  table("stopped", stopped, 256);
+  table("interpreted", interpreted, 256);
+  table("condition", conditions, 16);
+  line("full", full);
+  line("taken", taken);
+  line("pending_after", pending_after);
+  line("follows", follows);
+  line("follows_same_page", follows_same_page);
+  line("rejected_deadline", rejected_deadline);
+  line("rejected_memory", rejected_memory);
+  line("failed", failed);
+  line("warming", warming);
+  line("gate_it", gate_it);
+  line("gate_mpu", gate_mpu);
+  line("gate_hooked", gate_hooked);
+  line("gate_page", gate_page);
+  line("no_budget", no_budget);
+  line("translations", translations);
+  line("bytes", bytes);
+}
+#endif
+
 Page::~Page() {
   for (const auto& block : blocks_) {
     release(block.code);
@@ -102,57 +175,83 @@ Page::~Page() {
 }
 
 const Block* Page::compile(const Ops& ops, unsigned index) {
-  if (!budget_ || blocks_.size() >= 256 - kFirstBlock) return nullptr;
-  std::array<Operation, 16> ir;
+  if (!budget_ || blocks_.size() >= 256 - kFirstBlock) {
+    FLUFFY_DBT_COUNT(no_budget);
+    return nullptr;
+  }
+  constexpr unsigned kLimit = 16;
+  std::array<Operation, kLimit + Block::kAccesses> ir;  // A writeback adds an operation.
+  unsigned size = 0;
   Block block;
   unsigned written = 0;
+  // What the instruction before allows this one, as m4_before decides it.
+  enum class Before { Other, Load, Store } before = Before::Other;
+  unsigned loaded = kNone;
   const auto valid = [](unsigned r) { return r < 13 || r == 14 || r == kNone; };
-  while (block.count < ir.size() && index + block.bytes / 2 < ops.size()) {
+  while (block.count < kLimit && index + block.bytes / 2 < ops.size()) {
     const auto& op = ops[index + block.bytes / 2];
-    auto item = lower(op);
-    if (!item) {
-      const auto word = word_address(op);
-      if (!word) break;
-      using K = OpKind;
-      const bool load = op.kind == K::LoadReg || op.kind == K::LoadImm || op.kind == K::LoadRegW ||
-                        op.kind == K::LoadW;
-      if (load) {
-        if (block.count != 0) break;
-        block.load = true;
-        item = Operation{Kind::LoadWord, Flags::Keep, op.a, kNone, kNone, 0};
+    const unsigned start = block.cycles;
+    if (const auto item = lower(op)) {
+      if (!valid(item->dst) || !valid(item->lhs) || !valid(item->rhs)) break;
+      ir[size++] = *item;
+      if (item->dst != kNone) written |= 1U << item->dst;
+      // It runs in the data phase of a store before it.
+      if (before == Before::Store) --block.cycles;
+      ++block.cycles;
+      before = Before::Other;
+      block.last_accesses = false;
+    } else {
+      const auto s = single(op);
+      if (!s || block.words == Block::kAccesses) break;
+      // The address must come from the registers as they are at entry.
+      const auto& word = s->access.word;
+      if ((written & (1U << word.base)) || (word.index != kNone && (written & (1U << word.index))))
+        break;
+      auto& access = block.accesses[block.words];
+      access = s->access;
+      const std::uint32_t slot = block.words | std::uint32_t{access.size} << 8 |
+                                 (s->sign ? kSignedLoad : 0);
+      const Operation adjust{Kind::Add, Flags::Keep, word.base, word.base, kNone, s->delta};
+      if (access.store) {
+        ir[size++] = {Kind::Store, Flags::Keep, kNone, access.loaded, kNone, slot};
+        if (s->writeback) ir[size++] = adjust;
       } else {
-        // Never place a write before another instruction. A store can
-        // change this page. A load/store pair needs an intervening ALU
-        // operation so the two accesses cannot pipeline.
-        if (!block.count || (block.load && (block.count == 1 || block.word != *word))) break;
-        if ((written & (1U << word->base)) ||
-            (word->index != kNone && (written & (1U << word->index))))
-          break;
-        block.store = true;
-        item = Operation{Kind::StoreWord, Flags::Keep, kNone, op.a, kNone, 0};
+        if (s->writeback) ir[size++] = adjust;
+        ir[size++] = {Kind::Load, Flags::Keep, access.loaded, kNone, kNone, slot};
+        written |= 1U << access.loaded;
       }
-      block.word = *word;
+      if (s->writeback) written |= 1U << word.base;
+      // Its address phase is in the data phase of a load or store before it,
+      // unless the address uses what that loaded.
+      if (before == Before::Store || (before == Before::Load && !m4::addresses_with(op, loaded)))
+        --block.cycles;
+      access.phase = static_cast<std::uint8_t>(++block.cycles);
+      ++block.cycles;
+      before = access.store ? Before::Store : Before::Load;
+      loaded = access.loaded;
+      block.last_accesses = true;
+      ++block.words;
     }
-    if (!valid(item->dst) || !valid(item->lhs) || !valid(item->rhs)) break;
-    const bool branch = op.kind == OpKind::BCond || op.kind == OpKind::B;
-    if (op.kind == OpKind::BCond && !block.nz) break;
-    ir[block.count++] = *item;
-    if (item->dst != kNone) written |= 1U << item->dst;
-    block.nz |= item->flags != Flags::Keep;
-    block.cv |= item->flags == Flags::NZCV;
+    ++block.count;
+    block.earlier_cycles = block.last_cycles;
+    block.last_cycles = static_cast<std::uint8_t>(block.cycles - start);
     block.last_offset = block.bytes;
     block.bytes += is_wide_kind(op) ? 4U : 2U;
     block.last = op.kind;
-    if (block.store) break;
-    if (branch) {
+    if (op.kind == OpKind::BCond || op.kind == OpKind::B) {
       block.displacement = 2 + op.imm;
       break;
     }
   }
   if (block.count < 2) return nullptr;
+#ifdef FLUFFY_DBT_PROFILE
+  block.natural = block.last == OpKind::BCond || block.last == OpKind::B;
+  if (!block.natural && block.count < kLimit && index + block.bytes / 2 < ops.size())
+    block.stop = ops[index + block.bytes / 2].kind;
+#endif
   blocks_.push_back(block);
   auto& result = blocks_.back();
-  result.code = emit(std::span(ir).first(block.count));
+  result.code = emit(std::span(ir).first(size));
   if (!result.code) {
     blocks_.pop_back();
     return nullptr;

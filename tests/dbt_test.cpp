@@ -41,7 +41,8 @@ TEST(Dbt, ArithmeticFlagsAndAliasedOperands) {
       EXPECT_EQ(block->run(regs.data(), flags, nullptr), result == 0);
       EXPECT_EQ(regs[0], kind == K::CmpReg ? a : result);
       EXPECT_EQ(regs[1], b);
-      EXPECT_EQ(flags.nz, result);
+      EXPECT_EQ(flags.n, result);
+      EXPECT_EQ(flags.z, result);
       EXPECT_EQ(flags.carry, add ? result < a : a >= b);
       EXPECT_EQ(flags.overflow, wide < INT32_MIN || wide > INT32_MAX);
     }
@@ -68,9 +69,36 @@ TEST(Dbt, BranchUsesLastZeroResultAndRetainsArithmeticOverflow) {
     EXPECT_EQ(block->run(regs.data(), flags, nullptr), bit == 0);
     EXPECT_EQ(regs[1], bit);
     EXPECT_EQ(regs[2], 42 + bit);
-    EXPECT_EQ(flags.nz, bit);
+    EXPECT_EQ(flags.n, bit);
+    EXPECT_EQ(flags.z, bit);
     EXPECT_EQ(flags.carry, 0);
     EXPECT_EQ(flags.overflow, 1);
+  }
+}
+
+TEST(Dbt, BranchTestsEveryConditionOnEntryFlags) {
+  // ADD on high registers leaves the flags alone, so the branch sees the caller's.
+  for (std::uint8_t cond = 0; cond < 14; ++cond) {
+    dbt::Page::Ops ops{};
+    ops[0] = {OpKind::AddHigh, 2, 2, 1};
+    ops[1] = {OpKind::BCond, cond, 0, 0, 6};
+    unsigned budget = 1;
+    dbt::Page page(budget);
+    const dbt::Block* block = nullptr;
+    for (unsigned i = 0; i < 16; ++i) block = page.lookup(ops, 0);
+    ASSERT_NE(block, nullptr);
+    for (unsigned nzcv = 0; nzcv < 16; ++nzcv) {
+      const bool n = nzcv & 8, z = nzcv & 4, c = nzcv & 2, v = nzcv & 1;
+      const bool tests[]{z, c, n, v, c && !z, n == v, !z && n == v};
+      std::array<std::uint32_t, 15> regs{};
+      dbt::Results flags{n ? 0x80000000u : 0u, z ? 0u : 1u, c, v};
+      EXPECT_EQ(block->run(regs.data(), flags, nullptr), tests[cond / 2] != ((cond & 1) != 0))
+          << "condition " << unsigned{cond} << " flags " << nzcv;
+      EXPECT_EQ(flags.n, n ? 0x80000000u : 0u);
+      EXPECT_EQ(flags.z, z ? 0u : 1u);
+      EXPECT_EQ(flags.carry, c);
+      EXPECT_EQ(flags.overflow, v);
+    }
   }
 }
 
@@ -95,7 +123,7 @@ TEST(Dbt, RegisterPressureAndSpills) {
   EXPECT_FALSE(block->run(regs.data(), flags, nullptr));
   const std::array<std::uint32_t, 15> expected{24, 23, 22, 21, 5, 6, 27};
   EXPECT_EQ(regs, expected);
-  EXPECT_EQ(flags.nz, 21u);
+  EXPECT_EQ(flags.z, 21u);
   EXPECT_EQ(flags.carry, 1);
   EXPECT_EQ(flags.overflow, 0);
 }
@@ -153,7 +181,7 @@ TEST(Dbt, RegisterAllocationMatchesStraightLineArithmetic) {
     dbt::Results flags{};
     EXPECT_FALSE(block->run(regs.data(), flags, nullptr));
     ASSERT_EQ(regs, expected) << "trial " << trial;
-    ASSERT_EQ(flags.nz, nz) << "trial " << trial;
+    ASSERT_EQ(flags.z, nz) << "trial " << trial;
   }
 }
 
@@ -205,6 +233,59 @@ TEST(Dbt, HotLoopMatchesTracedInterpreter) {
       EXPECT_EQ(cpu.cycle(), elapsed);
       EXPECT_EQ(cpu.xpsr(), xpsr);
       EXPECT_GT(cpu.translated_instructions(), 60u);
+    }
+  }
+}
+
+TEST(Dbt, MemoryLoopMatchesTracedInterpreter) {
+  constexpr Addr base = 0x20000000;
+  constexpr std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};
+  // Loads and stores of each size at base + 0x800, with sign extension, a
+  // register index, both writebacks, and one after another or after an
+  // ALU operation:
+  //   LDR r5,=data; ADD r8,r5,#128; ADD r9,r5,#128; MOVS r1,#32; MOVS r7,#255;
+  //   MOV r10,#0
+  //   loop: LDR r3,[r5]; LDRH r2,[r5,r10,LSL #1]; LDRSB r12,[r8],#1;
+  //   ADDS r3,r3,r2; ADD r3,r12; ADD r3,r7; STRB r3,[r9,#1]!; STRH r3,[r5,#6];
+  //   ADD r10,r10,#1; STR r3,[r5]; LDR r2,[r5,#4]; EORS r3,r2;
+  //   LDRSH r12,[r5,#6]; STR r3,[r5,#8]; ADD r3,r12; STR r3,[r5];
+  //   SUBS r1,#1; BNE loop; WFI
+  constexpr std::array<std::uint16_t, 36> code{
+      0x4d10, 0xf105, 0x0880, 0xf105, 0x0980, 0x2120, 0x27ff, 0xf04f, 0x0a00,
+      0x682b, 0xf835, 0x201a, 0xf918, 0xcb01, 0x189b, 0x4463, 0x443b, 0xf809,
+      0x3f01, 0x80eb, 0xf10a, 0x0a01, 0x602b, 0x686a, 0x4053, 0xf9b5, 0xc006,
+      0x60ab, 0x4463, 0x602b, 0x3901, 0xd1e8, 0xbf30, 0xbf00, 0x0800, 0x2000};
+  std::vector<std::uint8_t> image(4096);
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 256, code.data(), sizeof code);
+  Cycle elapsed = 0;
+  std::uint32_t xpsr = 0;
+  std::array<std::uint32_t, 13> regs{};
+  std::vector<std::uint8_t> data(256), expected(256);
+  for (bool trace : {true, false}) {
+    Cpu cpu({.type = CoreType::CortexM4, .dsp = true, .vector_table = base});
+    System system;
+    const auto port = system.add_master(cpu);
+    system.map(port, base, 4096, system.add_device<Memory>(4096));
+    ASSERT_TRUE(system.debug_write(port, base, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+    if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+    ASSERT_EQ(system.run(10000), StopReason::Asleep);
+    ASSERT_TRUE(system.debug_read(port, base + 0x800, data));
+    if (trace) {
+      elapsed = cpu.cycle();
+      xpsr = cpu.xpsr();
+      for (unsigned r = 0; r < regs.size(); ++r) regs[r] = cpu.reg(r);
+      expected = data;
+      EXPECT_NE(cpu.reg(3), 0u);
+      EXPECT_EQ(cpu.translated_instructions(), 0u);
+    } else {
+      EXPECT_EQ(cpu.cycle(), elapsed);
+      EXPECT_EQ(cpu.xpsr(), xpsr);
+      for (unsigned r = 0; r < regs.size(); ++r) EXPECT_EQ(cpu.reg(r), regs[r]) << "r" << r;
+      EXPECT_EQ(data, expected);
+      EXPECT_GT(cpu.translated_instructions(), 400u);
+      EXPECT_GT(cpu.translated_words(), 200u);
     }
   }
 }
@@ -321,14 +402,16 @@ TEST_F(DbtWord, BusyBankDelaysLoad) {
   EXPECT_EQ(word(data), 96u);
 }
 
-TEST_F(DbtWord, NativeStoreChangesBranchThroughAlias) {
+TEST_F(DbtWord, StoreChangesBranchThroughAlias) {
   ASSERT_NO_FATAL_FAILURE(warm());
   const auto before = cpu.translated_words();
   // Increment BNE's offset by three halfwords through a second mapping.
   // The next fetch must see a branch to SUBS, skipping all later stores.
+  // The store is inside the block that holds the branch, so the block
+  // must leave it to the interpreter.
   cpu.set_reg(1, base + 4096 + 0x10c);
   ASSERT_EQ(system.run(1000), StopReason::Asleep);
-  EXPECT_EQ(cpu.translated_words(), before + 2);
+  EXPECT_EQ(cpu.translated_words(), before);
   EXPECT_EQ(word(base + 0x10c), 0xbf30d1fdu);
   EXPECT_EQ(cpu.reg(0), 0u);
 }
@@ -344,7 +427,7 @@ TEST(Dbt, StoreCannotUseStaleIndex) {
   for (unsigned i = 0; i < 16; ++i) block = page.lookup(ops, 0);
   ASSERT_NE(block, nullptr);
   EXPECT_EQ(block->count, 2u);
-  EXPECT_FALSE(block->store);
+  EXPECT_EQ(block->words, 0u);
 }
 }  // namespace
 }  // namespace fluffy

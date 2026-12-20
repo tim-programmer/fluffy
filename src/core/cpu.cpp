@@ -2175,62 +2175,111 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
 // The first instruction has already paid any alignment or overlap
 // adjustment. Validate the entire block before changing any guest state.
 [[gnu::always_inline]] inline bool Cpu::run_native(const dbt::Block& block, Cycle start) {
-  const unsigned words = unsigned(block.load) + unsigned(block.store);
   const Cycle deadline = std::min(horizon_, next_interrupt_);
-  if (t_ >= deadline || deadline - t_ < block.count + words + kBranchExtra) return false;
-
-  const DirectWindow* w = nullptr;
-  Addr addr = 0;
-  unsigned offset = 0;
-  if (words) {
-    // Restrict native accesses to aligned SRAM below the bit-band alias.
-    // Let access_v7 handle pipelined loads, wait states and watchpoints.
-    if (!direct_data_ || watching_ || m4_pending_ != 0) return false;
-    addr = block.word.address(regs_.data());
-    if (addr - 0x2000'0000U >= 0x0200'0000U || (addr & 3)) return false;
-    w = window(addr);
-    if (!w || w->wait_states || (block.load && !w->readable) || (block.store && !w->writable))
+  if (t_ >= deadline || deadline - t_ < block.cycles + kBranchExtra) {
+    FLUFFY_DBT_COUNT(rejected_deadline);
+    return false;
+  }
+  struct Checked {
+    const DirectWindow* window;
+    std::uint32_t offset;
+  };
+  std::array<Checked, dbt::Block::kAccesses> checked;
+  std::array<std::uint8_t*, dbt::Block::kAccesses> host;
+  if (block.words) {
+    // Let access_v7 handle a load or store pipelined with the one before the
+    // block, watchpoints, wait states, faults and unaligned addresses.
+    const bool ok = [&] {
+      if (!direct_data_ || watching_ || m4_pending_ != 0) return false;
+      const DirectWindow* w = nullptr;
+      for (unsigned i = 0; i < block.words; ++i) {
+        const auto& access = block.accesses[i];
+        const Addr addr = access.word.address(regs_.data());
+        // Restrict native accesses to aligned SRAM below the bit-band alias.
+        if (addr - 0x2000'0000U >= 0x0200'0000U || (addr & (access.size - 1U))) return false;
+        if (!w || addr - w->base >= w->size) w = window(addr);
+        if (!w || w->wait_states || !(access.store ? w->writable : w->readable)) return false;
+        const std::uint32_t offset = addr - w->base;
+        if (std::uint64_t{offset} + access.size > w->size) return false;
+        // No other master can intervene before the horizon.
+        if (t_ + access.phase < w->arbiter(offset).free_at) return false;
+        // Only a block's last instruction may change the code being run.
+        if (access.store && !(block.last_accesses && i + 1 == block.words) &&
+            page_->current_version == &w->versions[offset / DirectWindow::kPageSize])
+          return false;
+        checked[i] = {w, offset};
+        host[i] = w->data + offset;
+      }
+      return true;
+    }();
+    if (!ok) {
+      FLUFFY_DBT_COUNT(rejected_memory);
       return false;
-    offset = addr - w->base;
-    if (std::uint64_t{offset} + 4 > w->size) return false;
-    // Both operations, if present, use the same bank. No other master
-    // can intervene before the horizon. Check the earliest data phase.
-    const Cycle first = t_ + (block.load ? 1U : block.count);
-    if (first < w->arbiter(offset).free_at) return false;
+    }
   }
 
-  dbt::Results flags{};
-  const bool taken = block.run(regs_.data(), flags, w ? w->data + offset : nullptr);
-  if (block.nz) set_nz(flags.nz);
-  if (block.cv) {
-    flag_c_ = flags.carry != 0;
-    flag_v_ = flags.overflow != 0;
+#ifdef FLUFFY_DBT_PROFILE
+  {
+    auto& p = dbt::profile;
+    ++p.lengths[block.count];
+    if (block.natural) {
+      ++p.finished[static_cast<unsigned>(block.last)];
+    } else if (block.count == 16) {
+      ++p.full;
+    } else {
+      ++p.stopped[static_cast<unsigned>(block.stop)];
+    }
+    const std::uint32_t page = pc_ / DirectWindow::kPageSize;
+    if (p.last_native) {
+      ++p.follows;
+      if (page == p.last_page) ++p.follows_same_page;
+    }
+    p.last_native = true;
+    p.last_page = page;
   }
+#endif
+  dbt::Results flags{flag_n_, flag_z_, flag_c_, flag_v_};
+  const bool taken = block.run(regs_.data(), flags, host.data());
+  flag_n_ = flags.n;
+  flag_z_ = flags.z;
+  flag_c_ = flags.carry != 0;
+  flag_v_ = flags.overflow != 0;
   instruction_ = pc_ + block.last_offset;
   pc_ += block.bytes;
   instructions_ += block.count;
   translated_ += block.count;
   if (taken) {
     pc_ += block.displacement;
-    // In a two-instruction block the first instruction can have
-    // alignment, overlap or load latency before the branch.
-    if (block.count > 2 || (!block.load && t_ <= start)) m4_pending_ |= kM4CheckTarget;
+    // Decoded early, so its target is fetched during the instruction before
+    // unless that took only a cycle. In a two-instruction block that one
+    // can have alignment or overlap before it.
+    const Cycle earlier = block.earlier_cycles + (block.count == 2 ? t_ - start : 0);
+    if (earlier <= 1) m4_pending_ |= kM4CheckTarget;
   }
-  t_ += block.count + words + (taken ? kBranchExtra : 0);
-  if (w) {
-    translated_words_ += words;
+  t_ += block.cycles + (taken ? kBranchExtra : 0);
+  translated_words_ += block.words;
+  for (unsigned i = 0; i < block.words; ++i) {
+    const auto& [w, offset] = checked[i];
     w->arbiter(offset).last_granted = w->port;
-    if (block.store) {
-      // A store always ends the block. Match direct() even for aliases.
+    if (block.accesses[i].store) {
+      // Match direct(), including for aliases of the code being run.
       auto& version = w->versions[offset / DirectWindow::kPageSize];
       ++version;
-      if (page_->current_version == &version) page_ = nullptr;
-      m4_accessed(true, addr, kNoRegister);
+      if (page_ && page_->current_version == &version) page_ = nullptr;
     }
   }
-  m4_previous_cycles_ = 1 + unsigned(block.store) + (taken ? kBranchExtra : 0);
+  if (block.last_accesses) {
+    const auto& access = block.accesses[block.words - 1];
+    // The address only tells the buses apart, and these are all in SRAM.
+    m4_accessed(access.store, 0x2000'0000, access.store ? kNoRegister : access.loaded);
+  }
+  m4_previous_cycles_ = block.last_cycles + (taken ? kBranchExtra : 0);
   m4_previous_end_ = t_;
   m4_previous_kind_ = block.last;
+#ifdef FLUFFY_DBT_PROFILE
+  if (taken) ++dbt::profile.taken;
+  if (m4_pending_ != 0) ++dbt::profile.pending_after;
+#endif
   return true;
 }
 #endif
@@ -2383,8 +2432,50 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
           if (page_ && !hooked && !itstate_ && !mpu_.enabled() && op != &uncached_op_) {
             const unsigned index = (pc_ % DirectWindow::kPageSize) / 2;
             const auto* block = page_->native->lookup(page_->ops, index);
-            if (block && run_native(*block, start)) continue;
+            if (block && run_native(*block, start)) {
+              // Run the blocks that follow on this page without going round the
+              // loop. These are its checks for a decoded instruction with the
+              // MPU off: nothing native code runs can change the others.
+              for (;;) {
+                const std::uint32_t at = pc_ % DirectWindow::kPageSize;
+                if (attention_ || !page_ || page_->number != pc_ / DirectWindow::kPageSize ||
+                    at >= page_->bytes)
+                  break;
+                const Op& next = page_->ops[at / 2];
+                if (next.kind == OpKind::NotDecoded || next.kind >= OpKind::Breakpoint) break;
+                if (t_ + kRecognitionDelay > next_interrupt_) break;
+                block = page_->native->lookup(page_->ops, at / 2);
+                if (!block) break;
+                const Cycle before = t_;
+                const std::uint8_t waiting = m4_pending_;
+                if (waiting != 0) m4_before(next);
+                if (!run_native(*block, before)) {
+                  // The loop will reach this instruction again, so undo m4_before.
+                  t_ = before;
+                  m4_pending_ = waiting;
+                  break;
+                }
+              }
+              continue;
+            }
+#ifdef FLUFFY_DBT_PROFILE
+            auto& p = dbt::profile;
+            if (!block) ++(page_->native->failed(index) ? p.failed : p.warming);
+            ++p.interpreted[static_cast<unsigned>(op->kind)];
+            if (op->kind == OpKind::BCond) ++p.conditions[op->a & 15];
+          } else if (!page_ || op == &uncached_op_) {
+            FLUFFY_DBT_COUNT(gate_page);
+          } else if (hooked) {
+            FLUFFY_DBT_COUNT(gate_hooked);
+          } else if (itstate_) {
+            FLUFFY_DBT_COUNT(gate_it);
+          } else {
+            FLUFFY_DBT_COUNT(gate_mpu);
+#endif
           }
+#ifdef FLUFFY_DBT_PROFILE
+          dbt::profile.last_native = false;
+#endif
         }
 #endif
         if (itstate_ != 0) [[unlikely]] {

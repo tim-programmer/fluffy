@@ -843,6 +843,161 @@ tests. New cases exercise six simultaneously live values and compare
 and both DBT versions agreed at 3,197 cycle limits, 12 hook sites and
 the independent code replacement check.
 
+### Block exit profile and all branch conditions
+
+The `FLUFFY_DBT_PROFILE` CMake setting adds counters to a DBT build and
+prints them at exit. It also writes `/tmp/perf-PID.map` so that perf can
+name generated code. It is for profiling only and slows execution.
+
+```sh
+cmake --preset gcc -B build/dbt-profile -DFLUFFY_DBT=ON -DFLUFFY_DBT_PROFILE=ON
+cmake --build build/dbt-profile -j6 --target fluffy
+build/dbt-profile/fluffy run --stats --core cortex-m4 build/dbt/tests/mixed_m4.elf \
+  2>&1 >/dev/null | python3 bench/dbt-profile.py
+```
+
+On the mixed CLI workload the register-allocating translator made 35
+translations totalling 1,269 bytes. The 256-block budget was never
+reached and no block was rejected at a deadline. Generated code took
+0.6% of `perf record -e cycles:u` samples, with the rest in the
+interpreter loop and its memory functions. Time therefore goes to
+dispatch and interpretation, with code quality a minor factor.
+
+Of the 48.9 million eligible instructions that stayed interpreted,
+15.1 million were narrow conditional branches. The translator accepted
+only BEQ and BNE, and only when the block set the flags. LT, LE, GT and
+GE made up 10.5 million of them. A further 5.3 million blocks stopped
+at such a branch. Only 34% of native blocks followed another directly.
+
+The translator now accepts all 14 conditions and reads flags set before
+the block. The table compares the two builds on the mixed CLI workload.
+Host instructions come from `perf stat -e instructions:u` for the whole
+process. Both builds ran 131,882,661 instructions in 169,717,053 cycles.
+
+| Measure | BEQ and BNE only | All conditions |
+|---|---:|---:|
+| Guest instructions in native blocks | 81,594,441 (61.9%) | 94,535,184 (71.7%) |
+| Native block executions | 23,878,425 | 27,713,187 |
+| Blocks directly after a native block | 8,206,979 (34.4%) | 14,765,961 (53.3%) |
+| Host instructions | 19,569,504,349 | 16,548,968,852 |
+
+Host instructions fell 15.4%. The interpreter build needs 23,317,569,846.
+
+The instructions still interpreted are mainly word loads (11.5 million
+`LoadW` and `LoadRegW`), conditional branches that start a block alone
+(6.0 million), DSP multiplies (4.1 million), shifted adds (3.6 million)
+and word stores (2.5 million). DSP multiplies end 4.1 million blocks
+and shifted adds 1.6 million.
+
+The GCC DBT build passed 281 tests and the interpreter build 266 on a
+host without QEMU. GCC address and undefined-behaviour sanitizers passed
+34 CPU and translation tests. Clang was unavailable. The boundary check
+passed 3,197 cycle limits and 12 hook and code replacement cases. A new
+unit test runs each condition against all 16 flag combinations.
+
+### Successor loop
+
+After a native block, the CPU now looks for another block at the new PC
+on the same page and runs it without returning to the top of the
+instruction loop. It repeats the loop's checks that native code can
+affect: pending attention, the page and its decoded slot, breakpoint and
+hook markers, the interrupt recognition window and the M4 alignment
+adjustment. `run_native` still checks the deadline for each block. If a
+successor is rejected, the timing adjustment is undone and the ordinary
+loop handles the instruction.
+
+The CLI figures are the lowest of five `perf stat` runs of the mixed
+image. The library figures are single runs of `main` through the C API.
+The committed translator is `90f9a4b`. All runs gave the same guest
+instruction and cycle totals.
+
+| Build | CLI host cycles | CLI host instructions | Library host cycles | Library host instructions |
+|---|---:|---:|---:|---:|
+| Interpreter | 5.108B | 23.318B | 5.269B | 23.286B |
+| Committed translator | 4.612B | 19.570B | 4.132B | 17.576B |
+| All conditions | 3.874B | 16.549B | | |
+| All conditions and successor loop | 3.720B | 15.813B | 4.045B | 16.028B |
+
+The loop alone saves 4.0% of CLI host cycles. Both changes together save
+19.3% in the CLI but only 2.1% in the shared library, where the committed
+translator was already faster than in the CLI. The two link layouts
+differ by more than the loop gains.
+
+The direct ELF comparison below uses five alternating runs pinned to
+CPU 3 on a lightly loaded host. Values are median MIPS.
+
+| Workload | Interpreter | Committed translator | Both changes | Unicorn |
+|---|---:|---:|---:|---:|
+| Mixed integer | 87.95 | 116.92 | 117.67 | 290.96 |
+| ALU and branches | 97.17 | 109.56 | 108.18 | 1,144.64 |
+| Scattered memory | 79.69 | 227.80 | 228.97 | 160.97 |
+| DSP multiply-accumulate | 87.11 | 98.48 | 94.80 | 367.33 |
+| Floating point | 25.60 | 24.61 | 24.00 | 167.40 |
+
+Wall-clock throughput through the library is unchanged within run-to-run
+variation, including the DSP and floating-point differences. Unicorn ran
+about 15% slower than in earlier sessions, so the host was not idle.
+Repeat this table and the earlier DSP comparison on an idle host.
+
+Branch mispredictions are low (7.4 million in the mixed run), so the
+shared indirect call is not the cost. The remaining 37 million
+interpreted instructions are mostly loads, stores, DSP multiplies and
+shifted adds, which are the interpreter's slower paths. They now take
+most of the host time. Translating loads and stores inside a block is
+the next step. The 200 MIPS target remains open.
+
+The GCC DBT build passed 281 tests and the interpreter build 266, GCC
+sanitizers passed 34 CPU and translation tests, and the boundary check
+passed 3,197 cycle limits and 12 hook and code replacement cases.
+
+### Loads and stores inside blocks
+
+A block can now hold up to four single loads and stores at any position:
+bytes, halfwords and words, sign-extending loads, register indexes and
+immediate writeback. See [AS-BUILT.md](AS-BUILT.md#cortex-m4-dynamic-translation)
+for the conditions. Block timing is computed at translation from the
+interpreter's overlap rules.
+
+On the mixed CLI workload, native coverage rose from 71.7% to 84.7%
+(111,693,601 of 131,882,661 instructions, with 20,060,329 native
+transfers). Guest totals are unchanged at 131,882,661 instructions and
+169,717,053 cycles. The kernel image also matches the interpreter at
+108,014,396 instructions and 133,024,364 cycles.
+
+| Build | CLI host cycles | CLI host instructions |
+|---|---:|---:|
+| Interpreter | 5.108B | 23.318B |
+| Committed translator `90f9a4b` | 4.612B | 19.570B |
+| All conditions and successor loop | 3.720B | 15.813B |
+| With loads and stores inside blocks | 2.807B | 11.259B |
+
+Host cycles fell 24.5% against the previous step and 39.1% against the
+committed translator. Other jobs were running on the host, so wall-clock
+rates varied. Three five-run comparisons of the mixed ELF through the
+library on different CPUs gave 123.62, 131.90 and 161.50 MIPS, against
+95.91, 96.47 and 103.32 for the committed translator and 72.46, 74.09
+and 78.27 for the interpreter. Unicorn measured 226.74 to 262.41 MIPS
+in those runs, well below its usual 340. An idle-host run is needed to
+compare with the 200 MIPS target. Host cycles on the DSP kernel were
+unchanged (1.110B against 1.119B) and rose 2.9% on the ALU kernel.
+
+The boundary check has a new loop with each access size, sign extension,
+both writebacks and adjacent loads and stores, run at two page
+positions. It brings the total to 4,860 cycle limits. A profiling build
+of the check ran 313,076 native blocks, 116,180 of them straight after
+another, and rejected 10,611 at an interrupt or scheduler deadline, so
+the limits do land on chained edges. A new unit test compares the same
+loop with the traced interpreter. The GCC DBT build passed 282 tests and
+the interpreter build 266. GCC sanitizers passed 35 CPU and translation
+tests.
+
+Of the 18.8 million eligible instructions still interpreted on mixed,
+5.5 million are conditional branches alone after an untranslated
+instruction, 4.1 million DSP multiplies, 3.6 million shifted adds and
+2.7 million IT blocks and shifted moves. Translating `SMLABB`-style
+multiplies and shifted adds and moves is the next step. It would let
+the whole dot-product loop run as one block.
+
 ### M16 future experiments and speed targets
 
 At 113.30 MIPS the mixed workload takes 1.164 seconds. Reaching 200 MIPS

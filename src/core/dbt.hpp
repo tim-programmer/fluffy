@@ -11,11 +11,11 @@
 
 namespace fluffy::dbt {
 
-// Host-independent operations on 32-bit registers and a checked word.
+// Host-independent operations on 32-bit registers and checked memory.
 // A block can end with a branch. Its target is always a guest address.
 enum class Kind {
-  LoadWord,
-  StoreWord,
+  Load,   // `imm` is the access's slot, its size << 8 and kSignedLoad.
+  Store,  // The same, storing `lhs`.
   Move,
   Add,
   Sub,
@@ -25,12 +25,12 @@ enum class Kind {
   ExtractSigned,
   Extract,
   XorShift,
-  Equal,
-  NotEqual,
+  Branch,  // On condition `imm`, from the flags in Results.
   Jump
 };
 enum class Flags { Keep, NZ, NZCV };
 constexpr std::uint8_t kNone = 0xff;
+constexpr std::uint32_t kSignedLoad = 1U << 16;
 struct Operation {
   Kind kind;
   Flags flags;
@@ -38,13 +38,47 @@ struct Operation {
   std::uint32_t imm;
 };
 
+#ifdef FLUFFY_DBT_PROFILE
+// Process-wide counters for the profiling build, printed at exit.
+// Arrays indexed by kind use OpKind. bench/dbt-profile.py names them.
+struct Profile {
+  std::uint64_t lengths[17]{};      // Executed blocks by instruction count.
+  std::uint64_t finished[256]{};    // Blocks ended by their own branch or store.
+  std::uint64_t stopped[256]{};     // By the instruction that could not join. NotDecoded
+                                    // is a cold slot or the end of the page.
+  std::uint64_t full = 0;           // At the 16-instruction limit.
+  std::uint64_t taken = 0;
+  std::uint64_t pending_after = 0;  // M4 timing work left for the next instruction.
+  std::uint64_t follows = 0;        // No instruction interpreted since the last native block.
+  std::uint64_t follows_same_page = 0;
+  std::uint64_t rejected_deadline = 0;
+  std::uint64_t rejected_memory = 0;
+  std::uint64_t failed = 0;   // Interpreted at a start that cannot translate or had no budget.
+  std::uint64_t warming = 0;  // Interpreted before the eighth visit.
+  std::uint64_t gate_it = 0, gate_mpu = 0, gate_hooked = 0, gate_page = 0;
+  std::uint64_t no_budget = 0;
+  std::uint64_t translations = 0, bytes = 0;
+  std::uint64_t interpreted[256]{};  // Eligible instructions the interpreter ran.
+  std::uint64_t conditions[16]{};    // Of those, B<cond> by condition.
+  bool last_native = false;
+  std::uint32_t last_page = 0;
+  ~Profile();
+};
+extern Profile profile;
+#define FLUFFY_DBT_COUNT(x) (++::fluffy::dbt::profile.x)
+#else
+#define FLUFFY_DBT_COUNT(x) ((void)0)
+#endif
+
+// The caller fills this with the flags at entry. A block replaces the
+// groups it writes, and a conditional branch tests the final values.
 struct Results {
-  std::uint32_t nz;
+  std::uint32_t n, z;  // Negative if bit 31 is set. Zero if `z` is zero.
   std::uint8_t carry, overflow;
 };
 
-// A block can load its first word and/or store its final word at one
-// address computed from the entry register values. Never cache a host pointer.
+// The address of a load or store, computed from the register values at
+// block entry. Never cache a host pointer.
 struct Word {
   std::uint8_t base = kNone;
   std::uint8_t index = kNone;
@@ -57,14 +91,25 @@ struct Word {
   }
 };
 
+// One single load or store of a block.
+struct Access {
+  Word word;
+  std::uint8_t size = 0;    // In bytes.
+  std::uint8_t loaded = 0;  // The register a load writes.
+  std::uint8_t phase = 0;   // Cycles from block entry to its data phase.
+  bool store = false;
+};
+
 struct Block {
-  // Returns 1 for a taken branch. Only written flag groups are consumed.
-  using Code = unsigned (*)(std::uint32_t*, Results*, std::uint8_t*);
+  static constexpr unsigned kAccesses = 4;
+  // Returns 1 for a taken branch. The last argument has a host pointer
+  // for each access, checked for this call only.
+  using Code = unsigned (*)(std::uint32_t*, Results*, std::uint8_t* const*);
   // JIT entry points have no Clang UBSan function-type prefix.
 #ifdef __clang__
   __attribute__((no_sanitize("function")))
 #endif
-  bool run(std::uint32_t* regs, Results& results, std::uint8_t* host) const {
+  bool run(std::uint32_t* regs, Results& results, std::uint8_t* const* host) const {
     return code(regs, &results, host) != 0;
   }
 
@@ -74,11 +119,17 @@ struct Block {
   unsigned last_offset = 0;
   OpKind last = OpKind::NotDecoded;
   std::uint32_t displacement = 0;
-  Word word;
-  bool load = false;
-  bool store = false;
-  bool nz = false;
-  bool cv = false;
+  // Cortex-M4 timing with no wait states, fixed when the block is made.
+  unsigned cycles = 0;              // For the block, without a taken branch's refill.
+  std::uint8_t last_cycles = 0;     // For its last instruction, likewise.
+  std::uint8_t earlier_cycles = 0;  // For the instruction before that.
+  bool last_accesses = false;       // The last instruction is the last access.
+  std::uint8_t words = 0;
+  std::array<Access, kAccesses> accesses;
+#ifdef FLUFFY_DBT_PROFILE
+  OpKind stop = OpKind::NotDecoded;  // What ended translation, unless `natural` or full.
+  bool natural = false;
+#endif
 };
 
 Block::Code emit(std::span<const Operation> operations);
@@ -98,6 +149,9 @@ class Page {
     if (state < kCold && ++entries_[index] == kCold) return compile(ops, index);
     return nullptr;
   }
+#ifdef FLUFFY_DBT_PROFILE
+  bool failed(unsigned index) const { return entries_[index] == kCold; }
+#endif
 
  private:
   // Count visits, then remember either a failed translation or a block index.
