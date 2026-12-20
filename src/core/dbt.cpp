@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "core/dbt.hpp"
 
+#include <algorithm>
 #include <utility>
 
 #include <optional>
@@ -149,9 +150,16 @@ std::optional<Operation> lower(const Op& op) {
     case K::Mla:
       return Operation{Kind::Multiply, Flags::Keep, a, b, c, 0, static_cast<std::uint8_t>(imm)};
     case K::DspMul: {
-      // SMULxy and SMLAxy. The other forms stay in the interpreter.
-      if (static_cast<DspKind>(imm >> 8 & 255) != DspKind::SmulXY) return {};
+      const auto kind = static_cast<DspKind>(imm >> 8 & 255);
       const bool adds = (imm & 255) != 15;
+      if (kind == DspKind::Smuad || kind == DspKind::Smusd) {
+        return Operation{Kind::Multiply, Flags::Keep, a, b, c,
+                         kMultiplyDual | (kind == DspKind::Smusd ? kMultiplySubtracts : 0) |
+                             ((imm >> 16 & 1) ? kMultiplyExchange : 0),
+                         adds ? static_cast<std::uint8_t>(imm & 255) : kNone};
+      }
+      // SMULxy and SMLAxy. The other forms stay in the interpreter.
+      if (kind != DspKind::SmulXY) return {};
       return Operation{Kind::Multiply, Flags::Keep, a, b, c,
                        kMultiplyHalves | (imm >> 16 & 3) | (adds ? kMultiplySaturates : 0),
                        adds ? static_cast<std::uint8_t>(imm & 255) : kNone};
@@ -255,7 +263,31 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
   while (block.count < kLimit && index + block.bytes / 2 < ops.size()) {
     const auto& op = ops[index + block.bytes / 2];
     const unsigned start = block.cycles;
-    if (op.kind == OpKind::It) {
+    if (op.kind == OpKind::VArith) {
+      // Single-precision VMUL, VADD and VSUB. A block with these has no
+      // store, so that it can be undone.
+      const auto kind = static_cast<FpOp>(op.imm);
+      if ((op.a & kDouble) || block.stores ||
+          (kind != FpOp::Vmul && kind != FpOp::Vadd && kind != FpOp::Vsub))
+        break;
+      ir[size++] = {Kind::Float, Flags::Keep, kNone, kNone, kNone,
+                    (kind == FpOp::Vmul ? kFloatMultiply : kind == FpOp::Vadd ? kFloatAdd : kFloatSubtract) |
+                        std::uint32_t{op.a} << 8 | std::uint32_t{op.b} << 16 |
+                        std::uint32_t{op.c} << 24};
+      // The FPU starts it a cycle before the core's cycle for it ends, or
+      // when it is free and both sources are ready, if that is later. It is
+      // busy for a cycle and the result takes two.
+      ++block.cycles;
+      const unsigned issue = std::max({block.cycles - 1, unsigned{block.fp_free},
+                                       unsigned{block.fp_ready[op.b]}, unsigned{block.fp_ready[op.c]}});
+      block.cycles = issue + 1;
+      block.fp = true;
+      block.fp_free = static_cast<std::uint8_t>(issue + 1);
+      block.fp_ready[op.a] = static_cast<std::uint8_t>(issue + 2);
+      block.fp_written |= 1U << op.a;
+      before = Before::Other;
+      block.last_accesses = false;
+    } else if (op.kind == OpKind::It) {
       // All of an IT block joins, or none of it. Whether IT folds into the
       // instruction before depends on that one's cycles, which are only
       // fixed here if it is not the block's first.
@@ -303,8 +335,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       before = Before::Other;
       block.last_accesses = false;
       continue;
-    }
-    if (const auto item = lower(op)) {
+    } else if (const auto item = lower(op)) {
       if (!valid(item->dst) || !valid(item->lhs) || !valid(item->rhs) || !valid(item->acc)) break;
       ir[size++] = *item;
       if (item->dst != kNone) written |= 1U << item->dst;
@@ -315,13 +346,14 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       block.last_accesses = false;
     } else {
       const auto s = single(op);
-      if (!s || block.words == Block::kAccesses) break;
+      if (!s || block.words == Block::kAccesses || (block.fp && s->access.store)) break;
       // The address must come from the registers as they are at entry.
       const auto& word = s->access.word;
       if ((written & (1U << word.base)) || (word.index != kNone && (written & (1U << word.index))))
         break;
       auto& access = block.accesses[block.words];
       access = s->access;
+      if (access.store) block.stores = true;
       const std::uint32_t slot = block.words | std::uint32_t{access.size} << 8 |
                                  (s->sign ? kSignedLoad : 0);
       const Operation adjust{Kind::Add, Flags::Keep, word.base, word.base, kNone, s->delta};
@@ -409,6 +441,8 @@ void Page::connect(const Ops& ops, unsigned from, bool taken, const Block& to) {
   }
   // Every link must use up some of the budget.
   if (static_cast<int>(block.cycles) + (taken ? 1 : 0) + delta < 1) return;
+  // The CPU must see how a block with floating point ended before more run.
+  if (to.fp) return;
   dbt::link(block, exit, taken, to, number(to), delta);
 }
 }  // namespace fluffy::dbt

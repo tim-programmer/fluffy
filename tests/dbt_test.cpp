@@ -509,6 +509,174 @@ TEST_F(DbtWord, StoreChangesBranchThroughAlias) {
   EXPECT_EQ(cpu.reg(0), 0u);
 }
 
+TEST(Dbt, DualMultipliesMatchScalarResults) {
+  std::mt19937 random(909);
+  constexpr std::array<std::uint32_t, 6> edges{0x80008000, 0x7fff7fff, 0x80007fff,
+                                               0x7fff8000, 0,          0xffffffff};
+  const auto half = [](std::uint32_t value, bool top) {
+    return std::int64_t{static_cast<std::int16_t>(top ? value >> 16 : value)};
+  };
+  for (unsigned variant = 0; variant < 8; ++variant) {
+    const bool subtracts = (variant & 1) != 0;
+    const bool exchange = (variant & 2) != 0;
+    const bool adds = (variant & 4) != 0;
+    // SMUAD, SMUSD, SMLAD or SMLSD r0, r1, r2 (, r3), with or without X.
+    dbt::Page::Ops ops{};
+    ops[0] = {OpKind::DspMul, 0, 1, 2,
+              (adds ? 3U : 15U) |
+                  static_cast<std::uint32_t>(subtracts ? DspKind::Smusd : DspKind::Smuad) << 8 |
+                  (exchange ? 1U : 0U) << 16};
+    ops[2] = {OpKind::AddHigh, 4, 4, 0};  // After the 32-bit instruction's two halfwords.
+    unsigned budget = 1;
+    dbt::Page page(budget);
+    const dbt::Block* block = nullptr;
+    for (unsigned i = 0; i < 16; ++i) block = page.lookup(ops, 0);
+    ASSERT_NE(block, nullptr) << variant;
+    ASSERT_EQ(block->count, 2u);
+    for (unsigned i = 0; i < 600; ++i) {
+      const std::uint32_t n = i < 36 ? edges[i / 6] : static_cast<std::uint32_t>(random());
+      const std::uint32_t m = i < 36 ? edges[i % 6] : static_cast<std::uint32_t>(random());
+      const std::uint32_t a = i % 3 == 0   ? 0x7fffffff
+                              : i % 3 == 1 ? 0x80000000
+                                           : static_cast<std::uint32_t>(random());
+      const std::uint32_t swapped = exchange ? std::rotr(m, 16) : m;
+      const std::int64_t low = half(n, false) * half(swapped, false);
+      const std::int64_t top = half(n, true) * half(swapped, true);
+      const std::int64_t result = (subtracts ? low - top : low + top) +
+                                  (adds ? std::int64_t{static_cast<std::int32_t>(a)} : 0);
+      std::array<std::uint32_t, 15> regs{7, n, m, a, 5};
+      dbt::Results flags{};
+      EXPECT_FALSE(block->run(regs.data(), flags, nullptr));
+      EXPECT_EQ(regs[0], static_cast<std::uint32_t>(result)) << variant << std::hex << ' ' << n << ' ' << m;
+      EXPECT_EQ(regs[4], 5 + regs[0]);
+      EXPECT_EQ(flags.q != 0, result > INT32_MAX || result < INT32_MIN) << variant;
+      EXPECT_EQ(regs[1], n);
+      EXPECT_EQ(regs[2], m);
+      EXPECT_EQ(regs[3], a);
+    }
+  }
+}
+
+TEST(Dbt, FloatBlockReportsInexactAndDoubtfulResults) {
+  // VMUL s2,s0,s1; VADD s3,s2,s0. The sum waits for the product.
+  dbt::Page::Ops ops{};
+  ops[0] = {OpKind::VArith, 2, 0, 1, static_cast<std::uint32_t>(FpOp::Vmul)};
+  ops[2] = {OpKind::VArith, 3, 2, 0, static_cast<std::uint32_t>(FpOp::Vadd)};
+  unsigned budget = 1;
+  dbt::Page page(budget);
+  const dbt::Block* block = nullptr;
+  for (unsigned i = 0; i < 16; ++i) block = page.lookup(ops, 0);
+  ASSERT_NE(block, nullptr);
+  EXPECT_TRUE(block->fp);
+  EXPECT_EQ(block->cycles, 3u);
+  EXPECT_EQ(block->fp_free, 3u);
+  EXPECT_EQ(block->fp_ready[2], 2u);
+  EXPECT_EQ(block->fp_ready[3], 4u);
+  EXPECT_EQ(block->fp_written, 0xcu);
+  EXPECT_EQ(block->exits[0], 0u);
+  struct Case {
+    std::uint32_t a, b;
+    std::uint32_t flags;  // Of the host: 0x20 is inexact.
+    bool bad;
+  };
+  for (const auto& c : {Case{0x3fc00000, 0x40100000, 0, false},     // 1.5 * 2.25, exact
+                        Case{0x3dcccccd, 0x3e4ccccd, 0x20, false},  // 0.1 * 0.2
+                        Case{0x00000000, 0x40a00000, 0, false},     // Zero
+                        Case{0x7fc00000, 0x3f800000, 0, true},      // Quiet NaN
+                        Case{0x7fa00000, 0x3f800000, 0x01, true},   // Signalling NaN
+                        Case{0x7f800000, 0x3f800000, 0, true},      // Infinity
+                        Case{0x00000001, 0x3f800000, 0x02, true},   // Subnormal operand
+                        Case{0x7f61b1e6, 0x41200000, 0x28, true},   // 3e38 * 10 overflows
+                        Case{0x0da24260, 0x1e3ce508, 0x30, false},  // 1e-30 * 1e-20 underflows to zero
+                        Case{0x01000000, 0xbf000000, 0, true}}) {   // Twice the smallest normal, less half
+    std::array<std::uint32_t, 15> regs{};
+    std::array<std::uint32_t, 32> s{c.a, c.b};
+    dbt::Results flags{};
+    flags.fp = s.data();
+    EXPECT_FALSE(block->run(regs.data(), flags, nullptr));
+    EXPECT_EQ(flags.mxcsr & 0x3f, c.flags) << std::hex << c.a;
+    EXPECT_EQ(flags.fp_bad != 0, c.bad) << std::hex << c.a;
+    if (c.flags == 0 && !c.bad) {
+      float x, y, product, sum;
+      std::memcpy(&x, &c.a, 4);
+      std::memcpy(&y, &c.b, 4);
+      std::memcpy(&product, &s[2], 4);
+      std::memcpy(&sum, &s[3], 4);
+      EXPECT_EQ(product, x * y);
+      EXPECT_EQ(sum, x * y + x);
+    }
+  }
+}
+
+TEST(Dbt, FloatLoopMatchesTracedInterpreterAtEveryLimit) {
+  constexpr Addr base = 0x20000000;
+  constexpr std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};
+  // Enables the FPU, then three passes over 24 pairs of numbers:
+  //   loop: VLDR s0,[r4]; VLDR s1,[r4,#4]; VMUL s2,s0,s1; VADD s3,s2,s0;
+  //   VSUB s4,s3,s1; VMUL s5,s4,s4; ADDS r6,#1; VADD s6,s5,s2; VMOV r0,s6;
+  //   EORS r7,r0; VMOV r0,s4; ADD r7,r0; ADDS r4,#8; SUBS r5,#1; BNE loop
+  // and VMRS r3,FPSCR at the end. The pairs include NaNs, infinities,
+  // subnormals, the smallest normal number, overflow, underflow and zeros,
+  // which the translated block must leave to the interpreter.
+  constexpr std::array<std::uint16_t, 140> code{
+      0x4844, 0xf44f, 0x0170, 0x6001, 0xf3bf, 0x8f4f, 0xf3bf, 0x8f6f, 0x2700, 0x2600,
+      0x2203, 0xa40f, 0x2518, 0xed94, 0x0a00, 0xedd4, 0x0a01, 0xee20, 0x1a20, 0xee71,
+      0x1a00, 0xee31, 0x2ae0, 0xee62, 0x2a02, 0x3601, 0xee32, 0x3a81, 0xee13, 0x0a10,
+      0x4047, 0xee12, 0x0a10, 0x4407, 0x3408, 0x3d01, 0xd1e7, 0x3a01, 0xd1e3, 0xeef1,
+      0x3a10, 0xbf30, 0x0000, 0x3fc0, 0x0000, 0x4010, 0xbe77, 0x3f7f, 0x126f, 0x3a83,
+      0x0000, 0x4040, 0x0000, 0xc0e0, 0x02f9, 0x5015, 0xe6ff, 0x2edb, 0xe979, 0x42f6,
+      0x0000, 0x3f00, 0x0000, 0xc000, 0x0000, 0xc000, 0x0000, 0x3f80, 0x0000, 0x4040,
+      0xcccd, 0x3dcc, 0xcccd, 0x3e4c, 0x4260, 0x0da2, 0xe508, 0x1e3c, 0xb1e6, 0x7f61,
+      0x0000, 0x4120, 0x0000, 0x0000, 0x0000, 0x40a0, 0x0000, 0x8000, 0x0000, 0x0000,
+      0x0000, 0x7fc0, 0x0000, 0x3f80, 0x0000, 0x7fa0, 0x0000, 0x4000, 0x0000, 0x7f80,
+      0x0000, 0x3f80, 0x0000, 0x7f80, 0x0000, 0x0000, 0x0001, 0x0000, 0x0000, 0x3f80,
+      0x0000, 0x0080, 0x0000, 0x3f00, 0x0000, 0x0080, 0x0000, 0x3f80, 0xffff, 0x00ff,
+      0x0000, 0x3f00, 0x0000, 0x4080, 0x0000, 0x4080, 0xc723, 0x5f0a, 0xc723, 0x5f0a,
+      0x0000, 0x3f80, 0x0000, 0xbf80, 0x0000, 0x40e0, 0x491b, 0x3e12, 0xed88, 0xe000};
+  std::vector<std::uint8_t> image(4096);
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 256, code.data(), sizeof code);
+  struct State {
+    StopReason reason;
+    Cycle cycle;
+    std::uint32_t xpsr, fpscr;
+    std::array<std::uint32_t, 13> regs;
+    std::array<std::uint32_t, 7> s;
+    std::uint64_t translated;
+    bool operator==(const State& other) const {
+      return reason == other.reason && cycle == other.cycle && xpsr == other.xpsr &&
+             fpscr == other.fpscr && regs == other.regs && s == other.s;
+    }
+  };
+  const auto run = [&](bool trace, Cycle limit) {
+    Cpu cpu({.type = CoreType::CortexM4, .fpu = true, .dsp = true, .vector_table = base});
+    System system;
+    const auto port = system.add_master(cpu);
+    system.map(port, base, 4096, system.add_device<Memory>(4096));
+    EXPECT_TRUE(system.debug_write(port, base, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+    if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+    State state{system.run(limit), cpu.cycle(), cpu.xpsr(), cpu.fpscr(), {}, {},
+                cpu.translated_instructions()};
+    for (unsigned r = 0; r < state.regs.size(); ++r) state.regs[r] = cpu.reg(r);
+    for (unsigned r = 0; r < state.s.size(); ++r) state.s[r] = cpu.fp_reg(r);
+    return state;
+  };
+  const State whole = run(true, 100000);
+  ASSERT_EQ(whole.reason, StopReason::Asleep);
+  EXPECT_EQ(whole.regs[6], 72u);
+  EXPECT_EQ(whole.fpscr & 0x11, 0x11u);  // Invalid operation and inexact, at least.
+  const State native = run(false, 100000);
+  EXPECT_TRUE(native == whole);
+  EXPECT_GT(native.translated, 150u);
+  for (Cycle limit = 1; limit < whole.cycle; limit += 3) {
+    const State expected = run(true, limit);
+    const State actual = run(false, limit);
+    ASSERT_TRUE(actual == expected) << "limit " << limit << " cycles " << expected.cycle << ' '
+                                    << actual.cycle;
+  }
+}
+
 TEST(Dbt, LinkedLoopStopsAtBudgetAndChecksStores) {
   // loop: ADDS r0,#1; STR r0,[r2]; CMP r0,r1; BNE loop
   dbt::Page::Ops ops{};

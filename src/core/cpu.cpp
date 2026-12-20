@@ -2180,6 +2180,18 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
     FLUFFY_DBT_COUNT(rejected_deadline);
     return false;
   }
+  // Floating point runs natively only where fp_check and m4_fp_issue would
+  // do nothing: the FPU is enabled, its context is this one's with nothing
+  // left to save, and it and every S register are ready. The host must
+  // round as FPSCR says: to nearest, with subnormals and NaNs kept.
+  if (block.fp) {
+    const std::uint32_t access = cpacr_ >> 20 & 3;
+    bool ok = !security_ && (access == 3 || (access == 1 && privileged())) &&
+              (lazy_fpccr() & kFpccrLspact) == 0 && ((fpccr_ & kFpccrAspen) == 0 || fpca_) &&
+              (fpscr_ & 0x03c0'0000U) == 0 && m4_fpu_free_at_ <= t_;
+    for (const Cycle ready : m4_s_ready_at_) ok = ok && ready <= t_;
+    if (!ok) return false;
+  }
   std::array<std::uint32_t, dbt::Block::kAccesses> offsets;
   std::array<std::uint8_t*, dbt::Block::kAccesses> host;
   const DirectWindow* w = nullptr;
@@ -2253,7 +2265,33 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
     flags.versions = sram.versions;
   }
   flags.code_version = page_->current_version;
+  flags.fp = s_.data();
+  decltype(regs_) core;
+  decltype(s_) fpu;
+  if (block.fp) {
+    core = regs_;
+    fpu = s_;
+  }
   const bool taken = block.run(regs_.data(), flags, host.data());
+  if (block.fp) {
+    // Where the host's result or flags could differ from the core's, undo
+    // the block and interpret it: an invalid operation, a subnormal
+    // operand, overflow, underflow, or a result noted as doubtful.
+    if ((flags.mxcsr & 0x1f) != 0 || flags.fp_bad != 0) {
+      regs_ = core;
+      s_ = fpu;
+      return false;
+    }
+    if ((flags.mxcsr & 0x20) != 0) fpscr_ |= 0x10;  // Inexact.
+    // As m4_fp_done leaves them: the last result is ready a cycle after
+    // the FPU is free.
+    m4_fpu_free_at_ = t_ + block.fp_free;
+    m4_fpscr_ready_at_ = m4_fpu_free_at_ + 1;
+    for (std::uint32_t left = block.fp_written; left != 0; left &= left - 1) {
+      const auto s = static_cast<unsigned>(std::countr_zero(left));
+      m4_s_ready_at_[s] = t_ + block.fp_ready[s];
+    }
+  }
   const dbt::Block* last = &block;
   if (flags.count != 0) {
     // Linked blocks ran. `block` and any between finished before `last`,

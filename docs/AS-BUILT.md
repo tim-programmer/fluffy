@@ -39,9 +39,10 @@ within the current 1 KiB code page. The front end in `src/core/dbt.cpp`
 lowers a subset of moves, arithmetic, compares, logical operations,
 bitfield extraction, XOR, ADD and MOV with a shifted register, the
 narrow flag-setting shifts by an immediate, TST and the wide logical
-operations with an immediate that leaves carry alone, MUL, MLA and the
-signed halfword multiplies (`SMULxy`, `SMLAxy`, which can set Q) to
-register operations. A narrow B
+operations with an immediate that leaves carry alone, MUL, MLA, the
+signed halfword multiplies (`SMULxy`, `SMLAxy`) and the dual ones
+(`SMUAD`, `SMUSD`, `SMLAD`, `SMLSD` and their X forms), which can set Q,
+to register operations. A narrow B
 or a narrow conditional branch on any of the 14 conditions can finish a
 block. The emitter in `src/core/dbt_x64.cpp` produces a native
 function that updates the register file and returns flags and a branch
@@ -76,7 +77,7 @@ fall back to interpretation. A failed start is retried only after page
 refresh. Cold code, code hooks, breakpoints and undecoded slots terminate
 translation. The interpreter handles other IT blocks, tracing, stepping,
 instruction limits, timed fetches, MPU-enabled execution, the other DSP
-instructions, floating point and exceptions.
+instructions, the rest of floating point and exceptions.
 
 A block can hold up to four single loads and stores, anywhere in it.
 They can be bytes, halfwords or words, with sign extension, an immediate
@@ -111,6 +112,21 @@ unaligned target of a two-instruction block. At the end of a chain the
 CPU adds the totals the blocks kept and treats the last block as if it
 had run alone. Links never leave a page, so they go when its blocks do.
 The profiling build makes no links.
+
+A block can hold single-precision VMUL, VADD and VSUB. Such a block has
+no stores and is never linked, so the CPU can undo it. It runs only
+where the interpreter's checks would do nothing: the FPU is enabled, its
+context belongs to the running code with nothing left to save, FPSCR
+selects round to nearest without flush-to-zero or default NaN, and the
+FPU and every S register are ready. The host computes with SSE under its
+default rounding, with its own control word saved and restored. The CPU
+restores the core and S registers and interprets instead if the host
+reported an invalid operation, a subnormal operand, overflow or
+underflow, or if any result was not zero or a normal number above the
+smallest: those are the cases where the host's result or flags can
+differ from the core's. Otherwise the only flag is inexact, which the
+CPU adds to FPSCR. The block's cycles and the times its results are
+ready follow the FPU timing model from that ready state.
 
 The regular M4 pipeline model applies first-instruction alignment and
 overlap. The CPU enters native code only with enough time before the next

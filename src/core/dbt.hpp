@@ -28,6 +28,7 @@ enum class Kind {
   AddShift,
   Shift,     // `rhs` shifted alone.
   Multiply,  // `lhs` times `rhs` plus `acc`, with the kMultiply* options in `imm`.
+  Float,     // Single precision, on the S registers named in `imm`.
   Branch,  // On condition `imm`, from the flags in Results.
   Jump
 };
@@ -38,6 +39,14 @@ constexpr std::uint32_t kMultiplyTopLhs = 1;  // With kMultiplyHalves: the top h
 constexpr std::uint32_t kMultiplyTopRhs = 2;
 constexpr std::uint32_t kMultiplyHalves = 4;     // Of signed halfwords.
 constexpr std::uint32_t kMultiplySaturates = 8;  // Sets Q if adding `acc` overflows.
+// The low halves' product plus the top halves', or minus with
+// kMultiplySubtracts, plus `acc`. Sets Q if that overflows. With
+// kMultiplyExchange the halves of `rhs` swap first.
+constexpr std::uint32_t kMultiplyDual = 16;
+constexpr std::uint32_t kMultiplySubtracts = 32;
+constexpr std::uint32_t kMultiplyExchange = 64;
+// For Kind::Float, in `imm`: one of these, then Sd << 8, Sn << 16 and Sm << 24.
+constexpr std::uint32_t kFloatMultiply = 0, kFloatAdd = 1, kFloatSubtract = 2;
 struct Operation {
   Kind kind;
   Flags flags;
@@ -107,6 +116,15 @@ struct Results {
   std::uint32_t* versions = nullptr;             // One per page of the window.
   const std::uint32_t* code_version = nullptr;   // Of the page being run: never stored to.
 
+  // For a block with floating point. It runs with the host's default
+  // rounding and no exception flags, and leaves the flags it raised in
+  // `mxcsr`. `fp_bad` is set if a result was a NaN, an infinity, subnormal
+  // or the smallest normal number, where the host and the core can differ.
+  std::uint32_t* fp = nullptr;  // S0 to S31.
+  std::uint8_t fp_bad = 0;
+  std::uint32_t host_mxcsr = 0;
+  std::uint32_t mxcsr = 0x1f80;
+
   static std::uint64_t pack(std::uint32_t n, std::uint32_t z) { return n | std::uint64_t{z} << 32; }
   std::uint32_t n() const { return static_cast<std::uint32_t>(nz); }
   std::uint32_t z() const { return static_cast<std::uint32_t>(nz >> 32); }
@@ -169,6 +187,12 @@ struct Block {
   std::uint8_t words = 0;
   bool loads = false;  // Among its accesses.
   bool stores = false;
+  // Floating point, timed as m4_fp_issue does when the FPU and every S
+  // register are ready at entry. Cycles from entry, for those it writes.
+  bool fp = false;
+  std::uint8_t fp_free = 0;                 // When the FPU can start another.
+  std::uint32_t fp_written = 0;             // A bit for each S register.
+  std::array<std::uint8_t, 32> fp_ready{};  // When each new value is ready.
   std::array<Access, kAccesses> accesses;
 #ifdef FLUFFY_DBT_PROFILE
   OpKind stop = OpKind::NotDecoded;  // What ended translation, unless `natural` or full.

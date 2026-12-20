@@ -86,6 +86,8 @@ loop:
     mov.w r11, r11, ror #7
     mla r11, r11, r3, r2
     smlabt r11, r3, r11, r11
+    smladx r11, r3, r2, r11
+    smlsd r11, r11, r3, r2
     eor.w r3, r3, r11
     strb.w r3, [r9, #1]!
     strh r3, [r5, #6]

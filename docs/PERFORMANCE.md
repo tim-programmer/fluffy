@@ -1154,6 +1154,52 @@ directly and checks the budget, the totals, page versions, and that a
 link is not followed to an unaligned store, one outside the window or
 one to the code being run.
 
+### Dual multiplies and single-precision arithmetic
+
+The DSP kernel's loop starts with `SMLAD`, which was not translated, so
+every pass returned to the interpreter and no link formed. The
+translator now handles `SMUAD`, `SMUSD`, `SMLAD`, `SMLSD` and their X
+forms with the Q flag.
+
+Single-precision VMUL, VADD and VSUB now run on the host's SSE unit.
+The host's result and flags match the core's only for ordinary values,
+so a block with floating point has no stores and no links, and the CPU
+undoes it and interprets instead when the host reports an invalid
+operation, a subnormal operand, overflow or underflow, or when a result
+is a NaN, an infinity, subnormal or the smallest normal number. It runs
+natively only with FPSCR set to round to nearest without flush-to-zero
+or default NaN, and with the FPU and its registers ready, so that its
+timing is fixed when it is translated. Other FP instructions, double
+precision, and VMLA and VFMA stay in the interpreter.
+
+Mixed is unchanged at 0.876B host cycles and 2.762B host instructions
+on the CLI. The kernels image now runs 108,010,614 of 108,014,396
+instructions natively with the same guest totals. The table below is one
+five-run comparison through the library, pinned to CPU 12, on a host
+less loaded than for the earlier tables. Values are median MIPS.
+
+| Workload | Interpreter | Translator `90f9a4b` | This build | Unicorn |
+|---|---:|---:|---:|---:|
+| Mixed integer | 88.70 | 117.04 | 524.91 | 306.89 |
+| ALU and branches | 98.33 | 115.29 | 1735.21 | 1118.23 |
+| Scattered memory | 105.60 | 279.52 | 1245.40 | 211.60 |
+| DSP multiply-accumulate | 116.46 | 116.14 | 1506.06 | 553.95 |
+| Floating point | 28.50 | 27.39 | 156.94 | 206.13 |
+
+The DSP kernel is 12.9 times the interpreter and floating point 5.5
+times. Floating point stays below the others because each pass of its
+loop enters from the CPU, which saves the registers and checks the
+result, and because the VLDR, VMOV and VMRS around it are interpreted.
+
+The GCC DBT build passed 288 tests and the interpreter build 266. GCC
+sanitizers passed 41 CPU and translation tests. The boundary check's
+memory loop gained `SMLADX` and `SMLSD` and it passed 7,303 cycle limits
+and 12 hook and code replacement cases. New unit tests compare the dual
+multiplies with scalar results, check what an FP block reports for
+exact, inexact, NaN, infinite, subnormal, overflowing and underflowing
+values, and compare an FP loop over such values with the traced
+interpreter at every third cycle limit. The harness has no FP loop.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661
@@ -1163,8 +1209,10 @@ stores inside blocks, multiplies, IT blocks and shifts, and linked
 blocks. Mixed now measures above the target on a busy host. Use the
 following order until a profile suggests a better one.
 
-1. **Trace the DSP kernel.** Find why its loop is not linked or what
-   else it spends its time on.
+1. **Link blocks with floating point.** Check the host flags and results
+   in generated code, so an FP loop need not return to the CPU on every
+   pass. Then the instructions around the arithmetic: VLDR, VSTR, VMOV,
+   and VMLA and VFMA with their longer timing.
 2. **Remaining coverage, by the profile.** Candidates are an IT block at
    the start of a block, a conditional branch alone in a block, literal
    loads, BL and BX, and loads whose base was written earlier in the
@@ -1179,9 +1227,7 @@ following order until a profile suggests a better one.
    trial was within noise. Each block has its own 4 KiB mapping; move to
    one arena per CPU only if iTLB misses or mapping calls show in a
    profile.
-5. **Workloads that stay interpreted.** Floating point and MPU-enabled
-   code are unchanged and do not move the mixed target. Native FP needs
-   FPSCR, rounding, NaN and exception tests.
+5. **MPU-enabled code** is still interpreted.
 
 Two alternatives were considered and set aside. An LLVM ORC JIT would
 compile each block in about a millisecond against microseconds now, for

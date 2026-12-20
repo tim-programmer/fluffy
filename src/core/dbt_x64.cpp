@@ -22,7 +22,9 @@ static_assert(offsetof(Results, nz) == 0 &&
               offsetof(Results, words) == 24 && offsetof(Results, last) == 28 &&
               offsetof(Results, delta) == 29 && offsetof(Results, base) == 32 &&
               offsetof(Results, limit) == 36 && offsetof(Results, data) == 40 &&
-              offsetof(Results, versions) == 48 && offsetof(Results, code_version) == 56);
+              offsetof(Results, versions) == 48 && offsetof(Results, code_version) == 56 &&
+              offsetof(Results, fp) == 64 && offsetof(Results, fp_bad) == 72 &&
+              offsetof(Results, host_mxcsr) == 76 && offsetof(Results, mxcsr) == 80);
 
 // System V x86-64. RDI points to the guest registers and RSI to Results.
 // RDX points to the checked host pointers of the block's loads and stores.
@@ -260,6 +262,31 @@ class Writer {
         }
         if (!slot) put({0x8b, 0x4f, offset(op.rhs)});  // mov ecx,[rdi+disp8]
         load(op.lhs);
+        if (op.imm & kMultiplyDual) {
+          if (op.imm & kMultiplyExchange) put({0xc1, 0xc9, 0x10});  // ror ecx,16
+          // RDX is needed again afterwards. Each product fits 32 bits, but
+          // their sum and `acc` need more.
+          put({0x52, 0x89, 0xc2, 0xc1, 0xfa, 0x10});              // push rdx; mov edx,eax; sar edx,16
+          put({0x0f, 0xbf, 0xc0, 0x51, 0x0f, 0xbf, 0xc9});        // movsx eax,ax; push rcx; movsx ecx,cx
+          put({0x0f, 0xaf, 0xc1, 0x59, 0xc1, 0xf9, 0x10});        // imul eax,ecx; pop rcx; sar ecx,16
+          put({0x0f, 0xaf, 0xd1, 0x48, 0x63, 0xc0, 0x48, 0x63, 0xd2});  // imul edx,ecx; movsxd rax,eax; movsxd rdx,edx
+          put({0x48, static_cast<std::uint8_t>(op.imm & kMultiplySubtracts ? 0x29 : 0x01), 0xd0,
+               0x5a});  // add or sub rax,rdx; pop rdx
+          if (op.acc != kNone) {
+            bool held = false;
+            for (unsigned i = 0; i < live.size() && !held; ++i) {
+              if (live[i].guest != op.acc) continue;
+              put({0x49, 0x63, static_cast<std::uint8_t>(0xc8 + i)});  // movsxd rcx,r8d+i
+              held = true;
+            }
+            if (!held) put({0x48, 0x63, 0x4f, offset(op.acc)});  // movsxd rcx,[rdi+disp8]
+            put({0x48, 0x01, 0xc8});                             // add rax,rcx
+          }
+          put({0x48, 0x63, 0xc8, 0x48, 0x39, 0xc1});        // movsxd rcx,eax; cmp rcx,rax
+          put({0x0f, 0x95, 0xc1, 0x08, 0x4e, 0x0a});        // setne cl; or [rsi+10],cl
+          put({0x89, 0xc0});                                // mov eax,eax: later code needs RAX's top clear
+          break;
+        }
         if (op.imm & kMultiplyHalves) {
           // sar eax,16 or movsx eax,ax, then the same for ECX.
           if (op.imm & kMultiplyTopLhs) {
@@ -286,6 +313,20 @@ class Writer {
         put({0xc1, static_cast<std::uint8_t>(op.kind == Kind::Extract ? 0xe8 : 0xf8),
              static_cast<std::uint8_t>(32 - width)});
         break;
+      }
+      case Kind::Float: {
+        const auto s = [&](unsigned shift) { return static_cast<std::uint8_t>((op.imm >> shift & 31) * 4); };
+        constexpr std::uint8_t opcodes[]{0x59, 0x58, 0x5c};  // mulss, addss, subss
+        put({0x48, 0x8b, 0x4e, 0x40});                       // mov rcx,[rsi+64]
+        put({0xf3, 0x0f, 0x10, 0x41, s(16)});                // movss xmm0,[rcx+Sn]
+        put({0xf3, 0x0f, opcodes[op.imm & 3], 0x41, s(24)});  // op xmm0,[rcx+Sm]
+        put({0xf3, 0x0f, 0x11, 0x41, s(8)});                 // movss [rcx+Sd],xmm0
+        // Note a result that is not zero or a normal number above the smallest.
+        put({0x66, 0x0f, 0x7e, 0xc1, 0x81, 0xe1, 0xff, 0xff, 0xff, 0x7f});  // movd ecx,xmm0; and ecx,0x7fffffff
+        put({0x74, 0x12, 0x81, 0xe9, 0x01, 0x00, 0x80, 0x00});  // jz over; sub ecx,0x00800001
+        put({0x81, 0xf9, 0xfe, 0xff, 0xff, 0x7e});              // cmp ecx,0x7efffffe
+        put({0x0f, 0x97, 0xc1, 0x08, 0x4e, 0x48});              // seta cl; or [rsi+72],cl
+        return;
       }
       case Kind::Branch:
         condition(op.imm);
@@ -322,6 +363,8 @@ class Writer {
 bool emit(std::span<const Operation> operations, Block& block) {
   Writer writer;
   writer.put({0xf3, 0x0f, 0x1e, 0xfa});  // endbr64
+  for (const auto& op : operations) block.fp = block.fp || op.kind == Kind::Float;
+  if (block.fp) writer.put({0x0f, 0xae, 0x5e, 0x4c, 0x0f, 0xae, 0x56, 0x50});  // stmxcsr [rsi+76]; ldmxcsr [rsi+80]
   writer.inputs(operations);
   // Conditional operations and a terminal conditional branch read the flags
   // from Results, as does the caller afterwards. An operation stores a flag
@@ -343,6 +386,7 @@ bool emit(std::span<const Operation> operations, Block& block) {
                      op.flags >= Flags::NZCV && needed(i, Flags::NZCV),
                      operations.subspan(i + 1));
   }
+  if (block.fp) writer.put({0x0f, 0xae, 0x5e, 0x50, 0x0f, 0xae, 0x56, 0x4c});  // stmxcsr [rsi+80]; ldmxcsr [rsi+76]
   // Each way out is a jump to the return, which link() can redirect.
   if (last == Kind::Branch) {
     writer.put({0x85, 0xc0, 0x0f, 0x85, 5, 0, 0, 0});  // test eax,eax; jnz return
@@ -355,6 +399,8 @@ bool emit(std::span<const Operation> operations, Block& block) {
   writer.put({0xc3});
   if (writer.bytes.size() > kCapacity) return false;
   block.used = static_cast<std::uint16_t>(writer.bytes.size());
+  // The CPU must see how a block with floating point ended before more run.
+  if (block.fp) block.exits = {};
   void* mapping =
       mmap(nullptr, kCapacity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (mapping == MAP_FAILED) return false;
