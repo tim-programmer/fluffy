@@ -430,3 +430,60 @@ python3 bench/build-pgo.py build/pgo --jobs 4
 taskset -c 3 python3 bench/compare-unicorn.py \
   build/gcc/libfluffy.so build/pgo/build/libfluffy.so
 ```
+
+## Cortex-M4 cached block experiment
+
+The baseline at `4391928` already caches decoded instructions by halfword
+in 1 KiB code pages. Two experimental builds explored the cost of returning
+to the top of `Cpu::run` after each instruction. Neither generated native
+code. Both used the ordinary M4 interpreter when the MPU was enabled,
+inside IT blocks, during tracing or stepping, and near scheduler or
+interrupt deadlines.
+
+* **Cached blocks** stored a length byte per halfword in each code page
+  (512 extra bytes per populated page). On a warm entry, the interpreter
+  grouped up to 16 already decoded operations within the page. Only
+  selected register operations could precede the final instruction.
+  A memory access, branch or IT instruction could end the group. The
+  inner loop reused the existing execution and timing functions.
+* **Compare and branch** looked ahead after a narrow register CMP for
+  a decoded conditional branch on the same page. It handled that pair
+  in one pass through the outer loop, without extra page storage.
+
+A separate instrumented run counted 51,994,304 groups including single
+instructions for the 131,877,722-instruction mixed workload. The mean
+was 2.54 instructions. Of all groups, 60.6% contained one or two
+instructions and none exceeded eight. The cache avoided 60.6% of outer
+loop iterations, but each instruction still needed dispatch and timing.
+
+The table uses five alternating runs of the direct ELF benchmarks on
+the same host and CPU with GCC, LTO and no PGO. All rates are MIPS.
+
+| Workload | Baseline | Cached blocks | Compare and branch | Unicorn |
+|---|---:|---:|---:|---:|
+| Mixed integer | 95.31 | 98.82 | 99.93 | 356.73 |
+| ALU and branches | 103.18 | 106.26 | 110.69 | 1,372.41 |
+| Scattered memory | 110.32 | 114.31 | 108.31 | 232.41 |
+| DSP multiply-accumulate | 115.45 | 134.83 | 118.05 | 665.58 |
+| Floating point | 32.14 | 31.27 | 32.13 | 246.87 |
+
+Both prototypes matched the baseline instruction and cycle counts and
+the return values and RAM digests from Unicorn. These five benchmarks
+do not establish full system correctness. Neither prototype is enabled
+in Fluffy.
+
+Cached blocks gained 3.7% on mixed code and 16.8% on DSP, with a 2.7%
+loss on floating point. The DSP loop fits in one group of seven
+instructions ending in a conditional branch. Compare and branch gained
+4.8% on mixed code and lost 1.8% on scattered memory. The next experiment
+should measure how often other short instruction sequences recur and
+whether sharing their dispatch and timing updates improves performance
+with PGO. Increasing the block length limit alone would have no effect
+on this mixed workload.
+
+Before adopting either approach, compare with single-instruction execution
+at each possible interrupt and scheduler boundary, including branch
+refills and load overlap. Exercise breakpoints, hook changes, IT folding,
+code writes by the CPU and other masters, page crossings, and MPU or
+privilege changes. Block metadata must follow decoded-page invalidation,
+and a fault or bus wait must preserve the exact restart PC and cycle.
