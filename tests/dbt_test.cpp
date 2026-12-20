@@ -509,6 +509,70 @@ TEST_F(DbtWord, StoreChangesBranchThroughAlias) {
   EXPECT_EQ(cpu.reg(0), 0u);
 }
 
+// The Cortex-M33 runs the same code, with only its register operations translated.
+class DbtNarrowLoop : public testing::TestWithParam<CoreType> {};
+INSTANTIATE_TEST_SUITE_P(Cores, DbtNarrowLoop,
+                         testing::Values(CoreType::CortexM0Plus, CoreType::CortexM33));
+
+TEST_P(DbtNarrowLoop, MatchesTracedInterpreterAtEveryLimit) {
+  constexpr Addr base = 0x20000000;
+  constexpr std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};
+  // LDR r5,=data; MOVS r0,#0; MOVS r1,#60; MOVS r4,#0; MOVS r7,#255
+  // loop: ADDS r0,#3; LSRS r2,r0,#1; LDR r3,[r5]; ADDS r3,r3,r2; STR r3,[r5,#4];
+  // LDRB r6,[r5,#5]; EORS r4,r6; LSLS r2,r4,#3; ASRS r2,r2,#2; BCC skip;
+  // ADDS r4,r4,r7; skip: STRH r4,[r5,#2]; MOVS r2,#2; LDRSH r6,[r5,r2]; ANDS r6,r7;
+  // NEGS r2,r6; MULS r2,r0; EORS r4,r2; STR r6,[r5]; CMP r0,r1; BNE loop; WFI
+  constexpr std::array<std::uint16_t, 30> code{
+      0x4d0d, 0x2000, 0x213c, 0x2400, 0x27ff, 0x3003, 0x0842, 0x682b, 0x189b, 0x606b,
+      0x796e, 0x4074, 0x00e2, 0x1092, 0xd300, 0x19e4, 0x806c, 0x2202, 0x5eae, 0x403e,
+      0x4272, 0x4342, 0x4054, 0x602e, 0x4288, 0xd1ea, 0xbf30, 0x46c0, 0x0800, 0x2000};
+  std::vector<std::uint8_t> image(4096);
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 256, code.data(), sizeof code);
+  struct State {
+    StopReason reason;
+    Cycle cycle;
+    std::uint32_t xpsr;
+    std::array<std::uint32_t, 13> regs;
+    std::vector<std::uint8_t> data;
+    std::uint64_t translated, words;
+    bool operator==(const State& other) const {
+      return reason == other.reason && cycle == other.cycle && xpsr == other.xpsr &&
+             regs == other.regs && data == other.data;
+    }
+  };
+  const auto run = [&](bool trace, Cycle limit) {
+    Cpu cpu({.type = GetParam(), .vector_table = base});
+    System system;
+    const auto port = system.add_master(cpu);
+    system.map(port, base, 4096, system.add_device<Memory>(4096));
+    EXPECT_TRUE(system.debug_write(port, base, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+    if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+    State state{system.run(limit), cpu.cycle(), cpu.xpsr(), {}, std::vector<std::uint8_t>(16),
+                cpu.translated_instructions(), cpu.translated_words()};
+    for (unsigned r = 0; r < state.regs.size(); ++r) state.regs[r] = cpu.reg(r);
+    EXPECT_TRUE(system.debug_read(port, base + 0x800, state.data));
+    return state;
+  };
+  const State whole = run(true, 100000);
+  ASSERT_EQ(whole.reason, StopReason::Asleep);
+  EXPECT_EQ(whole.regs[0], 60u);
+  EXPECT_EQ(whole.translated, 0u);
+  const State native = run(false, 100000);
+  EXPECT_TRUE(native == whole);
+  EXPECT_GT(native.translated, GetParam() == CoreType::CortexM0Plus ? 150u : 40u);
+  if (GetParam() == CoreType::CortexM0Plus) {
+    EXPECT_GT(native.words, 40u);
+  }
+  for (Cycle limit = 1; limit < whole.cycle; ++limit) {
+    const State expected = run(true, limit);
+    const State actual = run(false, limit);
+    ASSERT_TRUE(actual == expected) << "limit " << limit << " cycles " << expected.cycle << ' '
+                                    << actual.cycle;
+  }
+}
+
 TEST(Dbt, DualMultipliesMatchScalarResults) {
   std::mt19937 random(909);
   constexpr std::array<std::uint32_t, 6> edges{0x80008000, 0x7fff7fff, 0x80007fff,

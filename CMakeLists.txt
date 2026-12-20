@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(FLUFFY_BUILD_FUZZERS "Build the Clang libFuzzer tests" OFF)
-option(FLUFFY_DBT "Experimental Cortex-M4 dynamic translator (Linux x86-64)" OFF)
+option(FLUFFY_DBT "Experimental Cortex-M0+, M4 and M33 dynamic translator (Linux x86-64)" OFF)
 option(FLUFFY_DBT_PROFILE "Count translated block shapes and exits (not for timed builds)" OFF)
 option(FLUFFY_SANITIZE "Enable address and undefined-behaviour sanitizers" OFF)
 option(FLUFFY_WERROR "Treat warnings as errors" OFF)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Compare the Cortex-M4 architectural state at every cycle of a short loop."""
+"""Compare a core's architectural state at every cycle of a short loop."""
 
 import argparse
 import ctypes as ct
@@ -22,14 +22,20 @@ ASLEEP = 5  # FLUFFY_STOP_ASLEEP
 
 
 def sample(lib, image, cut, address=None, patch=False):
-    img, offset, labels = image
+    img, offset, labels, core = image
     f = PTR()
 
     def ok(x):
         if x:
             raise RuntimeError(x, lib.fluffy_message(f))
 
-    o = Options(size=ct.sizeof(Options), core_type=1, features=7, irqs=32)
+    o = Options(
+        # MPU, FPU and DSP, and on the Cortex-M33 the Security extension.
+        size=ct.sizeof(Options),
+        core_type=core,
+        features=(0, 7, 15)[core],
+        irqs=32,
+    )
     ok(lib.fluffy_open(ct.byref(o), ct.byref(f)))
     try:
         ok(lib.fluffy_mem_map(f, 0, 4096, 5))
@@ -108,8 +114,9 @@ def sample(lib, image, cut, address=None, patch=False):
         lib.fluffy_close(f)
 
 
-def assemble(offset, variant=None):
-    source = Path(__file__).with_name("firmware") / "m4_pairs.s"
+def assemble(offset, variant=None, m33=False):
+    m0 = variant == "m0_loop"
+    source = Path(__file__).with_name("firmware") / ("m0_loop.s" if m0 else "m4_pairs.s")
     with tempfile.TemporaryDirectory() as tmp:
         obj = Path(tmp) / "pairs.o"
         binary = Path(tmp) / "pairs.bin"
@@ -118,7 +125,7 @@ def assemble(offset, variant=None):
                 "arm-none-eabi-as",
                 "--defsym",
                 f"start_address={offset}",
-                *(["--defsym", f"{variant}=1"] if variant else []),
+                *(["--defsym", f"{variant}=1"] if variant and not m0 else []),
                 "-o",
                 obj,
                 source,
@@ -132,9 +139,10 @@ def assemble(offset, variant=None):
             value, _, name = line.split()
             if name.startswith(("pair", "next")):
                 labels[name] = int(value, 16)
-        if len(labels) != 12:
+        if len(labels) != 12 and not m0:
             raise RuntimeError("Expected six labeled instruction pairs")
-        return binary.read_bytes(), offset, labels
+        # The core type: FLUFFY_CORTEX_M0PLUS, FLUFFY_CORTEX_M4 or FLUFFY_CORTEX_M33.
+        return binary.read_bytes(), offset, labels, 0 if m0 else 2 if m33 else 1
 
 
 def library(path):
@@ -185,10 +193,17 @@ def main():
     check_limits(libs, 990, "memory_loop")
     check_limits(libs, 256, "it_loop")
     check_limits(libs, 990, "it_loop")
+    check_limits(libs, 256, "m0_loop")
+    check_limits(libs, 990, "m0_loop")
+    # The Cortex-M4's loops again, with the Cortex-M33's timing.
+    for offset in (256, 990, 996):
+        check_limits(libs, offset, m33=True)
+    check_limits(libs, 256, "memory_loop", m33=True)
+    check_limits(libs, 990, "it_loop", m33=True)
 
 
-def check_limits(libs, offset, variant=None):
-    image = assemble(offset, variant)
+def check_limits(libs, offset, variant=None, m33=False):
+    image = assemble(offset, variant, m33)
     word_loop = variant == "word_loop"
     limit = 600 if variant in (None, "word_loop") else 1500
     for cut in range(1, limit):
@@ -201,6 +216,7 @@ def check_limits(libs, offset, variant=None):
             raise RuntimeError("Expected one IRQ handler invocation in R6")
         if len(states) == 1:
             label = f"{variant} at {offset:#x}" if variant else f"Entry {offset:#x}"
+            label += " on the Cortex-M33" if m33 else ""
             print(f"{label} passed {cut} cycle limits")
             break
     else:

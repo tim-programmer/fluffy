@@ -1200,6 +1200,80 @@ exact, inexact, NaN, infinite, subnormal, overflowing and underflowing
 values, and compare an FP loop over such values with the traced
 interpreter at every third cycle limit. The harness has no FP loop.
 
+### Cortex-M0+
+
+The M0+ run loop now enters the same translator. Its blocks hold 16-bit
+instructions only and use the M0+ timing: one cycle for a register
+operation, two for a load or store, one more for a taken branch, with no
+overlap between instructions and so no adjustment on a link. The
+profile of the M0+ mixed ELF then showed blocks ending at instructions
+that compilers for Armv6-M use often, and these were added for both
+cores: `NEGS`, `MULS` (not with the M0+ 32-cycle multiplier, which stays
+interpreted), `MOVS` between low registers, and loads and stores at an
+offset from SP.
+
+Host cycles and instructions are the lowest of three CLI runs under
+`perf stat` on a busy host. Both builds report 197,816,885 instructions
+and 253,437,245 cycles for the guest.
+
+| M0+ mixed ELF | Host cycles | Host instructions | CLI MIPS |
+|---------------|-------------|-------------------|----------|
+| Interpreter | 5.024B | 23.444B | 135.2 |
+| Translator, 16-bit set as it was | 4.302B | 18.040B | |
+| With `NEGS` and `MULS` | 3.103B | 12.787B | 210.9 |
+| With `MOVS` and SP offsets | 2.399B | 9.417B | 277.7 |
+
+The M4 mixed ELF is unchanged by these: 0.870B host cycles.
+
+What still ends M0+ blocks, by the profile: a load whose base or index
+register was written earlier in the block (`MOVS r2,#12; LDRSH
+r5,[r4,r2]` is how Armv6-M reaches most signed loads), literal loads,
+`PUSH`, `POP`, `BL` and `BX`. These are item 2 below.
+
+Checks: a unit test runs an M0+ loop at every cycle limit against the
+traced interpreter, and `compare-m4-boundaries.py` runs `m0_loop.s` at
+every cycle limit, with an interrupt, at two positions, one across a
+page boundary.
+
+### Cortex-M33
+
+The M33 has a first step: blocks of register operations, ending in a
+16-bit `B` or `B<cond>` if there is one. A block's cycle count follows
+the M33's timing. An instruction that reads a result the one before
+writes late waits a cycle. A 16-bit `B` after a 16-bit instruction
+issued alone takes one cycle and not two. A `B<cond>` there takes none
+when it is not taken, and when taken one cycle, or two if the
+instruction before set the flags. So a block records how many cycles
+its taken branch adds, from 0 to 2, and how its last instruction issued
+for the CPU to carry to the next block. Blocks are not linked in
+generated code: the CPU applies that state between them.
+
+Not yet in M33 blocks: loads and stores, IT blocks, `NOP`, `MULS` and
+floating point. A block of two instructions entered at a branch target
+on an odd halfword is interpreted, and so is everything while a fresh
+PendSV is waiting, where the interpreter's entry timing is special.
+Cores with the Security extension run blocks too: a block touches
+neither memory nor SP, and stays in the page the state may run.
+
+The CLI's M33 has the Security extension. Both builds report
+132,759,806 instructions and 167,896,086 cycles, of which the profile
+build counts 99,917,052 instructions run in blocks. Lowest of three
+runs, busy host:
+
+| M33 mixed ELF | Host cycles | Host instructions |
+|---------------|-------------|-------------------|
+| Interpreter | 6.661B | 30.351B |
+| Register-only blocks | 5.371B | 22.379B |
+
+The profile's next step for the M33 is loads and stores, which lead the
+interpreted instructions, with the M33's rule for what may overlap
+one. A core with the Security extension must then check attribution
+for the block's window. Linking follows.
+
+Checks: the narrow-loop unit test runs on the M33 without the Security
+extension, and `compare-m4-boundaries.py` runs five of the M4 loops on
+an M33 with it, at every cycle limit with an interrupt.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661

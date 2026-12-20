@@ -32,6 +32,16 @@ enum class Kind {
   Branch,  // On condition `imm`, from the flags in Results.
   Jump
 };
+// Whose timing a page's blocks follow.
+// - M0Plus: 16-bit instructions only, each taking its own cycles.
+// - M4: a load or store overlaps what follows it.
+// - M33: register operations only. A 16-bit instruction can issue with the one before it,
+//   and some results are written a cycle late.
+enum class Core : std::uint8_t { M0Plus, M4, M33 };
+// How a Cortex-M33 instruction issued, as Cpu::m33_before_ holds it.
+inline constexpr std::uint8_t kM33Alone = 1;
+inline constexpr std::uint8_t kM33Flags = 2;
+
 enum class Flags { Keep, NZ, NZC, NZCV };
 constexpr std::uint8_t kNone = 0xff;
 constexpr std::uint32_t kSignedLoad = 1U << 16;
@@ -179,6 +189,11 @@ struct Block {
   unsigned last_offset = 0;
   OpKind last = OpKind::NotDecoded;
   std::uint8_t last_it = 0;  // ITSTATE at its last instruction, if that is in an IT block.
+  std::uint8_t taken_extra = 1;  // Cycles more when its branch is taken.
+  // Cortex-M33, when it ends without branching: how its last instruction issued, and the
+  // registers that one writes a cycle late.
+  std::uint8_t m33_state = 0;
+  std::uint16_t m33_late = 0;
   std::uint32_t displacement = 0;
   // Cortex-M4 timing with no wait states, fixed when the block is made.
   unsigned cycles = 0;              // For the block, without a taken branch's refill.
@@ -210,7 +225,7 @@ void release(Block::Code code);
 
 class Page {
  public:
-  explicit Page(unsigned& budget) : budget_(budget) {}
+  explicit Page(unsigned& budget, Core core = Core::M4) : budget_(budget), core_(core) {}
   Page(const Page&) = delete;
   Page& operator=(const Page&) = delete;
   ~Page();
@@ -242,6 +257,7 @@ class Page {
   std::array<std::uint8_t, DirectWindow::kPageSize / 2> entries_{};
   std::vector<Block> blocks_;
   unsigned& budget_;
+  Core core_;
 };
 
 }  // namespace fluffy::dbt

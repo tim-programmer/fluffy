@@ -20,6 +20,7 @@
 namespace fluffy {
 
 namespace dbt {
+enum class Core : std::uint8_t;
 struct Block;
 }
 
@@ -336,7 +337,10 @@ class Cpu final : public Master {
 
   struct CodePage;
 #ifdef FLUFFY_DBT
+  template <dbt::Core C>
   bool run_native(const dbt::Block& block, Cycle start);
+  template <dbt::Core C>
+  bool run_translated(const Op& op, bool hooked, Cycle start);
 #endif
 
   // Execution.

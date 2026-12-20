@@ -9,6 +9,7 @@
 #include <cstdio>
 #endif
 
+#include "core/m33_timing.hpp"
 #include "core/m4_timing.hpp"
 
 namespace fluffy::dbt {
@@ -30,8 +31,10 @@ std::optional<Single> single(const Op& op) {
   Single s;
   auto& access = s.access;
   access.size = op.c & 7;
+  // SP is as good a base as any for an offset: no operation `lower` gives writes it.
+  const bool stack = op.b == 13 && (op.kind == K::StoreImm || op.kind == K::LoadImm);
   if ((access.size != 1 && access.size != 2 && access.size != 4) || !general(op.a) ||
-      !general(op.b))
+      !(general(op.b) || stack))
     return {};
   access.word.base = op.b;
   access.loaded = op.a;
@@ -95,6 +98,10 @@ std::optional<Operation> lower(const Op& op) {
       return Operation{Kind::Sub, Flags::NZCV, a, b, c, 0};
     case K::CmpReg:
       return Operation{Kind::Sub, Flags::NZCV, kNone, b, c, 0};
+    case K::Rsb:  // From zero, which no `lhs` means.
+      return Operation{Kind::Sub, Flags::NZCV, a, kNone, c, 0};
+    case K::Mul:
+      return Operation{Kind::Multiply, Flags::NZ, a, b, c, 0};
     case K::CmpImm:
     case K::CmpImmW:
       return Operation{Kind::Sub, Flags::NZCV, kNone, b, kNone, imm};
@@ -121,6 +128,7 @@ std::optional<Operation> lower(const Op& op) {
     case K::LsrImm:
     case K::AsrImm:
       // LSL #0 is a move that keeps C. LSR and ASR #32 shift everything out.
+      if (imm == 0 && op.kind == K::LslImm) return Operation{Kind::Move, Flags::NZ, a, kNone, b, 0};
       if (imm == 0 || imm >= 32) return {};
       return Operation{Kind::Shift, Flags::NZC, a, kNone, b,
                        (op.kind == K::LslImm ? 0U : op.kind == K::LsrImm ? 1U : 2U) | imm << 8};
@@ -263,6 +271,11 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
   while (block.count < kLimit && index + block.bytes / 2 < ops.size()) {
     const auto& op = ops[index + block.bytes / 2];
     const unsigned start = block.cycles;
+    const bool m4 = core_ == Core::M4, m33 = core_ == Core::M33;
+    if (core_ == Core::M0Plus && is_wide_kind(op)) break;  // Armv6-M translates 16-bit ones.
+    const std::uint8_t traits = m33::kTraits[static_cast<unsigned>(op.kind)];
+    // Not yet with the Cortex-M33's timing: NOP, IT and MULS, floating point, loads and stores.
+    if (m33 && ((traits & m33::kSpecial) != 0 || op.kind == OpKind::VArith || single(op))) break;
     if (op.kind == OpKind::VArith) {
       // Single-precision VMUL, VADD and VSUB. A block with these has no
       // store, so that it can be undone.
@@ -343,7 +356,9 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       ir[size++] = *item;
       if (item->dst != kNone) written |= 1U << item->dst;
       // It runs in the data phase of a store before it.
-      if (before == Before::Store) --block.cycles;
+      if (m4 && before == Before::Store) --block.cycles;
+      // The Cortex-M33 waits a cycle for a late result of the instruction before.
+      if (m33 && (block.m33_late & m33::reads(op)) != 0) ++block.cycles;
       ++block.cycles;
       before = Before::Other;
       block.last_accesses = false;
@@ -371,7 +386,8 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       if (s->writeback) written |= 1U << word.base;
       // Its address phase is in the data phase of a load or store before it,
       // unless the address uses what that loaded.
-      if (before == Before::Store || (before == Before::Load && !m4::addresses_with(op, loaded)))
+      if (m4 &&
+          (before == Before::Store || (before == Before::Load && !m4::addresses_with(op, loaded))))
         --block.cycles;
       access.phase = static_cast<std::uint8_t>(++block.cycles);
       ++block.cycles;
@@ -387,6 +403,30 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     block.bytes += is_wide_kind(op) ? 4U : 2U;
     block.last = op.kind;
     block.last_it = 0;
+    if (m33) {
+      // As Cpu::m33_after. `block.count` is at least 2 at a branch, and a block of 2 is not
+      // entered at an odd branch target, so the instruction before has set the state.
+      const bool alone = (block.m33_state & kM33Alone) != 0;
+      if (op.kind == OpKind::B) {
+        // Decoded early after a 16-bit instruction issued alone.
+        block.taken_extra = alone ? 0 : 1;
+      } else if (op.kind == OpKind::BCond && alone) {
+        // Not taken, it issues with the instruction before and leaves that one's late
+        // result waiting. Taken, it is decoded early unless that one set the flags.
+        --block.cycles;
+        block.taken_extra = (block.m33_state & kM33Flags) != 0 ? 2 : 1;
+        block.m33_state &= static_cast<std::uint8_t>(~kM33Alone);
+      } else if (op.kind == OpKind::BCond) {
+        block.m33_state = kM33Alone;
+        block.m33_late = 0;
+      } else {
+        const bool flags = (traits & (m33::kFlags | m33::kCompare)) != 0;
+        block.m33_state = (traits & m33::kWide) != 0
+                              ? std::uint8_t{0}
+                              : static_cast<std::uint8_t>(kM33Alone | (flags ? kM33Flags : 0));
+        block.m33_late = m33::late(op);
+      }
+    }
     if (op.kind == OpKind::BCond || op.kind == OpKind::B) {
       block.displacement = 2 + op.imm;
       break;
@@ -422,7 +462,11 @@ void Page::connect(const Ops& ops, unsigned from, bool taken, const Block& to) {
   const unsigned exit = std::exchange(block.exits[taken], std::uint16_t{0});
   const Op& first = ops[to.index];
   int delta = 0;
-  if (taken) {
+  // The CPU applies what a Cortex-M33 block leaves to the next one.
+  if (core_ == Core::M33) return;
+  if (core_ == Core::M0Plus) {
+    // Nothing carries over from one instruction to the next.
+  } else if (taken) {
     // A wide instruction at a target that is not word aligned waits for its
     // second half, if the target was not fetched early.
     if ((to.index & 1) != 0 && is_wide_kind(first)) {

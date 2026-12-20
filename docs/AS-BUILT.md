@@ -29,8 +29,16 @@ Last updated: 2026-12-21
 ## Cortex-M4 dynamic translation
 
 The optional `FLUFFY_DBT` CMake setting enables an experimental M4 engine
-in the CLI and libraries on Linux x86-64. It defaults to off. The M0+,
-M33 and M7 continue to use their existing interpreters. See
+in the CLI and libraries on Linux x86-64. It defaults to off. The M0+
+uses the same engine for its 16-bit instructions, with its own timing:
+each instruction takes its own cycles, a load or store two, and nothing
+overlaps the instruction after it, so a link between two blocks adds no
+cycles. The M33 uses it for blocks of register operations only, with or
+without the Security extension. A block follows the M33's timing: a
+wait for a late result, and the cycles a 16-bit branch saves after an
+instruction issued alone. M33 blocks are not linked, and the CPU
+carries the issue state from one to the next. No core's interpreter
+changes. The M7 continues to use its interpreter. See
 [performance and build instructions](PERFORMANCE.md#cortex-m4-dynamic-translation).
 
 On the eighth visit to a halfword address in the fast M4 path, the CPU

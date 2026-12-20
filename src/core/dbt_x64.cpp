@@ -179,7 +179,11 @@ class Writer {
         operand(reg, op.lhs);
         return;
       }
-      load(op.lhs);
+      if (op.lhs == kNone) {
+        put({0x31, 0xc0});  // xor eax,eax
+      } else {
+        load(op.lhs);
+      }
       if (op.rhs == kNone) {
         put({imm});
         immediate(op.imm);

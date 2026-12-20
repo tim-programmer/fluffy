@@ -2182,9 +2182,21 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
 #ifdef FLUFFY_DBT
 // The first instruction has already paid any alignment or overlap
 // adjustment. Validate the entire block before changing any guest state.
+// `C` selects the pipeline state to keep: the Cortex-M4's, the Cortex-M33's or none.
+template <dbt::Core C>
 [[gnu::always_inline]] inline bool Cpu::run_native(const dbt::Block& block, Cycle start) {
+  constexpr bool M4 = C == dbt::Core::M4;
+  constexpr bool M33 = C == dbt::Core::M33;
+  static_assert(dbt::kM33Alone == kM33Alone && dbt::kM33Flags == kM33Flags);
+  if constexpr (M33) {
+    // m33_interrupt_before decides how a fresh PendSV interrupts. A block of two whose
+    // first instruction is at an odd branch target ends in a branch timed otherwise.
+    if ((next_interrupt_ == m33_pendsv_at_ && next_interrupt_ != kNever) ||
+        (block.count == 2 && (m33_before_ & kM33OddTarget) != 0))
+      return false;
+  }
   const Cycle deadline = std::min(horizon_, next_interrupt_);
-  if (t_ >= deadline || deadline - t_ < block.cycles + kBranchExtra) {
+  if (t_ >= deadline || deadline - t_ < block.cycles + block.taken_extra) {
     FLUFFY_DBT_COUNT(rejected_deadline);
     return false;
   }
@@ -2330,9 +2342,21 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
     // unless that took only a cycle. In a two-instruction block that one
     // can have alignment or overlap before it.
     const Cycle earlier = last->earlier_cycles + (last->count == 2 ? t_ - start : 0);
-    if (earlier <= 1) m4_pending_ |= kM4CheckTarget;
+    if (M4 && earlier <= 1) m4_pending_ |= kM4CheckTarget;
   }
-  t_ += last->cycles + (taken ? kBranchExtra : 0);
+  t_ += last->cycles + (taken ? last->taken_extra : 0);
+  if constexpr (M33) {
+    // As m33_after leaves them.
+    if (taken) {
+      m4_pending_ |= kM4CheckTarget;
+      m33_before_ = (pc_ & 2) != 0 ? kM33OddTarget : 0;
+      m33_late_at_ = kNever;
+    } else {
+      m33_before_ = last->m33_state;
+      m33_late_ = last->m33_late;
+      m33_late_at_ = last->m33_late != 0 ? t_ : kNever;
+    }
+  }
   translated_words_ += last->words;
   for (unsigned i = 0; i < block.words; ++i) {
     w->arbiter(offsets[i]).last_granted = w->port;
@@ -2343,12 +2367,12 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
       if (page_ && page_->current_version == &version) page_ = nullptr;
     }
   }
-  if (last->last_accesses) {
+  if (M4 && last->last_accesses) {
     const auto& access = last->accesses[last->words - 1];
     // The address only tells the buses apart, and these are all in SRAM.
     m4_accessed(access.store, 0x2000'0000, access.store ? kNoRegister : access.loaded);
   }
-  m4_previous_cycles_ = last->last_cycles + (taken ? kBranchExtra : 0);
+  m4_previous_cycles_ = last->last_cycles + (taken ? last->taken_extra : 0);
   m4_previous_end_ = t_;
   m4_previous_kind_ = last->last;
 #ifdef FLUFFY_DBT_PROFILE
@@ -2356,6 +2380,66 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
   if (m4_pending_ != 0) ++dbt::profile.pending_after;
 #endif
   return true;
+}
+// Runs the translated block at `pc_`, if there is one and it may run, then those that follow
+// it on the page. False if the interpreter must run `op`, the instruction there.
+template <dbt::Core C>
+[[gnu::always_inline]] inline bool Cpu::run_translated(const Op& op, bool hooked, Cycle start) {
+  if (page_ && page_->native && !hooked && !itstate_ && !mpu_.enabled() && &op != &uncached_op_) {
+    const unsigned index = (pc_ % DirectWindow::kPageSize) / 2;
+    const auto* block = page_->native->lookup(page_->ops, index);
+    if (block && run_native<C>(*block, start)) {
+      // Run the blocks that follow on this page without going round the
+      // loop. These are its checks for a decoded instruction with the
+      // MPU off: nothing native code runs can change the others.
+      for (;;) {
+        const std::uint32_t at = pc_ % DirectWindow::kPageSize;
+        if (attention_ || !page_ || page_->number != pc_ / DirectWindow::kPageSize ||
+            at >= page_->bytes)
+          break;
+        const Op& next = page_->ops[at / 2];
+        if (next.kind == OpKind::NotDecoded || next.kind >= OpKind::Breakpoint) break;
+        if (t_ + kRecognitionDelay > next_interrupt_) break;
+        block = page_->native->lookup(page_->ops, at / 2);
+        if (!block) break;
+#ifndef FLUFFY_DBT_PROFILE  // Which counts every block.
+        page_->native->link(page_->ops, native_exit_ >> 1, (native_exit_ & 1) != 0, *block);
+#endif
+        const Cycle before = t_;
+        const std::uint8_t waiting = m4_pending_;
+        if constexpr (C == dbt::Core::M4) {
+          if (waiting != 0) m4_before(next);
+        } else if constexpr (C == dbt::Core::M33) {
+          m33_before(next);
+        }
+        if (!run_native<C>(*block, before)) {
+          // The loop will reach this instruction again, so undo what came before it.
+          t_ = before;
+          m4_pending_ = waiting;
+          break;
+        }
+      }
+      return true;
+    }
+#ifdef FLUFFY_DBT_PROFILE
+    auto& p = dbt::profile;
+    if (!block) ++(page_->native->failed(index) ? p.failed : p.warming);
+    ++p.interpreted[static_cast<unsigned>(op.kind)];
+    if (op.kind == OpKind::BCond) ++p.conditions[op.a & 15];
+  } else if (!page_ || !page_->native || &op == &uncached_op_) {
+    FLUFFY_DBT_COUNT(gate_page);
+  } else if (hooked) {
+    FLUFFY_DBT_COUNT(gate_hooked);
+  } else if (itstate_) {
+    FLUFFY_DBT_COUNT(gate_it);
+  } else {
+    FLUFFY_DBT_COUNT(gate_mpu);
+#endif
+  }
+#ifdef FLUFFY_DBT_PROFILE
+  dbt::profile.last_native = false;
+#endif
+  return false;
 }
 #endif
 
@@ -2503,57 +2587,10 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
         }
         instruction_it_ = itstate_;
 #ifdef FLUFFY_DBT
-        if constexpr (!Careful && !M33 && !M7) {
-          if (page_ && !hooked && !itstate_ && !mpu_.enabled() && op != &uncached_op_) {
-            const unsigned index = (pc_ % DirectWindow::kPageSize) / 2;
-            const auto* block = page_->native->lookup(page_->ops, index);
-            if (block && run_native(*block, start)) {
-              // Run the blocks that follow on this page without going round the
-              // loop. These are its checks for a decoded instruction with the
-              // MPU off: nothing native code runs can change the others.
-              for (;;) {
-                const std::uint32_t at = pc_ % DirectWindow::kPageSize;
-                if (attention_ || !page_ || page_->number != pc_ / DirectWindow::kPageSize ||
-                    at >= page_->bytes)
-                  break;
-                const Op& next = page_->ops[at / 2];
-                if (next.kind == OpKind::NotDecoded || next.kind >= OpKind::Breakpoint) break;
-                if (t_ + kRecognitionDelay > next_interrupt_) break;
-                block = page_->native->lookup(page_->ops, at / 2);
-                if (!block) break;
-#ifndef FLUFFY_DBT_PROFILE  // Which counts every block.
-                page_->native->link(page_->ops, native_exit_ >> 1, (native_exit_ & 1) != 0, *block);
-#endif
-                const Cycle before = t_;
-                const std::uint8_t waiting = m4_pending_;
-                if (waiting != 0) m4_before(next);
-                if (!run_native(*block, before)) {
-                  // The loop will reach this instruction again, so undo m4_before.
-                  t_ = before;
-                  m4_pending_ = waiting;
-                  break;
-                }
-              }
-              continue;
-            }
-#ifdef FLUFFY_DBT_PROFILE
-            auto& p = dbt::profile;
-            if (!block) ++(page_->native->failed(index) ? p.failed : p.warming);
-            ++p.interpreted[static_cast<unsigned>(op->kind)];
-            if (op->kind == OpKind::BCond) ++p.conditions[op->a & 15];
-          } else if (!page_ || op == &uncached_op_) {
-            FLUFFY_DBT_COUNT(gate_page);
-          } else if (hooked) {
-            FLUFFY_DBT_COUNT(gate_hooked);
-          } else if (itstate_) {
-            FLUFFY_DBT_COUNT(gate_it);
-          } else {
-            FLUFFY_DBT_COUNT(gate_mpu);
-#endif
-          }
-#ifdef FLUFFY_DBT_PROFILE
-          dbt::profile.last_native = false;
-#endif
+        // With the Security extension too: page_ is kept only while the state may run all
+        // of the page, and the Cortex-M33's blocks touch neither memory nor SP.
+        if constexpr (!Careful && !M7) {
+          if (run_translated<M33 ? dbt::Core::M33 : dbt::Core::M4>(*op, hooked, start)) continue;
         }
 #endif
         if (itstate_ != 0) [[unlikely]] {
@@ -2580,6 +2617,11 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
           m4_previous_kind_ = instruction_it_ == 0 ? op->kind : OpKind::It;
         }
       } else {
+#ifdef FLUFFY_DBT
+        if constexpr (!Careful) {
+          if (run_translated<dbt::Core::M0Plus>(*op, hooked, t_)) continue;
+        }
+#endif
         execute<false>(*op);
       }
       const bool ran = instructions_ != count;  // Otherwise it has to wait for the system.
@@ -2705,8 +2747,14 @@ template <bool Secure>
         slot->bytes = static_cast<std::uint32_t>(std::min<std::uint64_t>(kPage, w->size - start));
         slot->ops.fill({});
 #ifdef FLUFFY_DBT
-        if (config_.type == CoreType::CortexM4)
-          slot->native = std::make_unique<dbt::Page>(native_budget_);
+        // A block gives a multiply one cycle, so not with the 32-cycle multiplier.
+        if (config_.type == CoreType::CortexM4) {
+          slot->native = std::make_unique<dbt::Page>(native_budget_, dbt::Core::M4);
+        } else if (config_.type == CoreType::CortexM0Plus && !config_.slow_multiplier) {
+          slot->native = std::make_unique<dbt::Page>(native_budget_, dbt::Core::M0Plus);
+        } else if (config_.type == CoreType::CortexM33) {
+          slot->native = std::make_unique<dbt::Page>(native_budget_, dbt::Core::M33);
+        }
 #endif
       }
       // A page the current state may run only some of is not cached, and is fetched as
