@@ -337,6 +337,51 @@ TEST(Dbt, MemoryLoopMatchesTracedInterpreter) {
   }
 }
 
+TEST(Dbt, ItBlocksAndShiftFlagsMatchTracedInterpreter) {
+  constexpr Addr base = 0x20000000;
+  constexpr std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};
+  // IT blocks of one and two instructions, on flags from shifts, a wide TST
+  // and earlier blocks, after 16-bit and 32-bit instructions:
+  //   MOVS r0,#0; MOVS r1,#40; MOVS r4,#0; MOVS r5,#0; MOVS r7,#0
+  //   loop: ADDS r0,#3; LSRS r2,r0,#1; ITE CS; ADDCS r4,r4,r2; SUBCC r4,r4,r0;
+  //   TST r0,#4; IT NE; EORNE r5,r5,r4,LSL #3; AND r6,r0,#255; ASRS r6,r6,#2;
+  //   ITT EQ; MOVEQ r7,#5; ADDEQ r7,r6; LSLS r3,r4,#28; IT MI; ADDMI r7,#1;
+  //   ORR r5,r5,#1; SUBS r1,#1; BNE loop; WFI
+  constexpr std::array<std::uint16_t, 29> code{
+      0x2000, 0x2128, 0x2400, 0x2500, 0x2700, 0x3003, 0x0842, 0xbf2c, 0x18a4, 0x1a24,
+      0xf010, 0x0f04, 0xbf18, 0xea85, 0x05c4, 0xf000, 0x06ff, 0x10b6, 0xbf04, 0x2705,
+      0x19bf, 0x0723, 0xbf48, 0x3701, 0xf045, 0x0501, 0x3901, 0xd1e8, 0xbf30};
+  std::vector<std::uint8_t> image(4096);
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 256, code.data(), sizeof code);
+  Cycle elapsed = 0;
+  std::uint32_t xpsr = 0;
+  std::array<std::uint32_t, 8> regs{};
+  for (bool trace : {true, false}) {
+    Cpu cpu({.type = CoreType::CortexM4, .dsp = true, .vector_table = base});
+    System system;
+    const auto port = system.add_master(cpu);
+    system.map(port, base, 4096, system.add_device<Memory>(4096));
+    ASSERT_TRUE(system.debug_write(port, base, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+    if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+    ASSERT_EQ(system.run(10000), StopReason::Asleep);
+    if (trace) {
+      elapsed = cpu.cycle();
+      xpsr = cpu.xpsr();
+      for (unsigned r = 0; r < regs.size(); ++r) regs[r] = cpu.reg(r);
+      EXPECT_EQ(cpu.reg(4), 0xfffffd62u);
+      EXPECT_EQ(cpu.reg(7), 0x18u);
+      EXPECT_EQ(cpu.translated_instructions(), 0u);
+    } else {
+      EXPECT_EQ(cpu.cycle(), elapsed);
+      EXPECT_EQ(cpu.xpsr(), xpsr);
+      for (unsigned r = 0; r < regs.size(); ++r) EXPECT_EQ(cpu.reg(r), regs[r]) << "r" << r;
+      EXPECT_GT(cpu.translated_instructions(), 600u);
+    }
+  }
+}
+
 class DbtWord : public ::testing::Test {
  protected:
   static constexpr Addr base = 0x20000000;

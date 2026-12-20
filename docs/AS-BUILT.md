@@ -37,18 +37,29 @@ On the eighth visit to a halfword address in the fast M4 path, the CPU
 tries to translate a run of two to sixteen already decoded instructions
 within the current 1 KiB code page. The front end in `src/core/dbt.cpp`
 lowers a subset of moves, arithmetic, compares, logical operations,
-bitfield extraction, XOR, ADD and MOV with a shifted register, MUL, MLA
-and the signed halfword multiplies (`SMULxy`, `SMLAxy`, which can set Q)
-to register operations. A narrow B
+bitfield extraction, XOR, ADD and MOV with a shifted register, the
+narrow flag-setting shifts by an immediate, TST and the wide logical
+operations with an immediate that leaves carry alone, MUL, MLA and the
+signed halfword multiplies (`SMULxy`, `SMLAxy`, which can set Q) to
+register operations. A narrow B
 or a narrow conditional branch on any of the 14 conditions can finish a
 block. The emitter in `src/core/dbt_x64.cpp` produces a native
 function that updates the register file and returns flags and a branch
 decision. All branch targets stay in guest space. The CPU passes in the
 flags at entry and copies them back afterwards. The emitter reuses
-the previous result in EAX where possible and writes only the last live
-NZ and CV results. These pairs can come from different instructions.
-A conditional branch tests the final flags, whether the block set them
-or they arrived from earlier code.
+the previous result in EAX where possible and writes N and Z, C, and V
+only where a later reader could see them: a conditional operation, the
+final branch or the CPU after the block. They can come from different
+instructions. A conditional branch tests the final flags, whether the
+block set them or they arrived from earlier code.
+
+An IT instruction joins a block with every instruction it governs, or
+not at all, and never as one of the block's first two instructions,
+because whether IT takes a cycle depends on the cycles of the instruction
+before it. The governed instructions must be register operations that
+write a register. Each computes its result, then keeps the register's
+old value if its condition fails, so it takes its cycle either way as on
+the core. Narrow instructions inside the block leave the flags alone.
 
 Within each block, the emitter assigns repeated input values and
 intermediate results to R8D through R11D. A slot becomes available
@@ -63,7 +74,7 @@ The cache releases mappings on decode-page replacement or refresh.
 Unavailable executable mappings, unsupported starts and exhausted budgets
 fall back to interpretation. A failed start is retried only after page
 refresh. Cold code, code hooks, breakpoints and undecoded slots terminate
-translation. The interpreter handles IT blocks, tracing, stepping,
+translation. The interpreter handles other IT blocks, tracing, stepping,
 instruction limits, timed fetches, MPU-enabled execution, the other DSP
 instructions, floating point and exceptions.
 
@@ -76,9 +87,9 @@ starts a new block. PC, SP, privilege overrides and writeback to the
 loaded or stored register are excluded.
 
 At entry the CPU resolves every address using the current registers.
-Only aligned transfers in 0x20000000–0x21ffffff with a direct data
-window, appropriate permissions, a free bank at their data phase and
-zero wait states can run natively. Watchpoints, an access pipelined with
+Only aligned transfers that all fall in one direct data window inside
+0x20000000–0x21ffffff, with appropriate permissions, a free bank at
+their data phase and zero wait states, can run natively. Watchpoints, an access pipelined with
 the instruction before the block and failed checks use the interpreter
 for the whole block. The emitter receives checked pointers for this
 invocation only. The CPU records each bus grant and increments each
@@ -92,7 +103,9 @@ interrupt and scheduler horizon for the whole run plus a possible branch
 refill. The translator fixes each block's cycles when it makes it, using
 the interpreter's rules: a load or store takes an address and a data
 cycle, its address cycle overlaps the data cycle of one before it, and
-any other instruction runs in a store's data cycle. The CPU records the final instruction and its timing for subsequent
+any other instruction runs in a store's data cycle. An IT instruction
+takes no cycle after a store or after a 16-bit instruction that took one
+cycle. The CPU records the final instruction and its timing for subsequent
 IT folding and branch refill logic. Native code cannot call a device or
 change interrupt state. After a block, the CPU runs a following block on
 the same page directly, repeating the instruction loop's checks between

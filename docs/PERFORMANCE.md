@@ -1054,6 +1054,63 @@ passed with the others: 5,090 cycle limits and 12 hook and code
 replacement cases. A new unit test compares the multiplies and shifts
 with scalar results, including Q.
 
+### Block entry checks, IT blocks and flag-setting shifts
+
+Two changes followed. Block entry now looks up one memory window for the
+whole block and requires every access to fall inside it, instead of a
+lookup and permission check per access. A block whose accesses span two
+windows, or whose window extends outside 0x20000000–0x21ffffff, now uses
+the interpreter.
+
+The translator also handles IT blocks, the narrow flag-setting shifts by
+an immediate, TST with an immediate and the wide AND, BIC, ORR, EOR and
+MOV with an immediate that leaves carry alone. An IT block joins only
+whole, and only when every governed instruction is a register operation.
+Each one computes its result and a conditional move keeps the old value
+if the condition fails. An IT instruction that starts a block or is its
+second instruction is still interpreted.
+
+| Build | CLI host cycles | CLI host instructions |
+|---|---:|---:|
+| With the single flag field | 2.197B | 8.336B |
+| With one window per block | 2.174B | 8.040B |
+| With IT blocks and shifts | 1.941B | 7.132B |
+
+Native coverage on mixed rose from 95.3% to 98.7% (130,167,596 of
+131,882,661 instructions) with the same guest totals. Host cycles are
+57.9% below the committed translator `90f9a4b` and 62.0% below the
+interpreter. The entry change was small: 3.6% fewer host instructions
+and 1% fewer cycles.
+
+The table below is one five-run comparison through the library, pinned
+to CPU 12 while other jobs ran on the host. Values are median MIPS.
+Floating point was not rerun.
+
+| Workload | Interpreter | Translator `90f9a4b` | This build | Unicorn |
+|---|---:|---:|---:|---:|
+| Mixed integer | 73.65 | 95.71 | 195.39 | 213.45 |
+| ALU and branches | 73.33 | 91.12 | 638.89 | 914.46 |
+| Scattered memory | 75.28 | 211.26 | 264.34 | 163.59 |
+| DSP multiply-accumulate | 89.39 | 90.02 | 177.25 | 386.42 |
+
+Mixed is 2.04 times the first translator and 2.65 times the interpreter
+in this session, on a host still running other jobs. The ALU kernel went
+from 78.77 to 638.89 MIPS because its loop now runs as translated blocks.
+The 200 MIPS target still needs an idle-host run to confirm.
+
+Dispatch remains the cost on memory-heavy code: the memory kernel still
+spends about 280 host instructions on each block, down from about 300.
+Most of it is the page lookup, the deadline and interrupt checks, the
+access checks and the timing state written after each block. Linking
+blocks directly in generated code is the way to remove it.
+
+The GCC DBT build passed 284 tests and the interpreter build 266. GCC
+sanitizers passed 37 CPU and translation tests. The boundary check gained
+a loop of IT blocks of one, two and four instructions after 16-bit and
+32-bit instructions, a store and a pipelined load. It passed 7,211 cycle
+limits and 12 hook and code replacement cases. A new unit test compares
+IT blocks and shift flags with the traced interpreter.
+
 ### M16 future experiments and speed targets
 
 At 113.30 MIPS the mixed workload takes 1.164 seconds. Reaching 200 MIPS

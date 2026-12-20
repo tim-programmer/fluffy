@@ -31,7 +31,47 @@ entry:
     add.w r9, r5, #128
     mov.w r10, #0
 .endif
+.ifdef it_loop
+    ldr r5, =0x20000200
+    mov.w r8, #0
+    movs r3, #0
+.endif
 loop:
+.ifdef it_loop
+    @ Flag-setting shifts, logical immediates and IT blocks of each length:
+    @ after 16-bit and 32-bit instructions, a store and a pipelined load.
+    lsrs r2, r0, #1
+    ite cs
+    addcs r3, r3, r2
+    subcc r3, r3, r0
+    tst.w r0, #4
+    it ne
+    eorne.w r8, r8, r3, lsl #3
+    and.w r2, r0, #0xff
+    asrs r2, r2, #2
+    itt eq
+    moveq r3, #5
+    addeq r3, r2
+    lsls r2, r3, #28
+    it mi
+    addmi r3, #1
+    orr.w r8, r8, #1
+    str r3, [r5]
+    str r3, [r5, #4]
+    it pl
+    addpl r3, #2
+    ldr r2, [r5]
+    ldr r2, [r5, #4]
+    itete ge
+    addge r8, r2
+    sublt r3, r3, r2
+    movge r2, #7
+    eorlt.w r8, r8, r2
+    cmp r3, r2
+    itt hi
+    lsrhi r3, r3, #3
+    orrhi.w r3, r3, #0x100
+.endif
 .ifdef memory_loop
     @ Each size, sign extension, both writebacks, a register index, and
     @ loads and stores that follow one another or an ALU operation.

@@ -64,8 +64,9 @@ class Writer {
   // The next operation can consume EAX directly as its first input
   // (or the second input of a commutative operation).
   bool forwarded(const Operation& op, std::uint8_t r) const {
-    // Multiply reads its operands from their slots or the register file.
-    if (op.kind == Kind::Multiply) return false;
+    // Multiply reads its operands from their slots or the register file, and
+    // so does a conditional operation its old result.
+    if (op.kind == Kind::Multiply || op.cond != kNone) return false;
     if (op.kind == Kind::XorShift || op.kind == Kind::AddShift || op.kind == Kind::Shift)
       return op.rhs == r && op.lhs != r;
     if (op.lhs == r && op.rhs == r) return false;
@@ -107,7 +108,48 @@ class Writer {
   void immediate(std::uint32_t value) {
     for (unsigned i = 0; i < 32; i += 8) bytes.push_back(static_cast<std::uint8_t>(value >> i));
   }
-  void operation(const Operation& op, bool nz, bool cv, std::span<const Operation> rest) {
+  // Leaves 1 in EAX if the flags in Results meet an ARM condition, or 0.
+  // Conditions pair up as a test and its inverse.
+  void condition(std::uint32_t cond) {
+    const auto zero = [&](std::uint8_t setcc) {
+      put({0x31, 0xc0, 0x83, 0x7e, 0x04, 0x00});  // xor eax,eax; cmp dword [rsi+4],0
+      put({0x0f, setcc, 0xc0});                   // sete/setne al
+    };
+    const auto negative_is_overflow = [&] {
+      put({0x8b, 0x06, 0xc1, 0xe8, 0x1f});        // mov eax,[rsi]; shr eax,31
+      put({0x32, 0x46, 0x09, 0x83, 0xf0, 0x01});  // xor al,[rsi+9]; xor eax,1
+    };
+    switch (cond >> 1) {
+      case 0:  // EQ
+        zero(0x94);
+        break;
+      case 1:  // CS
+        put({0x0f, 0xb6, 0x46, 0x08});  // movzx eax,byte [rsi+8]
+        break;
+      case 2:  // MI
+        put({0x8b, 0x06, 0xc1, 0xe8, 0x1f});
+        break;
+      case 3:  // VS
+        put({0x0f, 0xb6, 0x46, 0x09});
+        break;
+      case 4:  // HI
+        zero(0x95);
+        put({0x22, 0x46, 0x08});  // and al,[rsi+8]
+        break;
+      case 5:  // GE
+        negative_is_overflow();
+        break;
+      default:  // GT
+        negative_is_overflow();
+        put({0x83, 0x7e, 0x04, 0x00, 0x0f, 0x95, 0xc1});  // cmp dword [rsi+4],0; setne cl
+        put({0x20, 0xc8});                                // and al,cl
+        break;
+    }
+    if (cond & 1) put({0x83, 0xf0, 0x01});  // xor eax,1
+  }
+
+  // `nz`, `c` and `v` say which of its flags a later reader needs.
+  void operation(const Operation& op, bool nz, bool c, bool v, std::span<const Operation> rest) {
     const auto offset = [](unsigned r) { return static_cast<std::uint8_t>(r * 4); };
     const auto operand = [&](std::uint8_t opcode, unsigned r) {
       for (unsigned i = 0; i < live.size(); ++i) {
@@ -137,6 +179,12 @@ class Writer {
         operand(reg, op.rhs);
       }
     };
+    if (op.cond != kNone) {
+      // Nothing between here and the choice below changes ECX.
+      condition(op.cond);
+      put({0x89, 0xc1});  // mov ecx,eax
+      cached = kNone;
+    }
     switch (op.kind) {
       case Kind::Load: {
         pointer(op.imm);
@@ -233,55 +281,29 @@ class Writer {
              static_cast<std::uint8_t>(32 - width)});
         break;
       }
-      case Kind::Branch: {
-        // Conditions pair up as a test and its inverse.
-        const auto zero = [&](std::uint8_t setcc) {
-          put({0x31, 0xc0, 0x83, 0x7e, 0x04, 0x00});  // xor eax,eax; cmp dword [rsi+4],0
-          put({0x0f, setcc, 0xc0});                   // sete/setne al
-        };
-        const auto negative_is_overflow = [&] {
-          put({0x8b, 0x06, 0xc1, 0xe8, 0x1f});  // mov eax,[rsi]; shr eax,31
-          put({0x32, 0x46, 0x09, 0x83, 0xf0, 0x01});  // xor al,[rsi+9]; xor eax,1
-        };
-        switch (op.imm >> 1) {
-          case 0:  // EQ
-            zero(0x94);
-            break;
-          case 1:  // CS
-            put({0x0f, 0xb6, 0x46, 0x08});  // movzx eax,byte [rsi+8]
-            break;
-          case 2:  // MI
-            put({0x8b, 0x06, 0xc1, 0xe8, 0x1f});
-            break;
-          case 3:  // VS
-            put({0x0f, 0xb6, 0x46, 0x09});
-            break;
-          case 4:  // HI
-            zero(0x95);
-            put({0x22, 0x46, 0x08});  // and al,[rsi+8]
-            break;
-          case 5:  // GE
-            negative_is_overflow();
-            break;
-          default:  // GT
-            negative_is_overflow();
-            put({0x83, 0x7e, 0x04, 0x00, 0x0f, 0x95, 0xc1});  // cmp dword [rsi+4],0; setne cl
-            put({0x20, 0xc8});                                // and al,cl
-            break;
-        }
-        if (op.imm & 1) put({0x83, 0xf0, 0x01});  // xor eax,1
+      case Kind::Branch:
+        condition(op.imm);
         return;
-      }
       case Kind::Jump:
         put({0xb8, 1, 0, 0, 0});
         return;
     }
-    result(op, rest);
-    if (cv) {
-      // ARM subtraction records no borrow. MOV and SETcc preserve EFLAGS.
-      put({0x0f, static_cast<std::uint8_t>(op.kind == Kind::Sub ? 0x93 : 0x92), 0x46, 8});
-      put({0x0f, 0x90, 0x46, 9});  // seto [rsi+9]
+    if (op.cond != kNone) {
+      // Keep the old value unless the condition held.
+      put({0x85, 0xc9});  // test ecx,ecx
+      bool slot = false;
+      for (unsigned i = 0; i < live.size() && !slot; ++i) {
+        if (live[i].guest != op.dst) continue;
+        put({0x41, 0x0f, 0x44, static_cast<std::uint8_t>(0xc0 + i)});  // cmovz eax,r8d+i
+        slot = true;
+      }
+      if (!slot) put({0x0f, 0x44, 0x47, offset(op.dst)});  // cmovz eax,[rdi+disp8]
     }
+    result(op, rest);
+    // ARM subtraction records no borrow, and a shift its last bit out as
+    // the host does. MOV and SETcc preserve EFLAGS.
+    if (c) put({0x0f, static_cast<std::uint8_t>(op.kind == Kind::Sub ? 0x93 : 0x92), 0x46, 8});
+    if (v) put({0x0f, 0x90, 0x46, 9});  // seto [rsi+9]
     if (nz) {
       // One store of the result in both halves, after EFLAGS has been read.
       put({0x89, 0xc1, 0x48, 0xc1, 0xe1, 0x20});  // mov ecx,eax; shl rcx,32
@@ -295,19 +317,25 @@ Block::Code emit(std::span<const Operation> operations) {
   Writer writer;
   writer.put({0xf3, 0x0f, 0x1e, 0xfa});  // endbr64
   writer.inputs(operations);
-  // No operation reads status flags except a terminal conditional branch,
-  // which follows every flag store.
-  // Logical instructions can replace NZ while leaving an earlier CV live.
-  const Operation* nz = nullptr;
-  const Operation* cv = nullptr;
-  for (const auto& op : operations) {
-    if (op.flags != Flags::Keep) nz = &op;
-    if (op.flags == Flags::NZCV) cv = &op;
-  }
+  // Conditional operations and a terminal conditional branch read the flags
+  // from Results, as does the caller afterwards. An operation stores a flag
+  // unless another replaces it before any of those. Logical instructions
+  // can replace NZ while leaving an earlier C or V live.
+  const auto needed = [&](std::size_t from, Flags least) {
+    for (std::size_t i = from + 1; i < operations.size(); ++i) {
+      const auto& next = operations[i];
+      if (next.cond != kNone || next.kind == Kind::Branch) return true;
+      if (next.flags >= least) return false;
+    }
+    return true;
+  };
   const auto last = operations.back().kind;
   for (std::size_t i = 0; i < operations.size(); ++i) {
     const auto& op = operations[i];
-    writer.operation(op, &op == nz, &op == cv, operations.subspan(i + 1));
+    writer.operation(op, op.flags >= Flags::NZ && needed(i, Flags::NZ),
+                     op.flags >= Flags::NZC && needed(i, Flags::NZC),
+                     op.flags >= Flags::NZCV && needed(i, Flags::NZCV),
+                     operations.subspan(i + 1));
   }
   if (last != Kind::Jump && last != Kind::Branch)
     writer.put({0x31, 0xc0});  // fall through

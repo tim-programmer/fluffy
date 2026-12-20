@@ -2180,38 +2180,32 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
     FLUFFY_DBT_COUNT(rejected_deadline);
     return false;
   }
-  struct Checked {
-    const DirectWindow* window;
-    std::uint32_t offset;
-  };
-  std::array<Checked, dbt::Block::kAccesses> checked;
+  std::array<std::uint32_t, dbt::Block::kAccesses> offsets;
   std::array<std::uint8_t*, dbt::Block::kAccesses> host;
+  const DirectWindow* w = nullptr;
   if (block.words) {
     // Let access_v7 handle a load or store pipelined with the one before the
-    // block, watchpoints, wait states, faults and unaligned addresses.
-    const bool ok = [&] {
-      if (!direct_data_ || watching_ || m4_pending_ != 0) return false;
-      const DirectWindow* w = nullptr;
-      for (unsigned i = 0; i < block.words; ++i) {
-        const auto& access = block.accesses[i];
-        const Addr addr = access.word.address(regs_.data());
-        // Restrict native accesses to aligned SRAM below the bit-band alias.
-        if (addr - 0x2000'0000U >= 0x0200'0000U || (addr & (access.size - 1U))) return false;
-        if (!w || addr - w->base >= w->size) w = window(addr);
-        if (!w || w->wait_states || !(access.store ? w->writable : w->readable)) return false;
-        const std::uint32_t offset = addr - w->base;
-        if (std::uint64_t{offset} + access.size > w->size) return false;
-        // No other master can intervene before the horizon.
-        if (t_ + access.phase < w->arbiter(offset).free_at) return false;
-        // Only a block's last instruction may change the code being run.
-        if (access.store && !(block.last_accesses && i + 1 == block.words) &&
-            page_->current_version == &w->versions[offset / DirectWindow::kPageSize])
-          return false;
-        checked[i] = {w, offset};
-        host[i] = w->data + offset;
-      }
-      return true;
-    }();
+    // block, watchpoints, wait states, faults and unaligned addresses. Native
+    // accesses are aligned and in one window of SRAM below the bit-band alias.
+    bool ok = direct_data_ && !watching_ && m4_pending_ == 0;
+    if (ok) {
+      w = window(block.accesses[0].word.address(regs_.data()));
+      ok = w && !w->wait_states && w->base >= 0x2000'0000U &&
+           w->base + w->size <= 0x2200'0000U && (w->readable || !block.loads) &&
+           (w->writable || !block.stores);
+    }
+    for (unsigned i = 0; ok && i < block.words; ++i) {
+      const auto& access = block.accesses[i];
+      const Addr addr = access.word.address(regs_.data());
+      const std::uint32_t offset = addr - w->base;
+      // No other master can intervene before the horizon.
+      ok = std::uint64_t{offset} + access.size <= w->size && !(addr & (access.size - 1U)) &&
+           t_ + access.phase >= w->arbiter(offset).free_at &&
+           !(access.guarded &&
+             page_->current_version == &w->versions[offset / DirectWindow::kPageSize]);
+      offsets[i] = offset;
+      host[i] = w->data + offset;
+    }
     if (!ok) {
       FLUFFY_DBT_COUNT(rejected_memory);
       return false;
@@ -2260,11 +2254,10 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
   t_ += block.cycles + (taken ? kBranchExtra : 0);
   translated_words_ += block.words;
   for (unsigned i = 0; i < block.words; ++i) {
-    const auto& [w, offset] = checked[i];
-    w->arbiter(offset).last_granted = w->port;
+    w->arbiter(offsets[i]).last_granted = w->port;
     if (block.accesses[i].store) {
       // Match direct(), including for aliases of the code being run.
-      auto& version = w->versions[offset / DirectWindow::kPageSize];
+      auto& version = w->versions[offsets[i] / DirectWindow::kPageSize];
       ++version;
       if (page_ && page_->current_version == &version) page_ = nullptr;
     }

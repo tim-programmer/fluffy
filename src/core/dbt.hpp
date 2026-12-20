@@ -31,7 +31,7 @@ enum class Kind {
   Branch,  // On condition `imm`, from the flags in Results.
   Jump
 };
-enum class Flags { Keep, NZ, NZCV };
+enum class Flags { Keep, NZ, NZC, NZCV };
 constexpr std::uint8_t kNone = 0xff;
 constexpr std::uint32_t kSignedLoad = 1U << 16;
 constexpr std::uint32_t kMultiplyTopLhs = 1;  // With kMultiplyHalves: the top half, not the low.
@@ -44,6 +44,9 @@ struct Operation {
   std::uint8_t dst, lhs, rhs;  // kNone discards a result or selects an immediate.
   std::uint32_t imm;
   std::uint8_t acc = kNone;  // A third register that Multiply adds.
+  // Inside an IT block: the condition for `dst` to change. `acc` is then
+  // `dst`, whose old value is kept otherwise.
+  std::uint8_t cond = kNone;
 };
 
 #ifdef FLUFFY_DBT_PROFILE
@@ -113,6 +116,7 @@ struct Access {
   std::uint8_t loaded = 0;  // The register a load writes.
   std::uint8_t phase = 0;   // Cycles from block entry to its data phase.
   bool store = false;
+  bool guarded = false;  // A store that must not change the code being run.
 };
 
 struct Block {
@@ -140,6 +144,8 @@ struct Block {
   std::uint8_t earlier_cycles = 0;  // For the instruction before that.
   bool last_accesses = false;       // The last instruction is the last access.
   std::uint8_t words = 0;
+  bool loads = false;  // Among its accesses.
+  bool stores = false;
   std::array<Access, kAccesses> accesses;
 #ifdef FLUFFY_DBT_PROFILE
   OpKind stop = OpKind::NotDecoded;  // What ended translation, unless `natural` or full.

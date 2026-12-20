@@ -114,6 +114,28 @@ std::optional<Operation> lower(const Op& op) {
       if ((c & kS) || (imm >> 8 & 255) > 3 || (imm >> 16) >= 32) return {};
       return Operation{Kind::XorShift, Flags::Keep, a, b, static_cast<std::uint8_t>(imm & 15),
                        imm >> 8};
+    case K::LslImm:
+    case K::LsrImm:
+    case K::AsrImm:
+      // LSL #0 is a move that keeps C. LSR and ASR #32 shift everything out.
+      if (imm == 0 || imm >= 32) return {};
+      return Operation{Kind::Shift, Flags::NZC, a, kNone, b,
+                       (op.kind == K::LslImm ? 0U : op.kind == K::LsrImm ? 1U : 2U) | imm << 8};
+    case K::TstImm:
+      if (c & kCarry) return {};
+      return Operation{Kind::And, Flags::NZ, kNone, b, kNone, imm};
+    case K::AndImm:
+    case K::BicImm:
+    case K::OrrImm:
+    case K::EorImm:
+    case K::MovImmW: {
+      // A modified immediate can set C, which stays in the interpreter.
+      if ((c & kS) && (c & kCarry)) return {};
+      const auto flags = (c & kS) ? Flags::NZ : Flags::Keep;
+      if (op.kind == K::MovImmW) return Operation{Kind::Move, flags, a, kNone, kNone, imm};
+      return Operation{op.kind == K::OrrImm ? Kind::Or : op.kind == K::EorImm ? Kind::Xor : Kind::And,
+                       flags, a, b, kNone, op.kind == K::BicImm ? ~imm : imm};
+    }
     case K::AddShift:
     case K::MovShift:
       if ((c & kS) || (imm >> 8 & 255) > 3 || (imm >> 16) >= 32) return {};
@@ -143,6 +165,27 @@ std::optional<Operation> lower(const Op& op) {
       return Operation{Kind::Jump, Flags::Keep, kNone, kNone, kNone, 0};
     default:
       return {};
+  }
+}
+
+// What can run under a condition in an IT block: operations that leave the
+// host's ECX alone, which holds the condition.
+bool conditional(Kind kind) {
+  switch (kind) {
+    case Kind::Move:
+    case Kind::Add:
+    case Kind::Sub:
+    case Kind::And:
+    case Kind::Or:
+    case Kind::Xor:
+    case Kind::XorShift:
+    case Kind::AddShift:
+    case Kind::Shift:
+    case Kind::Extract:
+    case Kind::ExtractSigned:
+      return true;
+    default:
+      return false;
   }
 }
 
@@ -209,6 +252,55 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
   while (block.count < kLimit && index + block.bytes / 2 < ops.size()) {
     const auto& op = ops[index + block.bytes / 2];
     const unsigned start = block.cycles;
+    if (op.kind == OpKind::It) {
+      // All of an IT block joins, or none of it. Whether IT folds into the
+      // instruction before depends on that one's cycles, which are only
+      // fixed here if it is not the block's first.
+      std::array<Operation, 4> body;
+      std::array<std::uint8_t, 4> sizes{};
+      unsigned length = 0;
+      unsigned bytes = 2;
+      bool ok = block.count >= 2;
+      for (std::uint32_t state = op.imm; ok && state != 0;
+           state = (state & 7) == 0 ? 0 : (state & 0xE0) | (state << 1 & 0x1F)) {
+        const unsigned at = index + (block.bytes + bytes) / 2;
+        const unsigned cond = state >> 4;
+        auto item = at < ops.size() ? lower(ops[at]) : std::nullopt;
+        // Narrow instructions leave the flags alone in an IT block. The rest
+        // must do so anyway, and must write a register.
+        ok = item && cond != 15 && conditional(item->kind) && item->dst != kNone &&
+             valid(item->dst) && valid(item->lhs) && valid(item->rhs) &&
+             (item->flags == Flags::Keep || !is_wide_kind(ops[at]));
+        if (!ok) break;
+        item->flags = Flags::Keep;
+        if (cond != 14) {
+          item->cond = static_cast<std::uint8_t>(cond);
+          item->acc = item->dst;
+        }
+        sizes[length] = is_wide_kind(ops[at]) ? 4 : 2;
+        bytes += sizes[length];
+        body[length++] = *item;
+      }
+      if (!ok || block.count + 1 + length > kLimit) break;
+      // IT runs in the data phase of a store before it. Otherwise it takes
+      // no time after a 16-bit instruction that took one cycle of its own.
+      if (before != Before::Store &&
+          !(block.last_cycles == 1 && m4::kFoldsIt[static_cast<unsigned>(block.last)]))
+        ++block.cycles;
+      for (unsigned i = 0; i < length; ++i) {
+        ir[size++] = body[i];
+        written |= 1U << body[i].dst;
+      }
+      block.cycles += length;  // One each, run or skipped.
+      block.last_cycles = 1;
+      block.count += 1 + length;
+      block.last_offset = block.bytes + bytes - sizes[length - 1];
+      block.bytes += bytes;
+      block.last = OpKind::It;  // As the instruction loop records it.
+      before = Before::Other;
+      block.last_accesses = false;
+      continue;
+    }
     if (const auto item = lower(op)) {
       if (!valid(item->dst) || !valid(item->lhs) || !valid(item->rhs) || !valid(item->acc)) break;
       ir[size++] = *item;
@@ -262,6 +354,12 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     }
   }
   if (block.count < 2) return nullptr;
+  for (unsigned i = 0; i < block.words; ++i) {
+    auto& access = block.accesses[i];
+    (access.store ? block.stores : block.loads) = true;
+    // Only a block's last instruction may change the code being run.
+    access.guarded = access.store && !(block.last_accesses && i + 1 == block.words);
+  }
 #ifdef FLUFFY_DBT_PROFILE
   block.natural = block.last == OpKind::BCond || block.last == OpKind::B;
   if (!block.natural && block.count < kLimit && index + block.bytes / 2 < ops.size())

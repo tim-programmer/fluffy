@@ -183,12 +183,14 @@ def main():
     check_limits(libs, 256, "word_loop")
     check_limits(libs, 256, "memory_loop")
     check_limits(libs, 990, "memory_loop")
+    check_limits(libs, 256, "it_loop")
+    check_limits(libs, 990, "it_loop")
 
 
 def check_limits(libs, offset, variant=None):
     image = assemble(offset, variant)
     word_loop = variant == "word_loop"
-    limit = 1200 if variant == "memory_loop" else 600
+    limit = 600 if variant in (None, "word_loop") else 1500
     for cut in range(1, limit):
         states = compare(libs, image, cut)
         if states[-1][0] != ASLEEP or states[-1][4][0] != 23:
