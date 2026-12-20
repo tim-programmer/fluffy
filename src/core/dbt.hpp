@@ -24,18 +24,26 @@ enum class Kind {
   Xor,
   ExtractSigned,
   Extract,
-  XorShift,
+  XorShift,  // `rhs` shifted by `imm` (type, and amount << 8), then combined with `lhs`.
+  AddShift,
+  Shift,     // `rhs` shifted alone.
+  Multiply,  // `lhs` times `rhs` plus `acc`, with the kMultiply* options in `imm`.
   Branch,  // On condition `imm`, from the flags in Results.
   Jump
 };
 enum class Flags { Keep, NZ, NZCV };
 constexpr std::uint8_t kNone = 0xff;
 constexpr std::uint32_t kSignedLoad = 1U << 16;
+constexpr std::uint32_t kMultiplyTopLhs = 1;  // With kMultiplyHalves: the top half, not the low.
+constexpr std::uint32_t kMultiplyTopRhs = 2;
+constexpr std::uint32_t kMultiplyHalves = 4;     // Of signed halfwords.
+constexpr std::uint32_t kMultiplySaturates = 8;  // Sets Q if adding `acc` overflows.
 struct Operation {
   Kind kind;
   Flags flags;
   std::uint8_t dst, lhs, rhs;  // kNone discards a result or selects an immediate.
   std::uint32_t imm;
+  std::uint8_t acc = kNone;  // A third register that Multiply adds.
 };
 
 #ifdef FLUFFY_DBT_PROFILE
@@ -72,9 +80,16 @@ extern Profile profile;
 
 // The caller fills this with the flags at entry. A block replaces the
 // groups it writes, and a conditional branch tests the final values.
+// N and Z share one 64-bit field that each side writes and reads whole:
+// a load wider than the store before it would stall the host.
 struct Results {
-  std::uint32_t n, z;  // Negative if bit 31 is set. Zero if `z` is zero.
+  std::uint64_t nz;  // Low half: negative if bit 31 is set. High half: zero if zero.
   std::uint8_t carry, overflow;
+  std::uint8_t q;  // Only ever set by a block.
+
+  static std::uint64_t pack(std::uint32_t n, std::uint32_t z) { return n | std::uint64_t{z} << 32; }
+  std::uint32_t n() const { return static_cast<std::uint32_t>(nz); }
+  std::uint32_t z() const { return static_cast<std::uint32_t>(nz >> 32); }
 };
 
 // The address of a load or store, computed from the register values at

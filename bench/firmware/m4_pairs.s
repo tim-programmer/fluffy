@@ -41,6 +41,12 @@ loop:
     adds r3, r3, r2
     add r3, r12
     add r3, r7
+    @ Shifted add and move, and multiplies that add a third register.
+    add.w r11, r3, r10, lsl #2
+    mov.w r11, r11, ror #7
+    mla r11, r11, r3, r2
+    smlabt r11, r3, r11, r11
+    eor.w r3, r3, r11
     strb.w r3, [r9, #1]!
     strh r3, [r5, #6]
     add.w r10, r10, #1

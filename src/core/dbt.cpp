@@ -114,6 +114,24 @@ std::optional<Operation> lower(const Op& op) {
       if ((c & kS) || (imm >> 8 & 255) > 3 || (imm >> 16) >= 32) return {};
       return Operation{Kind::XorShift, Flags::Keep, a, b, static_cast<std::uint8_t>(imm & 15),
                        imm >> 8};
+    case K::AddShift:
+    case K::MovShift:
+      if ((c & kS) || (imm >> 8 & 255) > 3 || (imm >> 16) >= 32) return {};
+      return Operation{op.kind == K::AddShift ? Kind::AddShift : Kind::Shift, Flags::Keep, a,
+                       op.kind == K::AddShift ? b : kNone, static_cast<std::uint8_t>(imm & 15),
+                       imm >> 8};
+    case K::MulW:
+      return Operation{Kind::Multiply, Flags::Keep, a, b, c, 0};
+    case K::Mla:
+      return Operation{Kind::Multiply, Flags::Keep, a, b, c, 0, static_cast<std::uint8_t>(imm)};
+    case K::DspMul: {
+      // SMULxy and SMLAxy. The other forms stay in the interpreter.
+      if (static_cast<DspKind>(imm >> 8 & 255) != DspKind::SmulXY) return {};
+      const bool adds = (imm & 255) != 15;
+      return Operation{Kind::Multiply, Flags::Keep, a, b, c,
+                       kMultiplyHalves | (imm >> 16 & 3) | (adds ? kMultiplySaturates : 0),
+                       adds ? static_cast<std::uint8_t>(imm & 255) : kNone};
+    }
     case K::Sbfx:
     case K::Ubfx:
       return Operation{
@@ -192,7 +210,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     const auto& op = ops[index + block.bytes / 2];
     const unsigned start = block.cycles;
     if (const auto item = lower(op)) {
-      if (!valid(item->dst) || !valid(item->lhs) || !valid(item->rhs)) break;
+      if (!valid(item->dst) || !valid(item->lhs) || !valid(item->rhs) || !valid(item->acc)) break;
       ir[size++] = *item;
       if (item->dst != kNone) written |= 1U << item->dst;
       // It runs in the data phase of a store before it.

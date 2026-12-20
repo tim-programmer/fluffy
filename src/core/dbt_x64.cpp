@@ -14,8 +14,9 @@
 namespace fluffy::dbt {
 namespace {
 constexpr std::size_t kCapacity = 4096;
-static_assert(offsetof(Results, n) == 0 && offsetof(Results, z) == 4 &&
-              offsetof(Results, carry) == 8 && offsetof(Results, overflow) == 9);
+static_assert(offsetof(Results, nz) == 0 &&
+              offsetof(Results, carry) == 8 && offsetof(Results, overflow) == 9 &&
+              offsetof(Results, q) == 10);
 
 // System V x86-64. RDI points to the guest registers and RSI to Results.
 // RDX points to the checked host pointers of the block's loads and stores.
@@ -41,7 +42,7 @@ class Writer {
     unsigned seen = 0;
     unsigned used = 0;
     for (const auto& op : ops) {
-      for (const auto r : {op.lhs, op.rhs}) {
+      for (const auto r : {op.lhs, op.rhs, op.acc}) {
         if (r == kNone || (defined & (1U << r))) continue;
         if (seen & (1U << r)) {
           unsigned i = 0;
@@ -63,7 +64,10 @@ class Writer {
   // The next operation can consume EAX directly as its first input
   // (or the second input of a commutative operation).
   bool forwarded(const Operation& op, std::uint8_t r) const {
-    if (op.kind == Kind::XorShift) return op.rhs == r && op.lhs != r;
+    // Multiply reads its operands from their slots or the register file.
+    if (op.kind == Kind::Multiply) return false;
+    if (op.kind == Kind::XorShift || op.kind == Kind::AddShift || op.kind == Kind::Shift)
+      return op.rhs == r && op.lhs != r;
     if (op.lhs == r && op.rhs == r) return false;
     return op.lhs == r || (op.kind != Kind::Sub && op.rhs == r);
   }
@@ -78,7 +82,7 @@ class Writer {
     const Operation* last_use = nullptr;
     bool replaced = false;
     for (const auto& next : rest) {
-      if (next.lhs == op.dst || next.rhs == op.dst) last_use = &next;
+      if (next.lhs == op.dst || next.rhs == op.dst || next.acc == op.dst) last_use = &next;
       if (next.dst == op.dst) {
         replaced = true;
         break;
@@ -183,11 +187,41 @@ class Writer {
       case Kind::Xor:
         binary(0x33, 0x35);
         break;
-      case Kind::XorShift: {
+      case Kind::XorShift:
+      case Kind::AddShift:
+      case Kind::Shift: {
         load(op.rhs);
         constexpr std::uint8_t shifts[]{0xe0, 0xe8, 0xf8, 0xc8};  // shl, shr, sar, ror
         put({0xc1, shifts[op.imm & 3], static_cast<std::uint8_t>(op.imm >> 8)});
-        operand(0x33, op.lhs);
+        if (op.kind != Kind::Shift) operand(op.kind == Kind::XorShift ? 0x33 : 0x03, op.lhs);
+        break;
+      }
+      case Kind::Multiply: {
+        // The second factor goes to ECX before EAX changes.
+        bool slot = false;
+        for (unsigned i = 0; i < live.size() && !slot; ++i) {
+          if (live[i].guest != op.rhs) continue;
+          put({0x44, 0x89, static_cast<std::uint8_t>(0xc1 + 8 * i)});  // mov ecx,r8d+i
+          slot = true;
+        }
+        if (!slot) put({0x8b, 0x4f, offset(op.rhs)});  // mov ecx,[rdi+disp8]
+        load(op.lhs);
+        if (op.imm & kMultiplyHalves) {
+          // sar eax,16 or movsx eax,ax, then the same for ECX.
+          if (op.imm & kMultiplyTopLhs) {
+            put({0xc1, 0xf8, 0x10});
+          } else {
+            put({0x0f, 0xbf, 0xc0});
+          }
+          if (op.imm & kMultiplyTopRhs) {
+            put({0xc1, 0xf9, 0x10});
+          } else {
+            put({0x0f, 0xbf, 0xc9});
+          }
+        }
+        put({0x0f, 0xaf, 0xc1});  // imul eax,ecx
+        if (op.acc != kNone) operand(0x03, op.acc);
+        if (op.imm & kMultiplySaturates) put({0x0f, 0x90, 0xc1, 0x08, 0x4e, 0x0a});  // seto cl; or [rsi+10],cl
         break;
       }
       case Kind::Extract:
@@ -243,11 +277,15 @@ class Writer {
         return;
     }
     result(op, rest);
-    if (nz) put({0x89, 0x06, 0x89, 0x46, 0x04});  // mov [rsi],eax; mov [rsi+4],eax
     if (cv) {
       // ARM subtraction records no borrow. MOV and SETcc preserve EFLAGS.
       put({0x0f, static_cast<std::uint8_t>(op.kind == Kind::Sub ? 0x93 : 0x92), 0x46, 8});
       put({0x0f, 0x90, 0x46, 9});  // seto [rsi+9]
+    }
+    if (nz) {
+      // One store of the result in both halves, after EFLAGS has been read.
+      put({0x89, 0xc1, 0x48, 0xc1, 0xe1, 0x20});  // mov ecx,eax; shl rcx,32
+      put({0x48, 0x09, 0xc1, 0x48, 0x89, 0x0e});  // or rcx,rax; mov [rsi],rcx
     }
   }
 };

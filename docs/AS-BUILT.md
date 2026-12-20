@@ -37,7 +37,9 @@ On the eighth visit to a halfword address in the fast M4 path, the CPU
 tries to translate a run of two to sixteen already decoded instructions
 within the current 1 KiB code page. The front end in `src/core/dbt.cpp`
 lowers a subset of moves, arithmetic, compares, logical operations,
-shifted XOR and bitfield extraction to register operations. A narrow B
+bitfield extraction, XOR, ADD and MOV with a shifted register, MUL, MLA
+and the signed halfword multiplies (`SMULxy`, `SMLAxy`, which can set Q)
+to register operations. A narrow B
 or a narrow conditional branch on any of the 14 conditions can finish a
 block. The emitter in `src/core/dbt_x64.cpp` produces a native
 function that updates the register file and returns flags and a branch
@@ -62,8 +64,8 @@ Unavailable executable mappings, unsupported starts and exhausted budgets
 fall back to interpretation. A failed start is retried only after page
 refresh. Cold code, code hooks, breakpoints and undecoded slots terminate
 translation. The interpreter handles IT blocks, tracing, stepping,
-instruction limits, timed fetches, MPU-enabled execution, DSP, floating
-point and exceptions.
+instruction limits, timed fetches, MPU-enabled execution, the other DSP
+instructions, floating point and exceptions.
 
 A block can hold up to four single loads and stores, anywhere in it.
 They can be bytes, halfwords or words, with sign extension, an immediate

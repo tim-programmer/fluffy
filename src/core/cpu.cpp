@@ -2238,12 +2238,13 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
     p.last_page = page;
   }
 #endif
-  dbt::Results flags{flag_n_, flag_z_, flag_c_, flag_v_};
+  dbt::Results flags{dbt::Results::pack(flag_n_, flag_z_), flag_c_, flag_v_, flag_q_};
   const bool taken = block.run(regs_.data(), flags, host.data());
-  flag_n_ = flags.n;
-  flag_z_ = flags.z;
+  flag_n_ = flags.n();
+  flag_z_ = flags.z();
   flag_c_ = flags.carry != 0;
   flag_v_ = flags.overflow != 0;
+  flag_q_ = flags.q != 0;
   instruction_ = pc_ + block.last_offset;
   pc_ += block.bytes;
   instructions_ += block.count;

@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <bit>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -41,8 +42,8 @@ TEST(Dbt, ArithmeticFlagsAndAliasedOperands) {
       EXPECT_EQ(block->run(regs.data(), flags, nullptr), result == 0);
       EXPECT_EQ(regs[0], kind == K::CmpReg ? a : result);
       EXPECT_EQ(regs[1], b);
-      EXPECT_EQ(flags.n, result);
-      EXPECT_EQ(flags.z, result);
+      EXPECT_EQ(flags.n(), result);
+      EXPECT_EQ(flags.z(), result);
       EXPECT_EQ(flags.carry, add ? result < a : a >= b);
       EXPECT_EQ(flags.overflow, wide < INT32_MIN || wide > INT32_MAX);
     }
@@ -69,8 +70,8 @@ TEST(Dbt, BranchUsesLastZeroResultAndRetainsArithmeticOverflow) {
     EXPECT_EQ(block->run(regs.data(), flags, nullptr), bit == 0);
     EXPECT_EQ(regs[1], bit);
     EXPECT_EQ(regs[2], 42 + bit);
-    EXPECT_EQ(flags.n, bit);
-    EXPECT_EQ(flags.z, bit);
+    EXPECT_EQ(flags.n(), bit);
+    EXPECT_EQ(flags.z(), bit);
     EXPECT_EQ(flags.carry, 0);
     EXPECT_EQ(flags.overflow, 1);
   }
@@ -91,13 +92,59 @@ TEST(Dbt, BranchTestsEveryConditionOnEntryFlags) {
       const bool n = nzcv & 8, z = nzcv & 4, c = nzcv & 2, v = nzcv & 1;
       const bool tests[]{z, c, n, v, c && !z, n == v, !z && n == v};
       std::array<std::uint32_t, 15> regs{};
-      dbt::Results flags{n ? 0x80000000u : 0u, z ? 0u : 1u, c, v};
+      dbt::Results flags{dbt::Results::pack(n ? 0x80000000u : 0u, z ? 0u : 1u), c, v, 0};
       EXPECT_EQ(block->run(regs.data(), flags, nullptr), tests[cond / 2] != ((cond & 1) != 0))
           << "condition " << unsigned{cond} << " flags " << nzcv;
-      EXPECT_EQ(flags.n, n ? 0x80000000u : 0u);
-      EXPECT_EQ(flags.z, z ? 0u : 1u);
+      EXPECT_EQ(flags.n(), n ? 0x80000000u : 0u);
+      EXPECT_EQ(flags.z(), z ? 0u : 1u);
       EXPECT_EQ(flags.carry, c);
       EXPECT_EQ(flags.overflow, v);
+    }
+  }
+}
+
+TEST(Dbt, MultipliesAndShiftsMatchScalarResults) {
+  // r0 = r1 + (r2 << 3); r3 = r0 ror 5; r4 = r3 * r1 + r0 (MLA);
+  // r5 = r4 * r4 (MUL); then SMLAxy r6 = half(r4) * half(r5) + r6 for
+  // each choice of halves, and SMULBT r7 = low(r4) * top(r5).
+  for (std::uint32_t halves = 0; halves < 4; ++halves) {
+    dbt::Page::Ops ops{};
+    ops[0] = {OpKind::AddShift, 0, 1, 0, 2 | 0 << 8 | 3 << 16};
+    ops[2] = {OpKind::MovShift, 3, 0, 0, 0 | 3 << 8 | 5 << 16};
+    ops[4] = {OpKind::Mla, 4, 3, 1, 0};
+    ops[6] = {OpKind::MulW, 5, 4, 4, 0};
+    ops[8] = {OpKind::DspMul, 6, 4, 5, 6 | halves << 16};
+    ops[10] = {OpKind::DspMul, 7, 4, 5, 15 | 2 << 16};
+    unsigned budget = 1;
+    dbt::Page page(budget);
+    const dbt::Block* block = nullptr;
+    for (unsigned i = 0; i < 16; ++i) block = page.lookup(ops, 0);
+    ASSERT_NE(block, nullptr);
+    ASSERT_EQ(block->count, 6u);
+    std::mt19937 random(halves + 99);
+    for (unsigned trial = 0; trial < 512; ++trial) {
+      std::array<std::uint32_t, 15> regs{};
+      for (auto& r : regs) r = static_cast<std::uint32_t>(random());
+      // Half of the trials start near the limits so that the sum overflows.
+      if (trial & 1) regs[6] = trial & 2 ? 0x7fffff00u : 0x80000100u;
+      const auto half = [](std::uint32_t v, bool top) {
+        return std::int64_t{static_cast<std::int16_t>(top ? v >> 16 : v)};
+      };
+      auto expected = regs;
+      expected[0] = regs[1] + (regs[2] << 3);
+      expected[3] = std::rotr(expected[0], 5);
+      expected[4] = expected[3] * regs[1] + expected[0];
+      expected[5] = expected[4] * expected[4];
+      const std::int64_t sum = half(expected[4], halves & 1) * half(expected[5], halves & 2) +
+                               static_cast<std::int32_t>(regs[6]);
+      expected[6] = static_cast<std::uint32_t>(sum);
+      expected[7] = static_cast<std::uint32_t>(half(expected[4], false) * half(expected[5], true));
+      dbt::Results flags{dbt::Results::pack(1, 1), 1, 1, 0};
+      EXPECT_FALSE(block->run(regs.data(), flags, nullptr));
+      ASSERT_EQ(regs, expected) << "halves " << halves << " trial " << trial;
+      EXPECT_EQ(flags.q != 0, sum > INT32_MAX || sum < INT32_MIN);
+      EXPECT_EQ(flags.n(), 1u);
+      EXPECT_EQ(flags.carry, 1);
     }
   }
 }
@@ -123,7 +170,7 @@ TEST(Dbt, RegisterPressureAndSpills) {
   EXPECT_FALSE(block->run(regs.data(), flags, nullptr));
   const std::array<std::uint32_t, 15> expected{24, 23, 22, 21, 5, 6, 27};
   EXPECT_EQ(regs, expected);
-  EXPECT_EQ(flags.z, 21u);
+  EXPECT_EQ(flags.z(), 21u);
   EXPECT_EQ(flags.carry, 1);
   EXPECT_EQ(flags.overflow, 0);
 }
@@ -181,7 +228,7 @@ TEST(Dbt, RegisterAllocationMatchesStraightLineArithmetic) {
     dbt::Results flags{};
     EXPECT_FALSE(block->run(regs.data(), flags, nullptr));
     ASSERT_EQ(regs, expected) << "trial " << trial;
-    ASSERT_EQ(flags.z, nz) << "trial " << trial;
+    ASSERT_EQ(flags.z(), nz) << "trial " << trial;
   }
 }
 

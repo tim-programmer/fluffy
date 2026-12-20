@@ -998,6 +998,62 @@ instruction, 4.1 million DSP multiplies, 3.6 million shifted adds and
 multiplies and shifted adds and moves is the next step. It would let
 the whole dot-product loop run as one block.
 
+### Multiplies and shifted operands
+
+The translator now handles ADD and MOV with an immediate-shifted
+register, MUL, MLA, and the signed halfword multiplies `SMULxy` and
+`SMLAxy` including the Q flag. Flag-setting shifted forms, RRX and the
+other DSP multiplies stay in the interpreter. N and Z also pass between
+the CPU and native code as one 64-bit field. Writing them as two words
+and reading them as one stalled the host after every block.
+
+On the mixed CLI workload native coverage rose from 84.7% to 95.3%
+(125,636,514 of 131,882,661 instructions) with the same guest totals.
+The dot-product loop now runs as one six-instruction block.
+
+| Build | CLI host cycles | CLI host instructions |
+|---|---:|---:|
+| Interpreter | 5.108B | 23.318B |
+| Committed translator `90f9a4b` | 4.612B | 19.570B |
+| Loads and stores inside blocks | 2.807B | 11.259B |
+| With multiplies and shifted operands | 2.236B | 8.284B |
+| With the single flag field | 2.197B | 8.336B |
+
+Host cycles are 52.4% below the committed translator and 57.0% below
+the interpreter. The table below is one five-run comparison through the
+library, pinned to CPU 12 while other jobs ran on the host. Values are
+median MIPS.
+
+| Workload | Interpreter | Committed translator | This build | Unicorn |
+|---|---:|---:|---:|---:|
+| Mixed integer | 68.71 | 97.87 | 172.60 | 237.89 |
+| ALU and branches | 78.05 | 84.29 | 78.77 | 878.92 |
+| Scattered memory | 72.17 | 198.51 | 238.71 | 147.12 |
+| DSP multiply-accumulate | 82.97 | 88.39 | 178.15 | 388.20 |
+| Floating point | 23.34 | 23.93 | 23.72 | 172.13 |
+
+Mixed is 1.76 times the committed translator and 2.51 times the
+interpreter in this session. Every engine ran about 30% below its
+idle-host rate, so the 200 MIPS target needs an idle-host run to
+confirm. The ALU kernel is unchanged because its loop holds `TST` with
+an immediate and an IT block, which are not translated. Floating point
+is still interpreted.
+
+Dispatch now dominates. The memory kernel spends about 300 host
+instructions on each native block. Roughly a third validates the
+block's memory accesses, most of the rest is the lookup, deadline check
+and timing bookkeeping around the call, and generated code is a few
+percent. Of the 4.9 million eligible instructions still interpreted on
+mixed, 1.4 million are IT instructions, 1.4 million are the conditional
+branches after them and 0.5 million are `ASRS`.
+
+The GCC DBT build passed 283 tests and the interpreter build 266. GCC
+sanitizers passed 36 CPU and translation tests. The boundary check's
+memory loop now includes a shifted add and move, MLA and `SMLABT`, and
+passed with the others: 5,090 cycle limits and 12 hook and code
+replacement cases. A new unit test compares the multiplies and shifts
+with scalar results, including Q.
+
 ### M16 future experiments and speed targets
 
 At 113.30 MIPS the mixed workload takes 1.164 seconds. Reaching 200 MIPS
