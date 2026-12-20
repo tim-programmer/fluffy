@@ -250,7 +250,8 @@ typedef enum fluffy_reg {
 } fluffy_reg;
 
 /* Reading FLUFFY_REG_PC inside a callback (MMIO, access, problem, fault or reset-request)
- * returns the PC of the instruction making the access or causing the event.
+ * returns the PC of the instruction making the access or causing the event, and
+ * FLUFFY_REG_XPSR has that instruction's IT state.
  * Writes are allowed between instructions: before or after a run, or in a code hook. */
 FLUFFY_API int fluffy_reg_read(fluffy_system* f, uint32_t core, uint32_t reg, uint32_t* value);
 FLUFFY_API int fluffy_reg_write(fluffy_system* f, uint32_t core, uint32_t reg, uint32_t value);

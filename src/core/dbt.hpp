@@ -178,6 +178,7 @@ struct Block {
   unsigned bytes = 0;
   unsigned last_offset = 0;
   OpKind last = OpKind::NotDecoded;
+  std::uint8_t last_it = 0;  // ITSTATE at its last instruction, if that is in an IT block.
   std::uint32_t displacement = 0;
   // Cortex-M4 timing with no wait states, fixed when the block is made.
   unsigned cycles = 0;              // For the block, without a taken branch's refill.

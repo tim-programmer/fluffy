@@ -354,7 +354,7 @@ std::string GdbSession::read_register(unsigned n) {
   const Cpu& cpu = *target_.cores[selected_].cpu;
   if (n == 15) return word_to_hex(cpu.current_instruction());
   if (n < 15) return word_to_hex(cpu.reg(n));
-  if (n == kXpsr) return word_to_hex(cpu.xpsr());
+  if (n == kXpsr) return word_to_hex(cpu.current_xpsr());
   if (n < kRegisters) return word_to_hex(cpu.special(kSpecials[n - kXpsr - 1]));
   if (!cpu.has_fpu()) return n == kFpscr ? word_to_hex(0) : word_to_hex(0) + word_to_hex(0);
   if (n == kFpscr) return word_to_hex(cpu.fpscr());

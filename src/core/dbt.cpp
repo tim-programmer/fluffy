@@ -293,6 +293,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       // fixed here if it is not the block's first.
       std::array<Operation, 4> body;
       std::array<std::uint8_t, 4> sizes{};
+      std::uint8_t last_it = 0;
       unsigned length = 0;
       unsigned bytes = 2;
       bool ok = block.count >= 2;
@@ -312,6 +313,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
           item->cond = static_cast<std::uint8_t>(cond);
           item->acc = item->dst;
         }
+        last_it = static_cast<std::uint8_t>(state);
         sizes[length] = is_wide_kind(ops[at]) ? 4 : 2;
         bytes += sizes[length];
         body[length++] = *item;
@@ -332,6 +334,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       block.last_offset = block.bytes + bytes - sizes[length - 1];
       block.bytes += bytes;
       block.last = OpKind::It;  // As the instruction loop records it.
+      block.last_it = last_it;
       before = Before::Other;
       block.last_accesses = false;
       continue;
@@ -383,6 +386,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     block.last_offset = block.bytes;
     block.bytes += is_wide_kind(op) ? 4U : 2U;
     block.last = op.kind;
+    block.last_it = 0;
     if (op.kind == OpKind::BCond || op.kind == OpKind::B) {
       block.displacement = 2 + op.imm;
       break;

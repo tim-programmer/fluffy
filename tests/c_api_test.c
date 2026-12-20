@@ -318,6 +318,7 @@ typedef struct fault_log {
   uint32_t address;
   uint32_t pc;
   uint32_t reg_pc;
+  uint32_t reg_xpsr;
   uint64_t cycle;
   int stop_on_fault;
 } fault_log;
@@ -332,6 +333,7 @@ static void record_fault(fluffy_system* f, const fluffy_fault* fault, void* user
   log->pc = fault->pc;
   log->cycle = fault->cycle;
   OK(fluffy_reg_read(f, fault->core, FLUFFY_REG_PC, &log->reg_pc));
+  OK(fluffy_reg_read(f, fault->core, FLUFFY_REG_XPSR, &log->reg_xpsr));
   if (log->stop_on_fault) OK(fluffy_stop(f));
 }
 
@@ -773,6 +775,38 @@ int main(int argc, char** argv) {
     OK(fluffy_run(f, &ro, &reason));
     CHECK(reason == FLUFFY_STOP_ASLEEP);
     CHECK(rlog.count == 1 && rlog.cause == FLUFFY_RESET_LOCKUP && rlog.pc == 0x60u);
+    fluffy_close(f);
+  }
+
+  /* Inside a fault hook, xPSR has the IT state of the instruction PC gives, not the next. */
+  {
+    fluffy_options options;
+    memset(&options, 0, sizeof options);
+    options.size = sizeof options;
+    options.core_type = FLUFFY_CORTEX_M4;
+    fluffy_system* f = NULL;
+    OK(fluffy_open(&options, &f));
+    OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+    OK(fluffy_mem_map(f, kRam, 0x1000, FLUFFY_PERM_ALL));
+    /* 0x40: ldr r6,[pc,#12]; movs r0,#1; movs r2,#0; cmp r2,#0; itt eq;
+     * 0x4A: streq r0,[r6], which faults; moveq r2,#1; b .; 0x50: 0x60000000. HardFault at 0x80: b . */
+    static const uint16_t program[] = {0x4E03, 0x2001, 0x2200, 0x2A00, 0xBF04,
+                                       0x6030, 0x2201, 0xE7FE, 0x0000, 0x6000};
+    static const uint16_t handler[] = {0xE7FE};
+    const uint32_t vectors[4] = {kRam + 0x1000, 0x41, 0, 0x81};
+    OK(fluffy_mem_write(f, kFlash, vectors, sizeof vectors));
+    OK(fluffy_mem_write(f, kFlash + 0x40, program, sizeof program));
+    OK(fluffy_mem_write(f, kFlash + 0x80, handler, sizeof handler));
+    fault_log flog;
+    fluffy_hook fhook = 0;
+    OK(fluffy_hook_fault(f, record_fault, &flog, &fhook));
+    memset(&flog, 0, sizeof flog);
+    flog.stop_on_fault = 1;
+    OK(fluffy_reset(f));
+    CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_REQUESTED);
+    CHECK(flog.count == 1 && flog.pc == 0x4Au && flog.reg_pc == 0x4Au);
+    /* ITSTATE 0x04 at the first of the two instructions, in bits 15:10 and 26:25. */
+    CHECK((flog.reg_xpsr & 0x0600FC00u) == 0x400u);
     fluffy_close(f);
   }
 

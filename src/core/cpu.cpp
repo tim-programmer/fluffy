@@ -501,6 +501,11 @@ std::uint32_t Cpu::xpsr() const {
   return apsr() | (thumb_ ? kXpsrThumb : 0) | ipsr_visible() | (it & 3U) << 25 | (it >> 2) << 10;
 }
 
+std::uint32_t Cpu::current_xpsr() const {
+  const std::uint32_t it = in_instruction() ? instruction_it_ : itstate_;
+  return (xpsr() & ~(3U << 25 | 0x3FU << 10)) | (it & 3U) << 25 | (it >> 2) << 10;
+}
+
 void Cpu::select_stack(bool process) {
   if (process != process_stack_) std::swap(regs_[kSp], other_sp_);
   process_stack_ = process;
@@ -1472,6 +1477,9 @@ bool Cpu::take_pending() {
   const unsigned number = nvic_.next(execution_priority(), t_);
   if (number == 0) return false;
   entering_ = number;
+  // No instruction is being run: a hook called during entry sees the one interrupted.
+  instruction_ = pc_;
+  instruction_it_ = itstate_;
   enter(pc_);
   return true;
 }
@@ -2312,6 +2320,7 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
   flag_v_ = flags.overflow != 0;
   flag_q_ = flags.q != 0;
   instruction_ = pc_ + last->last_offset;
+  instruction_it_ = last->last_it;
   pc_ += last->bytes;
   instructions_ += last->count;
   translated_ += last->count;

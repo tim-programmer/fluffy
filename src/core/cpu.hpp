@@ -207,13 +207,16 @@ class Cpu final : public Master {
   [[nodiscard]] bool between_instructions() const {
     return phase_ != Phase::Transferring && phase_ != Phase::Fetching;
   }
-  // The instruction being run if there is one, or else the next.
-  [[nodiscard]] Addr current_instruction() const {
-    return (phase_ == Phase::Transferring || phase_ == Phase::AwaitingReset ||
-            phase_ == Phase::LockedUp || in_callback_)
-               ? instruction_
-               : pc_;
+  // Whether an instruction is being run, or a hook called for it.
+  [[nodiscard]] bool in_instruction() const {
+    return phase_ == Phase::Transferring || phase_ == Phase::AwaitingReset ||
+           phase_ == Phase::LockedUp || in_callback_;
   }
+  // The instruction being run if there is one, or else the next.
+  [[nodiscard]] Addr current_instruction() const { return in_instruction() ? instruction_ : pc_; }
+  // xPSR, with the IT state of current_instruction(): an instruction in an IT block moves
+  // the state on to the next one before it runs.
+  [[nodiscard]] std::uint32_t current_xpsr() const;
   // Numbered as for MRS and MSR, but with no privilege needed.
   [[nodiscard]] std::uint32_t special(std::uint32_t number) const;
   void set_special(std::uint32_t number, std::uint32_t value);

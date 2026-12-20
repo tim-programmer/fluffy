@@ -762,7 +762,7 @@ int fluffy_reg_read(fluffy_system* f, uint32_t core, uint32_t reg, uint32_t* val
     } else if (reg < FLUFFY_REG_PC) {
       *value = cpu.reg(reg);
     } else if (reg == FLUFFY_REG_XPSR) {
-      *value = cpu.xpsr();
+      *value = cpu.current_xpsr();
     } else if (const int number = special_number(reg); number >= 0) {
       *value = cpu.special(static_cast<std::uint32_t>(number));
     } else if (reg >= FLUFFY_REG_S0 && reg <= FLUFFY_REG_FPSCR && cpu.has_fpu()) {
