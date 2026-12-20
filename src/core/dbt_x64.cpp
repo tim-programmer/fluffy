@@ -2,6 +2,7 @@
 #include <sys/mman.h>
 
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #ifdef FLUFFY_DBT_PROFILE
 #include <unistd.h>
@@ -16,7 +17,12 @@ namespace {
 constexpr std::size_t kCapacity = 4096;
 static_assert(offsetof(Results, nz) == 0 &&
               offsetof(Results, carry) == 8 && offsetof(Results, overflow) == 9 &&
-              offsetof(Results, q) == 10);
+              offsetof(Results, q) == 10 && offsetof(Results, budget) == 12 &&
+              offsetof(Results, cycles) == 16 && offsetof(Results, count) == 20 &&
+              offsetof(Results, words) == 24 && offsetof(Results, last) == 28 &&
+              offsetof(Results, delta) == 29 && offsetof(Results, base) == 32 &&
+              offsetof(Results, limit) == 36 && offsetof(Results, data) == 40 &&
+              offsetof(Results, versions) == 48 && offsetof(Results, code_version) == 56);
 
 // System V x86-64. RDI points to the guest registers and RSI to Results.
 // RDX points to the checked host pointers of the block's loads and stores.
@@ -313,7 +319,7 @@ class Writer {
 };
 }  // namespace
 
-Block::Code emit(std::span<const Operation> operations) {
+bool emit(std::span<const Operation> operations, Block& block) {
   Writer writer;
   writer.put({0xf3, 0x0f, 0x1e, 0xfa});  // endbr64
   writer.inputs(operations);
@@ -337,17 +343,25 @@ Block::Code emit(std::span<const Operation> operations) {
                      op.flags >= Flags::NZCV && needed(i, Flags::NZCV),
                      operations.subspan(i + 1));
   }
-  if (last != Kind::Jump && last != Kind::Branch)
+  // Each way out is a jump to the return, which link() can redirect.
+  if (last == Kind::Branch) {
+    writer.put({0x85, 0xc0, 0x0f, 0x85, 5, 0, 0, 0});  // test eax,eax; jnz return
+    block.exits[1] = static_cast<std::uint16_t>(writer.bytes.size() - 4);
+  } else if (last != Kind::Jump) {
     writer.put({0x31, 0xc0});  // fall through
+  }
+  writer.put({0xe9, 0, 0, 0, 0});  // jmp return
+  block.exits[last == Kind::Jump] = static_cast<std::uint16_t>(writer.bytes.size() - 4);
   writer.put({0xc3});
-  if (writer.bytes.size() > kCapacity) return nullptr;
+  if (writer.bytes.size() > kCapacity) return false;
+  block.used = static_cast<std::uint16_t>(writer.bytes.size());
   void* mapping =
       mmap(nullptr, kCapacity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (mapping == MAP_FAILED) return nullptr;
+  if (mapping == MAP_FAILED) return false;
   std::memcpy(mapping, writer.bytes.data(), writer.bytes.size());
   if (mprotect(mapping, kCapacity, PROT_READ | PROT_EXEC) != 0) {
     munmap(mapping, kCapacity);
-    return nullptr;
+    return false;
   }
 #ifdef FLUFFY_DBT_PROFILE
   ++profile.translations;
@@ -362,7 +376,91 @@ Block::Code emit(std::span<const Operation> operations) {
     std::fclose(map);
   }
 #endif
-  return reinterpret_cast<Block::Code>(mapping);
+  block.code = reinterpret_cast<Block::Code>(mapping);
+  return true;
+}
+
+// The code added to `from` checks that `to` may run, as Cpu::run_native
+// does for a first block, before it changes anything. If not, it returns
+// as the unlinked block would. RAX, RCX and R8 are free between blocks.
+void link(Block& from, unsigned exit, bool taken, const Block& to, unsigned number, int delta) {
+  Writer w;
+  std::vector<std::size_t> fails;
+  const auto fail = [&](std::uint8_t condition) {
+    w.put({0x0f, condition, 0, 0, 0, 0});  // jcc fail
+    fails.push_back(w.bytes.size());
+  };
+  const auto disp = [](unsigned i) { return static_cast<std::uint8_t>(i * 8); };
+  const std::uint32_t edge =
+      from.cycles + (taken ? 1U : 0U) + static_cast<std::uint32_t>(delta);
+  w.put({0x8b, 0x46, 0x10, 0x05});  // mov eax,[rsi+16]; add eax,imm32
+  w.immediate(edge + to.cycles);
+  w.put({0x3b, 0x46, 0x0c});  // cmp eax,[rsi+12]
+  fail(0x8f);                 // jg
+  for (unsigned i = 0; i < to.words; ++i) {
+    const auto& access = to.accesses[i];
+    w.put({0x8b, 0x47, static_cast<std::uint8_t>(access.word.base * 4)});  // mov eax,[rdi+base]
+    if (access.word.index != kNone) {
+      w.put({0x8b, 0x4f, static_cast<std::uint8_t>(access.word.index * 4)});  // mov ecx,[rdi+index]
+      w.put({0xc1, 0xe1, access.word.shift, 0x01, 0xc8});                     // shl ecx,shift; add eax,ecx
+    } else {
+      w.put({0x05});  // add eax,imm32
+      w.immediate(access.word.offset);
+    }
+    w.put({0x2b, 0x46, 0x20});  // sub eax,[rsi+32]
+    if (access.size > 1) {
+      w.put({0xa8, static_cast<std::uint8_t>(access.size - 1)});  // test al,size-1
+      fail(0x85);                                                 // jnz
+    }
+    w.put({0x3b, 0x46, 0x24});  // cmp eax,[rsi+36]
+    fail(0x83);                 // jae
+    if (access.store) {
+      w.put({0x89, 0xc1, 0xc1, 0xe9, 0x0a});  // mov ecx,eax; shr ecx,10
+      w.put({0x4c, 0x8b, 0x46, 0x30});        // mov r8,[rsi+48]
+      w.put({0x4d, 0x8d, 0x04, 0x88});        // lea r8,[r8+rcx*4]
+      w.put({0x4c, 0x3b, 0x46, 0x38});        // cmp r8,[rsi+56]
+      fail(0x84);                             // je
+    }
+    w.put({0x48, 0x03, 0x46, 0x28});     // add rax,[rsi+40]
+    w.put({0x48, 0x89, 0x42, disp(i)});  // mov [rdx+i*8],rax
+  }
+  w.put({0x81, 0x46, 0x10});  // add dword [rsi+16],imm32
+  w.immediate(edge);
+  w.put({0x81, 0x46, 0x14});  // add dword [rsi+20],imm32
+  w.immediate(from.count);
+  if (from.words != 0) {
+    w.put({0x81, 0x46, 0x18});  // add dword [rsi+24],imm32
+    w.immediate(from.words);
+  }
+  // mov word [rsi+28],imm16: `last`, then `delta`.
+  w.put({0x66, 0xc7, 0x46, 0x1c, static_cast<std::uint8_t>(number),
+         static_cast<std::uint8_t>(delta)});
+  for (unsigned i = 0; i < to.words; ++i) {
+    if (!to.accesses[i].store) continue;
+    w.put({0x48, 0x8b, 0x42, disp(i)});            // mov rax,[rdx+i*8]
+    w.put({0x48, 0x2b, 0x46, 0x28});               // sub rax,[rsi+40]
+    w.put({0x48, 0xc1, 0xe8, 0x0a});               // shr rax,10
+    w.put({0x48, 0x8b, 0x4e, 0x30, 0xff, 0x04, 0x81});  // mov rcx,[rsi+48]; inc dword [rcx+rax*4]
+  }
+  w.put({0x48, 0xb8});  // mov rax,imm64
+  const auto target = reinterpret_cast<std::uintptr_t>(to.code);
+  w.immediate(static_cast<std::uint32_t>(target));
+  w.immediate(static_cast<std::uint32_t>(target >> 32));
+  w.put({0xff, 0xe0});  // jmp rax
+  for (const auto at : fails) {
+    const auto offset = static_cast<std::uint32_t>(w.bytes.size() - at);
+    std::memcpy(w.bytes.data() + at - 4, &offset, 4);
+  }
+  w.put({0xb8, static_cast<std::uint8_t>(taken ? 1 : 0), 0, 0, 0, 0xc3});  // mov eax,taken; ret
+  if (from.used + w.bytes.size() > kCapacity) return;
+  auto* code = reinterpret_cast<std::uint8_t*>(from.code);
+  if (mprotect(code, kCapacity, PROT_READ | PROT_WRITE) != 0) return;
+  std::memcpy(code + from.used, w.bytes.data(), w.bytes.size());
+  const auto offset = static_cast<std::uint32_t>(from.used - (exit + 4));
+  std::memcpy(code + exit, &offset, 4);
+  from.used = static_cast<std::uint16_t>(from.used + w.bytes.size());
+  // The CPU must not run the block if this fails, and cannot.
+  if (mprotect(code, kCapacity, PROT_READ | PROT_EXEC) != 0) std::abort();
 }
 
 void release(Block::Code code) { munmap(reinterpret_cast<void*>(code), kCapacity); }

@@ -2183,6 +2183,7 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
   std::array<std::uint32_t, dbt::Block::kAccesses> offsets;
   std::array<std::uint8_t*, dbt::Block::kAccesses> host;
   const DirectWindow* w = nullptr;
+  bool linkable = true;
   if (block.words) {
     // Let access_v7 handle a load or store pipelined with the one before the
     // block, watchpoints, wait states, faults and unaligned addresses. Native
@@ -2199,10 +2200,13 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
       const Addr addr = access.word.address(regs_.data());
       const std::uint32_t offset = addr - w->base;
       // No other master can intervene before the horizon.
+      const bool running =
+          access.store &&
+          page_->current_version == &w->versions[offset / DirectWindow::kPageSize];
       ok = std::uint64_t{offset} + access.size <= w->size && !(addr & (access.size - 1U)) &&
-           t_ + access.phase >= w->arbiter(offset).free_at &&
-           !(access.guarded &&
-             page_->current_version == &w->versions[offset / DirectWindow::kPageSize]);
+           t_ + access.phase >= w->arbiter(offset).free_at && !(access.guarded && running);
+      // After a store to the code being run, nothing more of it may run.
+      linkable = linkable && !running;
       offsets[i] = offset;
       host[i] = w->data + offset;
     }
@@ -2233,26 +2237,56 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
   }
 #endif
   dbt::Results flags{dbt::Results::pack(flag_n_, flag_z_), flag_c_, flag_v_, flag_q_};
+  // Blocks linked to this one must each pass the checks above and those of
+  // the loop that calls this. The margin covers the recognition delay, a
+  // branch refill and a cycle a link can add. Nothing can change the
+  // bank's arbiter before the horizon.
+  flags.budget =
+      linkable ? static_cast<std::int32_t>(std::min<Cycle>(deadline - t_, 1U << 30)) - 4 : -1;
+  const DirectWindow& sram = windows_[1];
+  if (direct_data_ && !watching_ && sram.data != nullptr && sram.base >= 0x2000'0000U &&
+      sram.base + sram.size <= 0x2200'0000U && sram.size >= 4 && sram.wait_states == 0 &&
+      sram.readable && sram.writable && sram.bank_mask == 0 && sram.arbiters[0].free_at <= t_) {
+    flags.base = sram.base;
+    flags.limit = static_cast<std::uint32_t>(sram.size) - 3;
+    flags.data = sram.data;
+    flags.versions = sram.versions;
+  }
+  flags.code_version = page_->current_version;
   const bool taken = block.run(regs_.data(), flags, host.data());
+  const dbt::Block* last = &block;
+  if (flags.count != 0) {
+    // Linked blocks ran. `block` and any between finished before `last`,
+    // which generated code checked and whose page versions it has changed.
+    last = &page_->native->block(flags.last);
+    t_ += static_cast<Cycle>(flags.cycles);
+    start = t_ - static_cast<Cycle>(std::int64_t{flags.delta});
+    pc_ = pc_ / DirectWindow::kPageSize * DirectWindow::kPageSize + last->index * 2U;
+    instructions_ += flags.count;
+    translated_ += flags.count;
+    translated_words_ += flags.words;
+    if (flags.words + last->words != 0) sram.arbiters[0].last_granted = sram.port;
+  }
+  native_exit_ = static_cast<std::uint16_t>(page_->native->number(*last) << 1 | (taken ? 1U : 0U));
   flag_n_ = flags.n();
   flag_z_ = flags.z();
   flag_c_ = flags.carry != 0;
   flag_v_ = flags.overflow != 0;
   flag_q_ = flags.q != 0;
-  instruction_ = pc_ + block.last_offset;
-  pc_ += block.bytes;
-  instructions_ += block.count;
-  translated_ += block.count;
+  instruction_ = pc_ + last->last_offset;
+  pc_ += last->bytes;
+  instructions_ += last->count;
+  translated_ += last->count;
   if (taken) {
-    pc_ += block.displacement;
+    pc_ += last->displacement;
     // Decoded early, so its target is fetched during the instruction before
     // unless that took only a cycle. In a two-instruction block that one
     // can have alignment or overlap before it.
-    const Cycle earlier = block.earlier_cycles + (block.count == 2 ? t_ - start : 0);
+    const Cycle earlier = last->earlier_cycles + (last->count == 2 ? t_ - start : 0);
     if (earlier <= 1) m4_pending_ |= kM4CheckTarget;
   }
-  t_ += block.cycles + (taken ? kBranchExtra : 0);
-  translated_words_ += block.words;
+  t_ += last->cycles + (taken ? kBranchExtra : 0);
+  translated_words_ += last->words;
   for (unsigned i = 0; i < block.words; ++i) {
     w->arbiter(offsets[i]).last_granted = w->port;
     if (block.accesses[i].store) {
@@ -2262,14 +2296,14 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
       if (page_ && page_->current_version == &version) page_ = nullptr;
     }
   }
-  if (block.last_accesses) {
-    const auto& access = block.accesses[block.words - 1];
+  if (last->last_accesses) {
+    const auto& access = last->accesses[last->words - 1];
     // The address only tells the buses apart, and these are all in SRAM.
     m4_accessed(access.store, 0x2000'0000, access.store ? kNoRegister : access.loaded);
   }
-  m4_previous_cycles_ = block.last_cycles + (taken ? kBranchExtra : 0);
+  m4_previous_cycles_ = last->last_cycles + (taken ? kBranchExtra : 0);
   m4_previous_end_ = t_;
-  m4_previous_kind_ = block.last;
+  m4_previous_kind_ = last->last;
 #ifdef FLUFFY_DBT_PROFILE
   if (taken) ++dbt::profile.taken;
   if (m4_pending_ != 0) ++dbt::profile.pending_after;
@@ -2440,6 +2474,9 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
                 if (t_ + kRecognitionDelay > next_interrupt_) break;
                 block = page_->native->lookup(page_->ops, at / 2);
                 if (!block) break;
+#ifndef FLUFFY_DBT_PROFILE  // Which counts every block.
+                page_->native->link(page_->ops, native_exit_ >> 1, (native_exit_ & 1) != 0, *block);
+#endif
                 const Cycle before = t_;
                 const std::uint8_t waiting = m4_pending_;
                 if (waiting != 0) m4_before(next);

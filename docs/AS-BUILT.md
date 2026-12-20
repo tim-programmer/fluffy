@@ -97,6 +97,21 @@ written page's version. Only a block's last instruction may store to the
 code page being run, through any alias, and that forces a fresh fetch.
 Earlier stores to it use the interpreter.
 
+Once one block has followed another on the same page, generated code can
+go from the first to the second without returning to the CPU. Code added
+to the first block checks what the CPU would: that the second block's
+cycles fit before the interrupt and scheduler horizon with a margin for
+the recognition delay, and that its loads and stores are aligned, inside
+the SRAM window and not to the page being run. If a check fails the
+first block returns as before and the CPU decides. The cycles the M4
+pipeline adds or removes between two blocks are fixed when the link is
+made. A link is not made where they depend on run-time state: a load or
+store straight after another block's, or a wide instruction at an
+unaligned target of a two-instruction block. At the end of a chain the
+CPU adds the totals the blocks kept and treats the last block as if it
+had run alone. Links never leave a page, so they go when its blocks do.
+The profiling build makes no links.
+
 The regular M4 pipeline model applies first-instruction alignment and
 overlap. The CPU enters native code only with enough time before the next
 interrupt and scheduler horizon for the whole run plus a possible branch

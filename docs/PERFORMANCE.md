@@ -1039,11 +1039,11 @@ confirm. The ALU kernel is unchanged because its loop holds `TST` with
 an immediate and an IT block, which are not translated. Floating point
 is still interpreted.
 
-Dispatch now dominates. The memory kernel spends about 300 host
-instructions on each native block. Roughly a third validates the
-block's memory accesses, most of the rest is the lookup, deadline check
-and timing bookkeeping around the call, and generated code is a few
-percent. Of the 4.9 million eligible instructions still interpreted on
+Dispatch now dominates. The memory kernel spends about 140 host
+instructions in the CPU around each native block and about 10 in the
+block itself. Roughly a third validates the block's memory accesses and
+most of the rest is the lookup, deadline check and timing bookkeeping
+around the call. Of the 4.9 million eligible instructions still interpreted on
 mixed, 1.4 million are IT instructions, 1.4 million are the conditional
 branches after them and 0.5 million are `ASRS`.
 
@@ -1098,10 +1098,12 @@ in this session, on a host still running other jobs. The ALU kernel went
 from 78.77 to 638.89 MIPS because its loop now runs as translated blocks.
 The 200 MIPS target still needs an idle-host run to confirm.
 
-Dispatch remains the cost on memory-heavy code: the memory kernel still
-spends about 280 host instructions on each block, down from about 300.
-Most of it is the page lookup, the deadline and interrupt checks, the
-access checks and the timing state written after each block. Linking
+Dispatch remains the cost: the memory kernel still spends about 130
+host instructions in the CPU around each block, down from about 140. On
+mixed, about 90% of host cycles are in the CPU and 10% in generated
+code, over 27.3 million block runs. Most of it is the page lookup, the
+deadline and interrupt checks, the access checks and the timing state
+written after each block. Linking
 blocks directly in generated code is the way to remove it.
 
 The GCC DBT build passed 284 tests and the interpreter build 266. GCC
@@ -1111,47 +1113,90 @@ a loop of IT blocks of one, two and four instructions after 16-bit and
 limits and 12 hook and code replacement cases. A new unit test compares
 IT blocks and shift flags with the traced interpreter.
 
+### Blocks linked in generated code
+
+A block now jumps straight to the block that follows it on the same
+page. Code added to the first block when the link is made checks the
+second block's cycles against a budget and its loads and stores against
+the SRAM window, then adds the first block's cycles and instruction
+count to running totals. The CPU settles its timing state once, at the
+end of the chain. A failed check returns to the CPU as before, so the
+interpreter still handles every case the checks exclude.
+
+| Build | CLI host cycles | CLI host instructions |
+|---|---:|---:|
+| With IT blocks and shifts | 1.941B | 7.132B |
+| With linked blocks | 0.881B | 2.738B |
+
+Guest totals are unchanged. Host cycles on mixed are 80.9% below the
+first translator `90f9a4b` and 82.8% below the interpreter. The table
+below is one five-run comparison through the library, pinned to CPU 12
+while other jobs ran on the host. Values are median MIPS.
+
+| Workload | Interpreter | Translator `90f9a4b` | This build | Unicorn |
+|---|---:|---:|---:|---:|
+| Mixed integer | 67.57 | 94.13 | 430.95 | 239.45 |
+| ALU and branches | 74.57 | 92.04 | 1404.35 | 914.29 |
+| Scattered memory | 74.93 | 221.71 | 954.95 | 163.71 |
+| DSP multiply-accumulate | 84.92 | 94.57 | 160.30 | 436.86 |
+| Floating point | 22.29 | 23.60 | 25.11 | 175.92 |
+
+Mixed is 4.58 times the first translator and 6.38 times the interpreter,
+and above the 200 MIPS target with other jobs on the host. The DSP
+kernel did not gain, and measured 177.25 in the previous table. Why its
+loop does not link is not yet traced.
+
+The GCC DBT build passed 285 tests and the interpreter build 266. GCC
+sanitizers passed 38 CPU and translation tests. The boundary check
+passed the same 7,211 cycle limits and 12 hook and code replacement
+cases, now with its loops linked. A new unit test runs a linked loop
+directly and checks the budget, the totals, page versions, and that a
+link is not followed to an unaligned store, one outside the window or
+one to the code being run.
+
 ### M16 future experiments and speed targets
 
-At 113.30 MIPS the mixed workload takes 1.164 seconds. Reaching 200 MIPS
-for 131,877,722 instructions requires 0.659 seconds, about 43% less host
-time. Use the following order until a profile suggests a better one.
+Reaching 200 MIPS on the mixed workload means running its 131,882,661
+instructions in 0.659 seconds. The sections above record the steps taken:
+the exit profile, all branch conditions, the successor loop, loads and
+stores inside blocks, multiplies, IT blocks and shifts, and linked
+blocks. Mixed now measures above the target on a busy host. Use the
+following order until a profile suggests a better one.
 
-1. **Measure where blocks end.** In a profiling build, record a histogram
-   of executed block lengths, the next guest opcode after each exit, and
-   the fraction of exits followed immediately by another native block.
-   Count failed lookups separately from deadline, pending timing and
-   memory guard failures in `Cpu::run_native`. Rank causes by dynamic
-   frequency and sample host time in dispatch, translation and fallback.
-   Remove counters from timed builds. A high frequency alone does not
-   establish that a check is expensive.
-2. **Reduce dispatch for hot successors.** If native blocks frequently
-   follow one another, try a cached same-page successor index for one
-   common fall-through or taken edge. Start with register-only blocks.
-   Recheck the page version, hooks, pending M4 timing, interrupt and
-   scheduler horizon before each successor. Fall back on a mismatch.
-   Measure dispatches per guest instruction and mixed MIPS. Test code
-   replacement through aliases and IRQ arrival at each edge.
-3. **Extend the common short blocks.** If unsupported opcodes dominate,
-   implement the highest-frequency safe integer operation first. Measure
-   native coverage and average block length. For DSP, isolate multiply
-   and accumulate forms and test signed results, overflow and any Q flag
-   effects against the interpreter. For SRAM, profile rejected word
-   transfers before widening access. Preserve bank timing, permissions,
-   watchpoints and store invalidation.
-4. **Test the allocator independently.** Compare EAX forwarding alone,
-   result caching and input caching in one binary. Track spills, moves,
-   generated bytes and register-array operands per executed block.
-   Try loading repeated inputs on first use so they occupy slots for
-   less time. Prioritise this if longer blocks show frequent spills.
-   Repeat the DSP comparison before expanding the allocator.
-5. **Profile workloads that stay interpreted.** Measure lookup overhead
-   on floating-point code and permission checks with the MPU enabled.
-   Compare DBT on and off. Try skipping repeated translation attempts
-   for unsupported sequences if the profile shows wasted work. Keep
-   MPU checks active and verify permission changes and fault addresses.
-   Treat native FP as a separate experiment requiring FPSCR, rounding,
-   NaN and exception tests.
+1. **Trace the DSP kernel.** Find why its loop is not linked or what
+   else it spends its time on.
+2. **Remaining coverage, by the profile.** Candidates are an IT block at
+   the start of a block, a conditional branch alone in a block, literal
+   loads, BL and BX, and loads whose base was written earlier in the
+   block. Byte and halfword transfers and the halfword DSP multiplies are
+   done. Other saturating DSP forms need Q and GE tests against the
+   interpreter.
+3. **Confirm on an idle host.** Every table since the first translator
+   was measured with other jobs running. Repeat the five-workload table
+   and the DSP comparison on an idle host before declaring the target
+   met.
+4. **Allocator and code cache only on evidence.** The last allocator
+   trial was within noise. Each block has its own 4 KiB mapping; move to
+   one arena per CPU only if iTLB misses or mapping calls show in a
+   profile.
+5. **Workloads that stay interpreted.** Floating point and MPU-enabled
+   code are unchanged and do not move the mixed target. Native FP needs
+   FPSCR, rounding, NaN and exception tests.
+
+Two alternatives were considered and set aside. An LLVM ORC JIT would
+compile each block in about a millisecond against microseconds now, for
+blocks of five or six instructions whose cost is dispatch, not code
+quality, and it is a large dependency for the static and MinGW packages.
+Translating the whole flash image ahead of time keeps the same per-block
+checks, needs code and data told apart and still needs a fallback for
+RAM code and hooks. Revisit both if native code, not dispatch, comes to
+dominate, or if a second host architecture is needed.
+
+Host cycles and instructions from `perf stat` on the CLI are the
+low-noise measure between steps, because wall time has varied by 30%
+with host load. Wall time decides the target. The profiling build
+(`FLUFFY_DBT_PROFILE`) counts block shapes and exits and names generated
+code for `perf`; never time it.
 
 For each experiment, change one variable and follow the build and
 comparison procedure above. Include cold translation in five alternating

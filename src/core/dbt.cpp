@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "core/dbt.hpp"
 
+#include <utility>
+
 #include <optional>
 #ifdef FLUFFY_DBT_PROFILE
 #include <cstdio>
@@ -244,6 +246,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
   std::array<Operation, kLimit + Block::kAccesses> ir;  // A writeback adds an operation.
   unsigned size = 0;
   Block block;
+  block.index = static_cast<std::uint16_t>(index);
   unsigned written = 0;
   // What the instruction before allows this one, as m4_before decides it.
   enum class Before { Other, Load, Store } before = Before::Other;
@@ -367,13 +370,45 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
 #endif
   blocks_.push_back(block);
   auto& result = blocks_.back();
-  result.code = emit(std::span(ir).first(size));
-  if (!result.code) {
+  if (!emit(std::span(ir).first(size), result)) {
     blocks_.pop_back();
     return nullptr;
   }
   --budget_;
   entries_[index] = static_cast<std::uint8_t>(kFirstBlock + blocks_.size() - 1);
   return &result;
+}
+
+// The cycles between the two blocks follow m4_before for the second one's
+// first instruction, given what the first block leaves pending.
+void Page::connect(const Ops& ops, unsigned from, bool taken, const Block& to) {
+  Block& block = blocks_[from];
+  const unsigned exit = std::exchange(block.exits[taken], std::uint16_t{0});
+  const Op& first = ops[to.index];
+  int delta = 0;
+  if (taken) {
+    // A wide instruction at a target that is not word aligned waits for its
+    // second half, if the target was not fetched early.
+    if ((to.index & 1) != 0 && is_wide_kind(first)) {
+      // That depends on how a two-instruction block was entered.
+      if (block.count == 2) return;
+      if (block.earlier_cycles <= 1) delta = 1;
+    }
+  } else if (block.last_accesses) {
+    switch (m4::kind_of(first)) {
+      case m4::Kind::Single:  // Pipelined, which the interpreter handles.
+      case m4::Kind::Memory:
+        return;
+      case m4::Kind::Nop:
+        delta = -1;
+        break;
+      case m4::Kind::Other:
+        if (block.accesses[block.words - 1].store) delta = -1;
+        break;
+    }
+  }
+  // Every link must use up some of the budget.
+  if (static_cast<int>(block.cycles) + (taken ? 1 : 0) + delta < 1) return;
+  dbt::link(block, exit, taken, to, number(to), delta);
 }
 }  // namespace fluffy::dbt

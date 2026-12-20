@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstring>
 #include <random>
+#include <tuple>
 #include <vector>
 
 #include "core/cpu.hpp"
@@ -506,6 +507,84 @@ TEST_F(DbtWord, StoreChangesBranchThroughAlias) {
   EXPECT_EQ(cpu.translated_words(), before);
   EXPECT_EQ(word(base + 0x10c), 0xbf30d1fdu);
   EXPECT_EQ(cpu.reg(0), 0u);
+}
+
+TEST(Dbt, LinkedLoopStopsAtBudgetAndChecksStores) {
+  // loop: ADDS r0,#1; STR r0,[r2]; CMP r0,r1; BNE loop
+  dbt::Page::Ops ops{};
+  ops[0] = {OpKind::AddImm, 0, 0, 0, 1};
+  ops[1] = {OpKind::StoreImm, 0, 2, 4, 0};
+  ops[2] = {OpKind::CmpReg, 0, 0, 1};
+  ops[3] = {OpKind::BCond, 1, 0, 0, static_cast<std::uint32_t>(-10)};
+  unsigned budget = 1;
+  dbt::Page page(budget);
+  const dbt::Block* block = nullptr;
+  for (unsigned i = 0; i < 16; ++i) block = page.lookup(ops, 0);
+  ASSERT_NE(block, nullptr);
+  ASSERT_EQ(block->count, 4u);
+  ASSERT_EQ(block->words, 1u);
+  page.link(ops, page.number(*block), true, *block);
+  const std::int32_t edge = static_cast<std::int32_t>(block->cycles) + 1;
+
+  alignas(4) std::array<std::uint8_t, 2048> memory{};
+  std::array<std::uint32_t, 2> versions{};
+  struct Run {
+    std::uint32_t r0;
+    bool taken;
+    dbt::Results flags;
+  };
+  // The caller has checked the first block's store, as Cpu::run_native does.
+  const auto run = [&](std::int32_t cycles, std::uint32_t address, std::uint32_t limit,
+                       const std::uint32_t* code_version) {
+    std::array<std::uint32_t, 15> regs{0, 10, address};
+    dbt::Results flags{};
+    flags.budget = cycles;
+    flags.base = 0x20000000;
+    flags.limit = limit;
+    flags.data = memory.data();
+    flags.versions = versions.data();
+    flags.code_version = code_version;
+    std::array<std::uint8_t*, dbt::Block::kAccesses> host{memory.data() + (address & 2047)};
+    const bool taken = block->run(regs.data(), flags, host.data());
+    return Run{regs[0], taken, flags};
+  };
+  const std::uint32_t limit = static_cast<std::uint32_t>(memory.size()) - 3;
+
+  // Nine more passes run in generated code, each changing its page's version.
+  auto result = run(1000, 0x20000400, limit, nullptr);
+  EXPECT_FALSE(result.taken);
+  EXPECT_EQ(result.r0, 10u);
+  EXPECT_EQ(result.flags.count, 9u * 4);
+  EXPECT_EQ(result.flags.words, 9u);
+  EXPECT_EQ(result.flags.cycles, 9 * edge);
+  EXPECT_EQ(result.flags.last, page.number(*block));
+  EXPECT_EQ(result.flags.delta, 0);
+  EXPECT_EQ(versions[1], 9u);
+  EXPECT_EQ(versions[0], 0u);
+  std::uint32_t stored = 0;
+  std::memcpy(&stored, memory.data() + 1024, 4);
+  EXPECT_EQ(stored, 10u);
+
+  // Three more passes fit: the fourth would end past the budget.
+  result = run(3 * edge + static_cast<std::int32_t>(block->cycles), 0x20000400, limit, nullptr);
+  EXPECT_TRUE(result.taken);
+  EXPECT_EQ(result.r0, 4u);
+  EXPECT_EQ(result.flags.count, 3u * 4);
+  EXPECT_EQ(versions[1], 12u);
+
+  // No link is followed to a store to the code being run, to an unaligned
+  // address, past the window or without one.
+  for (const auto& [address, size, code_version] :
+       {std::tuple{0x20000400u, limit, static_cast<const std::uint32_t*>(&versions[1])},
+        std::tuple{0x20000402u, limit, static_cast<const std::uint32_t*>(nullptr)},
+        std::tuple{0x20000800u, limit, static_cast<const std::uint32_t*>(nullptr)},
+        std::tuple{0x20000400u, 0u, static_cast<const std::uint32_t*>(nullptr)}}) {
+    result = run(1000, address, size, code_version);
+    EXPECT_TRUE(result.taken) << std::hex << address;
+    EXPECT_EQ(result.r0, 1u);
+    EXPECT_EQ(result.flags.count, 0u);
+  }
+  EXPECT_EQ(versions[1], 12u);
 }
 
 TEST(Dbt, StoreCannotUseStaleIndex) {

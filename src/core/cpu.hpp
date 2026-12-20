@@ -838,6 +838,7 @@ class Cpu final : public Master {
   unsigned native_budget_ = 256;  // Live mappings. Must outlive pages_.
   std::uint64_t translated_ = 0;
   std::uint64_t translated_words_ = 0;
+  std::uint16_t native_exit_ = 0;  // The last native block's number, then whether it branched.
 #endif
   std::vector<std::unique_ptr<CodePage>> pages_;
   CodePage* page_ = nullptr;  // The page being executed, if known to be current.

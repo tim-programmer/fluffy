@@ -90,6 +90,23 @@ struct Results {
   std::uint8_t carry, overflow;
   std::uint8_t q;  // Only ever set by a block.
 
+  // For blocks linked in generated code. A block jumps to the next only if
+  // that one's cycles fit in `budget` and its loads and stores are aligned
+  // and inside the window given here. The caller then accounts for every
+  // block that finished before the last one from these totals, and for
+  // the last one as if it had run alone.
+  std::int32_t budget = 0;   // The most `cycles` may reach, with the next block's own.
+  std::int32_t cycles = 0;   // Of the blocks before the last, with what each link added.
+  std::uint32_t count = 0;   // Their instructions.
+  std::uint32_t words = 0;   // Their loads and stores.
+  std::uint8_t last = 0;     // The number of the block that ran last, if `count` is not 0.
+  std::int8_t delta = 0;     // What the link into it added to `cycles`.
+  std::uint32_t base = 0;    // The window's first guest address.
+  std::uint32_t limit = 0;   // Offsets below this may hold a word. 0 for no window.
+  std::uint8_t* data = nullptr;
+  std::uint32_t* versions = nullptr;             // One per page of the window.
+  const std::uint32_t* code_version = nullptr;   // Of the page being run: never stored to.
+
   static std::uint64_t pack(std::uint32_t n, std::uint32_t z) { return n | std::uint64_t{z} << 32; }
   std::uint32_t n() const { return static_cast<std::uint32_t>(nz); }
   std::uint32_t z() const { return static_cast<std::uint32_t>(nz >> 32); }
@@ -123,16 +140,22 @@ struct Block {
   static constexpr unsigned kAccesses = 4;
   // Returns 1 for a taken branch. The last argument has a host pointer
   // for each access, checked for this call only.
-  using Code = unsigned (*)(std::uint32_t*, Results*, std::uint8_t* const*);
+  // A linked block writes its own pointers there.
+  using Code = unsigned (*)(std::uint32_t*, Results*, std::uint8_t**);
   // JIT entry points have no Clang UBSan function-type prefix.
 #ifdef __clang__
   __attribute__((no_sanitize("function")))
 #endif
-  bool run(std::uint32_t* regs, Results& results, std::uint8_t* const* host) const {
+  bool run(std::uint32_t* regs, Results& results, std::uint8_t** host) const {
     return code(regs, &results, host) != 0;
   }
 
   Code code = nullptr;
+  std::uint16_t index = 0;  // Of its first halfword in the page.
+  std::uint16_t used = 0;   // Bytes of generated code.
+  // Where the jump for a branch not taken, and taken, can be redirected to
+  // another block. 0 if there is none, or it has been tried.
+  std::array<std::uint16_t, 2> exits{};
   unsigned count = 0;
   unsigned bytes = 0;
   unsigned last_offset = 0;
@@ -153,7 +176,11 @@ struct Block {
 #endif
 };
 
-Block::Code emit(std::span<const Operation> operations);
+// Fills in the block's `code`, `used` and `exits`.
+bool emit(std::span<const Operation> operations, Block& block);
+// Makes `from` jump to `to`, block `number` of the page, when it leaves by
+// `exit`. `delta` is what the Cortex-M4 pipeline adds between the two.
+void link(Block& from, unsigned exit, bool taken, const Block& to, unsigned number, int delta);
 void release(Block::Code code);
 
 class Page {
@@ -173,8 +200,16 @@ class Page {
 #ifdef FLUFFY_DBT_PROFILE
   bool failed(unsigned index) const { return entries_[index] == kCold; }
 #endif
+  const Block& block(unsigned number) const { return blocks_[number]; }
+  unsigned number(const Block& block) const { return static_cast<unsigned>(&block - blocks_.data()); }
+  // Once `to` has followed block `from` leaving that way, lets generated
+  // code go from one to the other. Each way out is tried once.
+  void link(const Ops& ops, unsigned from, bool taken, const Block& to) {
+    if (blocks_[from].exits[taken] != 0) connect(ops, from, taken, to);
+  }
 
  private:
+  void connect(const Ops& ops, unsigned from, bool taken, const Block& to);
   // Count visits, then remember either a failed translation or a block index.
   static constexpr unsigned kCold = 8;
   static constexpr unsigned kFirstBlock = kCold + 1;
