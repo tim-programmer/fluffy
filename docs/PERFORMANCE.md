@@ -681,7 +681,8 @@ matches. Its extra indirection would need benchmarking.
 
 ## Cortex-M4 dynamic translation
 
-M16 starts with an opt-in Linux x86-64 backend. The first implementation
+M16 starts with an opt-in x86-64 backend, for Linux and for Windows
+with MinGW-w64. The first implementation
 translates selected register operations and branches within a single
 decode page. See [AS-BUILT.md](AS-BUILT.md#cortex-m4-dynamic-translation)
 for eligibility, timing and cache limits.
@@ -690,8 +691,9 @@ for eligibility, timing and cache limits.
 
 Use a separate build directory for each configuration. The following
 commands assume the GCC preset and firmware test dependencies are
-available. The comparison scripts use pyelftools. The speed comparison
-also needs Unicorn 2.1.4.
+available. The speed comparison uses pyelftools, and Unicorn 2.1.4
+unless given `--no-unicorn`. The boundary comparison needs only Python
+and `arm-none-eabi-as`.
 
 ```sh
 cmake --preset gcc
@@ -1342,6 +1344,41 @@ MIPS, before the three steps above:
 The mixed workload is at nearly three times the 200 MIPS target with
 identical instruction counts, cycle totals, return value and RAM
 digest. Floating point is the one workload behind Unicorn.
+
+### Windows
+
+The translator builds with MinGW-w64 on x86-64 Windows: block memory
+comes from `VirtualAlloc` and `VirtualProtect`, and the call into
+generated code is declared `sysv_abi`, so the generated code is the
+same as on Linux. The profile build stays Linux only.
+
+```bat
+cmake -B build\mingw -G Ninja -DCMAKE_BUILD_TYPE=Release -DFLUFFY_BUILD_CLI=OFF
+cmake -B build\mingw-dbt -G Ninja -DCMAKE_BUILD_TYPE=Release -DFLUFFY_BUILD_CLI=OFF -DFLUFFY_DBT=ON
+cmake --build build\mingw && cmake --build build\mingw-dbt
+ctest --test-dir build\mingw-dbt
+python bench\compare-m4-boundaries.py build\mingw\libfluffy.dll build\mingw-dbt\libfluffy.dll
+python bench\compare-unicorn.py --no-unicorn build\mingw\libfluffy.dll build\mingw-dbt\libfluffy.dll
+```
+
+Checked with GCC 16.2 from MSYS2 on Windows, both builds with
+`-Werror`: the three C interface tests pass with the translator on;
+the boundary comparison passes every case it does on Linux, for the
+M0+, M4 and M33, against the Windows interpreter build; and the five
+workloads give the interpreter's results, memory digests, instruction
+counts and cycle totals. Median of five, guest MIPS, on a host with
+other work running:
+
+| Workload | Interpreter | Translator |
+|----------|-------------|------------|
+| Mixed | 98.9 | 466.1 |
+| ALU | 108.2 | 1943.8 |
+| Memory | 113.5 | 1223.5 |
+| DSP | 122.7 | 1331.6 |
+| FP | 40.6 | 158.3 |
+
+The Windows build has only the libraries and the C interface tests, so
+the translator's unit tests do not run there.
 
 ### M16 future experiments and speed targets
 

@@ -42,6 +42,15 @@ jobs:
           -DFLUFFY_BUILD_TESTS=ON
       - run: cmake --build build/mingw64
       - run: ctest --test-dir build/mingw64 --output-on-failure
+      - run: >-
+          cmake -B build/mingw64-dbt -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DFLUFFY_WERROR=ON
+          -DFLUFFY_BUILD_CLI=OFF
+          -DFLUFFY_BUILD_TESTS=ON
+          -DFLUFFY_DBT=ON
+      - run: cmake --build build/mingw64-dbt
+      - run: ctest --test-dir build/mingw64-dbt --output-on-failure
 
   package:
     runs-on: ubuntu-24.04

@@ -169,7 +169,13 @@ struct Block {
   // Returns 1 for a taken branch. The last argument has a host pointer
   // for each access, checked for this call only.
   // A linked block writes its own pointers there.
+  // Generated code takes its arguments as the System V convention passes them, on
+  // Windows too.
+#ifdef _WIN32
+  using Code = unsigned (__attribute__((sysv_abi)) *)(std::uint32_t*, Results*, std::uint8_t**);
+#else
   using Code = unsigned (*)(std::uint32_t*, Results*, std::uint8_t**);
+#endif
   // JIT entry points have no Clang UBSan function-type prefix.
 #ifdef __clang__
   __attribute__((no_sanitize("function")))

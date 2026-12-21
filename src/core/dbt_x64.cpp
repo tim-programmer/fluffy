@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 
 #include <cstddef>
 #include <cstdlib>
@@ -15,6 +21,35 @@
 namespace fluffy::dbt {
 namespace {
 constexpr std::size_t kCapacity = 4096;
+
+// A block's memory: writable while it is filled or linked, then executable.
+void* map_code() {
+#ifdef _WIN32
+  return VirtualAlloc(nullptr, kCapacity, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+  void* mapping =
+      mmap(nullptr, kCapacity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return mapping == MAP_FAILED ? nullptr : mapping;
+#endif
+}
+
+bool protect_code(void* mapping, bool executable) {
+#ifdef _WIN32
+  DWORD old = 0;
+  return VirtualProtect(mapping, kCapacity, executable ? PAGE_EXECUTE_READ : PAGE_READWRITE,
+                        &old) != 0;
+#else
+  return mprotect(mapping, kCapacity, PROT_READ | (executable ? PROT_EXEC : PROT_WRITE)) == 0;
+#endif
+}
+
+void unmap_code(void* mapping) {
+#ifdef _WIN32
+  VirtualFree(mapping, 0, MEM_RELEASE);
+#else
+  munmap(mapping, kCapacity);
+#endif
+}
 static_assert(offsetof(Results, nz) == 0 &&
               offsetof(Results, carry) == 8 && offsetof(Results, overflow) == 9 &&
               offsetof(Results, q) == 10 && offsetof(Results, budget) == 12 &&
@@ -405,12 +440,11 @@ bool emit(std::span<const Operation> operations, Block& block) {
   block.used = static_cast<std::uint16_t>(writer.bytes.size());
   // The CPU must see how a block with floating point ended before more run.
   if (block.fp) block.exits = {};
-  void* mapping =
-      mmap(nullptr, kCapacity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (mapping == MAP_FAILED) return false;
+  void* mapping = map_code();
+  if (mapping == nullptr) return false;
   std::memcpy(mapping, writer.bytes.data(), writer.bytes.size());
-  if (mprotect(mapping, kCapacity, PROT_READ | PROT_EXEC) != 0) {
-    munmap(mapping, kCapacity);
+  if (!protect_code(mapping, true)) {
+    unmap_code(mapping);
     return false;
   }
 #ifdef FLUFFY_DBT_PROFILE
@@ -509,14 +543,14 @@ void link(Block& from, unsigned exit, bool taken, const Block& to, unsigned numb
   w.put({0xb8, static_cast<std::uint8_t>(taken ? 1 : 0), 0, 0, 0, 0xc3});  // mov eax,taken; ret
   if (from.used + w.bytes.size() > kCapacity) return;
   auto* code = reinterpret_cast<std::uint8_t*>(from.code);
-  if (mprotect(code, kCapacity, PROT_READ | PROT_WRITE) != 0) return;
+  if (!protect_code(code, false)) return;
   std::memcpy(code + from.used, w.bytes.data(), w.bytes.size());
   const auto offset = static_cast<std::uint32_t>(from.used - (exit + 4));
   std::memcpy(code + exit, &offset, 4);
   from.used = static_cast<std::uint16_t>(from.used + w.bytes.size());
   // The CPU must not run the block if this fails, and cannot.
-  if (mprotect(code, kCapacity, PROT_READ | PROT_EXEC) != 0) std::abort();
+  if (!protect_code(code, true)) std::abort();
 }
 
-void release(Block::Code code) { munmap(reinterpret_cast<void*>(code), kCapacity); }
+void release(Block::Code code) { unmap_code(reinterpret_cast<void*>(code)); }
 }  // namespace fluffy::dbt

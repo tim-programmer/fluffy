@@ -8,8 +8,6 @@ from pathlib import Path
 import statistics
 import time
 
-from elftools.elf.elffile import ELFFile
-
 
 FLASH_SIZE = 4 * 1024 * 1024
 RAM_BASE = 0x20000000
@@ -34,6 +32,8 @@ class Stats(ct.Structure):
 
 
 def load_image(path, entry):
+    from elftools.elf.elffile import ELFFile  # Not needed by compare-m4-boundaries.py.
+
     with path.open("rb") as stream:
         elf = ELFFile(stream)
         if elf.elfclass != 32 or elf["e_machine"] != "EM_ARM" or not elf.little_endian:
@@ -159,12 +159,15 @@ def main():
     parser.add_argument("--entry", default="main")
     parser.add_argument("--fpu", action="store_true", help="map CPACR for the floating-point kernel")
     parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--no-unicorn", action="store_true",
+                        help="compare the Fluffy libraries with one another only")
     args = parser.parse_args()
     if args.repeat <= 0:
         parser.error("--repeat must be positive")
     image = load_image(args.elf, args.entry)
     engines = [(str(path), Fluffy(path).run) for path in args.libraries]
-    engines.append(("Unicorn", lambda image: run_unicorn(image, args.fpu)))
+    if not args.no_unicorn:
+        engines.append(("Unicorn", lambda image: run_unicorn(image, args.fpu)))
     samples = {name: [] for name, _ in engines}
     expected = None
     expected_counts = None

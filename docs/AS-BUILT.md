@@ -24,12 +24,16 @@ Last updated: 2026-12-21
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
 | M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. Mixed benchmark now reproducible on silicon and in Fluffy. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
-| M16 Dynamic binary translation | In progress. The experimental Linux x86-64 backend runs selected M4 register operations, branches and SRAM word transfers. See [dynamic translation](#cortex-m4-dynamic-translation). |
+| M16 Dynamic binary translation | In progress. The experimental x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4 and M33 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation). |
 
 ## Cortex-M4 dynamic translation
 
 The optional `FLUFFY_DBT` CMake setting enables an experimental M4 engine
-in the CLI and libraries on Linux x86-64. It defaults to off. The M0+
+in the CLI and libraries on Linux x86-64, and in the libraries on
+x86-64 Windows built with MinGW-w64. It defaults to off. On Windows
+generated code keeps the System V argument registers: the one call
+into it is declared `sysv_abi`, which GCC and Clang provide and MSVC
+does not. The M0+
 uses the same engine for its 16-bit instructions, with its own timing:
 each instruction takes its own cycles, a load or store two, and nothing
 overlaps the instruction after it, so a link between two blocks adds no
