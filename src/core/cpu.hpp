@@ -408,7 +408,7 @@ class Cpu final : public Master {
 
   // Memory.
   const DirectWindow* window(Addr addr) {
-    DirectWindow& cached = windows_[addr >> 29];
+    DirectWindow& cached = windows_[addr >> kWindowShift];
     if (cached.data != nullptr && addr - cached.base < cached.size) return &cached;
     return fill_window(addr, cached);
   }
@@ -843,7 +843,10 @@ class Cpu final : public Master {
   Watch watched_kind_ = Watch::Access;
 
   // Caches.
-  std::array<DirectWindow, 8> windows_{};  // By the top three address bits.
+  // The window last used in each 256 MiB. Code at 0 and RAM that starts just below
+  // 0x2000'0000, as a Kinetis has them, do not then take each other's place.
+  static constexpr unsigned kWindowShift = 28;
+  std::array<DirectWindow, 16> windows_{};
 #ifdef FLUFFY_DBT
   unsigned native_budget_ = kNativeBudget;  // Live mappings left. Must outlive pages_.
   void forget_translations();

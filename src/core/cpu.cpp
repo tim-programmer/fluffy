@@ -2298,7 +2298,7 @@ template <dbt::Core C>
   // bank's arbiter before the horizon.
   flags.budget =
       linkable ? static_cast<std::int32_t>(std::min<Cycle>(deadline - t_, 1U << 30)) - 4 : -1;
-  const DirectWindow& sram = windows_[1];
+  const DirectWindow& sram = windows_[0x2000'0000U >> kWindowShift];
   if (direct_data_ && !watching_ && sram.data != nullptr && native_data(sram) &&
       sram.size >= 4 && sram.wait_states == 0 &&
       sram.readable && sram.writable && sram.bank_mask == 0 && sram.arbiters[0].free_at <= t_ &&

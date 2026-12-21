@@ -1485,6 +1485,25 @@ next two steps are what this one uncovers.
 Checks: the narrow-loop unit test runs from 0x1ffff000 on the M0+ too,
 at every cycle limit against the traced interpreter.
 
+### A window for each 256 MiB
+
+The CPU kept the direct window last used in each 512 MiB, by the top
+three address bits. Flash at 0 and RAM at 0x1ffff000 are in the same
+512 MiB, so on a Kinetis each literal load and each load or store of a
+global replaced the other's window, through the system's map each
+time: `System::PortMemory::window` was 8 % of the simulator's base
+card, and `Cpu::direct` 11 %. It now keeps one for each 256 MiB.
+
+| Host-slices, seconds | Before | After |
+|----------------------|--------|-------|
+| Interpreter | 2.695 | 2.151 |
+| Translator | 2.654 | 2.251 |
+
+The simulator's meter is 0.821 and 0.788 times real time in two runs,
+from 0.722, and its base card's CPU time 13.50 and 14.07 s from
+15.91 s. This is the largest step for it. The mixed ELFs, with code
+and RAM 512 MiB apart, are unchanged.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661

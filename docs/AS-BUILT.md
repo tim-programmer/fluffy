@@ -997,6 +997,10 @@ a card simulator does, in runs of a few instructions that end at
 register accesses and at the host's events. See
 [a host that ends its runs at register accesses](PERFORMANCE.md#a-host-that-ends-its-runs-at-register-accesses).
 
+The CPU keeps the direct window it last used in each 256 MiB of
+addresses, and for a range with no window, device registers mostly,
+keeps that instead.
+
 ### Earlier measurements
 
 `cmake --build --preset gcc --target bench` runs about 135 to 139 million instructions per
