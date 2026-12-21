@@ -2677,6 +2677,16 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
   }
 }
 
+#ifdef FLUFFY_DBT
+// With the budget spent, nothing more could be translated, and what was translated first is
+// often start-up code that never runs again. No block is running here.
+void Cpu::forget_translations() {
+  for (const auto& page : pages_) {
+    if (page != nullptr && page->native != nullptr) page->native->clear();
+  }
+}
+#endif
+
 // Whether the MPU allows the next instruction to be fetched.
 bool Cpu::fetch_permitted() {
   const auto allowed = [&](Addr addr) {
@@ -2733,6 +2743,9 @@ template <bool Secure>
   const Addr number = pc_ / kPage;
   if (page_ == nullptr || page_->number != number) {
     page_ = nullptr;
+#ifdef FLUFFY_DBT
+    if (native_budget_ == 0) [[unlikely]] forget_translations();
+#endif
     if (Secure && !fetch_secure()) return nullptr;
     if (Secure && mpu_.enabled() && !fetch_permitted()) {
       instruction_ = pc_;

@@ -250,6 +250,114 @@ TEST(Dbt, RejectsPageCrossingAndUnsupportedOperations) {
   EXPECT_EQ(budget, 1u);
 }
 
+TEST(Dbt, ClearedPageTranslatesAgain) {
+  unsigned budget = 1;
+  dbt::Page page(budget);
+  dbt::Page::Ops ops{};
+  ops[0] = {OpKind::AddImm, 0, 0, 0, 1};
+  ops[1] = {OpKind::BCond, 0, 0, 0, 6};
+  ops[4] = ops[0];
+  ops[5] = ops[1];
+  const dbt::Block* block = nullptr;
+  for (int n = 0; n < 16; ++n) block = page.lookup(ops, 0);
+  ASSERT_NE(block, nullptr);
+  EXPECT_EQ(budget, 0u);
+  // With the budget spent, another start fails, and stays failed.
+  for (int n = 0; n < 16; ++n) EXPECT_EQ(page.lookup(ops, 4), nullptr);
+  page.clear();
+  EXPECT_EQ(budget, 1u);
+  // Its visits are counted from nothing again.
+  for (int n = 0; n < 7; ++n) EXPECT_EQ(page.lookup(ops, 4), nullptr);
+  block = page.lookup(ops, 4);
+  ASSERT_NE(block, nullptr);
+  std::array<std::uint32_t, 15> regs{41};
+  dbt::Results flags{};
+  EXPECT_FALSE(block->run(regs.data(), flags, nullptr));
+  EXPECT_EQ(regs[0], 42u);
+  EXPECT_EQ(budget, 0u);
+}
+
+TEST(Dbt, CodeMemoryPacksCodeIntoMappings) {
+  dbt::CodeMemory memory;
+  std::uint8_t* first = memory.allocate(100);
+  std::uint8_t* second = memory.allocate(200);
+  ASSERT_NE(first, nullptr);
+  EXPECT_EQ(second, first + 100);
+  EXPECT_EQ(memory.mappings(), 1u);
+  first[0] = 0xc3;
+  EXPECT_FALSE(memory.sealed());
+  EXPECT_TRUE(memory.seal());
+  EXPECT_TRUE(memory.sealed());
+  // What does not fit in the mapping starts another, and what fits in none is refused.
+  std::uint8_t* third = memory.allocate(dbt::CodeMemory::kChunk - 200);
+  ASSERT_NE(third, nullptr);
+  EXPECT_EQ(memory.mappings(), 2u);
+  third[0] = 0xc3;
+  EXPECT_EQ(memory.allocate(dbt::CodeMemory::kChunk + 1), nullptr);
+  EXPECT_TRUE(memory.seal());
+  // Code already there is changed in its own mapping, and only memory of this object's.
+  ASSERT_TRUE(memory.open(first + 50));
+  EXPECT_FALSE(memory.sealed());
+  first[50] = 0x90;
+  EXPECT_TRUE(memory.seal());
+  EXPECT_EQ(first[0], 0xc3);
+  EXPECT_EQ(first[50], 0x90);
+  const std::uint8_t elsewhere = 0;
+  EXPECT_FALSE(memory.open(&elsewhere));
+  memory.clear();
+  EXPECT_EQ(memory.mappings(), 0u);
+}
+
+// More hot loops than the budget of translations: once it is spent every page's blocks are
+// released, so the later loops are translated too, and the run is the interpreter's.
+TEST(Dbt, MoreLoopsThanTheBudgetMatchTracedInterpreter) {
+  constexpr Addr base = 0x20000000;
+  constexpr unsigned kLoops = Cpu::kNativeBudget * 3 / 2, kTurns = 16, kPasses = 1;
+  constexpr std::uint32_t kSize = 1U << 20, kStart = 260;
+  static_assert(kStart + kLoops * 6 + 16 <= kSize && (kStart + kLoops * 6) % 4 == 0);
+  std::vector<std::uint8_t> image(kSize);
+  std::vector<std::uint16_t> code;
+  // MOVS r7,#kPasses; NOP; then each loop: MOVS r1,#kTurns; SUBS r1,#1; BNE -6.
+  code.insert(code.end(), {0x2700 | kPasses, 0xbf00});
+  for (unsigned i = 0; i < kLoops; ++i) code.insert(code.end(), {0x2100 | kTurns, 0x3901, 0xd1fd});
+  // SUBS r7,#1; BEQ done; LDR r0,=start; BX r0; done: WFI; .word start.
+  code.insert(code.end(), {0x3f01, 0xd001, 0x4801, 0x4700, 0xbf30, 0x0000});
+  const std::array<std::uint32_t, 2> vectors{base + kSize, base + 257};
+  const std::uint32_t start = base + kStart + 1;
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 256, code.data(), code.size() * 2);
+  std::memcpy(image.data() + 256 + code.size() * 2, &start, 4);
+  Cycle elapsed = 0;
+  std::uint64_t instructions = 0;
+  std::uint32_t xpsr = 0;
+  for (bool trace : {true, false}) {
+    Cpu cpu({.type = CoreType::CortexM4, .dsp = true, .vector_table = base});
+    System system;
+    const auto port = system.add_master(cpu);
+    system.map(port, base, kSize, system.add_device<Memory>(kSize));
+    ASSERT_TRUE(system.debug_write(port, base, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+    if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+    ASSERT_EQ(system.run(100'000'000), StopReason::Asleep);
+    EXPECT_EQ(cpu.reg(1), 0u);
+    EXPECT_EQ(cpu.reg(7), 0u);
+    if (trace) {
+      elapsed = cpu.cycle();
+      instructions = cpu.instructions();
+      xpsr = cpu.xpsr();
+      EXPECT_EQ(instructions, 2u + kPasses * (kLoops * (1 + 2 * kTurns) + 4) - 2 + 1);
+    } else {
+      EXPECT_EQ(cpu.cycle(), elapsed);
+      EXPECT_EQ(cpu.instructions(), instructions);
+      EXPECT_EQ(cpu.xpsr(), xpsr);
+      // More than the budget's blocks could run, were they kept: each is one turn of a
+      // loop, from its eighth.
+      EXPECT_GT(cpu.translated_instructions(),
+                std::uint64_t{Cpu::kNativeBudget} * kPasses * (kTurns - 7) * 2);
+    }
+  }
+}
+
 TEST(Dbt, HotLoopMatchesTracedInterpreter) {
   constexpr Addr base = 0x20000000;
   constexpr std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};

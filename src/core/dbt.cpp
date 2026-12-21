@@ -249,11 +249,13 @@ void Profile::print() const {
 }
 #endif
 
-Page::~Page() {
-  for (const auto& block : blocks_) {
-    release(block.code);
-    ++budget_;
-  }
+Page::~Page() { clear(); }
+
+void Page::clear() {
+  budget_ += static_cast<unsigned>(blocks_.size());
+  blocks_.clear();
+  memory_.clear();
+  entries_.fill(0);
 }
 
 const Block* Page::compile(const Ops& ops, unsigned index) {
@@ -539,8 +541,14 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
 #endif
   blocks_.push_back(block);
   auto& result = blocks_.back();
-  if (!emit(std::span(ir).first(size), result)) {
+  if (!emit(std::span(ir).first(size), result, memory_)) {
     blocks_.pop_back();
+    if (!memory_.sealed()) {
+      // The host would not make the code executable. Where it never does, no block has been
+      // made and the interpreter runs everything; blocks made before could not run again.
+      if (!blocks_.empty()) std::abort();
+      memory_.clear();
+    }
     return nullptr;
   }
   --budget_;
@@ -597,6 +605,6 @@ void Page::connect(const Ops& ops, unsigned from, bool taken, const Block& to) {
   // The CPU must see how a block with floating point ended before more run, and check
   // before one that loads literals.
   if (to.fp || to.literals) return;
-  dbt::link(block, exit, taken, to, number(to), delta);
+  dbt::link(block, exit, taken, to, number(to), delta, memory_);
 }
 }  // namespace fluffy::dbt

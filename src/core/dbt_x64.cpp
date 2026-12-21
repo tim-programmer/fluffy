@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #endif
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -20,9 +21,8 @@
 
 namespace fluffy::dbt {
 namespace {
-constexpr std::size_t kCapacity = 4096;
+constexpr std::size_t kCapacity = CodeMemory::kChunk;
 
-// A block's memory: writable while it is filled or linked, then executable.
 void* map_code() {
 #ifdef _WIN32
   return VirtualAlloc(nullptr, kCapacity, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -399,7 +399,7 @@ class Writer {
 };
 }  // namespace
 
-bool emit(std::span<const Operation> operations, Block& block) {
+bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memory) {
   Writer writer;
   writer.put({0xf3, 0x0f, 0x1e, 0xfa});  // endbr64
   for (const auto& op : operations) block.fp = block.fp || op.kind == Kind::Float;
@@ -440,13 +440,10 @@ bool emit(std::span<const Operation> operations, Block& block) {
   block.used = static_cast<std::uint16_t>(writer.bytes.size());
   // The CPU must see how a block with floating point ended before more run.
   if (block.fp) block.exits = {};
-  void* mapping = map_code();
-  if (mapping == nullptr) return false;
-  std::memcpy(mapping, writer.bytes.data(), writer.bytes.size());
-  if (!protect_code(mapping, true)) {
-    unmap_code(mapping);
-    return false;
-  }
+  std::uint8_t* mapping = memory.allocate(writer.bytes.size());
+  if (mapping != nullptr) std::memcpy(mapping, writer.bytes.data(), writer.bytes.size());
+  // If the host will not make it executable again, the caller finds `memory` not sealed.
+  if (!memory.seal() || mapping == nullptr) return false;
 #ifdef FLUFFY_DBT_PROFILE
   ++profile.translations;
   profile.bytes += writer.bytes.size();
@@ -467,7 +464,8 @@ bool emit(std::span<const Operation> operations, Block& block) {
 // The code added to `from` checks that `to` may run, as Cpu::run_native
 // does for a first block, before it changes anything. If not, it returns
 // as the unlinked block would. RAX, RCX and R8 are free between blocks.
-void link(Block& from, unsigned exit, bool taken, const Block& to, unsigned number, int delta) {
+void link(Block& from, unsigned exit, bool taken, const Block& to, unsigned number, int delta,
+          CodeMemory& memory) {
   Writer w;
   std::vector<std::size_t> fails;
   const auto fail = [&](std::uint8_t condition) {
@@ -541,16 +539,65 @@ void link(Block& from, unsigned exit, bool taken, const Block& to, unsigned numb
     std::memcpy(w.bytes.data() + at - 4, &offset, 4);
   }
   w.put({0xb8, static_cast<std::uint8_t>(taken ? 1 : 0), 0, 0, 0, 0xc3});  // mov eax,taken; ret
-  if (from.used + w.bytes.size() > kCapacity) return;
+  // The added code goes wherever there is room, and the block's jump at `exit` to it.
   auto* code = reinterpret_cast<std::uint8_t*>(from.code);
-  if (!protect_code(code, false)) return;
-  std::memcpy(code + from.used, w.bytes.data(), w.bytes.size());
-  const auto offset = static_cast<std::uint32_t>(from.used - (exit + 4));
-  std::memcpy(code + exit, &offset, 4);
-  from.used = static_cast<std::uint16_t>(from.used + w.bytes.size());
-  // The CPU must not run the block if this fails, and cannot.
-  if (!protect_code(code, true)) std::abort();
+  if (std::uint8_t* added = memory.allocate(w.bytes.size()); added != nullptr) {
+    const auto offset = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(added)) -
+                        static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(code + exit + 4));
+    if (offset == static_cast<std::int32_t>(offset) && memory.open(code)) {
+      std::memcpy(added, w.bytes.data(), w.bytes.size());
+      const auto jump = static_cast<std::int32_t>(offset);
+      std::memcpy(code + exit, &jump, 4);
+    }
+  }
+  // The CPU must not run the page's blocks if this fails, and cannot.
+  if (!memory.seal()) std::abort();
 }
 
-void release(Block::Code code) { unmap_code(reinterpret_cast<void*>(code)); }
+std::uint8_t* CodeMemory::allocate(std::size_t size) {
+  if (size > kChunk) return nullptr;
+  if (chunks_.empty() || chunks_.back().used + size > kChunk) {
+    auto* base = static_cast<std::uint8_t*>(map_code());
+    if (base == nullptr) return nullptr;
+    chunks_.push_back({base, 0, true});
+  }
+  Chunk& chunk = chunks_.back();
+  if (!chunk.writable && !protect_code(chunk.base, false)) return nullptr;
+  chunk.writable = true;
+  std::uint8_t* room = chunk.base + chunk.used;
+  chunk.used += size;
+  return room;
+}
+
+bool CodeMemory::open(const std::uint8_t* code) {
+  for (Chunk& chunk : chunks_) {
+    if (code < chunk.base || code >= chunk.base + kChunk) continue;
+    if (!chunk.writable && !protect_code(chunk.base, false)) return false;
+    chunk.writable = true;
+    return true;
+  }
+  return false;
+}
+
+bool CodeMemory::seal() {
+  bool ok = true;
+  for (Chunk& chunk : chunks_) {
+    if (!chunk.writable) continue;
+    if (protect_code(chunk.base, true)) {
+      chunk.writable = false;
+    } else {
+      ok = false;
+    }
+  }
+  return ok;
+}
+
+bool CodeMemory::sealed() const {
+  return std::none_of(chunks_.begin(), chunks_.end(), [](const Chunk& c) { return c.writable; });
+}
+
+void CodeMemory::clear() {
+  for (const Chunk& chunk : chunks_) unmap_code(chunk.base);
+  chunks_.clear();
+}
 }  // namespace fluffy::dbt

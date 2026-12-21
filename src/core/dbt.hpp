@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -226,12 +227,42 @@ struct Block {
 #endif
 };
 
-// Fills in the block's `code`, `used` and `exits`.
-bool emit(std::span<const Operation> operations, Block& block);
+// The host memory that holds a page's generated code: mappings of kChunk bytes, each filled
+// from its start, writable while code is added to it or changed and executable otherwise.
+class CodeMemory {
+ public:
+  static constexpr std::size_t kChunk = 16384;
+  CodeMemory() = default;
+  CodeMemory(const CodeMemory&) = delete;
+  CodeMemory& operator=(const CodeMemory&) = delete;
+  ~CodeMemory() { clear(); }
+
+  // Writable room for `size` bytes, or null. Nothing may run from this memory until seal().
+  std::uint8_t* allocate(std::size_t size);
+  // Makes the mapping that holds `code` writable, to change code already there.
+  bool open(const std::uint8_t* code);
+  // Makes every mapping executable again. If false, none of this memory may run.
+  bool seal();
+  [[nodiscard]] bool sealed() const;  // No mapping is writable.
+  void clear();  // Releases the mappings.
+  [[nodiscard]] std::size_t mappings() const { return chunks_.size(); }
+
+ private:
+  struct Chunk {
+    std::uint8_t* base;
+    std::size_t used;
+    bool writable;
+  };
+  std::vector<Chunk> chunks_;
+};
+
+// Fills in the block's `code`, `used` and `exits`, with its code in `memory`.
+bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memory);
 // Makes `from` jump to `to`, block `number` of the page, when it leaves by
-// `exit`. `delta` is what the Cortex-M4 pipeline adds between the two.
-void link(Block& from, unsigned exit, bool taken, const Block& to, unsigned number, int delta);
-void release(Block::Code code);
+// `exit`. `delta` is what the Cortex-M4 pipeline adds between the two. Both blocks' code
+// is in `memory`, and so is what this adds.
+void link(Block& from, unsigned exit, bool taken, const Block& to, unsigned number, int delta,
+          CodeMemory& memory);
 
 class Page {
  public:
@@ -261,6 +292,9 @@ class Page {
   void link(const Ops& ops, unsigned from, bool taken, const Block& to) {
     if (blocks_[from].exits[taken] != 0) connect(ops, from, taken, to);
   }
+  // Releases the page's blocks and forgets its visits and failed starts, as a new page has
+  // none. Not while one of its blocks runs.
+  void clear();
 
  private:
   void connect(const Ops& ops, unsigned from, bool taken, const Block& to);
@@ -270,6 +304,7 @@ class Page {
   const Block* compile(const Ops& ops, unsigned index);
   std::array<std::uint8_t, DirectWindow::kPageSize / 2> entries_{};
   std::vector<Block> blocks_;
+  CodeMemory memory_;
   unsigned& budget_;
   Core core_;
   const std::uint8_t* code_;

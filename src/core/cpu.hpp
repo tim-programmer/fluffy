@@ -106,6 +106,9 @@ class Cpu final : public Master {
 #ifdef FLUFFY_DBT
   [[nodiscard]] std::uint64_t translated_words() const { return translated_words_; }
   [[nodiscard]] std::uint64_t translated_instructions() const { return translated_; }
+  // Live translations a CPU may hold. With none left, the next change of page releases
+  // every page's blocks, and the code that runs from then on is translated again.
+  static constexpr unsigned kNativeBudget = 65536;
 #endif
   [[nodiscard]] Cycle cycle() const { return t_; }
 
@@ -842,7 +845,8 @@ class Cpu final : public Master {
   // Caches.
   std::array<DirectWindow, 8> windows_{};  // By the top three address bits.
 #ifdef FLUFFY_DBT
-  unsigned native_budget_ = 256;  // Live mappings. Must outlive pages_.
+  unsigned native_budget_ = kNativeBudget;  // Live mappings left. Must outlive pages_.
+  void forget_translations();
   std::uint64_t translated_ = 0;
   std::uint64_t translated_words_ = 0;
   std::uint16_t native_exit_ = 0;  // The last native block's number, then whether it branched.

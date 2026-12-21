@@ -1435,6 +1435,36 @@ host, the two cards' emulators run in turn. Here it is 0.730, with
 15.87 s of CPU time for the base card and 8.25 s for the display card,
 an nRF52840 that sleeps 83 % of the time and runs with its MPU on.
 
+### The budget of translations
+
+A CPU could hold 256 live translations, each in its own 4 KiB
+mapping, and a start refused for the budget stayed failed. The
+simulator's base card spent all 256 in its bootloader and start-up
+code within a second of its time, and from then on the profiling
+counters showed no block run: 338 million failed starts in 17 s,
+104 refused for the budget, no translation.
+
+A decode page now packs its blocks and their links into mappings of
+16 KiB, so a translation costs about 70 bytes and not a mapping, and
+the budget is 65,536. When it is spent the next change of page
+releases every page's blocks, so that code that runs later is still
+translated. The base card makes about 5,500 translations in its first
+22 s, 400 KiB of code, and about 300 in each 20 s after.
+
+No speed changes from this alone. The mixed ELFs' totals and times
+are as before, and host-slices takes 6.243 s translated against 6.362 s.
+In the simulator 53 % of the base card's instructions now run
+translated, and its meter is 0.730 times real time as before: the
+blocks with a load or store, most of them, are refused at entry, which
+the next step takes.
+
+Checks: unit tests pack code across mappings, release a page and
+translate it again, and run half as many hot loops again as the budget
+against the traced interpreter. A review before the tests ran found
+that a host that refuses executable mappings would have stopped the
+process at the first block where it used to interpret; it interprets
+again.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661
@@ -1459,10 +1489,9 @@ order until a profile suggests a better one.
 3. **MPU and Security extension use on the M33.** With the MPU on,
    everything is interpreted. Profile firmware that uses either before
    choosing what to translate.
-4. **Allocator and code cache only on evidence.** The last allocator
-   trial was within noise. Each block has its own 4 KiB mapping; move to
-   one arena per CPU only if iTLB misses or mapping calls show in a
-   profile.
+4. **Allocator only on evidence.** The last allocator trial was within
+   noise. A page's blocks now share mappings: see "The budget of
+   translations" above.
 
 Two alternatives were considered and set aside. An LLVM ORC JIT would
 compile each block in about a millisecond against microseconds now, for

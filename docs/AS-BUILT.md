@@ -89,11 +89,16 @@ unless a later read needs the value and no slot is available. In that
 case the guest register file serves as spill storage. All final values
 are written back by block exit. Allocation adds no per-core state.
 
-Each CPU has a budget of 256 live translations. Each uses one 4 KiB
-mapping, writable during emission and read-only executable afterwards.
-The cache releases mappings on decode-page replacement or refresh.
-Unavailable executable mappings, unsupported starts and exhausted budgets
-fall back to interpretation. A failed start is retried only after page
+Each CPU has a budget of 65,536 live translations. A decode page packs
+its blocks, and the code that links them, into mappings of 16 KiB
+(`dbt::CodeMemory`), each writable while code is added to it or changed
+and read-only executable otherwise. The cache releases a page's mappings
+on decode-page replacement or refresh. When the budget is spent, the
+next change of page releases every page's blocks, and what runs from
+then on is translated again. Unavailable executable mappings and
+unsupported starts fall back to interpretation; if the host refuses to
+make a mapping executable again once blocks are in it, the process
+stops. A failed start is retried only after page
 refresh. Cold code, code hooks, breakpoints and undecoded slots terminate
 translation. The interpreter handles other IT blocks, tracing, stepping,
 instruction limits, timed fetches, MPU-enabled execution, the other DSP
