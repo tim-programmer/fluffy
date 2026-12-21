@@ -178,6 +178,7 @@ class System {
     bool fetches_take_time(bool contended) override;
 
    private:
+    [[nodiscard]] DirectWindow no_window(Addr addr) const;
     System& system_;
     PortId port_;
   };

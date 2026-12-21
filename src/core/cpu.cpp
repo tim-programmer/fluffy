@@ -669,7 +669,11 @@ void Cpu::map_changed() {
 const DirectWindow* Cpu::fill_window(Addr addr, DirectWindow& cached) {
   if (memory_ == nullptr) return nullptr;
   const DirectWindow found = memory_->window(addr);
-  if (found.data == nullptr) return nullptr;
+  if (found.data == nullptr) {
+    // Not in place of a window: memory and registers in one 256 MiB keep the memory's.
+    if (found.size != 0 && cached.data == nullptr) cached = found;
+    return nullptr;
+  }
   cached = found;
   return &cached;
 }

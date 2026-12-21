@@ -409,7 +409,8 @@ class Cpu final : public Master {
   // Memory.
   const DirectWindow* window(Addr addr) {
     DirectWindow& cached = windows_[addr >> kWindowShift];
-    if (cached.data != nullptr && addr - cached.base < cached.size) return &cached;
+    // What is cached may be that the range has no window: device registers, mostly.
+    if (addr - cached.base < cached.size) return cached.data != nullptr ? &cached : nullptr;
     return fill_window(addr, cached);
   }
   const DirectWindow* fill_window(Addr addr, DirectWindow& cached);

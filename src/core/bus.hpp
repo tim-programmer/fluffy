@@ -74,8 +74,10 @@ struct Arbiter {
 struct DirectWindow {
   static constexpr std::uint32_t kPageSize = 1024;
 
-  std::uint8_t* data = nullptr;  // Null if there is no window.
-  Addr base = 0;                 // A multiple of the page size.
+  // Null if there is no window. `base` and `size` may then give a range around the address
+  // asked for that has no window anywhere in it, for the master to remember; size 0 if not.
+  std::uint8_t* data = nullptr;
+  Addr base = 0;  // A multiple of the page size, for a window.
   std::uint64_t size = 0;
   bool readable = true;    // Data may be read directly. Otherwise use the bus.
   bool writable = false;   // Data may be written directly.

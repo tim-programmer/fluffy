@@ -212,13 +212,31 @@ const System::Region* System::find(const Port& port, Addr addr, std::uint64_t si
 
 DirectMemory& System::direct_memory(PortId id) { return *port(id).memory; }
 
+// The range around `addr` whose devices offer no window, with the gaps between them: device
+// registers. Nothing there can gain a window before the map changes.
+DirectWindow System::PortMemory::no_window(Addr addr) const {
+  const auto& regions = system_.port(port_).regions;
+  const auto offers = [](const Region& region) { return region.device->direct().data != nullptr; };
+  auto after = std::upper_bound(regions.begin(), regions.end(), addr,
+                                [](Addr a, const Region& region) { return a < region.base; });
+  auto before = after;
+  while (before != regions.begin() && !offers(*std::prev(before))) --before;
+  while (after != regions.end() && !offers(*after)) ++after;
+  const std::uint64_t begin =
+      before == regions.begin() ? 0 : std::prev(before)->base + std::prev(before)->size;
+  const std::uint64_t end = after == regions.end() ? std::uint64_t{1} << 32 : after->base;
+  if (addr < begin || addr >= end) return {};  // In a region that offers one, but not here.
+  return {.base = static_cast<Addr>(begin), .size = end - begin};
+}
+
 DirectWindow System::PortMemory::window(Addr addr) {
   constexpr std::uint32_t kPage = DirectWindow::kPageSize;
   const Region* region = find(system_.port(port_), addr, 1);
-  if (region == nullptr || region->base % kPage != 0 || region->offset % kPage != 0) return {};
+  if (region == nullptr) return no_window(addr);
+  if (region->base % kPage != 0 || region->offset % kPage != 0) return {};
   DirectWindow window = region->device->direct();
-  if (window.data == nullptr || window.versions == nullptr ||
-      region->offset + (addr - region->base) >= window.size) {
+  if (window.data == nullptr) return no_window(addr);
+  if (window.versions == nullptr || region->offset + (addr - region->base) >= window.size) {
     return {};
   }
   window.data += region->offset;

@@ -318,6 +318,39 @@ TEST(System, MasterThatResetsItselfNeverSeesTheResult) {
   EXPECT_EQ(grants(m), (std::vector<Cycle>{0, 2, 3, 4}));
 }
 
+// Where there is no window, the answer says how far that holds: over the devices that offer
+// none and the gaps between them, as far as the memory on each side.
+TEST(System, NoWindowReachesToTheMemoryOnEachSide) {
+  ScriptedMaster m({});
+  System system;
+  const auto port = system.add_master(m);
+  system.map(port, kRam, 0x1000, system.add_device<Memory>(0x1000));
+  system.map(port, kDevice, 0x100, system.add_device<CallbackDevice>(nullptr, nullptr));
+  system.map(port, kDevice + 0x2000, 0x100, system.add_device<CallbackDevice>(nullptr, nullptr));
+  system.map(port, 0x5000'0000, 0x1000, system.add_device<Memory>(0x1000));
+  DirectMemory& memory = system.direct_memory(port);
+  for (const Addr addr : {kDevice, kDevice + 0xff, kDevice + 0x1000, kDevice + 0x2004,
+                          kRam + 0x1000, Addr{0x4fff'ffff}}) {
+    const DirectWindow none = memory.window(addr);
+    EXPECT_EQ(none.data, nullptr) << addr;
+    EXPECT_EQ(none.base, kRam + 0x1000) << addr;
+    EXPECT_EQ(none.size, 0x5000'0000U - (kRam + 0x1000)) << addr;
+  }
+  const DirectWindow below = memory.window(0x1000);
+  EXPECT_EQ(below.data, nullptr);
+  EXPECT_EQ(below.base, 0U);
+  EXPECT_EQ(below.size, kRam);
+  const DirectWindow above = memory.window(0xe000'e000);
+  EXPECT_EQ(above.data, nullptr);
+  EXPECT_EQ(above.base, 0x5000'1000U);
+  EXPECT_EQ(above.size, (std::uint64_t{1} << 32) - 0x5000'1000U);
+  for (const Addr addr : {kRam, kRam + 0xfff, Addr{0x5000'0000}}) {
+    const DirectWindow window = memory.window(addr);
+    EXPECT_NE(window.data, nullptr) << addr;
+    EXPECT_EQ(window.size, 0x1000U) << addr;
+  }
+}
+
 TEST(CallbackDevice, PassesOffsetsSizesAndValues) {
   ScriptedMaster m({read(kDevice + 4), read(kDevice + 6, AccessSize::Half),
                     write(kDevice + 9, 0x1234, AccessSize::Byte), read(0x100), write(0x100, 1)});

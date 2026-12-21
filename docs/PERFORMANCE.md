@@ -1504,6 +1504,26 @@ from 0.722, and its base card's CPU time 13.50 and 14.07 s from
 15.91 s. This is the largest step for it. The mixed ELFs, with code
 and RAM 512 MiB apart, are unchanged.
 
+### Ranges with no window
+
+An address with no direct window was looked up in the system's map at
+every access to it: each register access asked `PortMemory::window`,
+which found the region, asked its device and answered that there was
+none, and nothing kept that. The answer now says how far it holds,
+over the devices that offer no window and the gaps between them as far
+as the memory on each side, and the CPU keeps it where it would keep a
+window, though never in a window's place. It holds until the map
+changes, as a window does.
+
+Host-slices takes 2.056 s interpreted, from 2.151 s, and 2.121 s
+translated, from 2.251 s. The simulator's meter is 0.814 and 0.826
+times real time, from 0.821 and 0.788: the same, within its spread.
+
+Checks: a system test asks for windows in and around two devices
+between two memories. A review before the tests ran found that a
+range with no window would have replaced a window in the same
+256 MiB; it no longer does.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661
