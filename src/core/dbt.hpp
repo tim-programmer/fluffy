@@ -31,6 +31,7 @@ enum class Kind {
   Multiply,  // `lhs` times `rhs` plus `acc`, with the kMultiply* options in `imm`.
   Float,     // Single precision, on the S registers named in `imm`.
   Branch,  // On condition `imm`, from the flags in Results.
+  BranchZero,  // If `lhs` is zero, or with `imm` 1 if it is not.
   Jump
 };
 // Whose timing a page's blocks follow.

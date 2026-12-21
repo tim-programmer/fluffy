@@ -1628,6 +1628,36 @@ apart. The card sleeps for 83 % of its time, and its host's work at
 each waking outweighs the instructions. `bench/measure.py` and
 host-slices are with the next change, below.
 
+### CBZ and CBNZ
+
+`CBZ` and `CBNZ` ended a block untranslated. On the Cortex-M4 they now
+end it as `B<cond>` does: taken, they take 3 cycles, and a 32-bit
+instruction at a target that is not word aligned waits a cycle more,
+since they are not decoded early. The Cortex-M33 still interprets them.
+
+The simulator's M4 card ran 65.6 % translated, from 64.6 %, and its CPU
+time did not change by more than the runs' spread: 11.39 s against
+11.10 s, the mean of three.
+
+`bench/measure.py` for the translator, the commit before these two
+against this one on a quiet host, median of five; totals are the same.
+None of its programs is changed by more than its runs' spread.
+
+| MIPS | Before | After |
+|------|--------|-------|
+| M0+ | 334.8 | 325.7 |
+| M4 | 437.8 | 428.0 |
+| M33 | 217.7 | 226.4 |
+| Two M0+ | 17.3 | 16.4 |
+| Two M0+, sliced | 280.1 | 277.3 |
+| M0+ MPU | 54.5 | 54.2 |
+| M4 MPU | 40.6 | 39.7 |
+| FreeRTOS trace, seconds | 1.429 | 1.381 |
+
+Host-slices, five runs each: translated 2.300 to 2.708 s before and
+2.517 to 2.614 s after, interpreted 2.787 to 3.438 s and 2.813 to
+3.110 s. The host was about 45 % slower than for the tables above.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661

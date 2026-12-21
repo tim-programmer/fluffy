@@ -370,6 +370,12 @@ class Writer {
       case Kind::Branch:
         condition(op.imm);
         return;
+      case Kind::BranchZero:
+        load(op.lhs);
+        put({0x85, 0xc0});  // test eax,eax
+        put({0x0f, static_cast<std::uint8_t>(op.imm != 0 ? 0x95 : 0x94), 0xc0});  // setne/sete al
+        put({0x0f, 0xb6, 0xc0});  // movzx eax,al
+        return;
       case Kind::Jump:
         put({0xb8, 1, 0, 0, 0});
         return;
@@ -427,7 +433,7 @@ bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memor
   }
   if (block.fp) writer.put({0x0f, 0xae, 0x5e, 0x50, 0x0f, 0xae, 0x56, 0x4c});  // stmxcsr [rsi+80]; ldmxcsr [rsi+76]
   // Each way out is a jump to the return, which link() can redirect.
-  if (last == Kind::Branch) {
+  if (last == Kind::Branch || last == Kind::BranchZero) {
     writer.put({0x85, 0xc0, 0x0f, 0x85, 5, 0, 0, 0});  // test eax,eax; jnz return
     block.exits[1] = static_cast<std::uint16_t>(writer.bytes.size() - 4);
   } else if (last != Kind::Jump) {

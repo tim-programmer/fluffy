@@ -842,6 +842,22 @@ TEST(Dbt, CortexM4LoadsAndStoresInARowMatchTracedInterpreterAtEveryLimit) {
   EXPECT_GT(m4_matches_traced_interpreter(code, 40).second, 12u * 28);
 }
 
+// CBZ and CBNZ, taken and not: after a store, on what the instruction before loaded, and
+// to a 32-bit instruction at an odd halfword.
+TEST(Dbt, CortexM4CbzMatchesTracedInterpreterAtEveryLimit) {
+  // LDR r5,=data; MOVS r0,#0; MOVS r4,#0
+  // loop: ADDS r0,#1; MOVS r2,#1; ANDS r2,r0; CBZ r2,even; ADDS r4,#3; STR r4,[r5];
+  // CBNZ r4,join; ADDS r4,#1
+  // even: LDR r3,[r5,#4]; CBNZ r3,join; ADD.W r4,r4,#0x10001; STR r0,[r5,#4]; MOVS r6,#7
+  // join: ADD.W r4,r4,r0; CMP r0,#40; BNE loop; WFI
+  constexpr std::array<std::uint16_t, 24> code{
+      0x4d0a, 0x2000, 0x2400, 0x3001, 0x2201, 0x4002, 0xb11a, 0x3403,
+      0x602c, 0xb934, 0x3401, 0x686b, 0xb91b, 0xf104, 0x1401, 0x6068,
+      0x2607, 0xeb04, 0x0400, 0x2828, 0xd1ed, 0xbf30, 0x0000, 0x0000};
+  // 306 with these translated, and 224 if they ended their blocks untranslated.
+  EXPECT_GT(m4_matches_traced_interpreter(code, 40).first, 270u);
+}
+
 TEST(Dbt, DualMultipliesMatchScalarResults) {
   std::mt19937 random(909);
   constexpr std::array<std::uint32_t, 6> edges{0x80008000, 0x7fff7fff, 0x80007fff,

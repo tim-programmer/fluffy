@@ -2403,7 +2403,8 @@ template <dbt::Core C>
     // unless that took only a cycle. In a two-instruction block that one
     // can have alignment or overlap before it.
     const Cycle earlier = last->earlier_cycles + (last->count == 2 ? t_ - start : 0);
-    if (M4 && earlier <= 1) m4_pending_ |= kM4CheckTarget;
+    // CBZ and CBNZ are not, so theirs never is.
+    if (M4 && (earlier <= 1 || last->last == OpKind::Cbz)) m4_pending_ |= kM4CheckTarget;
   }
   t_ += last->cycles + (taken ? last->taken_extra : 0);
   if constexpr (M33) {

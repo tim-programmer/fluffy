@@ -125,7 +125,9 @@ is made: a write to the page discards its blocks. The literal must be
 in the block's own page. The CPU checks before such a block that the
 code's memory could be read at once, and no link leads to one. A load
 through a pointer that came from a literal has a constant address. `BL`
-ends a block as `B` does, after setting LR. `ADD` and `SUB` of SP by an
+ends a block as `B` does, after setting LR. `CBZ` and `CBNZ` end a
+Cortex-M4 block as `B<cond>` does, on the register and not the flags,
+with 3 cycles taken and a target that is never fetched early. `ADD` and `SUB` of SP by an
 immediate are translated on the M0+ and M4, where there is no stack
 limit to check.
 

@@ -321,6 +321,10 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       ir[size++] = {Kind::Move, Flags::Keep, 14, kNone, kNone, (address_ + here + 4) | 1};
       follow(ir[size - 1]);
       item = Operation{Kind::Jump, Flags::Keep, kNone, kNone, kNone, 0};
+    } else if (op.kind == OpKind::Cbz) {
+      // With the Cortex-M4's timing only.
+      if (!m4) break;
+      item = Operation{Kind::BranchZero, Flags::Keep, kNone, op.a, kNone, op.c != 0 ? 1U : 0U};
     } else if (op.kind == OpKind::AdjustSp && !m33) {
       // The Cortex-M33 checks the stack limit.
       item = Operation{Kind::Add, Flags::Keep, 13, 13, kNone, op.imm};
@@ -521,8 +525,10 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       if (core_ == Core::M0Plus) block.taken_extra = 2;
       break;
     }
-    if (op.kind == OpKind::BCond || op.kind == OpKind::B) {
+    if (op.kind == OpKind::BCond || op.kind == OpKind::B || op.kind == OpKind::Cbz) {
       block.displacement = 2 + op.imm;
+      // CBZ and CBNZ are not decoded early, so they refill: 3 cycles taken.
+      if (op.kind == OpKind::Cbz) block.taken_extra = 2;
       break;
     }
   }
@@ -535,7 +541,8 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
                                        i + 1 == block.words);
   }
 #ifdef FLUFFY_DBT_PROFILE
-  block.natural = block.last == OpKind::BCond || block.last == OpKind::B;
+  block.natural =
+      block.last == OpKind::BCond || block.last == OpKind::B || block.last == OpKind::Cbz;
   if (!block.natural && block.count < kLimit && index + block.bytes / 2 < ops.size())
     block.stop = ops[index + block.bytes / 2].kind;
 #endif
@@ -583,9 +590,13 @@ void Page::connect(const Ops& ops, unsigned from, bool taken, const Block& to) {
     // A wide instruction at a target that is not word aligned waits for its
     // second half, if the target was not fetched early.
     if ((to.index & 1) != 0 && is_wide_kind(first)) {
-      // That depends on how a two-instruction block was entered.
-      if (block.count == 2) return;
-      if (block.earlier_cycles <= 1) delta = 1;
+      if (block.last == OpKind::Cbz) {
+        delta = 1;  // Never fetched early.
+      } else {
+        // That depends on how a two-instruction block was entered.
+        if (block.count == 2) return;
+        if (block.earlier_cycles <= 1) delta = 1;
+      }
     }
   } else if (block.last_accesses) {
     switch (m4::kind_of(first)) {
