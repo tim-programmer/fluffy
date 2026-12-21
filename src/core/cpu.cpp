@@ -2200,6 +2200,28 @@ template <dbt::Core C>
     if constexpr (C == dbt::Core::M0Plus) return end <= 0xe000'0000U;
     return window.base >= 0x2000'0000U && end <= 0x2200'0000U;
   };
+  // The block starts with a load or store whose address phase may be in the data phase of
+  // the one before the block, as m4_before found: a cycle earlier if both use the same bus,
+  // as m4_pipelines has it, and a block's memory is never on the private peripheral bus.
+  // Put back if the block does not run.
+  struct Entry {
+    Cpu& cpu;
+    Cycle t;
+    std::uint8_t pending;
+    bool run = false;
+    ~Entry() {
+      if (!run) {
+        cpu.t_ = t;
+        cpu.m4_pending_ = pending;
+      }
+    }
+  } entry{*this, t_, m4_pending_};
+  if constexpr (M4) {
+    if (m4_pending_ == kM4Pipelining && (block.words != 0 || block.literals)) {
+      m4_pending_ = 0;
+      if (!m4_access_private_) --t_;
+    }
+  }
   if constexpr (M33) {
     // m33_interrupt_before decides how a fresh PendSV interrupts. A block of two whose
     // first instruction is at an odd branch target ends in a branch timed otherwise.
@@ -2255,6 +2277,7 @@ template <dbt::Core C>
       ok = w && !w->wait_states && native_data(*w) && (w->readable || !block.loads) &&
            (w->writable || !block.stores);
       elsewhere = !ok;
+
       // With the Security extension, all of the window must be the current state's.
       if constexpr (M33) ok = ok && data_known(w->base) && data_known(static_cast<Addr>(w->base + (w->size - 1)));
     }
@@ -2417,6 +2440,7 @@ template <dbt::Core C>
   if (taken) ++dbt::profile.taken;
   if (m4_pending_ != 0) ++dbt::profile.pending_after;
 #endif
+  entry.run = true;
   return true;
 }
 // Runs the translated block at `pc_`, if there is one and it may run, then those that follow

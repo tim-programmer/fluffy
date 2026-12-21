@@ -708,7 +708,8 @@ class DbtNarrowLoop : public testing::TestWithParam<std::pair<CoreType, Addr>> {
 INSTANTIATE_TEST_SUITE_P(Cores, DbtNarrowLoop,
                          testing::Values(std::pair{CoreType::CortexM0Plus, Addr{0x2000'0000}},
                                          std::pair{CoreType::CortexM33, Addr{0x2000'0000}},
-                                         std::pair{CoreType::CortexM0Plus, Addr{0x1fff'f000}}));
+                                         std::pair{CoreType::CortexM0Plus, Addr{0x1fff'f000}},
+                                         std::pair{CoreType::CortexM4, Addr{0x2000'0000}}));
 
 TEST_P(DbtNarrowLoop, MatchesTracedInterpreterAtEveryLimit) {
   const auto [core, base] = GetParam();
@@ -740,7 +741,7 @@ TEST_P(DbtNarrowLoop, MatchesTracedInterpreterAtEveryLimit) {
     }
   };
   const auto run = [&](bool trace, Cycle limit) {
-    Cpu cpu({.type = core, .vector_table = base});
+    Cpu cpu({.type = core, .dsp = core == CoreType::CortexM4, .vector_table = base});
     System system;
     const auto port = system.add_master(cpu);
     system.map(port, base, 4096, system.add_device<Memory>(4096));
@@ -760,7 +761,7 @@ TEST_P(DbtNarrowLoop, MatchesTracedInterpreterAtEveryLimit) {
   const State native = run(false, 100000);
   EXPECT_TRUE(native == whole);
   EXPECT_GT(native.translated, core == CoreType::CortexM0Plus ? 150u : 40u);
-  if (core == CoreType::CortexM0Plus) {
+  if (core != CoreType::CortexM33) {
     EXPECT_GT(native.words, 40u);
   }
   for (Cycle limit = 1; limit < whole.cycle; ++limit) {
@@ -769,6 +770,76 @@ TEST_P(DbtNarrowLoop, MatchesTracedInterpreterAtEveryLimit) {
     ASSERT_TRUE(actual == expected) << "limit " << limit << " cycles " << expected.cycle << ' '
                                     << actual.cycle;
   }
+}
+
+// Runs a Cortex-M4 program from RAM until it sleeps, with its literal `data`, 24 bytes of
+// RAM, as the last word of `code`: translated and interpreted with a trace, whole and to
+// every limit of cycles, which must leave the same state. Returns the instructions and the
+// loads and stores that the translated run did natively.
+std::pair<std::uint64_t, std::uint64_t> m4_matches_traced_interpreter(
+    std::span<const std::uint16_t> code, std::uint32_t r0) {
+  constexpr Addr base = 0x2000'0000;
+  const std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};
+  const std::uint32_t data = base + 0x800;
+  std::vector<std::uint8_t> image(4096);
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 256, code.data(), code.size_bytes());
+  std::memcpy(image.data() + 256 + code.size_bytes() - 4, &data, 4);
+  for (unsigned i = 0; i < 24; ++i) image[0x800 + i] = static_cast<std::uint8_t>(i * 37 + 1);
+  struct State {
+    StopReason reason;
+    Cycle cycle;
+    std::uint32_t xpsr;
+    std::array<std::uint32_t, 13> regs;
+    std::vector<std::uint8_t> data;
+    std::uint64_t translated, words;
+    bool operator==(const State& other) const {
+      return reason == other.reason && cycle == other.cycle && xpsr == other.xpsr &&
+             regs == other.regs && data == other.data;
+    }
+  };
+  const auto run = [&](bool trace, Cycle limit) {
+    Cpu cpu({.type = CoreType::CortexM4, .dsp = true, .vector_table = base});
+    System system;
+    const auto port = system.add_master(cpu);
+    system.map(port, base, 4096, system.add_device<Memory>(4096));
+    EXPECT_TRUE(system.debug_write(port, base, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+    if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+    State state{system.run(limit), cpu.cycle(), cpu.xpsr(), {}, std::vector<std::uint8_t>(24),
+                cpu.translated_instructions(), cpu.translated_words()};
+    for (unsigned r = 0; r < state.regs.size(); ++r) state.regs[r] = cpu.reg(r);
+    EXPECT_TRUE(system.debug_read(port, base + 0x800, state.data));
+    return state;
+  };
+  const State whole = run(true, 100000);
+  EXPECT_EQ(whole.reason, StopReason::Asleep);
+  EXPECT_EQ(whole.regs[0], r0);
+  const State native = run(false, 100000);
+  EXPECT_TRUE(native == whole);
+  for (Cycle limit = 1; limit < whole.cycle; ++limit) {
+    const State expected = run(true, limit);
+    const State actual = run(false, limit);
+    if (!(actual == expected)) {
+      ADD_FAILURE() << "limit " << limit << " cycles " << expected.cycle << ' ' << actual.cycle;
+      break;
+    }
+  }
+  return {native.translated, native.words};
+}
+
+// More loads and stores in a row than a block holds, so that a block starts with one whose
+// address phase is in the data phase of the last one of the block before.
+TEST(Dbt, CortexM4LoadsAndStoresInARowMatchTracedInterpreterAtEveryLimit) {
+  // LDR r5,=data; MOVS r0,#0
+  // loop: LDR r1,[r5]; LDR r2,[r5,#4]; LDR r3,[r5,#8]; LDR r4,[r5,#12]; LDR r6,[r5,#16];
+  // LDR r7,[r5,#20]; ADDS r1,r1,r2; STR r1,[r5]; STR r3,[r5,#4]; STR r4,[r5,#8];
+  // STR r6,[r5,#12]; STR r7,[r5,#16]; STR r1,[r5,#20]; ADDS r0,#1; CMP r0,#40; BNE loop; WFI
+  constexpr std::array<std::uint16_t, 22> code{
+      0x4d09, 0x2000, 0x6829, 0x686a, 0x68ab, 0x68ec, 0x692e, 0x696f, 0x1889, 0x6029, 0x606b,
+      0x60ac, 0x60ee, 0x612f, 0x6169, 0x3001, 0x2828, 0xd1ef, 0xbf30, 0x46c0, 0x0000, 0x0000};
+  // Twelve a turn of the loop, once its blocks are made: without this, eight or fewer.
+  EXPECT_GT(m4_matches_traced_interpreter(code, 40).second, 12u * 28);
 }
 
 TEST(Dbt, DualMultipliesMatchScalarResults) {

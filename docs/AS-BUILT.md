@@ -132,9 +132,10 @@ limit to check.
 At entry the CPU resolves every address using the current registers.
 Only aligned transfers that all fall in one direct data window inside
 0x20000000–0x21ffffff, with appropriate permissions, a free bank at
-their data phase and zero wait states, can run natively. Watchpoints, an access pipelined with
-the instruction before the block and failed checks use the interpreter
-for the whole block. The emitter receives checked pointers for this
+their data phase and zero wait states, can run natively. A Cortex-M4
+block whose first load or store is pipelined with the one before the
+block starts a cycle early, as `m4_pipelines` has it. Watchpoints and
+failed checks use the interpreter for the whole block. The emitter receives checked pointers for this
 invocation only. The CPU records each bus grant and increments each
 written page's version. Only a block's last instruction may store to the
 code page being run, through any alias, and that forces a fresh fetch.

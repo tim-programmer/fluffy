@@ -1609,6 +1609,25 @@ on, and the permission check of each instruction is 14 % of its time.
 The image's own code with the MPU off ran 42.7 % translated and 8 %
 faster.
 
+### A block that starts with a pipelined load or store
+
+A Cortex-M4 block was refused when its first instruction was a load or
+store whose address phase was in the data phase of the one before the
+block: with at most four loads and stores to a block, every run of
+more than four ended that way. Of the simulator's M4 card's 16.6
+million refusals for memory in 20 s of its time, 16.5 million were
+these. Such a block now starts a cycle early, unless the access before
+it was on the private peripheral bus, and the time is put back if the
+block does not run.
+
+The simulator's M4 card, with its MPU off, ran 64.6 % of its
+instructions translated, from 48.5 %. Its CPU time did not change by
+more than the runs' spread: 11.25 s against 11.74 s for 30 s of the
+card's time, the mean of six runs each, the runs of one build 16 %
+apart. The card sleeps for 83 % of its time, and its host's work at
+each waking outweighs the instructions. `bench/measure.py` and
+host-slices are with the next change, below.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661
