@@ -530,6 +530,23 @@ if(TARGET fluffy_c)
   endif()
   add_test(NAME c_api COMMAND c_api_test ${PROJECT_SOURCE_DIR}/boards/generic.toml)
 
+  # A host that ends each run at its next event and stops it at each register access.
+  # Prints its speed: use an optimised build (bench/host-slices.c says how it is called).
+  add_executable(fluffy_host_slices ${PROJECT_SOURCE_DIR}/bench/host-slices.c)
+  set_target_properties(fluffy_host_slices PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+  target_compile_options(fluffy_host_slices PRIVATE -Wall -Wextra -Wpedantic -Wconversion
+    $<$<BOOL:${FLUFFY_WERROR}>:-Werror>)
+  target_link_libraries(fluffy_host_slices PRIVATE fluffy::c)
+  if(FLUFFY_SANITIZE)
+    target_link_options(fluffy_host_slices PRIVATE -fsanitize=address,undefined)
+  endif()
+  # Its totals do not depend on where the host ends its runs.
+  add_test(NAME host_slices COMMAND fluffy_host_slices --cycles 2000000)
+  add_test(NAME host_slices_keep_running
+    COMMAND fluffy_host_slices --cycles 2000000 --keep-running)
+  set_tests_properties(host_slices host_slices_keep_running PROPERTIES PASS_REGULAR_EXPRESSION
+    "totals: 1318733 instructions, 2000000 cycles, 36661 reads, 1939 writes, 1939 interrupts, RAM 737d641f")
+
   # Several systems in one program, in turns and on threads of their own.
   add_executable(c_api_instances_test c_api_instances_test.c)
   set_target_properties(c_api_instances_test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)

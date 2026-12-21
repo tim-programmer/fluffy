@@ -984,6 +984,11 @@ branches test the saved zero result directly. The M33 timing path normally
 reuses the resulting PC to determine whether a branch was taken. It still
 evaluates the condition for IT blocks and branches to the next instruction.
 
+`fluffy_host_slices` (`bench/host-slices.c`) drives the C interface as
+a card simulator does, in runs of a few instructions that end at
+register accesses and at the host's events. See
+[a host that ends its runs at register accesses](PERFORMANCE.md#a-host-that-ends-its-runs-at-register-accesses).
+
 ### Earlier measurements
 
 `cmake --build --preset gcc --target bench` runs about 135 to 139 million instructions per

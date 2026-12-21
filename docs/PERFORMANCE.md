@@ -1384,6 +1384,57 @@ other work running:
 The Windows build has only the libraries and the C interface tests, so
 the translator's unit tests do not run there.
 
+### A host that ends its runs at register accesses
+
+A card simulator that embeds Fluffy through the C interface ran its
+cards at a tenth of the speeds above. Its base card, a Kinetis KM14,
+runs 19.5 million instructions in a second of its own time, never
+sleeps, and in that second makes 500,000 register accesses, takes
+46,500 interrupts and has 250,000 events of the host's models. The
+host ends each `fluffy_run` at its next event, and its register
+functions call `fluffy_get_stats` for the time and `fluffy_stop`,
+because a model may have moved its next event: 750,000 runs a second,
+of 26 instructions on average and most of two or three. The mixed
+workloads have none of this.
+
+`bench/host-slices.c` is that pattern without the simulator, built as
+`fluffy_host_slices` beside the tests: a Cortex-M0+ with flash at 0
+and 16 KiB of RAM at 0x1ffff000, as the KM14 has it, whose loop loads,
+stores and polls a register every 42 instructions; an interrupt every
+1,031 cycles whose handler reads three registers and writes one; and
+five host events to each interrupt. `--keep-running` leaves out the
+`fluffy_stop` at each access, `--ram 0x20000000` moves the RAM, and
+`--events`, `--period`, `--body` and `--cycles` change the rest. Its
+totals do not depend on where the host ends its runs, and two tests
+check them.
+
+Least of five runs of 200 million cycles on an i7-11850H, at 8dc2453
+with the two commits before this one. Every run reports 131,871,974
+instructions, 3,666,342 register reads, 193,986 interrupts and RAM
+digest e5e5b4ad.
+
+| 4,830,261 runs of 27.3 instructions | Seconds | MIPS |
+|-------------------------------------|---------|------|
+| Interpreter | 2.674 | 49.3 |
+| Interpreter, `--keep-running` | 2.440 | 54.0 |
+| Translator | 6.362 | 20.7 |
+| Translator, `--keep-running` | 5.930 | 22.2 |
+
+On the same host the M0+ mixed ELF runs at 134.5 MIPS interpreted and
+434.6 translated. Varying one count at a time on the interpreter put
+an instruction at 9.4 ns, a register access through the callback at
+about 100 ns, ending a run at an access and starting the next at 60 to
+130 ns, a host event at 85 ns and an interrupt with its handler at
+1.1 µs. The translator build is three times slower than the
+interpreter here, and translates 6.1 million of the instructions: the
+sections below take the causes in turn.
+
+The simulator's meter is given with each step: times real time for
+20 s of its cards' time, both cards emulated, one meter alone on the
+host, the two cards' emulators run in turn. Here it is 0.730, with
+15.87 s of CPU time for the base card and 8.25 s for the display card,
+an nRF52840 that sleeps 83 % of the time and runs with its MPU on.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661
