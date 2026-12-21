@@ -63,7 +63,8 @@ on all cores, in `translated_instructions`: 0 in a build without
 `FLUFFY_DBT`. A caller built with the shorter `fluffy_stats` gets the
 fields it has. `fluffy_dbt_profile_print` prints a `FLUFFY_DBT_PROFILE`
 build's counters to stderr before the process ends, and does nothing in
-any other build.
+any other build. `fluffy_cycles` gives the count of cycles alone, for a
+host that asks the time at each access.
 
 On the eighth visit to a halfword address in the fast M4 path, the CPU
 tries to translate a run of two to sixteen already decoded instructions

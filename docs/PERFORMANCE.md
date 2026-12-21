@@ -1699,6 +1699,14 @@ Set aside: moving the words of a `PUSH` or `POP` at once in the
 interpreter. The simulator's M0+ card then took 9 % fewer host
 instructions and no fewer cycles.
 
+### The count of cycles alone
+
+A host asks the time at each register access, and `fluffy_get_stats`
+gathers five fields over all cores and checks the size of a structure to
+give it: 1.8 % of the simulator's M0+ card's samples. `fluffy_cycles`
+returns the one. In that host 47.5 thousand million cycles against 49.0,
+from one run of the second.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661

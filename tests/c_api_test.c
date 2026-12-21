@@ -123,6 +123,7 @@ static fluffy_stats stats(fluffy_system* f) {
   memset(&s, 0, sizeof s);
   s.size = sizeof s;
   OK(fluffy_get_stats(f, &s));
+  CHECK(fluffy_cycles(f) == s.cycles);
   return s;
 }
 

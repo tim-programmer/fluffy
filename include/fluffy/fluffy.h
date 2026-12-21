@@ -451,6 +451,9 @@ typedef struct fluffy_stats {
   uint64_t translated_instructions;
 } fluffy_stats;
 FLUFFY_API int fluffy_get_stats(const fluffy_system* f, fluffy_stats* stats);
+/* Version 5: `cycles` of fluffy_stats alone, for a host that asks the time at each access.
+ * 0 if `f` is null. */
+FLUFFY_API uint64_t fluffy_cycles(const fluffy_system* f);
 /* In a FLUFFY_DBT_PROFILE build, prints the translator's counters so far to stderr, as the
    process's exit does: totals for the process, for a program that does not end by itself.
    Does nothing in any other build. */

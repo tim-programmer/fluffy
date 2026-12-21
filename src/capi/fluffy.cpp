@@ -1094,6 +1094,10 @@ int fluffy_get_stats(const fluffy_system* f, fluffy_stats* stats) {
   return copy_out(out, stats) ? FLUFFY_OK : FLUFFY_ERROR_ARGUMENT;
 }
 
+uint64_t fluffy_cycles(const fluffy_system* f) {
+  return f == nullptr ? 0 : f->board->system().now();
+}
+
 void fluffy_dbt_profile_print(void) {
 #ifdef FLUFFY_DBT_PROFILE
   fluffy::dbt::profile.print();
