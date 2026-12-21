@@ -325,6 +325,12 @@ void System::release(PortId id) {
   target.master->reset(target.at);
 }
 
+void System::set_alarm(Cycle cycle, Alarm alarm, void* user) {
+  alarm_at_ = alarm == nullptr ? kNever : std::max(cycle, now_);
+  alarm_ = alarm;
+  alarm_user_ = user;
+}
+
 StopReason System::run(Cycle until) {
   stop_requested_ = false;
   while (!stop_requested_) {
@@ -332,12 +338,18 @@ StopReason System::run(Cycle until) {
     for (const Port& p : ports_) next = std::min(next, p.at);
 
     if (next == kNever) return StopReason::Asleep;
+    next = std::min(next, alarm_at_);
     if (next >= until) {
       now_ = std::max(now_, until);
       return StopReason::Limit;
     }
 
     now_ = next;
+    if (alarm_at_ == now_) {
+      alarm_at_ = kNever;  // First, so that it can be set again.
+      alarm_(alarm_user_);
+      continue;
+    }
     if (events_.next() == now_) {
       events_.run_next();
       continue;
@@ -354,7 +366,7 @@ StopReason System::run(Cycle until) {
     // Nothing can reach this master before the next event, or before the cycle after
     // any other master's next step (or the next slice boundary when sliced mode is enabled).
     const auto index = static_cast<std::size_t>(ready - ports_.begin());
-    Cycle horizon = std::min(until, events_.next());
+    Cycle horizon = std::min({until, events_.next(), alarm_at_});
     if (slice_ == 0) {
       // With two masters the only other deadline is known without a scan.
       if (ports_.size() == 2) {

@@ -1658,6 +1658,47 @@ Host-slices, five runs each: translated 2.300 to 2.708 s before and
 2.517 to 2.614 s after, interpreted 2.787 to 3.438 s and 2.813 to
 3.110 s. The host was about 45 % slower than for the tables above.
 
+### A timer in place of ending the run
+
+A host whose models have events ended each run at the next one, and at
+every register access, since that may move it. The card simulator's M0+
+card made 744,000 runs a second of its time, of 26 instructions. With
+`fluffy_set_timer` its events run in the timer's callback, and an access
+sets the timer again if the next event has moved: 2,600 runs a second,
+of 7,400 instructions.
+
+Its CPU cycles fell 10 %, from 56.1 to 50.2 thousand million for 30 s of
+the card's time, the mean of three runs. Moving the end of the run alone,
+with the callback calling `fluffy_stop`, gave 52.6. The most of what an
+access costs is not the run's end but the way to the device and back,
+which is as it was.
+
+Host-slices has the mode as `--timer`: 5.23 thousand million cycles
+translated against 5.95, and 6.24 against 6.98 interpreted, with one run
+in place of 4,830,261 and the same totals.
+
+Compare cycles and not seconds on a laptop. The same work took 15.5 to
+23.6 s as the host's clock moved between 2 and 3 GHz, and its cycles were
+within 1 %.
+
+`bench/measure.py` with this change and the next, median of five, totals
+the same:
+
+| MIPS | Interpreter, before | after | Translator, before | after |
+|------|---------------------|-------|--------------------|-------|
+| M0+ | 103.5 | 107.3 | 363.7 | 390.5 |
+| M4 | 64.3 | 69.1 | 394.2 | 399.4 |
+| M33 | 47.4 | 47.5 | 225.0 | 237.0 |
+| Two M0+ | 15.3 | 15.5 | 17.4 | 17.5 |
+| Two M0+, sliced | 108.8 | 110.8 | 327.1 | 334.8 |
+| M0+ MPU | 67.0 | 68.7 | 62.6 | 62.9 |
+| M4 MPU | 47.8 | 49.1 | 45.0 | 47.6 |
+| FreeRTOS trace, seconds | 1.312 | 1.302 | 1.348 | 1.311 |
+
+Set aside: moving the words of a `PUSH` or `POP` at once in the
+interpreter. The simulator's M0+ card then took 9 % fewer host
+instructions and no fewer cycles.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661

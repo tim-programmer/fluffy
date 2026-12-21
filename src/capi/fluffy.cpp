@@ -89,6 +89,9 @@ struct fluffy_system {
   bool running = false;              // Inside fluffy_run(); blocks re-entrant run/reset.
   int in_code_hook = 0;              // Inside a code hook: fluffy_stop() finishes the instruction first.
   bool* active_mmio_fault = nullptr;  // Set during an MMIO callback for fluffy_mmio_fault().
+  fluffy_timer_fn timer_fn = nullptr;
+  void* timer_user = nullptr;
+  bool in_timer = false;
   // Declared last so it is destroyed first, before options, hooks and coprocessors.
   std::unique_ptr<fluffy::Board> board;
 
@@ -1045,6 +1048,32 @@ int fluffy_stop(fluffy_system* f) {
   return guarded(f, [&]() -> int {
     for (unsigned core = 0; core < f->board->cores(); ++core) f->board->cpu(core).halt();
     if (f->in_code_hook == 0) f->system().stop();
+    return FLUFFY_OK;
+  });
+}
+
+int fluffy_set_timer(fluffy_system* f, uint64_t cycle, fluffy_timer_fn timer, void* user) {
+  return guarded(f, [&]() -> int {
+    if (f->running && f->active_mmio_fault == nullptr && !f->in_timer) {
+      return f->fail(FLUFFY_ERROR_STATE,
+                     "in a run, fluffy_set_timer is allowed only in an MMIO or timer callback");
+    }
+    fluffy::System& system = f->system();
+    f->timer_fn = timer;
+    f->timer_user = user;
+    constexpr auto call = [](void* of) {
+      auto& self = *static_cast<fluffy_system*>(of);
+      struct Guard {
+        fluffy_system& self;
+        ~Guard() { self.in_timer = false; }
+      };
+      self.in_timer = true;
+      const Guard guard{self};
+      self.timer_fn(&self, self.timer_user);
+    };
+    // From its own callback the next cycle at the earliest, so that time goes on.
+    system.set_alarm(std::max(cycle, system.now() + (f->in_timer ? 1U : 0U)),
+                     timer == nullptr ? nullptr : +call, f);
     return FLUFFY_OK;
   });
 }

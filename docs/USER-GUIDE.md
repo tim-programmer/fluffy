@@ -116,8 +116,8 @@ New fields go at the end. A breaking change requires a new library major.
 Internal C++ classes have no ABI guarantee.
 
 The shared library has SONAME libfluffy.so.1. The CLI version names the
-release. `fluffy_version()` returns C feature level 4, which includes
-`FLUFFY_CORTEX_M7`. Model hosts advertise level 2. A model exports
+release. `fluffy_version()` returns C feature level 5, which includes
+`FLUFFY_CORTEX_M7` (level 4) and `fluffy_set_timer` (level 5). Model hosts advertise level 2. A model exports
 `fluffy_model_create`, checks host version
 and size before using optional callbacks and returns FLUFFY_MODEL_ERROR_VERSION
 when required features are missing. See the installed examples/vendor-timer

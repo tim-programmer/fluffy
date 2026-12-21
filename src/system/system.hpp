@@ -138,6 +138,12 @@ class System {
   // Fast access to memory for the master on this port. Lives as long as the system.
   DirectMemory& direct_memory(PortId port);
 
+  // The host's timer: run() calls `alarm` once, on reaching `cycle` and before anything else
+  // in it, as if the run had ended there and another begun. A null one cancels it. It is not
+  // an event of the system's: run() still ends when every master is asleep. Not for a master
+  // to call, which may be past the cycle already.
+  using Alarm = void (*)(void* user);
+  void set_alarm(Cycle cycle, Alarm alarm, void* user);
   // Runs all cycles before `until`.
   StopReason run(Cycle until = kNever);
   // Ends the current run once the current cycle's work allows. Safe from devices.
@@ -239,6 +245,9 @@ class System {
   Cycle now_ = 0;
   Cycle slice_ = 0;
   bool stop_requested_ = false;
+  Cycle alarm_at_ = kNever;
+  Alarm alarm_ = nullptr;
+  void* alarm_user_ = nullptr;
   ProblemHandler problem_handler_;
   // A deque, so that a hook can add hooks without moving the one being called. Any with no
   // kinds are waiting to be removed.

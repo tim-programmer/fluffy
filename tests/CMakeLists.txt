@@ -544,7 +544,9 @@ if(TARGET fluffy_c)
   add_test(NAME host_slices COMMAND fluffy_host_slices --cycles 2000000)
   add_test(NAME host_slices_keep_running
     COMMAND fluffy_host_slices --cycles 2000000 --keep-running)
-  set_tests_properties(host_slices host_slices_keep_running PROPERTIES PASS_REGULAR_EXPRESSION
+  add_test(NAME host_slices_timer COMMAND fluffy_host_slices --cycles 2000000 --timer)
+  set_tests_properties(host_slices host_slices_keep_running host_slices_timer
+    PROPERTIES PASS_REGULAR_EXPRESSION
     "totals: 1318733 instructions, 2000000 cycles, 36661 reads, 1939 writes, 1939 interrupts, RAM 737d641f")
 
   # Several systems in one program, in turns and on threads of their own.

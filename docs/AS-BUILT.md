@@ -49,6 +49,15 @@ Security extension, the memory a block reads and writes must all be
 the current state's. No core's interpreter changes. The M7 continues to use its interpreter. See
 [performance and build instructions](PERFORMANCE.md#cortex-m4-dynamic-translation).
 
+`fluffy_set_timer` gives a host a callback at a cycle of a run, which
+goes on after it: for the host's own models' next event, which an access
+to one of their registers may move. `System::run` keeps it beside its
+event queue, takes it into each horizon, and calls it before anything
+else in its cycle, so the guest sees what it would if a run had ended
+there and another begun. It may be set from an MMIO callback because
+those run between two of a core's `advance` calls. It does not keep a
+run going once every core is asleep.
+
 `fluffy_get_stats` gives the instructions that ran as translated blocks,
 on all cores, in `translated_instructions`: 0 in a build without
 `FLUFFY_DBT`. A caller built with the shorter `fluffy_stats` gets the
@@ -371,7 +380,7 @@ Both examples run from one suite on the MCXN947 model. CTest also compares
 their serial output against the hardware captures. The shared library uses
 SONAME 1. The static archive includes the core, system and board implementation
 as native objects. The candidate includes experimental Cortex-M7 support
-at C feature level 4 and model level 2. The package CI job builds a
+at C feature level 5 and model level 2. The package CI job builds a
 separate consumer against both targets after extracting the archive.
 
 The [randomized checks](TESTING.md#local-randomized-tests) run together for

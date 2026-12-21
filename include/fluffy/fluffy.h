@@ -39,8 +39,8 @@ extern "C" {
  * custom instructions and the IDAU. Version 3 adds reset-request and fault hooks, system-space
  * access hooks and reads, instruction PC on access/problem reports, MMIO bus faults, per-core
  * options and sliced multi-core execution. Version 4 adds
- * the experimental Cortex-M7 core type. */
-#define FLUFFY_API_VERSION 4u
+ * the experimental Cortex-M7 core type. Version 5 adds the host's timer. */
+#define FLUFFY_API_VERSION 5u
 
 typedef struct fluffy_system fluffy_system;
 
@@ -427,6 +427,20 @@ typedef enum fluffy_stop_reason {
 FLUFFY_API int fluffy_run(fluffy_system* f, const fluffy_run_options* options, uint32_t* reason);
 /* From a callback: ends the run once the current instruction or access is done. */
 FLUFFY_API int fluffy_stop(fluffy_system* f);
+
+/* Version 5: the host's timer, for its own models' next event. `timer` is called once, when
+ * the system reaches `cycle`, and before anything else in that cycle, as if a run had ended
+ * there and another begun; but the run goes on. There is one timer: setting it again moves
+ * it, and a null `timer` cancels it. A cycle that has passed means the present one, or the
+ * next in the timer's own callback. A run
+ * still ends with FLUFFY_STOP_ASLEEP when every core is asleep: the timer stays set, and the
+ * host knows when it is due. With several cores, one that is ahead of the core whose access sets the timer sees a
+ * cycle nearer than that late. It outlasts the run, and a reset. Set it between runs, in an MMIO callback or in the
+ * timer's own; elsewhere in a run a core may already be past the cycle, so it is
+ * FLUFFY_ERROR_STATE. */
+typedef void (*fluffy_timer_fn)(fluffy_system* f, void* user);
+FLUFFY_API int fluffy_set_timer(fluffy_system* f, uint64_t cycle, fluffy_timer_fn timer,
+                                void* user);
 
 typedef struct fluffy_stats {
   uint32_t size;

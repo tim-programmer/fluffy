@@ -182,6 +182,142 @@ static void check_sleep_clock(void) {
   }
 }
 
+/* The host's timer: an interrupt raised by it, set in a register's callback `delay` cycles
+ * after the access, reaches the handler at the same cycle as one raised between two runs,
+ * the first stopped at that access and the second given `delay` cycles. */
+typedef struct timed {
+  uint32_t reads;
+  uint64_t delay; /* From the 20th read. */
+  int use_timer;
+  int moves; /* The timer is set for later and then cancelled, before it is set for `due`. */
+  uint64_t due, called, written;
+  uint32_t calls;
+} timed;
+
+static void on_timer(fluffy_system* f, void* user) {
+  timed* t = user;
+  ++t->calls;
+  t->called = stats(f).cycles;
+  OK(fluffy_irq_set(f, 0, 0, 1));
+}
+
+static uint32_t timed_read(fluffy_system* f, uint32_t offset, uint32_t bytes, void* user) {
+  timed* t = user;
+  (void)offset;
+  (void)bytes;
+  if (++t->reads != 20) return 0;
+  t->due = stats(f).cycles + t->delay;
+  if (!t->use_timer) {
+    OK(fluffy_stop(f));
+    return 0;
+  }
+  if (t->moves) {
+    OK(fluffy_set_timer(f, t->due + 100, on_timer, t));
+    OK(fluffy_set_timer(f, 0, NULL, NULL));
+  }
+  OK(fluffy_set_timer(f, t->due, on_timer, t));
+  return 0;
+}
+
+static void timed_write(fluffy_system* f, uint32_t offset, uint32_t bytes, uint32_t value,
+                        void* user) {
+  (void)offset;
+  (void)bytes;
+  (void)value;
+  ((timed*)user)->written = stats(f).cycles;
+  OK(fluffy_stop(f));
+}
+
+static void set_timer_in_code_hook(fluffy_system* f, uint32_t core, uint32_t address, void* user) {
+  (void)core;
+  (void)address;
+  *(int*)user = fluffy_set_timer(f, 0, on_timer, NULL);
+}
+
+static fluffy_stats run_timed(timed* t) {
+  fluffy_options options = {0};
+  options.size = sizeof options;
+  options.core_type = FLUFFY_CORTEX_M0PLUS;
+  fluffy_system* f = NULL;
+  OK(fluffy_open(&options, &f));
+  if (!f) exit(1);
+  OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+  OK(fluffy_mem_map(f, kRam, 0x1000, FLUFFY_PERM_ALL));
+  OK(fluffy_mmio_map(f, kDevice, 0x1000, timed_read, t, timed_write, t));
+  const uint32_t vectors[17] = {[0] = kRam + 0x1000, [1] = 0x101, [16] = 0x901};
+  /* str r1,[r0] (NVIC ISER); loop: ldr r3,[r2]; adds r4,#1; push {r3-r6}; adds r4,#1;
+   * pop {r3-r6}; adds r4,#1; b loop */
+  const uint16_t program[] = {0x6001, 0x6813, 0x3401, 0xB478, 0x3401, 0xBC78, 0x3401, 0xE7F8};
+  const uint16_t handler[] = {0x6011, 0xE7FE}; /* str r1,[r2]; b . */
+  OK(fluffy_mem_write(f, kFlash, vectors, sizeof vectors));
+  OK(fluffy_mem_write(f, 0x100, program, sizeof program));
+  OK(fluffy_mem_write(f, 0x900, handler, sizeof handler));
+  OK(fluffy_reset(f));
+  OK(fluffy_reg_write(f, 0, FLUFFY_REG_R0, 0xE000E100u));
+  OK(fluffy_reg_write(f, 0, FLUFFY_REG_R0 + 1, 1));
+  OK(fluffy_reg_write(f, 0, FLUFFY_REG_R0 + 2, kDevice));
+  CHECK(run(f, 10000, 0, 0) == FLUFFY_STOP_REQUESTED);
+  if (!t->use_timer) {
+    if (t->delay != 0) CHECK(run(f, t->delay, 0, 0) == FLUFFY_STOP_CYCLES);
+    CHECK(stats(f).cycles == t->due);
+    OK(fluffy_irq_set(f, 0, 0, 1));
+    CHECK(run(f, 10000, 0, 0) == FLUFFY_STOP_REQUESTED);
+  }
+  const fluffy_stats s = stats(f);
+  fluffy_close(f);
+  return s;
+}
+
+static void check_timer(void) {
+  for (uint64_t delay = 0; delay < 60; ++delay) {
+    timed between = {.delay = delay};
+    const fluffy_stats expected = run_timed(&between);
+    for (int moves = 0; moves < 2; ++moves) {
+      timed t = {.delay = delay, .use_timer = 1, .moves = moves};
+      const fluffy_stats s = run_timed(&t);
+      CHECK(t.calls == 1 && t.called == t.due && t.due == between.due);
+      CHECK(t.written == between.written && t.reads == between.reads);
+      CHECK(s.cycles == expected.cycles && s.instructions == expected.instructions);
+    }
+  }
+
+  /* Between runs, and past a reset. */
+  device d = {0};
+  fluffy_system* f = open_system(&d);
+  timed t = {0};
+  OK(fluffy_mem_write(f, kFlash + 0x40, (const uint16_t[]){0xE7FE, 0xBF30}, 4)); /* b .; wfi */
+  OK(fluffy_reset(f));
+  const uint64_t due = stats(f).cycles + 500;
+  OK(fluffy_set_timer(f, due, on_timer, &t));
+  CHECK(run(f, 100, 0, 0) == FLUFFY_STOP_CYCLES && t.calls == 0);
+  OK(fluffy_reset(f));
+  CHECK(run(f, 10000, 0, 0) == FLUFFY_STOP_CYCLES);
+  CHECK(t.calls == 1 && t.called == due);
+  /* Set for a cycle that has passed, it is called at once; cancelled, never. */
+  const uint64_t now = stats(f).cycles;
+  OK(fluffy_set_timer(f, 1, on_timer, &t));
+  CHECK(run(f, 100, 0, 0) == FLUFFY_STOP_CYCLES && t.calls == 2 && t.called == now);
+  OK(fluffy_set_timer(f, now + 150, on_timer, &t));
+  OK(fluffy_set_timer(f, 0, NULL, NULL));
+  CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_CYCLES && t.calls == 2);
+  /* It does not keep a run going when the core is asleep, and stays set. */
+  OK(fluffy_reg_write(f, 0, FLUFFY_REG_PC, kFlash + 0x42));
+  const uint64_t later = stats(f).cycles + 500;
+  OK(fluffy_set_timer(f, later, on_timer, &t));
+  CHECK(run(f, 10000, 0, 0) == FLUFFY_STOP_ASLEEP);
+  CHECK(t.calls == 2 && stats(f).cycles < later);
+  OK(fluffy_reset(f)); /* Which wakes it, to run again. */
+  CHECK(run(f, 10000, 0, 0) == FLUFFY_STOP_CYCLES && t.calls == 3 && t.called == later);
+  /* Not where a core may be past the cycle. */
+  int in_hook = FLUFFY_OK;
+  fluffy_hook hook = 0;
+  OK(fluffy_hook_code(f, kFlash + 0x40, kFlash + 0x42, set_timer_in_code_hook, &in_hook, &hook));
+  OK(fluffy_reset(f));
+  run(f, 100, 0, 0);
+  CHECK(in_hook == FLUFFY_ERROR_STATE && t.calls == 3);
+  fluffy_close(f);
+}
+
 /* --- Hooks --- */
 
 typedef struct counts {
@@ -367,6 +503,7 @@ int main(int argc, char** argv) {
   }
   CHECK(fluffy_version() >= FLUFFY_API_VERSION);
   check_sleep_clock();
+  check_timer();
 
   /* A caller built with a shorter options record cannot set later fields. */
   {

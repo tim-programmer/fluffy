@@ -5,10 +5,11 @@
  * move its next event at any access. Prints the totals, which do not depend on the host,
  * and the speed.
  *
- *   fluffy_host_slices [--keep-running] [--ram ADDRESS] [--period CYCLES] [--events N]
+ *   fluffy_host_slices [--keep-running | --timer] [--ram ADDRESS] [--period CYCLES] [--events N]
  *                      [--body N] [--cycles N]
  *
- * --keep-running: a register function does not stop the run. --ram: where the 16 KiB of RAM
+ * --keep-running: a register function does not stop the run. --timer: one run, with the
+ * host's events in fluffy_set_timer's callback, set again at each access. --ram: where the 16 KiB of RAM
  * starts (default 0x1ffff000, as a Kinetis has it; 0x20000000 for the usual place).
  * --period: cycles between interrupts (default 1031). --events: the host's events in a
  * period, the interrupt among them (default 5). --body: how many times the loop's 13
@@ -27,8 +28,10 @@ enum { kFlash = 65536, kRam = 16384, kCode = 0x100, kHandler = 0x200, kLiterals 
 
 typedef struct host {
   fluffy_system* f;
-  int keep_running;
+  int keep_running, timer;
   uint64_t reads, writes;
+  /* Events are due at whole parts of the period, the interrupt's at its end. */
+  uint64_t start, period, events, event, interrupts;
 } host;
 
 static void fail(const char* what, fluffy_system* f) {
@@ -42,13 +45,40 @@ static uint64_t cycles_now(host* h) {
   return stats.cycles;
 }
 
+static uint64_t next_event(const host* h) {
+  return h->start + (h->event + 1) * h->period / h->events;
+}
+
+static void run_event(host* h) {
+  if (++h->event % h->events != 0) return;
+  if (fluffy_irq_set(h->f, 0, 0, 1) != FLUFFY_OK) fail("fluffy_irq_set", h->f);
+  ++h->interrupts;
+}
+
+static void on_timer(fluffy_system* f, void* user) {
+  host* h = user;
+  run_event(h);
+  if (fluffy_set_timer(f, next_event(h), on_timer, h) != FLUFFY_OK) fail("fluffy_set_timer", f);
+}
+
+/* At each access: the host's next event may have moved. */
+static void after_access(host* h) {
+  if (h->timer) {
+    if (fluffy_set_timer(h->f, next_event(h), on_timer, h) != FLUFFY_OK)
+      fail("fluffy_set_timer", h->f);
+  } else if (!h->keep_running) {
+    fluffy_stop(h->f);
+  }
+}
+
 static uint32_t on_read(fluffy_system* f, uint32_t offset, uint32_t bytes, void* user) {
   host* h = user;
+  (void)f;
   (void)offset;
   (void)bytes;
   (void)cycles_now(h); /* A host's model asks the time. */
   ++h->reads;
-  if (!h->keep_running) fluffy_stop(f);
+  after_access(h);
   return 0;
 }
 
@@ -60,7 +90,7 @@ static void on_write(fluffy_system* f, uint32_t offset, uint32_t bytes, uint32_t
   (void)cycles_now(h);
   ++h->writes;
   if (offset == 16 && fluffy_irq_set(f, 0, 0, 0) != FLUFFY_OK) fail("fluffy_irq_set", f);
-  if (!h->keep_running) fluffy_stop(f);
+  after_access(h);
 }
 
 /* Thumb instructions, as far as the program needs them. */
@@ -90,6 +120,10 @@ int main(int argc, char** argv) {
     const char* value = i + 1 < argc ? argv[i + 1] : "0";
     if (strcmp(argv[i], "--keep-running") == 0) {
       h.keep_running = 1;
+      continue;
+    }
+    if (strcmp(argv[i], "--timer") == 0) {
+      h.timer = 1;
       continue;
     }
     if (strcmp(argv[i], "--ram") == 0) {
@@ -189,17 +223,18 @@ int main(int argc, char** argv) {
 
   struct timespec began, ended;
   timespec_get(&began, TIME_UTC);
-  uint64_t runs = 0, interrupts = 0, event = 0;
+  uint64_t runs = 0;
   const uint64_t start = cycles_now(&h);
+  h.start = start;
+  h.period = period;
+  h.events = events;
+  if (h.timer && fluffy_set_timer(h.f, next_event(&h), on_timer, &h) != FLUFFY_OK)
+    fail("fluffy_set_timer", h.f);
   uint64_t now = start;
   while (now - start < total) {
-    /* The host's events are due at whole parts of the period, the interrupt's at its end. */
-    const uint64_t next = start + (event + 1) * period / events;
+    const uint64_t next = h.timer ? start + total : next_event(&h);
     if (now >= next) {
-      if (++event % events == 0) {
-        if (fluffy_irq_set(h.f, 0, 0, 1) != FLUFFY_OK) fail("fluffy_irq_set", h.f);
-        ++interrupts;
-      }
+      run_event(&h);
       continue;
     }
     fluffy_run_options run = {.size = sizeof run};
@@ -219,7 +254,7 @@ int main(int argc, char** argv) {
                          (double)(ended.tv_nsec - began.tv_nsec) / 1e9;
   printf("totals: %" PRIu64 " instructions, %" PRIu64 " cycles, %" PRIu64 " reads, %" PRIu64
          " writes, %" PRIu64 " interrupts, RAM %08" PRIx32 "\n",
-         stats.instructions, stats.cycles - start, h.reads, h.writes, interrupts, digest);
+         stats.instructions, stats.cycles - start, h.reads, h.writes, h.interrupts, digest);
   printf("host: %" PRIu64 " runs of %.1f instructions, %" PRIu64 " translated, %.3f s, %.1f MIPS, "
          "%.0f ns a run\n",
          runs, (double)stats.instructions / (double)runs, stats.translated_instructions, seconds,
