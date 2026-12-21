@@ -93,6 +93,7 @@ struct Profile {
   bool last_native = false;
   std::uint32_t last_page = 0;
   ~Profile();
+  void print() const;  // To stderr, as at exit.
 };
 extern Profile profile;
 #define FLUFFY_DBT_COUNT(x) (++::fluffy::dbt::profile.x)

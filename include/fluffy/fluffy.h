@@ -437,6 +437,10 @@ typedef struct fluffy_stats {
   uint64_t translated_instructions;
 } fluffy_stats;
 FLUFFY_API int fluffy_get_stats(const fluffy_system* f, fluffy_stats* stats);
+/* In a FLUFFY_DBT_PROFILE build, prints the translator's counters so far to stderr, as the
+   process's exit does: totals for the process, for a program that does not end by itself.
+   Does nothing in any other build. */
+FLUFFY_API void fluffy_dbt_profile_print(void);
 
 /* --- Peripherals --- */
 

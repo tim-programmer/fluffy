@@ -212,7 +212,9 @@ bool conditional(Kind kind) {
 
 #ifdef FLUFFY_DBT_PROFILE
 Profile profile;
-Profile::~Profile() {
+Profile::~Profile() { print(); }
+
+void Profile::print() const {
   const auto line = [](const char* name, std::uint64_t value) {
     std::fprintf(stderr, "dbt %s %llu\n", name, static_cast<unsigned long long>(value));
   };

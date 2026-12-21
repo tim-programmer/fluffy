@@ -17,6 +17,9 @@
 
 #include "board/board.hpp"
 #include "board/callback_coprocessor.hpp"
+#ifdef FLUFFY_DBT_PROFILE
+#include "core/dbt.hpp"
+#endif
 #include "system/callback_device.hpp"
 
 namespace {
@@ -1053,6 +1056,12 @@ int fluffy_get_stats(const fluffy_system* f, fluffy_stats* stats) {
 #endif
   }
   return copy_out(out, stats) ? FLUFFY_OK : FLUFFY_ERROR_ARGUMENT;
+}
+
+void fluffy_dbt_profile_print(void) {
+#ifdef FLUFFY_DBT_PROFILE
+  fluffy::dbt::profile.print();
+#endif
 }
 
 int fluffy_irq_set(fluffy_system* f, uint32_t core, uint32_t irq, int level) {

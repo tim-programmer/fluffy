@@ -851,7 +851,9 @@ the independent code replacement check.
 
 The `FLUFFY_DBT_PROFILE` CMake setting adds counters to a DBT build and
 prints them at exit. It also writes `/tmp/perf-PID.map` so that perf can
-name generated code. It is for profiling only and slows execution.
+name generated code. It is for profiling only and slows execution. A
+program that embeds Fluffy and does not end by itself calls
+`fluffy_dbt_profile_print` for the counters so far.
 
 ```sh
 cmake --preset gcc -B build/dbt-profile -DFLUFFY_DBT=ON -DFLUFFY_DBT_PROFILE=ON

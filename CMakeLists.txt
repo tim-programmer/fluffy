@@ -58,6 +58,8 @@ if(FLUFFY_DBT)
   target_compile_definitions(fluffy_core PUBLIC FLUFFY_DBT)
   target_sources(fluffy_core PRIVATE src/core/dbt.cpp src/core/dbt_x64.cpp)
   if(FLUFFY_DBT_PROFILE)
+    # The static C library compiles the layers' sources again, with fluffy_options' definitions.
+    target_compile_definitions(fluffy_options INTERFACE FLUFFY_DBT_PROFILE)
     target_compile_definitions(fluffy_core PUBLIC FLUFFY_DBT_PROFILE)
   endif()
 endif()
