@@ -37,7 +37,10 @@ does not. The M0+
 uses the same engine for its 16-bit instructions, with its own timing:
 each instruction takes its own cycles, a load or store two, and nothing
 overlaps the instruction after it, so a link between two blocks adds no
-cycles. The M33 uses it too, with or without the Security extension,
+cycles. Its blocks load and store through any direct window below
+0xe0000000, since it has no bit-band alias and times every region
+alike: a Kinetis has RAM from 0x1ffff000. The others' stay in
+0x20000000–0x21ffffff. The M33 uses it too, with or without the Security extension,
 for register operations and single loads and stores. A block follows
 the M33's timing: a wait for a late result, what may overlap a load or
 store, and the cycles a 16-bit branch saves after an instruction issued

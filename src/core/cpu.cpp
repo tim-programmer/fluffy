@@ -2188,6 +2188,14 @@ template <dbt::Core C>
   constexpr bool M4 = C == dbt::Core::M4;
   constexpr bool M33 = C == dbt::Core::M33;
   static_assert(dbt::kM33Alone == kM33Alone && dbt::kM33Flags == kM33Flags);
+  // Where a block's loads and stores may be. The Cortex-M0+ has no bit-band alias and
+  // times every region alike, so any direct window below the core's own registers will
+  // do: a Kinetis has RAM from 0x1fff'f000. The others' stay in SRAM below the alias.
+  const auto native_data = [](const DirectWindow& window) {
+    const std::uint64_t end = std::uint64_t{window.base} + window.size;
+    if constexpr (C == dbt::Core::M0Plus) return end <= 0xe000'0000U;
+    return window.base >= 0x2000'0000U && end <= 0x2200'0000U;
+  };
   if constexpr (M33) {
     // m33_interrupt_before decides how a fresh PendSV interrupts. A block of two whose
     // first instruction is at an odd branch target ends in a branch timed otherwise.
@@ -2233,12 +2241,11 @@ template <dbt::Core C>
   if (block.words) {
     // Let access_v7 handle a load or store pipelined with the one before the
     // block, watchpoints, wait states, faults and unaligned addresses. Native
-    // accesses are aligned and in one window of SRAM below the bit-band alias.
+    // accesses are aligned and in one window that native_data allows.
     bool ok = direct_data_ && !watching_ && m4_pending_ == 0;
     if (ok) {
       w = window(block.accesses[0].word.address(regs_.data()));
-      ok = w && !w->wait_states && w->base >= 0x2000'0000U &&
-           w->base + w->size <= 0x2200'0000U && (w->readable || !block.loads) &&
+      ok = w && !w->wait_states && native_data(*w) && (w->readable || !block.loads) &&
            (w->writable || !block.stores);
       // With the Security extension, all of the window must be the current state's.
       if constexpr (M33) ok = ok && data_known(w->base) && data_known(static_cast<Addr>(w->base + (w->size - 1)));
@@ -2292,8 +2299,8 @@ template <dbt::Core C>
   flags.budget =
       linkable ? static_cast<std::int32_t>(std::min<Cycle>(deadline - t_, 1U << 30)) - 4 : -1;
   const DirectWindow& sram = windows_[1];
-  if (direct_data_ && !watching_ && sram.data != nullptr && sram.base >= 0x2000'0000U &&
-      sram.base + sram.size <= 0x2200'0000U && sram.size >= 4 && sram.wait_states == 0 &&
+  if (direct_data_ && !watching_ && sram.data != nullptr && native_data(sram) &&
+      sram.size >= 4 && sram.wait_states == 0 &&
       sram.readable && sram.writable && sram.bank_mask == 0 && sram.arbiters[0].free_at <= t_ &&
       (!M33 || (data_known(sram.base) &&
                 data_known(static_cast<Addr>(sram.base + (sram.size - 1)))))) {

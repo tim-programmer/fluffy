@@ -1465,6 +1465,26 @@ that a host that refuses executable mappings would have stopped the
 process at the first block where it used to interpret; it interprets
 again.
 
+### Cortex-M0+ memory outside the SRAM region
+
+A block's loads and stores had to be in one window inside
+0x20000000–0x21ffffff, which keeps the M4's bit-band alias and its
+other regions' timing out of generated code. The M0+ has neither, and
+a Kinetis has a quarter of its RAM below 0x20000000 in one region
+with the rest. Its blocks now use any direct window below 0xe0000000.
+
+Host-slices, whose RAM is at 0x1ffff000, now translates 105.2 million
+of its 131.9 million instructions, from 6.1 million, and takes 2.654 s
+against 6.243 s; the interpreter build takes 2.695 s. With `--ram
+0x20000000` nothing changes. In the simulator 78.6 % of the base
+card's instructions run translated, from 53 %, and blocks refused for
+their memory fall from 101 million in 17 s to 15.8 million. Its meter
+is 0.722 times real time against 0.730, within its runs' spread: the
+next two steps are what this one uncovers.
+
+Checks: the narrow-loop unit test runs from 0x1ffff000 on the M0+ too,
+at every cycle limit against the traced interpreter.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661
