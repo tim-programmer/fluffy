@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core/cpu.hpp"
+#include "system/callback_device.hpp"
 #include "system/system.hpp"
 
 namespace fluffy {
@@ -306,6 +307,89 @@ TEST(Dbt, CodeMemoryPacksCodeIntoMappings) {
   EXPECT_FALSE(memory.open(&elsewhere));
   memory.clear();
   EXPECT_EQ(memory.mappings(), 0u);
+}
+
+TEST(Dbt, GivenUpBlockIsLeftToTheInterpreter) {
+  unsigned budget = 2;
+  dbt::Page page(budget);
+  dbt::Page::Ops ops{};
+  ops[0] = {OpKind::AddImm, 0, 0, 0, 1};
+  ops[1] = {OpKind::BCond, 0, 0, 0, 6};
+  ops[4] = ops[0];
+  ops[5] = ops[1];
+  const dbt::Block* block = nullptr;
+  for (int n = 0; n < 8; ++n) block = page.lookup(ops, 0);
+  ASSERT_NE(block, nullptr);
+  page.give_up(*block);
+  for (int n = 0; n < 16; ++n) EXPECT_EQ(page.lookup(ops, 0), nullptr);
+  EXPECT_EQ(budget, 1u);  // The block is kept, for blocks linked to it.
+  for (int n = 0; n < 8; ++n) block = page.lookup(ops, 4);
+  EXPECT_NE(block, nullptr);
+}
+
+// A loop that reads a device's register between its loads and stores: the blocks that hold
+// that read are refused each time and then given up, and the run is the interpreter's at
+// every limit.
+TEST(Dbt, LoopWithDeviceRegisterMatchesTracedInterpreterAtEveryLimit) {
+  constexpr Addr base = 0x2000'0000, device = 0x4000'0000;
+  constexpr std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};
+  // LDR r5,=data; LDR r4,=device; MOVS r0,#0; MOVS r1,#40
+  // loop: ADDS r0,#1; LDR r2,[r5]; ADDS r2,r2,r0; STR r2,[r5]; LDR r3,[r4]; ADDS r2,r2,r3;
+  // STR r2,[r5,#4]; CMP r0,r1; BNE loop; WFI
+  constexpr std::array<std::uint16_t, 14> code{0x4d06, 0x4c07, 0x2000, 0x2128, 0x3001,
+                                               0x682a, 0x1812, 0x602a, 0x6823, 0x18d2,
+                                               0x606a, 0x4288, 0xd1f6, 0xbf30};
+  constexpr std::array<std::uint32_t, 2> literals{base + 0x800, device};
+  std::vector<std::uint8_t> image(4096);
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 256, code.data(), sizeof code);
+  std::memcpy(image.data() + 256 + sizeof code, literals.data(), sizeof literals);
+  struct State {
+    StopReason reason;
+    Cycle cycle;
+    std::uint32_t xpsr;
+    std::array<std::uint32_t, 13> regs;
+    std::vector<std::uint8_t> data;
+    std::uint64_t reads, translated;
+    bool operator==(const State& other) const {
+      return reason == other.reason && cycle == other.cycle && xpsr == other.xpsr &&
+             regs == other.regs && data == other.data && reads == other.reads;
+    }
+  };
+  const auto run = [&](bool trace, Cycle limit) {
+    std::uint64_t reads = 0;
+    Cpu cpu({.type = CoreType::CortexM0Plus, .vector_table = base});
+    System system;
+    const auto port = system.add_master(cpu);
+    system.map(port, base, 4096, system.add_device<Memory>(4096));
+    system.map(port, device, 4096,
+               system.add_device<CallbackDevice>(
+                   [&](std::uint64_t, unsigned) { return 3 * ++reads; }, nullptr));
+    EXPECT_TRUE(system.debug_write(port, base, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+    if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+    State state{system.run(limit), cpu.cycle(), cpu.xpsr(), {}, std::vector<std::uint8_t>(8),
+                0, cpu.translated_instructions()};
+    state.reads = reads;
+    for (unsigned r = 0; r < state.regs.size(); ++r) state.regs[r] = cpu.reg(r);
+    EXPECT_TRUE(system.debug_read(port, base + 0x800, state.data));
+    return state;
+  };
+  const State whole = run(true, 100000);
+  ASSERT_EQ(whole.reason, StopReason::Asleep);
+  EXPECT_EQ(whole.regs[0], 40u);
+  EXPECT_EQ(whole.reads, 40u);
+  EXPECT_EQ(whole.translated, 0u);
+  const State native = run(false, 100000);
+  EXPECT_TRUE(native == whole);
+  // The four instructions after the register's read, in each turn from the eighth.
+  EXPECT_GE(native.translated, 4u * 32);
+  for (Cycle limit = 1; limit < whole.cycle; ++limit) {
+    const State expected = run(true, limit);
+    const State actual = run(false, limit);
+    ASSERT_TRUE(actual == expected) << "limit " << limit << " cycles " << expected.cycle << ' '
+                                    << actual.cycle;
+  }
 }
 
 // More hot loops than the budget of translations: once it is spent every page's blocks are

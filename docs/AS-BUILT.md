@@ -102,7 +102,9 @@ then on is translated again. Unavailable executable mappings and
 unsupported starts fall back to interpretation; if the host refuses to
 make a mapping executable again once blocks are in it, the process
 stops. A failed start is retried only after page
-refresh. Cold code, code hooks, breakpoints and undecoded slots terminate
+refresh. A block refused eight times running because one of its accesses
+is not in memory that a block may use, a device's register mostly, is
+given up in the same way. Cold code, code hooks, breakpoints and undecoded slots terminate
 translation. The interpreter handles other IT blocks, tracing, stepping,
 instruction limits, timed fetches, MPU-enabled execution, the other DSP
 instructions, the rest of floating point and exceptions.

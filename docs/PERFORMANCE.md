@@ -1524,6 +1524,33 @@ between two memories. A review before the tests ran found that a
 range with no window would have replaced a window in the same
 256 MiB; it no longer does.
 
+### Blocks that hold a register access
+
+A block's addresses are checked before it runs, and a block one of
+whose loads or stores is to a device's register is refused, every
+time. The interpreter then runs one instruction, and the block that
+starts at the next instruction holds the same access and is refused in
+turn, up to the access itself: as many refusals as instructions, each
+with its checks, at every poll of a register. That is why the
+translator build was slower than the interpreter on host-slices.
+
+A block refused eight times running for where an access is, not for
+timing or a watchpoint, is now given up: its start is left to the
+interpreter, as one that failed to translate, until the page is
+refreshed.
+
+Host-slices takes 1.738 s translated, from 2.121 s, and 1.478 s with
+`--keep-running`, from 1.846 s; the interpreter build's 2.065 s is
+unchanged. The simulator's base card had 15.8 million blocks refused
+for their memory in 17 s and now has 25,649. Its meter is 0.814 and
+0.879 times real time, from 0.814 and 0.826.
+
+Checks: a unit test runs a loop that reads a device's register
+between its loads and stores at every cycle limit against the traced
+interpreter. No test sees a block given up, since the run is the same
+either way: a fault put in to give up the wrong block passed the
+tests, and shows only as time.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661

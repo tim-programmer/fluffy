@@ -2247,10 +2247,14 @@ template <dbt::Core C>
     // block, watchpoints, wait states, faults and unaligned addresses. Native
     // accesses are aligned and in one window that native_data allows.
     bool ok = direct_data_ && !watching_ && m4_pending_ == 0;
+    // An access is not to memory that a block may use, which no later entry is likely to
+    // change: the block is given up after kRefusals of these running.
+    bool elsewhere = false;
     if (ok) {
       w = window(block.accesses[0].word.address(regs_.data()));
       ok = w && !w->wait_states && native_data(*w) && (w->readable || !block.loads) &&
            (w->writable || !block.stores);
+      elsewhere = !ok;
       // With the Security extension, all of the window must be the current state's.
       if constexpr (M33) ok = ok && data_known(w->base) && data_known(static_cast<Addr>(w->base + (w->size - 1)));
     }
@@ -2262,8 +2266,10 @@ template <dbt::Core C>
       const bool running =
           access.store &&
           page_->current_version == &w->versions[offset / DirectWindow::kPageSize];
-      ok = std::uint64_t{offset} + access.size <= w->size && !(addr & (access.size - 1U)) &&
+      const bool inside = std::uint64_t{offset} + access.size <= w->size;
+      ok = inside && !(addr & (access.size - 1U)) &&
            t_ + access.phase >= w->arbiter(offset).free_at && !(access.guarded && running);
+      elsewhere = !inside;
       // After a store to the code being run, nothing more of it may run.
       linkable = linkable && !running;
       offsets[i] = offset;
@@ -2271,8 +2277,10 @@ template <dbt::Core C>
     }
     if (!ok) {
       FLUFFY_DBT_COUNT(rejected_memory);
+      if (elsewhere && ++block.refused == dbt::Block::kRefusals) page_->native->give_up(block);
       return false;
     }
+    block.refused = 0;
   }
 
 #ifdef FLUFFY_DBT_PROFILE

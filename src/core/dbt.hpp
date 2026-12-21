@@ -221,6 +221,10 @@ struct Block {
   std::uint32_t fp_written = 0;             // A bit for each S register.
   std::array<std::uint8_t, 32> fp_ready{};  // When each new value is ready.
   std::array<Access, kAccesses> accesses;
+  // Times running that the CPU has refused the block because one of its accesses was not to
+  // memory a block may use: a device's register, mostly. At kRefusals the block is given up.
+  static constexpr unsigned kRefusals = 8;
+  mutable std::uint8_t refused = 0;
 #ifdef FLUFFY_DBT_PROFILE
   OpKind stop = OpKind::NotDecoded;  // What ended translation, unless `natural` or full.
   bool natural = false;
@@ -295,6 +299,9 @@ class Page {
   // Releases the page's blocks and forgets its visits and failed starts, as a new page has
   // none. Not while one of its blocks runs.
   void clear();
+  // Leaves the block's start to the interpreter from now on, as one that failed to translate.
+  // Blocks already linked to this one still reach it, and make its checks themselves.
+  void give_up(const Block& block) { entries_[block.index] = kCold; }
 
  private:
   void connect(const Ops& ops, unsigned from, bool taken, const Block& to);
