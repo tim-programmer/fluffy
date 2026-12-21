@@ -433,6 +433,8 @@ typedef struct fluffy_stats {
   uint64_t cycles;
   uint64_t instructions; /* On all cores. */
   uint64_t bus_accesses; /* Made over the bus, not directly to memory. */
+  /* Of `instructions`, those run as translated blocks. 0 in a build without FLUFFY_DBT. */
+  uint64_t translated_instructions;
 } fluffy_stats;
 FLUFFY_API int fluffy_get_stats(const fluffy_system* f, fluffy_stats* stats);
 

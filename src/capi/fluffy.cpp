@@ -1044,9 +1044,13 @@ int fluffy_get_stats(const fluffy_system* f, fluffy_stats* stats) {
   fluffy_stats out{.size = sizeof(fluffy_stats),
                    .cycles = f->board->system().now(),
                    .instructions = 0,
-                   .bus_accesses = f->board->system().bus_accesses()};
+                   .bus_accesses = f->board->system().bus_accesses(),
+                   .translated_instructions = 0};
   for (unsigned core = 0; core < f->board->cores(); ++core) {
     out.instructions += f->board->cpu(core).instructions();
+#ifdef FLUFFY_DBT
+    out.translated_instructions += f->board->cpu(core).translated_instructions();
+#endif
   }
   return copy_out(out, stats) ? FLUFFY_OK : FLUFFY_ERROR_ARGUMENT;
 }

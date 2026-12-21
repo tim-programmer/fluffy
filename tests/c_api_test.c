@@ -5,6 +5,7 @@
  * Usage: c_api_test <board.toml>
  */
 #include <fluffy/fluffy.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -433,6 +434,39 @@ int main(int argc, char** argv) {
     OK(fluffy_reg_write(f, 0, FLUFFY_REG_FPSCR, 0xFFFFFFFFu));
     CHECK(reg(f, FLUFFY_REG_FPSCR) == 0xF7C0009Fu);
     CHECK(fluffy_reg_write(f, 0, FLUFFY_REG_FPSCR + 1, 0) == FLUFFY_ERROR_ARGUMENT);
+    fluffy_close(f);
+  }
+
+  /* The count of instructions run as translated blocks, in a loop that can be translated. */
+  {
+    fluffy_options options;
+    memset(&options, 0, sizeof options);
+    options.size = sizeof options;
+    options.core_type = FLUFFY_CORTEX_M0PLUS;
+    fluffy_system* f = NULL;
+    OK(fluffy_open(&options, &f));
+    OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+    /* movs r0, #0; loop: adds r0, #1; adds r1, r0; b loop */
+    const uint16_t program[] = {0x2000, 0x3001, 0x1809, 0xE7FC};
+    OK(fluffy_mem_write(f, kFlash + 0x40, program, sizeof program));
+    const uint32_t vectors[2] = {kRam, 0x41};
+    OK(fluffy_mem_write(f, kFlash, vectors, sizeof vectors));
+    OK(fluffy_reset(f));
+    CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_CYCLES);
+    const fluffy_stats all = stats(f);
+    CHECK(all.instructions > 600);
+#ifdef FLUFFY_DBT
+    CHECK(all.translated_instructions > 500 && all.translated_instructions < all.instructions);
+#else
+    CHECK(all.translated_instructions == 0);
+#endif
+    /* A caller built before the count was added gets the fields it has. */
+    fluffy_stats old;
+    memset(&old, 0xAA, sizeof old);
+    old.size = (uint32_t)offsetof(fluffy_stats, translated_instructions);
+    OK(fluffy_get_stats(f, &old));
+    CHECK(old.instructions == all.instructions && old.bus_accesses == all.bus_accesses);
+    CHECK(old.translated_instructions == 0xAAAAAAAAAAAAAAAAu);
     fluffy_close(f);
   }
 

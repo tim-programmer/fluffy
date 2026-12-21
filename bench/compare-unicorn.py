@@ -28,7 +28,13 @@ class RunOptions(ct.Structure):
 
 
 class Stats(ct.Structure):
-    _fields_ = [("size", U32), ("cycles", U64), ("instructions", U64), ("bus_accesses", U64)]
+    _fields_ = [
+        ("size", U32),
+        ("cycles", U64),
+        ("instructions", U64),
+        ("bus_accesses", U64),
+        ("translated_instructions", U64),
+    ]
 
 
 def load_image(path, entry):

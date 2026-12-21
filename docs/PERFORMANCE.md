@@ -708,7 +708,9 @@ taskset -c 3 python3 bench/compare-unicorn.py build/gcc/libfluffy.so build/dbt/l
 
 The DBT build adds a line to `--stats` for each M4 core showing the
 number of guest instructions executed in native blocks and the number
-of native word transfers. The boundary
+of native word transfers. A program using the C interface reads the
+first from `fluffy_get_stats`, as `translated_instructions`, for all
+cores together. The boundary
 comparison also replaces a branch with a NOP after 210 cycles without
 installing hooks, so only the host write invalidates the cached code.
 The test with hooks attaches them after 180 cycles to allow translations

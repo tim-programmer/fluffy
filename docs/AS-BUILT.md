@@ -46,6 +46,11 @@ Security extension, the memory a block reads and writes must all be
 the current state's. No core's interpreter changes. The M7 continues to use its interpreter. See
 [performance and build instructions](PERFORMANCE.md#cortex-m4-dynamic-translation).
 
+`fluffy_get_stats` gives the instructions that ran as translated blocks,
+on all cores, in `translated_instructions`: 0 in a build without
+`FLUFFY_DBT`. A caller built with the shorter `fluffy_stats` gets the
+fields it has.
+
 On the eighth visit to a halfword address in the fast M4 path, the CPU
 tries to translate a run of two to sixteen already decoded instructions
 within the current 1 KiB code page. The front end in `src/core/dbt.cpp`
