@@ -819,18 +819,23 @@ TEST(Dbt, LinkedLoopStopsAtBudgetAndChecksStores) {
   EXPECT_EQ(versions[1], 12u);
 }
 
-TEST(Dbt, StoreCannotUseStaleIndex) {
+TEST(Dbt, StoreUsesAnAddressMadeInTheBlock) {
   dbt::Page::Ops ops{};
   ops[0] = {OpKind::AddImm, 1, 1, 0, 4};
   ops[1] = {OpKind::AddImm, 2, 2, 0, 8};
   ops[2] = {OpKind::StoreReg, 0, 1, 4, 2};
+  ops[3] = {OpKind::Eor, 2, 2, 0, 0};  // No longer the register at entry plus a constant.
+  ops[4] = {OpKind::StoreReg, 0, 1, 4, 2};
   unsigned budget = 1;
   dbt::Page page(budget);
   const dbt::Block* block = nullptr;
   for (unsigned i = 0; i < 16; ++i) block = page.lookup(ops, 0);
   ASSERT_NE(block, nullptr);
-  EXPECT_EQ(block->count, 2u);
-  EXPECT_EQ(block->words, 0u);
+  // The address in terms of the registers at entry: r1 + 4 + r2 + 8.
+  EXPECT_EQ(block->count, 4u);
+  ASSERT_EQ(block->words, 1u);
+  const std::array<std::uint32_t, 16> regs{0, 0x100, 0x20};
+  EXPECT_EQ(block->accesses[0].word.address(regs.data()), 0x12cu);
 }
 }  // namespace
 }  // namespace fluffy

@@ -1225,10 +1225,11 @@ and 253,437,245 cycles for the guest.
 
 The M4 mixed ELF is unchanged by these: 0.870B host cycles.
 
-What still ends M0+ blocks, by the profile: a load whose base or index
+What then ended M0+ blocks, by the profile: a load whose base or index
 register was written earlier in the block (`MOVS r2,#12; LDRSH
 r5,[r4,r2]` is how Armv6-M reaches most signed loads), literal loads,
-`PUSH`, `POP`, `BL` and `BX`. These are item 2 below.
+`PUSH`, `POP`, `BL` and `BX`. "Addresses made in a block, literals and
+BL" below takes the first, the literals and `BL`.
 
 Checks: a unit test runs an M0+ loop at every cycle limit against the
 traced interpreter, and `compare-m4-boundaries.py` runs `m0_loop.s` at
@@ -1245,11 +1246,11 @@ issued alone takes one cycle and not two. A `B<cond>` there takes none
 when it is not taken, and when taken one cycle, or two if the
 instruction before set the flags. So a block records how many cycles
 its taken branch adds, from 0 to 2, and how its last instruction issued
-for the CPU to carry to the next block. Blocks are not linked in
-generated code: the CPU applies that state between them.
+for the CPU to carry to the next block. At first blocks were not
+linked in generated code: the CPU applied that state between them.
 
-Not yet in M33 blocks: loads and stores, IT blocks, `NOP`, `MULS` and
-floating point. A block of two instructions entered at a branch target
+Not in M33 blocks at this step: loads and stores, IT blocks, `NOP`,
+`MULS` and floating point. A block of two instructions entered at a branch target
 on an odd halfword is interpreted, and so is everything while a fresh
 PendSV is waiting, where the interpreter's entry timing is special.
 Cores with the Security extension run blocks too: a block touches
@@ -1265,14 +1266,82 @@ runs, busy host:
 | Interpreter | 6.661B | 30.351B |
 | Register-only blocks | 5.371B | 22.379B |
 
-The profile's next step for the M33 is loads and stores, which lead the
-interpreted instructions, with the M33's rule for what may overlap
-one. A core with the Security extension must then check attribution
-for the block's window. Linking follows.
+Loads and stores came next, with the M33's rule for what overlaps
+one: a register operation runs in the data phase of a store, and of a
+load whose result it does not read. A branch straight after a load or
+store is left to the interpreter. A core with the Security extension
+runs such a block only when all of the SRAM window is the current
+state's. Then links, whose edge adds what `m33_before` would: a cycle
+for a late result read at once or a 32-bit instruction at an odd
+target, a cycle less after a store or an unread load.
+
+| M33 mixed ELF | Host cycles | Host instructions | CLI MIPS |
+|---------------|-------------|-------------------|----------|
+| Interpreter | 6.665B | 30.351B | 72 |
+| Register-only blocks | 5.360B | 22.379B | 91 |
+| With loads and stores | 3.412B | 13.632B | 110 |
+| Linked | 1.705B | 6.012B | 287 |
+
+The first two rows are from the idle-host run below, the others from
+a busy host. What the M33 still interprets is led by `B<cond>` after a
+load or store and by IT blocks.
 
 Checks: the narrow-loop unit test runs on the M33 without the Security
-extension, and `compare-m4-boundaries.py` runs five of the M4 loops on
-an M33 with it, at every cycle limit with an interrupt.
+extension, and `compare-m4-boundaries.py` runs five of the M4 loops
+and the M0+ loop on an M33 with it, at every cycle limit with an
+interrupt.
+
+### Addresses made in a block, literals and BL
+
+A block's addresses are checked before it runs, so until now a load
+or store whose base or index had been written in the block ended it.
+The block compiler now follows each register as a register at entry
+plus a constant, or a constant, and resolves an address through that.
+`MOVS r2,#12; LDRSH r5,[r4,r2]` becomes a load at `r4 + 12`, and a
+pointer stepped by `ADDS r3,#2` still gives known addresses.
+
+A literal load is a constant taken from the code page when the block
+is made, timed as the load it is. That makes the pointer it loads a
+constant too, so `LDR r3,=var; LDR r2,[r3]` is one block with a fixed
+address. `BL` ends a block like `B`, after a move to LR. `ADD` and
+`SUB` of SP by an immediate are translated on the M0+ and M4.
+
+Lowest of five runs. All totals are unchanged.
+
+| Mixed ELF, host cycles | Before | Addresses | Literals, BL, SP |
+|------------------------|--------|-----------|------------------|
+| M0+ | 2.483B | 1.840B | 1.587B |
+| M4 | 0.876B | 0.879B | 0.880B |
+| M33, linked | | 1.705B | 1.683B |
+
+The M0+ CLI reports 423 MIPS, from 293. It now interprets 3.5M of its
+197.8M instructions: `PUSH`, `POP`, `POP {pc}` and `STM`. The M4
+interprets 1.4M of 131.9M: `BX`, `PUSH` and `POP`, and `BL` where it
+would start a block. The M33 interprets 6.2M of 132.8M.
+
+Checks: `m0_loop.s` has each new form and runs on all three cores at
+every cycle limit. A review found two faults before the tests ran: a
+block ending in `BL` could start it within three cycles of an
+interrupt on the M4 and M33, where the interpreter takes the interrupt
+first; and a literal in banked memory was checked against the wrong
+bank, so literals now need single-bank code memory.
+
+### Idle-host confirmation
+
+With nothing else running (load average 0.05), seven runs each, median
+MIPS, before the three steps above:
+
+| Workload | Interpreter | Translator | Unicorn |
+|----------|-------------|------------|---------|
+| Mixed | 100.9 | 590.9 | 366.4 |
+| ALU | 106.5 | 2058.8 | 1466.3 |
+| Memory | 112.2 | 1414.1 | 255.7 |
+| DSP | 122.3 | 1714.1 | 684.4 |
+| FP | 35.1 | 212.1 | 252.9 |
+
+The mixed workload is at nearly three times the 200 MIPS target with
+identical instruction counts, cycle totals, return value and RAM
+digest. Floating point is the one workload behind Unicorn.
 
 ### M16 future experiments and speed targets
 
@@ -1280,28 +1349,28 @@ Reaching 200 MIPS on the mixed workload means running its 131,882,661
 instructions in 0.659 seconds. The sections above record the steps taken:
 the exit profile, all branch conditions, the successor loop, loads and
 stores inside blocks, multiplies, IT blocks and shifts, and linked
-blocks. Mixed now measures above the target on a busy host. Use the
-following order until a profile suggests a better one.
+blocks. Mixed measures 591 MIPS on an idle host. Use the following
+order until a profile suggests a better one.
 
 1. **Link blocks with floating point.** Check the host flags and results
    in generated code, so an FP loop need not return to the CPU on every
    pass. Then the instructions around the arithmetic: VLDR, VSTR, VMOV,
    and VMLA and VFMA with their longer timing.
-2. **Remaining coverage, by the profile.** Candidates are an IT block at
-   the start of a block, a conditional branch alone in a block, literal
-   loads, BL and BX, and loads whose base was written earlier in the
-   block. Byte and halfword transfers and the halfword DSP multiplies are
+2. **Remaining coverage, by the profile.** Candidates are `PUSH`, `POP`
+   and `STM`, which lead what the M0+ interprets; `BX` and `POP {pc}`,
+   which need a block that ends in an indirect branch and the checks
+   for an exception return; on the M33, `B<cond>` after a load or
+   store, IT blocks and `MULS`; an IT block at the start of a block;
+   and a conditional branch alone in a block. Byte and halfword transfers and the halfword DSP multiplies are
    done. Other saturating DSP forms need Q and GE tests against the
    interpreter.
-3. **Confirm on an idle host.** Every table since the first translator
-   was measured with other jobs running. Repeat the five-workload table
-   and the DSP comparison on an idle host before declaring the target
-   met.
+3. **MPU and Security extension use on the M33.** With the MPU on,
+   everything is interpreted. Profile firmware that uses either before
+   choosing what to translate.
 4. **Allocator and code cache only on evidence.** The last allocator
    trial was within noise. Each block has its own 4 KiB mapping; move to
    one arena per CPU only if iTLB misses or mapping calls show in a
    profile.
-5. **MPU-enabled code** is still interpreted.
 
 Two alternatives were considered and set aside. An LLVM ORC JIT would
 compile each block in about a millisecond against microseconds now, for

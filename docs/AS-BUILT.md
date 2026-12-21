@@ -33,12 +33,13 @@ in the CLI and libraries on Linux x86-64. It defaults to off. The M0+
 uses the same engine for its 16-bit instructions, with its own timing:
 each instruction takes its own cycles, a load or store two, and nothing
 overlaps the instruction after it, so a link between two blocks adds no
-cycles. The M33 uses it for blocks of register operations only, with or
-without the Security extension. A block follows the M33's timing: a
-wait for a late result, and the cycles a 16-bit branch saves after an
-instruction issued alone. M33 blocks are not linked, and the CPU
-carries the issue state from one to the next. No core's interpreter
-changes. The M7 continues to use its interpreter. See
+cycles. The M33 uses it too, with or without the Security extension,
+for register operations and single loads and stores. A block follows
+the M33's timing: a wait for a late result, what may overlap a load or
+store, and the cycles a 16-bit branch saves after an instruction issued
+alone. A link between M33 blocks carries the same rules. With the
+Security extension, the memory a block reads and writes must all be
+the current state's. No core's interpreter changes. The M7 continues to use its interpreter. See
 [performance and build instructions](PERFORMANCE.md#cortex-m4-dynamic-translation).
 
 On the eighth visit to a halfword address in the fast M4 path, the CPU
@@ -90,10 +91,22 @@ instructions, the rest of floating point and exceptions.
 A block can hold up to four single loads and stores, anywhere in it.
 They can be bytes, halfwords or words, with sign extension, an immediate
 offset, a shifted register index, or immediate writeback before or after
-the access. Each address must come from registers as they are at block
-entry, so an access whose base or index was written earlier in the block
-starts a new block. PC, SP, privilege overrides and writeback to the
+the access. Each address is checked before the block runs, so it must
+be known then: the block follows each register as a register at entry
+plus a constant, or a constant, through immediate moves, register
+moves, immediate adds and subtracts, and writeback. An access whose
+base or index is anything else starts a new block. SP can be the base
+of an immediate offset. PC, privilege overrides and writeback to the
 loaded or stored register are excluded.
+
+A literal load becomes a constant, read from the page when the block
+is made: a write to the page discards its blocks. The literal must be
+in the block's own page. The CPU checks before such a block that the
+code's memory could be read at once, and no link leads to one. A load
+through a pointer that came from a literal has a constant address. `BL`
+ends a block as `B` does, after setting LR. `ADD` and `SUB` of SP by an
+immediate are translated on the M0+ and M4, where there is no stack
+limit to check.
 
 At entry the CPU resolves every address using the current registers.
 Only aligned transfers that all fall in one direct data window inside

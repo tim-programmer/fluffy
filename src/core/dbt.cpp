@@ -31,7 +31,8 @@ std::optional<Single> single(const Op& op) {
   Single s;
   auto& access = s.access;
   access.size = op.c & 7;
-  // SP is as good a base as any for an offset: no operation `lower` gives writes it.
+  // SP is as good a base as any for an offset: where a block adjusts it, the block knows
+  // by how much.
   const bool stack = op.b == 13 && (op.kind == K::StoreImm || op.kind == K::LoadImm);
   if ((access.size != 1 && access.size != 2 && access.size != 4) || !general(op.a) ||
       !(general(op.b) || stack))
@@ -259,11 +260,37 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     return nullptr;
   }
   constexpr unsigned kLimit = 16;
-  std::array<Operation, kLimit + Block::kAccesses> ir;  // A writeback adds an operation.
+  // A writeback adds an operation, and so does BL.
+  std::array<Operation, kLimit + Block::kAccesses + 1> ir;
   unsigned size = 0;
   Block block;
   block.index = static_cast<std::uint16_t>(index);
-  unsigned written = 0;
+  // What each register holds, in terms of the registers at entry, so that an address made
+  // in the block can still be checked before it: `reg` plus `add`, or with no `reg` a
+  // constant.
+  struct Value {
+    std::uint8_t reg;
+    std::uint32_t add;
+  };
+  constexpr std::uint8_t kUnknown = 0xfe;
+  static_assert(kUnknown != kNone);
+  std::array<Value, 16> values;
+  for (unsigned r = 0; r < values.size(); ++r) values[r] = {static_cast<std::uint8_t>(r), 0};
+  const auto follow = [&](const Operation& item) {
+    if (item.dst == kNone) return;
+    Value& value = values[item.dst];
+    if (item.cond != kNone) {
+      value.reg = kUnknown;
+    } else if (item.kind == Kind::Move) {
+      value = item.rhs == kNone ? Value{kNone, item.imm} : values[item.rhs];
+    } else if ((item.kind == Kind::Add || item.kind == Kind::Sub) && item.rhs == kNone &&
+               item.lhs != kNone) {
+      value = values[item.lhs];
+      value.add += item.kind == Kind::Add ? item.imm : 0U - item.imm;
+    } else {
+      value.reg = kUnknown;
+    }
+  };
   // What the instruction before allows this one, as m4_before decides it.
   enum class Before { Other, Load, Store } before = Before::Other;
   unsigned loaded = kNone;
@@ -272,10 +299,41 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     const auto& op = ops[index + block.bytes / 2];
     const unsigned start = block.cycles;
     const bool m4 = core_ == Core::M4, m33 = core_ == Core::M33;
-    if (core_ == Core::M0Plus && is_wide_kind(op)) break;  // Armv6-M translates 16-bit ones.
+    // Armv6-M translates 16-bit ones, and BL.
+    if (core_ == Core::M0Plus && is_wide_kind(op) && op.kind != OpKind::Bl) break;
+    const bool branch = op.kind == OpKind::B || op.kind == OpKind::BCond || op.kind == OpKind::Bl;
     const std::uint8_t traits = m33::kTraits[static_cast<unsigned>(op.kind)];
-    // Not yet with the Cortex-M33's timing: NOP, IT and MULS, floating point, loads and stores.
-    if (m33 && ((traits & m33::kSpecial) != 0 || op.kind == OpKind::VArith || single(op))) break;
+    // Not yet with the Cortex-M33's timing: NOP, IT and MULS, floating point, and a branch
+    // straight after a load or store.
+    if (m33 && ((traits & m33::kSpecial) != 0 || op.kind == OpKind::VArith ||
+                (before != Before::Other && branch)))
+      break;
+    // The address of this instruction, for what is relative to the PC.
+    const std::uint32_t here = index * 2 + block.bytes;
+    std::optional<Operation> item;
+    std::optional<std::uint32_t> literal;
+    if (op.kind == OpKind::Bl) {
+      if (code_ == nullptr) break;
+      ir[size++] = {Kind::Move, Flags::Keep, 14, kNone, kNone, (address_ + here + 4) | 1};
+      follow(ir[size - 1]);
+      item = Operation{Kind::Jump, Flags::Keep, kNone, kNone, kNone, 0};
+    } else if (op.kind == OpKind::AdjustSp && !m33) {
+      // The Cortex-M33 checks the stack limit.
+      item = Operation{Kind::Add, Flags::Keep, 13, 13, kNone, op.imm};
+    } else if (op.kind == OpKind::AddSpImm && valid(op.a)) {
+      item = Operation{Kind::Add, Flags::Keep, op.a, 13, kNone, op.imm};
+    } else if (op.kind == OpKind::LdrLiteral && code_ != nullptr && valid(op.a)) {
+      // From this page, whose translations go when it changes.
+      const std::uint32_t at = ((here + 4) & ~3U) + op.imm;
+      if (at + 4 > bytes_) break;
+      literal = std::uint32_t{code_[at]} | std::uint32_t{code_[at + 1]} << 8 |
+                std::uint32_t{code_[at + 2]} << 16 | std::uint32_t{code_[at + 3]} << 24;
+    } else {
+      item = lower(op);
+      if (item &&
+          (!valid(item->dst) || !valid(item->lhs) || !valid(item->rhs) || !valid(item->acc)))
+        break;
+    }
     if (op.kind == OpKind::VArith) {
       // Single-precision VMUL, VADD and VSUB. A block with these has no
       // store, so that it can be undone.
@@ -314,22 +372,22 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
            state = (state & 7) == 0 ? 0 : (state & 0xE0) | (state << 1 & 0x1F)) {
         const unsigned at = index + (block.bytes + bytes) / 2;
         const unsigned cond = state >> 4;
-        auto item = at < ops.size() ? lower(ops[at]) : std::nullopt;
+        auto inner = at < ops.size() ? lower(ops[at]) : std::nullopt;
         // Narrow instructions leave the flags alone in an IT block. The rest
         // must do so anyway, and must write a register.
-        ok = item && cond != 15 && conditional(item->kind) && item->dst != kNone &&
-             valid(item->dst) && valid(item->lhs) && valid(item->rhs) &&
-             (item->flags == Flags::Keep || !is_wide_kind(ops[at]));
+        ok = inner && cond != 15 && conditional(inner->kind) && inner->dst != kNone &&
+             valid(inner->dst) && valid(inner->lhs) && valid(inner->rhs) &&
+             (inner->flags == Flags::Keep || !is_wide_kind(ops[at]));
         if (!ok) break;
-        item->flags = Flags::Keep;
+        inner->flags = Flags::Keep;
         if (cond != 14) {
-          item->cond = static_cast<std::uint8_t>(cond);
-          item->acc = item->dst;
+          inner->cond = static_cast<std::uint8_t>(cond);
+          inner->acc = inner->dst;
         }
         last_it = static_cast<std::uint8_t>(state);
         sizes[length] = is_wide_kind(ops[at]) ? 4 : 2;
         bytes += sizes[length];
-        body[length++] = *item;
+        body[length++] = *inner;
       }
       if (!ok || block.count + 1 + length > kLimit) break;
       // IT runs in the data phase of a store before it. Otherwise it takes
@@ -339,7 +397,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
         ++block.cycles;
       for (unsigned i = 0; i < length; ++i) {
         ir[size++] = body[i];
-        written |= 1U << body[i].dst;
+        follow(body[i]);
       }
       block.cycles += length;  // One each, run or skipped.
       block.last_cycles = 1;
@@ -351,26 +409,50 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       before = Before::Other;
       block.last_accesses = false;
       continue;
-    } else if (const auto item = lower(op)) {
-      if (!valid(item->dst) || !valid(item->lhs) || !valid(item->rhs) || !valid(item->acc)) break;
+    } else if (item) {
       ir[size++] = *item;
-      if (item->dst != kNone) written |= 1U << item->dst;
+      follow(*item);
       // It runs in the data phase of a store before it.
       if (m4 && before == Before::Store) --block.cycles;
-      // The Cortex-M33 waits a cycle for a late result of the instruction before.
-      if (m33 && (block.m33_late & m33::reads(op)) != 0) ++block.cycles;
+      if (m33) {
+        // The Cortex-M33 waits a cycle for a late result of the instruction before. It runs
+        // in the data phase of a store, and of a load whose result it does not read.
+        if ((block.m33_late & m33::reads(op)) != 0) ++block.cycles;
+        if (before == Before::Store ||
+            (before == Before::Load && (m33::reads(op) & m33::bit(loaded)) == 0))
+          --block.cycles;
+      }
       ++block.cycles;
       before = Before::Other;
       block.last_accesses = false;
+    } else if (literal) {
+      // A load as the ones below are, of what is known now.
+      ir[size++] = {Kind::Move, Flags::Keep, op.a, kNone, kNone, *literal};
+      follow(ir[size - 1]);
+      if ((m4 || m33) &&
+          (before == Before::Store || (before == Before::Load && !m4::addresses_with(op, loaded))))
+        --block.cycles;
+      block.cycles += 2;
+      before = Before::Load;
+      loaded = op.a;
+      block.last_accesses = true;
+      block.last_loaded = op.a;
+      block.literals = true;
     } else {
       const auto s = single(op);
       if (!s || block.words == Block::kAccesses || (block.fp && s->access.store)) break;
       // The address must come from the registers as they are at entry.
-      const auto& word = s->access.word;
-      if ((written & (1U << word.base)) || (word.index != kNone && (written & (1U << word.index))))
-        break;
+      const auto word = s->access.word;
+      const Value origin = values[word.base];
+      const Value scaled = word.index == kNone ? Value{kNone, 0} : values[word.index];
+      if (origin.reg == kUnknown || scaled.reg == kUnknown) break;
+      // A constant base needs an index to stand in for it, or a constant one.
+      if (origin.reg == kNone && scaled.reg != kNone && word.shift != 0) break;
       auto& access = block.accesses[block.words];
       access = s->access;
+      access.word.base = origin.reg == kNone ? scaled.reg : origin.reg;
+      access.word.index = origin.reg == kNone ? kNone : scaled.reg;
+      access.word.offset = word.offset + origin.add + (scaled.add << word.shift);
       if (access.store) block.stores = true;
       const std::uint32_t slot = block.words | std::uint32_t{access.size} << 8 |
                                  (s->sign ? kSignedLoad : 0);
@@ -381,12 +463,13 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       } else {
         if (s->writeback) ir[size++] = adjust;
         ir[size++] = {Kind::Load, Flags::Keep, access.loaded, kNone, kNone, slot};
-        written |= 1U << access.loaded;
       }
-      if (s->writeback) written |= 1U << word.base;
+      if (s->writeback) follow(adjust);
+      if (!access.store) values[access.loaded].reg = kUnknown;
       // Its address phase is in the data phase of a load or store before it,
       // unless the address uses what that loaded.
-      if (m4 &&
+      if (m33 && (block.m33_late & m33::reads(op)) != 0) ++block.cycles;
+      if ((m4 || m33) &&
           (before == Before::Store || (before == Before::Load && !m4::addresses_with(op, loaded))))
         --block.cycles;
       access.phase = static_cast<std::uint8_t>(++block.cycles);
@@ -394,6 +477,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       before = access.store ? Before::Store : Before::Load;
       loaded = access.loaded;
       block.last_accesses = true;
+      block.last_loaded = access.store ? kNone : access.loaded;
       ++block.words;
     }
     ++block.count;
@@ -427,6 +511,12 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
         block.m33_late = m33::late(op);
       }
     }
+    if (op.kind == OpKind::Bl) {
+      // From the instruction after it. Armv6-M takes a cycle more over it than over B.
+      block.displacement = op.imm;
+      if (core_ == Core::M0Plus) block.taken_extra = 2;
+      break;
+    }
     if (op.kind == OpKind::BCond || op.kind == OpKind::B) {
       block.displacement = 2 + op.imm;
       break;
@@ -437,7 +527,8 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     auto& access = block.accesses[i];
     (access.store ? block.stores : block.loads) = true;
     // Only a block's last instruction may change the code being run.
-    access.guarded = access.store && !(block.last_accesses && i + 1 == block.words);
+    access.guarded = access.store && !(block.last_accesses && block.last_loaded == kNone &&
+                                       i + 1 == block.words);
   }
 #ifdef FLUFFY_DBT_PROFILE
   block.natural = block.last == OpKind::BCond || block.last == OpKind::B;
@@ -462,10 +553,22 @@ void Page::connect(const Ops& ops, unsigned from, bool taken, const Block& to) {
   const unsigned exit = std::exchange(block.exits[taken], std::uint16_t{0});
   const Op& first = ops[to.index];
   int delta = 0;
-  // The CPU applies what a Cortex-M33 block leaves to the next one.
-  if (core_ == Core::M33) return;
   if (core_ == Core::M0Plus) {
     // Nothing carries over from one instruction to the next.
+  } else if (core_ == Core::M33) {
+    // As Cpu::m33_before for the second block's first instruction.
+    if (taken) {
+      const bool odd = (to.index & 1) != 0;
+      // A block of two is timed for an entry that is not an odd branch target.
+      if (odd && to.count == 2) return;
+      if (odd && is_wide_kind(first)) delta = 1;
+    } else if (block.last_accesses) {
+      if (m4::kind_of(first) != m4::Kind::Other) return;  // Pipelined: the interpreter's.
+      if (block.last_loaded == kNone || (m33::reads(first) & m33::bit(block.last_loaded)) == 0)
+        delta = -1;
+    } else if ((block.m33_late & m33::reads(first)) != 0) {
+      delta = 1;
+    }
   } else if (taken) {
     // A wide instruction at a target that is not word aligned waits for its
     // second half, if the target was not fetched early.
@@ -483,14 +586,15 @@ void Page::connect(const Ops& ops, unsigned from, bool taken, const Block& to) {
         delta = -1;
         break;
       case m4::Kind::Other:
-        if (block.accesses[block.words - 1].store) delta = -1;
+        if (block.last_loaded == kNone) delta = -1;
         break;
     }
   }
   // Every link must use up some of the budget.
-  if (static_cast<int>(block.cycles) + (taken ? 1 : 0) + delta < 1) return;
-  // The CPU must see how a block with floating point ended before more run.
-  if (to.fp) return;
+  if (static_cast<int>(block.cycles) + (taken ? block.taken_extra : 0) + delta < 1) return;
+  // The CPU must see how a block with floating point ended before more run, and check
+  // before one that loads literals.
+  if (to.fp || to.literals) return;
   dbt::link(block, exit, taken, to, number(to), delta);
 }
 }  // namespace fluffy::dbt

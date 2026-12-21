@@ -35,8 +35,8 @@ enum class Kind {
 // Whose timing a page's blocks follow.
 // - M0Plus: 16-bit instructions only, each taking its own cycles.
 // - M4: a load or store overlaps what follows it.
-// - M33: register operations only. A 16-bit instruction can issue with the one before it,
-//   and some results are written a cycle late.
+// - M33: as the M4, but more can overlap a load, a 16-bit instruction can issue with the
+//   one before it, and some results are written a cycle late.
 enum class Core : std::uint8_t { M0Plus, M4, M33 };
 // How a Cortex-M33 instruction issued, as Cpu::m33_before_ holds it.
 inline constexpr std::uint8_t kM33Alone = 1;
@@ -150,7 +150,7 @@ struct Word {
 
   bool operator==(const Word&) const = default;
   Addr address(const std::uint32_t* regs) const {
-    return regs[base] + (index == kNone ? offset : regs[index] << shift);
+    return (base == kNone ? 0 : regs[base]) + offset + (index == kNone ? 0 : regs[index] << shift);
   }
 };
 
@@ -199,7 +199,10 @@ struct Block {
   unsigned cycles = 0;              // For the block, without a taken branch's refill.
   std::uint8_t last_cycles = 0;     // For its last instruction, likewise.
   std::uint8_t earlier_cycles = 0;  // For the instruction before that.
-  bool last_accesses = false;       // The last instruction is the last access.
+  bool last_accesses = false;       // The last instruction is a load or store.
+  std::uint8_t last_loaded = kNone;  // The register it loads, if a load.
+  // It loads literals, as constants. The CPU checks that the code's memory could be read.
+  bool literals = false;
   std::uint8_t words = 0;
   bool loads = false;  // Among its accesses.
   bool stores = false;
@@ -225,7 +228,11 @@ void release(Block::Code code);
 
 class Page {
  public:
-  explicit Page(unsigned& budget, Core core = Core::M4) : budget_(budget), core_(core) {}
+  // `code` is the page's memory and `address` where it is, for literal loads and BL.
+  // Without them neither is translated.
+  explicit Page(unsigned& budget, Core core = Core::M4, const std::uint8_t* code = nullptr,
+                std::uint32_t bytes = 0, Addr address = 0)
+      : budget_(budget), core_(core), code_(code), bytes_(bytes), address_(address) {}
   Page(const Page&) = delete;
   Page& operator=(const Page&) = delete;
   ~Page();
@@ -258,6 +265,9 @@ class Page {
   std::vector<Block> blocks_;
   unsigned& budget_;
   Core core_;
+  const std::uint8_t* code_;
+  std::uint32_t bytes_;
+  Addr address_;
 };
 
 }  // namespace fluffy::dbt

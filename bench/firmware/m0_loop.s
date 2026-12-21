@@ -14,6 +14,11 @@ handler:
     adds r6, #1
     bx lr
 
+.org 160
+mix:                   @ Called from the loop.
+    eors r4, r3
+    bx lr
+
 .org start_address
 entry:
     ldr r5, =0xe000e100
@@ -52,6 +57,23 @@ skip:
     movs r3, r4        @ A move that sets N and Z.
     ldr r2, [sp, #4]
     adds r4, r3, r2
+    movs r3, r5        @ An address made in the block.
+    adds r3, #4
+    ldr r2, [r3, #4]
+    eors r4, r2
+    ldrb r2, [r3, r1]  @ With an index as well.
+    eors r4, r2
+    movs r3, #8        @ A constant base.
+    ldr r2, [r3, r5]
+    eors r4, r2
+    ldr r3, =0x20000200  @ A literal, then a load from the address it gives.
+    ldr r2, [r3, #8]
+    sub sp, #8
+    str r2, [sp, #4]
+    add r3, sp, #4
+    ldr r3, [r3]
+    add sp, #8
+    bl mix
     cmp r0, r1
     bne loop
     wfi

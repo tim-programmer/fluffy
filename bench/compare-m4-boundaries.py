@@ -114,7 +114,7 @@ def sample(lib, image, cut, address=None, patch=False):
         lib.fluffy_close(f)
 
 
-def assemble(offset, variant=None, m33=False):
+def assemble(offset, variant=None, core=None):
     m0 = variant == "m0_loop"
     source = Path(__file__).with_name("firmware") / ("m0_loop.s" if m0 else "m4_pairs.s")
     with tempfile.TemporaryDirectory() as tmp:
@@ -142,7 +142,7 @@ def assemble(offset, variant=None, m33=False):
         if len(labels) != 12 and not m0:
             raise RuntimeError("Expected six labeled instruction pairs")
         # The core type: FLUFFY_CORTEX_M0PLUS, FLUFFY_CORTEX_M4 or FLUFFY_CORTEX_M33.
-        return binary.read_bytes(), offset, labels, 0 if m0 else 2 if m33 else 1
+        return binary.read_bytes(), offset, labels, (0 if m0 else 1) if core is None else core
 
 
 def library(path):
@@ -197,13 +197,17 @@ def main():
     check_limits(libs, 990, "m0_loop")
     # The Cortex-M4's loops again, with the Cortex-M33's timing.
     for offset in (256, 990, 996):
-        check_limits(libs, offset, m33=True)
-    check_limits(libs, 256, "memory_loop", m33=True)
-    check_limits(libs, 990, "it_loop", m33=True)
+        check_limits(libs, offset, core=2)
+    check_limits(libs, 256, "memory_loop", core=2)
+    check_limits(libs, 990, "it_loop", core=2)
+    # The Cortex-M0+'s loop, which has a literal load, BL and SP adjustments, on the others.
+    for core in (1, 2):
+        check_limits(libs, 256, "m0_loop", core)
+        check_limits(libs, 990, "m0_loop", core)
 
 
-def check_limits(libs, offset, variant=None, m33=False):
-    image = assemble(offset, variant, m33)
+def check_limits(libs, offset, variant=None, core=None):
+    image = assemble(offset, variant, core)
     word_loop = variant == "word_loop"
     limit = 600 if variant in (None, "word_loop") else 1500
     for cut in range(1, limit):
@@ -216,7 +220,7 @@ def check_limits(libs, offset, variant=None, m33=False):
             raise RuntimeError("Expected one IRQ handler invocation in R6")
         if len(states) == 1:
             label = f"{variant} at {offset:#x}" if variant else f"Entry {offset:#x}"
-            label += " on the Cortex-M33" if m33 else ""
+            label += {None: "", 1: " on the Cortex-M4", 2: " on the Cortex-M33"}[core]
             print(f"{label} passed {cut} cycle limits")
             break
     else:

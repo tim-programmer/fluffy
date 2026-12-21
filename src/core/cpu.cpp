@@ -2196,7 +2196,9 @@ template <dbt::Core C>
       return false;
   }
   const Cycle deadline = std::min(horizon_, next_interrupt_);
-  if (t_ >= deadline || deadline - t_ < block.cycles + block.taken_extra) {
+  // An interrupt within BL's three cycles is taken before it, however fast its branch.
+  const Cycle needed = block.cycles + block.taken_extra + (block.last == OpKind::Bl ? 1U : 0U);
+  if (t_ >= deadline || deadline - t_ < needed) {
     FLUFFY_DBT_COUNT(rejected_deadline);
     return false;
   }
@@ -2213,6 +2215,18 @@ template <dbt::Core C>
     if (!ok) return false;
   }
   std::array<std::uint32_t, dbt::Block::kAccesses> offsets;
+  const DirectWindow* code = nullptr;
+  if (block.literals) {
+    // As direct() needs to read them, with nothing pending for access_v7 to pipeline.
+    code = window(pc_);
+    const Addr first = pc_ / DirectWindow::kPageSize * DirectWindow::kPageSize;
+    if (!direct_data_ || watching_ || m4_pending_ != 0 || code == nullptr || !code->readable ||
+        code->wait_states != 0 || code->bank_mask != 0 || code->arbiters[0].free_at > t_ ||
+        (M33 && !(data_known(first) && data_known(first + DirectWindow::kPageSize - 1)))) {
+      FLUFFY_DBT_COUNT(rejected_memory);
+      return false;
+    }
+  }
   std::array<std::uint8_t*, dbt::Block::kAccesses> host;
   const DirectWindow* w = nullptr;
   bool linkable = true;
@@ -2226,6 +2240,8 @@ template <dbt::Core C>
       ok = w && !w->wait_states && w->base >= 0x2000'0000U &&
            w->base + w->size <= 0x2200'0000U && (w->readable || !block.loads) &&
            (w->writable || !block.stores);
+      // With the Security extension, all of the window must be the current state's.
+      if constexpr (M33) ok = ok && data_known(w->base) && data_known(static_cast<Addr>(w->base + (w->size - 1)));
     }
     for (unsigned i = 0; ok && i < block.words; ++i) {
       const auto& access = block.accesses[i];
@@ -2278,7 +2294,9 @@ template <dbt::Core C>
   const DirectWindow& sram = windows_[1];
   if (direct_data_ && !watching_ && sram.data != nullptr && sram.base >= 0x2000'0000U &&
       sram.base + sram.size <= 0x2200'0000U && sram.size >= 4 && sram.wait_states == 0 &&
-      sram.readable && sram.writable && sram.bank_mask == 0 && sram.arbiters[0].free_at <= t_) {
+      sram.readable && sram.writable && sram.bank_mask == 0 && sram.arbiters[0].free_at <= t_ &&
+      (!M33 || (data_known(sram.base) &&
+                data_known(static_cast<Addr>(sram.base + (sram.size - 1)))))) {
     flags.base = sram.base;
     flags.limit = static_cast<std::uint32_t>(sram.size) - 3;
     flags.data = sram.data;
@@ -2293,6 +2311,7 @@ template <dbt::Core C>
     fpu = s_;
   }
   const bool taken = block.run(regs_.data(), flags, host.data());
+  if (code != nullptr) code->arbiters[0].last_granted = code->port;
   if (block.fp) {
     // Where the host's result or flags could differ from the core's, undo
     // the block and interpret it: an invalid operation, a subnormal
@@ -2367,10 +2386,10 @@ template <dbt::Core C>
       if (page_ && page_->current_version == &version) page_ = nullptr;
     }
   }
-  if (M4 && last->last_accesses) {
-    const auto& access = last->accesses[last->words - 1];
-    // The address only tells the buses apart, and these are all in SRAM.
-    m4_accessed(access.store, 0x2000'0000, access.store ? kNoRegister : access.loaded);
+  if ((M4 || M33) && last->last_accesses) {
+    // The address only tells the buses apart, and none of these is the private one.
+    const bool store = last->last_loaded == dbt::kNone;
+    m4_accessed(store, 0x2000'0000, store ? kNoRegister : last->last_loaded);
   }
   m4_previous_cycles_ = last->last_cycles + (taken ? last->taken_extra : 0);
   m4_previous_end_ = t_;
@@ -2588,7 +2607,7 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
         instruction_it_ = itstate_;
 #ifdef FLUFFY_DBT
         // With the Security extension too: page_ is kept only while the state may run all
-        // of the page, and the Cortex-M33's blocks touch neither memory nor SP.
+        // of the page, and a block's loads and stores are checked before it runs.
         if constexpr (!Careful && !M7) {
           if (run_translated<M33 ? dbt::Core::M33 : dbt::Core::M4>(*op, hooked, start)) continue;
         }
@@ -2749,11 +2768,14 @@ template <bool Secure>
 #ifdef FLUFFY_DBT
         // A block gives a multiply one cycle, so not with the 32-cycle multiplier.
         if (config_.type == CoreType::CortexM4) {
-          slot->native = std::make_unique<dbt::Page>(native_budget_, dbt::Core::M4);
+          slot->native = std::make_unique<dbt::Page>(native_budget_, dbt::Core::M4, slot->data,
+                                                     slot->bytes, number * kPage);
         } else if (config_.type == CoreType::CortexM0Plus && !config_.slow_multiplier) {
-          slot->native = std::make_unique<dbt::Page>(native_budget_, dbt::Core::M0Plus);
+          slot->native = std::make_unique<dbt::Page>(native_budget_, dbt::Core::M0Plus,
+                                                     slot->data, slot->bytes, number * kPage);
         } else if (config_.type == CoreType::CortexM33) {
-          slot->native = std::make_unique<dbt::Page>(native_budget_, dbt::Core::M33);
+          slot->native = std::make_unique<dbt::Page>(native_budget_, dbt::Core::M33, slot->data,
+                                                     slot->bytes, number * kPage);
         }
 #endif
       }

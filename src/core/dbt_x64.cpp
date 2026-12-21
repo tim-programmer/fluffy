@@ -442,18 +442,23 @@ void link(Block& from, unsigned exit, bool taken, const Block& to, unsigned numb
   };
   const auto disp = [](unsigned i) { return static_cast<std::uint8_t>(i * 8); };
   const std::uint32_t edge =
-      from.cycles + (taken ? 1U : 0U) + static_cast<std::uint32_t>(delta);
+      from.cycles + (taken ? from.taken_extra : 0U) + static_cast<std::uint32_t>(delta);
   w.put({0x8b, 0x46, 0x10, 0x05});  // mov eax,[rsi+16]; add eax,imm32
   w.immediate(edge + to.cycles);
   w.put({0x3b, 0x46, 0x0c});  // cmp eax,[rsi+12]
   fail(0x8f);                 // jg
   for (unsigned i = 0; i < to.words; ++i) {
     const auto& access = to.accesses[i];
-    w.put({0x8b, 0x47, static_cast<std::uint8_t>(access.word.base * 4)});  // mov eax,[rdi+base]
+    if (access.word.base == kNone) {
+      w.put({0x31, 0xc0});  // xor eax,eax
+    } else {
+      w.put({0x8b, 0x47, static_cast<std::uint8_t>(access.word.base * 4)});  // mov eax,[rdi+base]
+    }
     if (access.word.index != kNone) {
       w.put({0x8b, 0x4f, static_cast<std::uint8_t>(access.word.index * 4)});  // mov ecx,[rdi+index]
       w.put({0xc1, 0xe1, access.word.shift, 0x01, 0xc8});                     // shl ecx,shift; add eax,ecx
-    } else {
+    }
+    if (access.word.index == kNone || access.word.offset != 0) {
       w.put({0x05});  // add eax,imm32
       w.immediate(access.word.offset);
     }
