@@ -1551,6 +1551,64 @@ interpreter. No test sees a block given up, since the run is the same
 either way: a fault put in to give up the wrong block passed the
 tests, and shows only as time.
 
+### The host's clock in fluffy_run
+
+`fluffy_run` read the host's clock at each call, for `max_host_ns`,
+whether or not the run had that limit: 1.2 % of the simulator's
+samples at 750,000 runs a second. It is now read only for a run that
+has it.
+
+Host-slices takes 1.705 s translated, from 1.738 s, and 2.005 s
+interpreted, from 2.065 s. The simulator's meter is 0.911 and 0.853
+times real time, from 0.814 and 0.879.
+
+### Host-slices and the simulator, first to last
+
+| Host-slices, seconds | First | Last |
+|----------------------|-------|------|
+| Interpreter | 2.674 | 2.005 |
+| Interpreter, `--keep-running` | 2.440 | 1.826 |
+| Translator | 6.362 | 1.705 |
+| Translator, `--keep-running` | 5.930 | 1.501 |
+
+The simulator's meter went from 0.730 times real time to 0.853 and
+0.911 alone on the host, and with a second meter beside it from 0.581
+to 0.675. Its base card's CPU time for 20 s fell from 15.87 s to
+11.67 and 12.47 s, and its display card's, interpreted with the MPU
+on, stayed near 8 s. Unicorn ran the same meter at 1.069 and 1.208.
+
+`bench/measure.py`, the first commit's programs against the last's,
+median of five. Instruction and cycle totals are the same throughout.
+
+| MIPS | Interpreter, first | last | Translator, first | last |
+|------|--------------------|------|-------------------|------|
+| M0+ | 134.5 | 131.8 | 434.6 | 458.8 |
+| M4 | 87.9 | 86.4 | 526.4 | 563.0 |
+| M33 | 68.6 | 61.8 | 267.5 | 279.2 |
+| Two M0+ | 20.0 | 20.9 | 21.3 | 22.1 |
+| Two M0+, sliced | 128.1 | 123.2 | 367.5 | 402.3 |
+| M0+ MPU | 83.8 | 81.9 | 75.5 | 77.4 |
+| M4 MPU | 61.5 | 60.7 | 58.7 | 60.5 |
+| FreeRTOS trace, seconds | 1.083 | 1.122 | 1.011 | 1.064 |
+
+The M33 interpreter's 10 % did not repeat: seven alternating runs
+pinned to one CPU gave medians of 69.3 and 66.2 MIPS, with each
+build's runs spread over 13 %. The window lookup is the one change on
+its path.
+
+Set aside: link-time optimisation of the static library, which a host
+links and which is built without it. With it on, the simulator's meter
+was 0.726 times real time against 0.722, and its display card took
+14 % more CPU time when two meters ran at once.
+
+What is left for such a host, by the simulator's profile. On its M0+
+card a fifth of the instructions are interpreted and blocks are 4.7
+instructions long: `PUSH`, `POP`, `POP {pc}` and `BX` end them, as in
+item 2 below. On its M4 card everything is interpreted with the MPU
+on, and the permission check of each instruction is 14 % of its time.
+The image's own code with the MPU off ran 42.7 % translated and 8 %
+faster.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661

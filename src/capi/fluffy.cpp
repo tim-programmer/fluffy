@@ -997,7 +997,11 @@ int fluffy_run(fluffy_system* f, const fluffy_run_options* options, uint32_t* re
         limits.max_cycles == 0 || limits.max_cycles >= fluffy::kNever - start
             ? fluffy::kNever
             : start + limits.max_cycles;
-    const auto began = std::chrono::steady_clock::now();
+    // The host's clock is read only for a run with a limit of its time: a host that runs a
+    // few instructions at a time would otherwise read it for each run.
+    const bool timed = limits.max_host_ns != 0;
+    const auto began =
+        timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     constexpr fluffy::Cycle kSlice = 1'000'000;
     std::uint32_t stop = FLUFFY_STOP_REQUESTED;
     for (;;) {
@@ -1022,12 +1026,15 @@ int fluffy_run(fluffy_system* f, const fluffy_run_options* options, uint32_t* re
         stop = FLUFFY_STOP_CYCLES;
         break;
       }
-      const auto elapsed = std::chrono::steady_clock::now() - began;
-      if (std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() >=
-          static_cast<std::int64_t>(std::min<std::uint64_t>(limits.max_host_ns, INT64_MAX))) {
-        stop = FLUFFY_STOP_HOST_TIME;
-        break;
+      if (timed) {
+        const auto elapsed = std::chrono::steady_clock::now() - began;
+        if (std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() <
+            static_cast<std::int64_t>(std::min<std::uint64_t>(limits.max_host_ns, INT64_MAX))) {
+          continue;
+        }
       }
+      stop = FLUFFY_STOP_HOST_TIME;
+      break;
     }
     if (reason != nullptr) *reason = stop;
     return FLUFFY_OK;
