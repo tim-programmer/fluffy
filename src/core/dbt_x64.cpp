@@ -1098,6 +1098,13 @@ void link(Block& from, unsigned exit, bool taken, const Block& to, int delta, Co
     w.put({0x80, 0x7e, 0x48, 0x00});  // cmp byte [rsi+72],0
     fail(0x84);                       // je
   }
+  if (to.moves_sp) {
+    w.put({0x8b, 0x47, 13 * 4, 0x05});  // mov eax,[rdi+52]; add eax,imm32
+    w.immediate(static_cast<std::uint32_t>(to.sp_lowest));
+    w.put({0x3b, 0x86});  // cmp eax,[rsi+disp32]
+    w.immediate(offsetof(Results, stack_limit));
+    fail(0x82);  // jb
+  }
   check_memory(w, to, fail);
   std::size_t undo = 0;
   if (to.fp) {

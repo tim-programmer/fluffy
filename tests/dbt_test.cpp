@@ -898,6 +898,7 @@ class RandomProgram {
         ram_(ram),
         fpu_(options.fpu),
         loops_(options.loops),
+        v7_(options.core != CoreType::CortexM0Plus),
         v8_(options.core == CoreType::CortexM33) {
     const auto [core, mpu, fpu, loops, trustzone, non_secure] = options;
     const std::array<std::uint32_t, 2> start{ram + 0x2000, kCode | 1};
@@ -1038,6 +1039,56 @@ class RandomProgram {
       case 13: put(0xa000 | pick(2) << 11 | d << 8 | pick(256)); break;  // ADR, ADD d,sp
       case 14: put(0xba00 | (pick(2) ? 0U : 1U) << 6 | m << 3 | d); break;
       default: put(0x4280 | m << 3 | d); break;
+    }
+  }
+  // One 32-bit instruction, half of them with a result that the Cortex-M33 has late.
+  void wide() {
+    const unsigned d = low(), n = low(), m = low(), a = low();
+    switch (pick(10)) {
+      case 0:
+      case 1:  // MUL.W
+        put(0xfb00 | n);
+        put(0xf000 | d << 8 | m);
+        break;
+      case 2:
+      case 3:  // MLA
+        put(0xfb00 | n);
+        put(a << 12 | d << 8 | m);
+        break;
+      case 4:  // UXTAB, UXTB.W
+        put(0xfa50 | (pick(2) ? n : 15));
+        put(0xf080 | d << 8 | m);
+        break;
+      case 5:  // ADD.W d,n or SP,m,LSL #n
+        put(0xeb00 | (pick(3) ? n : 13));
+        put(pick(4) << 12 | d << 8 | pick(4) << 6 | m);
+        break;
+      case 6:  // MOVW
+        put(0xf240 | pick(16));
+        put(pick(8) << 12 | d << 8 | pick(256));
+        break;
+      case 7:  // SUBS.W d,n,#n
+        put(0xf1b0 | n);
+        put(d << 8 | pick(256));
+        break;
+      default:  // LDR.W or STR.W
+        put(0xf8c7 | pick(2) << 4);
+        put(m << 12 | pick(32) * 4);
+        break;
+    }
+  }
+  void it_block() {
+    const unsigned length = 1 + pick(4);
+    // Each after the first has that one's condition or the opposite. Then a 1.
+    put(0xbf00 | pick(14) << 4 | pick(1U << (length - 1)) << (5 - length) | 1U << (4 - length));
+    for (unsigned i = 0; i < length; ++i) {
+      if (pick(5) == 0) {
+        wide();
+      } else if (pick(8) == 0) {
+        put(0x6000 | pick(2) << 11 | pick(32) << 6 | 7 << 3 | low());
+      } else {
+        simple();
+      }
     }
   }
   void memory() {
@@ -1300,6 +1351,25 @@ class RandomProgram {
       for (unsigned i = 0; i < 1 + pick(6); ++i) floating();
       return;
     }
+    if (v7_ && pick(4) == 0) {
+      const unsigned kind = pick(8);
+      if (kind < 3) {
+        wide();
+      } else if (kind < 5) {
+        it_block();
+      } else if (kind == 5) {
+        put(0xbf00);
+      } else {  // CBZ or CBNZ over a few.
+        const unsigned branch = at_;
+        put(0);
+        for (unsigned i = 0; i < 1 + pick(4); ++i) pick(3) ? simple() : wide();
+        const unsigned end = at_;
+        at_ = branch;
+        put(0xb100 | pick(2) << 11 | (end - branch - 4) / 2 << 3 | low());
+        at_ = end;
+      }
+      return;
+    }
     const unsigned kind = pick(20);
     if (kind < 9) {
       simple();
@@ -1340,7 +1410,7 @@ class RandomProgram {
 
   std::mt19937 random_;
   Addr ram_;
-  bool fpu_, loops_, v8_;
+  bool fpu_, loops_, v7_, v8_;
   bool room_ = false;
   std::array<unsigned, 5> patched_{};
   unsigned at_ = 0;
@@ -1410,12 +1480,22 @@ constexpr std::array<std::uint32_t, 50> kSecureBoot{
     0x4a0d'4770, 0xf381'6011, 0x4770'8894, 0x0000'0000, 0x0000'0fe1, 0x2000'0000, 0x2000'0801,
     0x2000'0840, 0x2000'2fe1, 0x4000'0000, 0x4fff'ffe1, 0xe000'edd0, 0xe000'e380, 0xe000'ede4,
     0xe002'ed94};
+// The same, but it calls the program's start 100 times with BLXNS.
+constexpr std::array<std::uint32_t, 51> kSecureCalls{
+    0x1000'5400, 0x1000'5041, 0x0000'0000, 0x1000'507f, 0x0000'0000, 0x0000'0000, 0x0000'0000,
+    0x1000'507f, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000,
+    0x0000'0000, 0x0000'0000, 0xa116'481e, 0xc918'2200, 0x60c3'6082, 0x3201'6104, 0xd1f8'2a04,
+    0x6003'2301, 0x6003'4819, 0x8f4f'f3bf, 0x8f6f'f3bf, 0x6803'2000, 0x8888'f383, 0xf023'6843,
+    0x2100'0301, 0x479c'2464, 0xd1fc'3c01, 0x4a11'e7fe, 0x6011'6811, 0xf3ef'b129, 0x6981'8088,
+    0x6181'3102, 0x4a0d'4770, 0xf381'6011, 0x4770'8894, 0x0000'0000, 0x0000'0fe1, 0x2000'0000,
+    0x2000'0801, 0x2000'0840, 0x2000'2fe1, 0x4000'0000, 0x4fff'ffe1, 0xe000'edd0, 0xe000'e380,
+    0xe000'ede4, 0xe002'ed94};
 constexpr Addr kSecureBootAt = 0x1000'5000;  // In no other page's place among those cached.
 
 // One of two that run a program and are compared, the other with every instruction interpreted.
 struct Machine {
   Machine(const RandomProgram::Options& options, std::span<const std::uint8_t> program, Addr memory,
-          bool trace)
+          bool trace, std::span<const std::uint32_t> secure = kSecureBoot)
       : ram(memory), cpu(config(options)) {
     port = system.add_master(cpu);
     system.map(port, 0, 0x1000, system.add_device<Memory>(0x1000));
@@ -1433,8 +1513,8 @@ struct Machine {
     EXPECT_TRUE(system.debug_write(port, 0, program));
     if (options.non_secure) {
       system.map(port, kSecureBootAt, 0x1000, system.add_device<Memory>(0x1000));
-      std::array<std::uint8_t, sizeof kSecureBoot> boot;
-      std::memcpy(boot.data(), kSecureBoot.data(), sizeof boot);
+      std::vector<std::uint8_t> boot(secure.size_bytes());
+      std::memcpy(boot.data(), secure.data(), boot.size());
       EXPECT_TRUE(system.debug_write(port, kSecureBootAt, boot));
     }
     cpu.use_direct_memory(system.direct_memory(port));
@@ -1555,6 +1635,7 @@ struct LinkedFault {
   Addr load, good, bad;
   std::vector<std::uint16_t> access;  // By r6.
   std::vector<std::pair<Addr, std::uint32_t>> setup;
+  Addr stack_limit = 0;  // For MSPLIM. Reached, the fault's frame has no room either.
 };
 class DbtLinkedFaults : public testing::TestWithParam<LinkedFault> {};
 constexpr Addr kRbar = 0xe000'ed9c, kRlar = 0xe000'eda0, kMpuCtrl = 0xe000'ed94;
@@ -1591,6 +1672,23 @@ INSTANTIATE_TEST_SUITE_P(
                     0x2000'0440,
                     {0x6032},
                     {{kRbar, 0x2000'0410}, {kRlar, 0x0500'000f}, {kMpuCtrl, 5}}},
+        // SUB sp,#8 and PUSH {r0,r1}, to the limit the 70th time.
+        LinkedFault{"StackLimit",
+                    {.core = CoreType::CortexM33},
+                    0x2000'0100,
+                    0x2000'0100,
+                    0x2000'0100,
+                    {0xb082},
+                    {},
+                    0x2000'2000 - 69 * 8},
+        LinkedFault{"StackLimitPush",
+                    {.core = CoreType::CortexM33},
+                    0x2000'0100,
+                    0x2000'0100,
+                    0x2000'0100,
+                    {0xb403},
+                    {},
+                    0x2000'2000 - 69 * 8},
         // VLDM r6,{s0-s7}, of which the last 4 words are in memory that may not be read.
         LinkedFault{"PartOfVldmM4",
                     {.core = CoreType::CortexM4, .mpu = true, .fpu = true},
@@ -1603,6 +1701,81 @@ INSTANTIATE_TEST_SUITE_P(
                      {kRlar, 0x0000'000f},
                      {kMpuCtrl, 5}}}),
     [](const auto& test) { return std::string(test.param.name); });
+
+// BX to FNC_RETURN from a block, which goes back to Secure state.
+TEST(Dbt, FunctionReturnMatchesTracedInterpreter) {
+  const RandomProgram::Options options{
+      .core = CoreType::CortexM33, .trustzone = true, .non_secure = true};
+  std::vector<std::uint8_t> image(0x400);
+  const std::array<std::uint32_t, 2> start{0x2000'2000, 0x101};
+  const std::array<std::uint16_t, 3> code{0x1889, 0x3101,
+                                          0x4770};  // ADDS r1,r1,r2; ADDS r1,#1; BX lr
+  std::memcpy(image.data(), start.data(), sizeof start);
+  std::memcpy(image.data() + 0x100, code.data(), sizeof code);
+  Machine traced(options, image, 0x2000'0000, true, kSecureCalls);
+  Machine native(options, image, 0x2000'0000, false, kSecureCalls);
+  for (Cycle until = 7; until <= 4000; until += 7) {
+    traced.system.run(until);
+    native.system.run(until);
+    ASSERT_TRUE(native.agrees(traced)) << "at " << until;
+  }
+  EXPECT_EQ(native.cpu.reg(4), 0u);
+  EXPECT_GT(native.cpu.translated_instructions(), 200u);
+}
+
+// An instruction in an IT block runs in the load's last cycle, so a run that ends with that
+// cycle stops before it, and a translated block must not include it.
+TEST(Dbt, RunEndsBetweenLoadAndItBlock) {
+  const RandomProgram::Options options{.core = CoreType::CortexM33};
+  std::vector<std::uint8_t> image(0x400);
+  const std::array<std::uint32_t, 2> start{0x2000'2000, 0x101};
+  const std::array<std::uint16_t, 10> code{
+      0x4903, 0x3201, 0x6808,          // LDR r1,=0x20000100; ADDS r2,#1; LDR r0,[r1]
+      0xbf18, 0x4613, 0xf3bf, 0x8f5f,  // IT NE; MOVNE r3,r2; DMB
+      0xe7f8, 0x0100, 0x2000};         // B to the ADDS; the address
+  std::memcpy(image.data(), start.data(), sizeof start);
+  std::memcpy(image.data() + 0x100, code.data(), sizeof code);
+  Machine traced(options, image, 0x2000'0000, true), native(options, image, 0x2000'0000, false);
+  for (Cycle until = 11; until <= 4000; until += 11) {
+    traced.system.run(until);
+    native.system.run(until);
+    ASSERT_TRUE(native.agrees(traced)) << "at " << until;
+  }
+  EXPECT_GT(native.cpu.reg(2), 300u);
+  EXPECT_GT(native.cpu.translated_instructions(), 800u);
+}
+
+// A store to the branch straight after it, which issues with it, once both have been
+// translated: the new one runs.
+TEST(Dbt, StoreToThePairedBranchAfterItMatchesTracedInterpreter) {
+  for (const CoreType core : {CoreType::CortexM4, CoreType::CortexM33}) {
+    const RandomProgram::Options options{.core = core};
+    const std::array<std::uint32_t, 2> start{0x2000'2000, 0x2000'0101};
+    std::array<std::uint16_t, 20> code{
+        0x4b06, 0x4c07, 0x4d07, 0x2200,  // LDR r3-r5: B ., good and bad less good; MOVS r2,#0
+        0x3201, 0x0996, 0x4276, 0x402e,  // r6 = r4, plus r5 from the 64th time
+        0x1936, 0x2a64, 0x8033, 0xd1f7,  // CMP r2,#100; STRH r3,[r6]; BNE
+        0xe7fe, 0xbf00, 0xbf00, 0xbf00};
+    const std::array<std::uint32_t, 3> words{0xe7fe, 0x2000'0900, 0x2000'0116U - 0x2000'0900U};
+    std::memcpy(code.data() + 14, words.data(), sizeof words);
+    std::array<std::uint8_t, sizeof start> vectors;
+    std::memcpy(vectors.data(), start.data(), sizeof start);
+    std::array<std::uint8_t, sizeof code> bytes;
+    std::memcpy(bytes.data(), code.data(), sizeof code);
+    Machine traced(options, vectors, 0x2000'0000, true);
+    Machine native(options, vectors, 0x2000'0000, false);
+    for (Machine* machine : {&traced, &native})
+      ASSERT_TRUE(machine->system.debug_write(machine->port, 0x2000'0100, bytes));
+    for (Cycle until = 50; until <= 3000; until += 50) {
+      traced.system.run(until);
+      native.system.run(until);
+      ASSERT_TRUE(native.agrees(traced)) << "at " << until;
+    }
+    EXPECT_EQ(native.cpu.reg(2), 64u);
+    EXPECT_EQ(native.cpu.reg(15), 0x2000'0116u);
+    EXPECT_GT(native.cpu.translated_instructions(), 200u);
+  }
+}
 
 TEST_P(DbtLinkedFaults, MatchTracedInterpreter) {
   const LinkedFault& test = GetParam();
@@ -1632,6 +1805,10 @@ TEST_P(DbtLinkedFaults, MatchTracedInterpreter) {
     set(4, value);
     put({0x602c});
   }
+  if (test.stack_limit != 0) {
+    set(5, test.stack_limit);
+    put({0xf385, 0x880a});  // MSR MSPLIM,r5
+  }
   put({0xf3bf, 0x8f4f, 0xf3bf, 0x8f6f, 0x2200});  // DSB, ISB, MOVS r2,#0
   set(1, test.load);
   set(4, test.good);
@@ -1649,14 +1826,20 @@ TEST_P(DbtLinkedFaults, MatchTracedInterpreter) {
 
   Machine traced(test.options, image, ram, true), native(test.options, image, ram, false);
   bool faulted = false;
+  std::uint32_t rounds = 0;
   for (Cycle until = 50; until <= 6000; until += 50) {
     traced.system.run(until);
     native.system.run(until);
     ASSERT_TRUE(native.agrees(traced)) << "at " << until << " pc " << std::hex << native.cpu.reg(15)
                                        << " expected " << traced.cpu.reg(15);
     faulted = faulted || (traced.cpu.xpsr() & 511) == 3;
+    rounds = std::max(rounds, traced.cpu.reg(2));
   }
-  EXPECT_EQ(native.cpu.reg(2), 100u);
+  if (test.stack_limit != 0) {
+    EXPECT_GE(rounds, 65u);
+  } else {
+    EXPECT_EQ(native.cpu.reg(2), 100u);
+  }
   EXPECT_TRUE(faulted);
   EXPECT_GT(native.cpu.translated_instructions(), 300u);
 }

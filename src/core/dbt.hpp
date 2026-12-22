@@ -63,6 +63,11 @@ enum class Core : std::uint8_t { M0Plus, M4, M33 };
 // How a Cortex-M33 instruction issued, as Cpu::m33_before_ holds it.
 inline constexpr std::uint8_t kM33Alone = 1;
 inline constexpr std::uint8_t kM33Flags = 2;
+inline constexpr std::uint8_t kM33OddTarget = 4;
+// How a block may be entered, where its first two instructions' cycles depend on that:
+// - EvenTarget: not at an odd halfword that a branch led to.
+// - NotAlone: from a branch, or at an even halfword after an instruction not issued alone.
+enum class M33Entry : std::uint8_t { Any, EvenTarget, NotAlone };
 
 enum class Flags { Keep, NZ, NZC, NZCV };
 constexpr std::uint8_t kNone = 0xff;
@@ -196,6 +201,7 @@ struct Results {
   std::uint32_t flags_before;  // C, V and Q.
   std::uint64_t nz_before;
   std::array<std::uint32_t, 16> regs_before;
+  std::uint32_t stack_limit;  // For the Cortex-M33: a block that takes SP below it may not run.
 
   // Not an aggregate, which would clear the members above that need not be: with them GCC
   // clears the whole with REP STOS, some 30 cycles at each entry to a block.
@@ -299,6 +305,10 @@ struct Block {
   // registers that one writes a cycle late.
   std::uint8_t m33_state = 0;
   std::uint16_t m33_late = 0;
+  M33Entry m33_entry = M33Entry::Any;
+  // Cortex-M33: it changes SP, and the lowest that it goes, from where it is at entry.
+  bool moves_sp = false;
+  std::int32_t sp_lowest = 0;
   std::uint32_t displacement = 0;
   // It ends in BX, BLX or POP {pc}, which leave the address in Results.
   bool indirect = false;

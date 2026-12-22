@@ -1808,6 +1808,33 @@ the MPU applies. It now does so only while an NMI, a HardFault or
 FAULTMASK is active. To compare two builds, `bench/measure.py --mpu` runs
 the MPU images.
 
+### The rest of the Cortex-M33's integer code
+
+M33 blocks ended at `PUSH`, `POP`, `LDM`, `STM`, `BX`, `BLX`, `CBZ`, `IT`,
+`MULS`, `NOP` and changes of SP, and could not end in `B<cond>` straight
+after a load or store. All of these are now in blocks, with the M33's own
+timing, and a block that moves SP is checked against the stack limit. See
+[AS-BUILT.md](AS-BUILT.md#cortex-m4-dynamic-translation).
+
+Medians of alternating runs, pinned, in MIPS as `--stats` gives them. The
+share translated is from the profiling build's count of what it interpreted:
+
+| Workload | Interpreter | DBT before | DBT after | Translated |
+|---|---:|---:|---:|---:|
+| M33 | 72.2 | 325.1 | 575.3 | 98.9% |
+| M33 MPU | 34.6 | 207.1 | 418.0 | 98.6% |
+| FreeRTOS with TrustZone | 58.0 | 79.3 | 194.9 | 96.3% |
+| M4 MPU | 63.6 | 491.5 | 488.0 | |
+| M4 | 92.3 | 620.8 | 623.5 | |
+| M0+ | 142.7 | 1,473.3 | 1,477.8 | |
+
+Instructions and cycles were the same in all three. In the FreeRTOS image
+three quarters of what was still interpreted was one loop's
+`ADD.W r1,sp,r3,LSL #2`, for its SP operand.
+
+The random programs for these also found an error in the M4's blocks: `IT`
+straight after `POP` or `LDM` took no time, where it takes a cycle.
+
 ### Floating point on the Cortex-M4
 
 A block with floating point returned to the CPU after each pass, and most
@@ -1853,17 +1880,18 @@ order until a profile suggests a better one.
    instructions are done: see "Floating point on the Cortex-M4". VCMP with
    VMRS, VCVT and VDIV are left, and floating point on the M33.
 2. **Remaining coverage, by the profile.** `PUSH`, `POP`, `STM`, `BX`
-   and `POP {pc}` are done on the M0+ and M4. Candidates are blocks of one
-   instruction on the M4, whose timing needs the instruction before; the
-   same endings on the M33, and there `B<cond>` after a load or
-   store, IT blocks and `MULS`; an IT block at the start of a block;
-   and a conditional branch alone in a block. Byte and halfword transfers and the halfword DSP multiplies are
+   and `POP {pc}` are done. Candidates are blocks of one
+   instruction on the M4, whose timing needs the instruction before, a
+   conditional branch among them, and an IT block at the start of a block
+   there. On the M33, whose blocks now have the same endings, the mixed
+   workload still interprets some `CMP`, `LDM.W` and `STM.W`, and FreeRTOS
+   barriers, `MSR` and `MRS`. Byte and halfword transfers and the halfword DSP multiplies are
    done. Other saturating DSP forms need Q and GE tests against the
    interpreter.
 3. **More of the M33 with its MPU on.** Blocks run with both the MPU and
    the Security extension: see "The Cortex-M33 with its MPU and Security
    extension". What is left there is what the interpreter runs, whose
-   fetches the MPU checks one by one: the endings in item 2.
+   fetches the MPU checks one by one: the instructions in item 2.
 4. **Allocator only on evidence.** The last allocator trial was within
    noise. A page's blocks now share mappings: see "The budget of
    translations" above.

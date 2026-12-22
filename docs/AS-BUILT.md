@@ -43,10 +43,16 @@ cycles. Its blocks load and store through any direct window below
 alike: a Kinetis has RAM from 0x1ffff000. The M4's stay in
 0x20000000–0x21ffffff, and the M33's in 0x20000000–0x3fffffff, where its
 Secure SRAM may be. The M33 uses it too, with or without the Security extension,
-for register operations and single loads and stores. A block follows
+for the same instructions as the M4 but floating point. A block follows
 the M33's timing: a wait for a late result, what may overlap a load or
-store, and the cycles a 16-bit branch saves after an instruction issued
-alone. A link between M33 blocks carries the same rules. With the
+store of one or several words, and what a 16-bit instruction issued alone
+saves the `NOP`, `IT` or 16-bit branch after it. Where the first two
+instructions' cycles depend on how the block is entered, it is timed for
+one way and `Block::m33_entry` says which: a block that starts with a
+branch, for instance, for a branch that led to it. A block that changes SP
+runs only if the lowest value it gives SP is not below the stack limit;
+otherwise the interpreter finds the instruction that faults. A link
+between M33 blocks carries the same rules. With the
 Security extension, a block may read and write only what the current
 state may: the CPU checks a first block's accesses, and gives linked
 blocks only the stretch of SRAM around the first access that has one
@@ -111,9 +117,10 @@ and takes the fault. On a core with the Security extension, both limits
 apply.
 
 An IT instruction joins a block with every instruction it governs, or
-not at all, and never as one of the block's first two instructions,
+not at all, and on the M4 never as one of the block's first two instructions,
 because whether IT takes a cycle depends on the cycles of the instruction
-before it. The governed instructions must be register operations that
+before it. On the M33 none may read a result that comes late, since it
+waits for that only if its condition holds. The governed instructions must be register operations that
 write a register. Each computes its result, then keeps the register's
 old value if its condition fails, so it takes its cycle either way as on
 the core. Narrow instructions inside the block leave the flags alone.
@@ -155,26 +162,25 @@ base or index is anything else starts a new block. SP can be the base
 of an immediate offset. PC, privilege overrides and writeback to the
 loaded or stored register are excluded.
 
-`PUSH`, `POP`, `STM` and `LDM` are each one access of several words on
-the M0+ and M4, checked as one, in one page and one bank. An interrupt
+`PUSH`, `POP`, `STM` and `LDM` are each one access of several words,
+checked as one, in one page and one bank. An interrupt
 in the last cycle of a `POP` or `LDM` undoes it, so a block that ends in
 one runs only with a cycle more to spare. `BX`, `BLX` and `POP {pc}` end
-a block on those cores. It leaves the address in `dbt::Results`, and
+a block. It leaves the address in `dbt::Results`, and
 the CPU goes on through `branch_exchange`, so that an exception's return
-and an even address are the interpreter's. A block on the M0+ may be of
-one instruction.
+and an even address are the interpreter's. A block on the M0+ and M33
+may be of one instruction.
 
 A literal load becomes a constant, read from the page when the block
 is made: a write to the page discards its blocks. The literal must be
 in the block's own page. The CPU checks before a block that the code's
 memory could be read at once, and a link to one with literals tests what
-it found; on the M33 no link leads to one. A load
+it found. A load
 through a pointer that came from a literal has a constant address. `BL`
 ends a block as `B` does, after setting LR. `CBZ` and `CBNZ` end a
-Cortex-M4 block as `B<cond>` does, on the register and not the flags,
-with 3 cycles taken and a target that is never fetched early. `ADD` and `SUB` of SP by an
-immediate are translated on the M0+ and M4, where there is no stack
-limit to check.
+block as `B<cond>` does, on the register and not the flags. Taken they are
+3 cycles on the M4, with a target that is never fetched early, and 2 on
+the M33.
 
 At entry the CPU resolves every address using the current registers.
 Only aligned transfers that all fall in one direct data window inside

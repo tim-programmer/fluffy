@@ -2206,7 +2206,8 @@ template <dbt::Core C, bool Guarded>
 [[gnu::always_inline]] inline bool Cpu::run_native(const dbt::Block& block, Cycle start) {
   constexpr bool M4 = C == dbt::Core::M4;
   constexpr bool M33 = C == dbt::Core::M33;
-  static_assert(dbt::kM33Alone == kM33Alone && dbt::kM33Flags == kM33Flags);
+  static_assert(dbt::kM33Alone == kM33Alone && dbt::kM33Flags == kM33Flags &&
+                dbt::kM33OddTarget == kM33OddTarget);
   // Where a block's loads and stores may be. The Cortex-M0+ has no bit-band alias and
   // times every region alike, so any direct window below the core's own registers will
   // do: a Kinetis has RAM from 0x1fff'f000. The Cortex-M4's stay in SRAM below the alias. The
@@ -2239,10 +2240,16 @@ template <dbt::Core C, bool Guarded>
     }
   }
   if constexpr (M33) {
-    // m33_interrupt_before decides how a fresh PendSV interrupts. A block of two whose
-    // first instruction is at an odd branch target ends in a branch timed otherwise.
+    // m33_interrupt_before decides how a fresh PendSV interrupts. A block can be timed for
+    // only some ways to enter it.
+    const std::uint8_t fresh = (pc_ & 2) != 0 ? kM33OddTarget : 0;
     if ((next_interrupt_ == m33_pendsv_at_ && next_interrupt_ != kNever) ||
-        (block.count == 2 && (m33_before_ & kM33OddTarget) != 0))
+        (block.m33_entry == dbt::M33Entry::EvenTarget && (m33_before_ & kM33OddTarget) != 0) ||
+        (block.m33_entry == dbt::M33Entry::NotAlone && m33_before_ != fresh))
+      return false;
+    // The interpreter finds which instruction takes SP below its limit, and if that matters.
+    if (block.moves_sp && regs_[kSp] + static_cast<std::uint32_t>(block.sp_lowest) <
+                              (process_stack_ ? psplim_ : msplim_))
       return false;
   }
   // With the MPU on, native code runs only on a page that may all be executed, and goes to
@@ -2264,9 +2271,9 @@ template <dbt::Core C, bool Guarded>
   // They count from before it overlaps a store, when it adds no cycle to the block. One as a
   // load of several words ends undoes it.
   const Cycle needed = block.cycles + block.taken_extra +
-                       (block.last == OpKind::Bl ? (M4 && block.last_cycles == 0 ? 2U : 1U)
-                        : block.restartable      ? 1U
-                                                 : 0U);
+                       (block.last == OpKind::Bl ? (block.last_cycles == 0 ? 2U : 1U)
+                        : block.restartable || (M33 && block.last_cycles == 0) ? 1U
+                                                                               : 0U);
   if (t_ >= deadline || deadline - t_ < needed) {
     FLUFFY_DBT_COUNT(rejected_deadline);
     return false;
@@ -2275,18 +2282,17 @@ template <dbt::Core C, bool Guarded>
   if (block.fp && !floating) return false;
   std::array<std::uint32_t, dbt::Block::kAccesses> offsets;
   // Whether the page's literals can be read, by this block or one linked to it, with nothing
-  // pending for access_v7 to pipeline. No link leads to one on the Cortex-M33.
+  // pending for access_v7 to pipeline. On the Cortex-M33, what the current state may run from
+  // its own memory it may read, too: links stay in the page.
   Arbiter* const code = page_->literals;
   const std::size_t code_port = page_->port;
-  const bool literals = code != nullptr && direct_data_ && !watching_ && code->free_at <= t_;
-  if (block.literals) {
-    const Addr first = pc_ / DirectWindow::kPageSize * DirectWindow::kPageSize;
-    if (!literals || m4_pending_ != 0 ||
-        // What the current state may run from its own memory it may read, too.
-        (M33 && !(first >= fetch_low_ && first + (DirectWindow::kPageSize - 1) <= fetch_high_))) {
-      FLUFFY_DBT_COUNT(rejected_memory);
-      return false;
-    }
+  const Addr page = pc_ / DirectWindow::kPageSize * DirectWindow::kPageSize;
+  const bool literals =
+      code != nullptr && direct_data_ && !watching_ && code->free_at <= t_ &&
+      (!M33 || (page >= fetch_low_ && page + (DirectWindow::kPageSize - 1) <= fetch_high_));
+  if (block.literals && (!literals || m4_pending_ != 0)) {
+    FLUFFY_DBT_COUNT(rejected_memory);
+    return false;
   }
   std::array<std::uint8_t*, dbt::Block::kAccesses> host;
   const DirectWindow* w = nullptr;
@@ -2421,7 +2427,8 @@ template <dbt::Core C, bool Guarded>
   flags.code_version = page_->current_version;
   flags.literals = literals;
   flags.code_base = page_->window;
-  flags.dispatch = !Guarded || anywhere ? dispatch_.get() : &kNoBlocks;
+  flags.dispatch = !M33 && (!Guarded || anywhere) ? dispatch_.get() : &kNoBlocks;
+  if (M33) flags.stack_limit = process_stack_ ? psplim_ : msplim_;
   // What the block stores changes its pages' versions first, for blocks linked to it that
   // are on them.
   for (unsigned i = 0; i < block.words; ++i) {
@@ -2512,7 +2519,7 @@ template <dbt::Core C, bool Guarded>
   }
   translated_words_ += last->words;
   if (!linkable) page_ = nullptr;  // The block stored to its own page, and none followed it.
-  if ((M4 || M33) && last->last_accesses) {
+  if ((M4 || (M33 && !taken)) && last->last_accesses) {
     // The address only tells the buses apart, and none of these is the private one.
     const bool store = last->last_loaded == dbt::kNone;
     m4_accessed(store, 0x2000'0000,
@@ -2536,12 +2543,25 @@ template <dbt::Core C, bool Guarded>
       pc_ = flags.target & ~1U;
       thumb_ = (flags.target & 1) != 0;
       if (!thumb_) attention_ = true;
+      if (M33) m33_before_ = (pc_ & 2) != 0 ? kM33OddTarget : 0;
     } else {
       // BX that returns from an exception takes no refill on the Cortex-M4.
-      const bool returns = M4 && last->last == OpKind::Bx && returns_from_exception(flags.target);
+      const bool exception = returns_from_exception(flags.target);
+      const bool returns = (M4 || M33) && last->last == OpKind::Bx && exception;
       if (returns) t_ -= last->taken_extra;
+      // On the Cortex-M33 one that returns to Secure state takes a cycle more than others.
+      if (M33 && last->last == OpKind::Bx && security_ && !secure_ && (flags.target >> 24) == 0xFE)
+        ++t_;
       const Cycle issued = t_ - last->last_cycles;
       branch_exchange(flags.target);
+      if constexpr (M33) {
+        // As m33_after and transfer() leave them.
+        const bool pops = last->last == OpKind::PopPc;
+        if (exception && (pops || phase_ != Phase::Running)) m4_pending_ = 0;
+        m33_before_ = pops                                         ? last->m33_state
+                      : phase_ == Phase::Running && (pc_ & 2) != 0 ? kM33OddTarget
+                                                                   : 0;
+      }
       if (returns) {
         m4_previous_cycles_ = t_ - issued;
         m4_previous_end_ = t_;
