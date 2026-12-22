@@ -13,6 +13,7 @@
 #include "board/svd.hpp"
 #include "board/uart.hpp"
 #include "core/cpu.hpp"
+#include "core/riscv/hart.hpp"
 #include "system/peripheral.hpp"
 #include "system/signal.hpp"
 #include "system/system.hpp"
@@ -62,6 +63,8 @@ class Board {
 
   // Handles BKPT instructions, for semihosting.
   std::function<bool(unsigned core, std::uint32_t comment)> on_breakpoint;
+  // Handles EBREAK on an RV32 hart, for semihosting. Returns true if it was handled.
+  std::function<bool()> on_ebreak;
   // Sees problem accesses before the board's policy. Return Resolution::Default to leave
   // them to it.
   System::ProblemHandler on_problem;
@@ -70,8 +73,11 @@ class Board {
   void reset();
 
   [[nodiscard]] System& system() { return system_; }
+  // Arm cores. A board with an RV32 hart has none, and cpu() throws std::out_of_range.
   [[nodiscard]] Cpu& cpu(unsigned core = 0) { return *cpus_.at(core); }
   [[nodiscard]] unsigned cores() const { return static_cast<unsigned>(cpus_.size()); }
+  // The RV32 hart on port 0, or null on a board of Arm cores.
+  [[nodiscard]] riscv::Hart* hart() { return hart_.get(); }
   static constexpr PortId port(unsigned core = 0) { return PortId{core}; }
   [[nodiscard]] const BoardSpec& spec() const { return spec_; }
   // A peripheral or memory by name, or null.
@@ -98,6 +104,7 @@ class Board {
   BoardSpec spec_;
   Options options_;
   std::vector<std::unique_ptr<Cpu>> cpus_;
+  std::unique_ptr<riscv::Hart> hart_;
   System system_;
   std::vector<Named> named_;
   std::vector<Peripheral*> peripherals_;

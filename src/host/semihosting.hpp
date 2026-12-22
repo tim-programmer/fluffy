@@ -8,12 +8,14 @@
 #include <string_view>
 
 #include "core/cpu.hpp"
+#include "core/riscv/hart.hpp"
 #include "system/system.hpp"
 
 namespace fluffy {
 
-// Arm semihosting: lets firmware print and exit through BKPT 0xAB. Firmware may be
-// hostile, so it cannot open host files. Only the console is available.
+// Semihosting: lets firmware print and exit through BKPT 0xAB on Arm, or on RISC-V through
+// EBREAK between `slli x0, x0, 0x1f` and `srai x0, x0, 7`. Firmware may be hostile, so it
+// cannot open host files. Only the console is available.
 class Semihosting {
  public:
   using Output = std::function<void(std::string_view)>;
@@ -23,6 +25,9 @@ class Semihosting {
   // Handles a BKPT by the core on the given port. Returns false if it is not a semihosting
   // call.
   bool handle(Cpu& cpu, PortId port, std::uint32_t comment);
+  // Handles an EBREAK by the hart on the given port, which must be in machine mode. Returns
+  // false if it is not a semihosting call, so the hart traps as usual.
+  bool handle(riscv::Hart& hart, PortId port);
 
   // Set once the firmware has exited, which also stops the system.
   [[nodiscard]] std::optional<std::uint32_t> exit_code() const { return exit_code_; }
@@ -42,7 +47,8 @@ class Semihosting {
   void exit(std::uint32_t code);
 
   System& system_;
-  const Cpu* cpu_ = nullptr;  // The core making the current call.
+  // Whether the core making the current call may access memory there. Null between calls.
+  std::function<bool(Addr addr, std::size_t size, bool write)> allowed_;
   PortId port_{};             // Of the core making the call.
   Output output_;
   std::optional<std::uint32_t> exit_code_;

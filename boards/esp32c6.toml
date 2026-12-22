@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# The ESP32-C6's high-performance CPU and its HP and LP SRAM, for firmware loaded into RAM as
+# hw/esp32c6 loads it on the chip. The ROM, flash, interrupt matrix and devices are not
+# modelled yet. See docs/BOARDS.md for the format.
+name = "esp32-c6"
+# The chip reads zero at unmapped addresses and ignores writes, with no fault.
+unmapped = "warn"
+
+[core]
+type = "riscv32"
+profile = "esp32-c6-hp"   # RV32IMAC with user mode, as revision v0.1 behaves.
+boot = "elf-entry"
+
+[[memory]]
+name = "hp-sram"
+base = 0x4080_0000
+size = 0x8_0000
+
+[[memory]]
+name = "lp-sram"
+base = 0x5000_0000
+size = 0x4000

@@ -46,6 +46,9 @@ class Hart final : public Master {
   struct Hooks {
     // Asks the system to call advance() again: an enabled interrupt arrived during WFI.
     std::function<void()> wake = [] {};
+    // Offered each EBREAK before it traps. Returning true means the host handled it, and the
+    // hart goes on after it, as for semihosting. Null to always trap.
+    std::function<bool()> ebreak = {};
   };
   void connect(Hooks hooks) { hooks_ = std::move(hooks); }
 
@@ -54,6 +57,8 @@ class Hart final : public Master {
   void complete(const BusResult& result) override;
 
   [[nodiscard]] const Config& config() const { return config_; }
+  // Where this and later resets start, such as an ELF's entry.
+  void set_reset_pc(Addr pc) { config_.reset_pc = pc; }
 
   // x0 always reads as zero, and writes to it are ignored.
   [[nodiscard]] std::uint32_t reg(unsigned index) const { return x_.at(index); }

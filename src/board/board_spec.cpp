@@ -84,6 +84,19 @@ class Reader {
     }
   }
 
+  void strings(std::string_view key, std::vector<std::string>& out) {
+    const toml::Value* value = get(key);
+    if (value == nullptr) return;
+    const auto* items = std::get_if<toml::Array>(&value->data);
+    if (items == nullptr) wrong(*value, key, "an array of strings");
+    out.clear();
+    for (const toml::Value& item : *items) {
+      const auto* text = std::get_if<std::string>(&item.data);
+      if (text == nullptr) wrong(item, key, "an array of strings");
+      out.push_back(*text);
+    }
+  }
+
   // A string that must be one of `names`, giving the matching value.
   template <typename T>
   void choice(std::string_view key, T& out,
@@ -176,6 +189,68 @@ void read_core(Reader& reader, CoreConfig& core, unsigned& count) {
   if (const std::string_view problem = validate(core); !problem.empty()) {
     throw BoardFileError(reader.line(), "[core]: " + std::string(problem));
   }
+}
+
+// [core] with type = "riscv32". See docs/BOARDS.md.
+void read_riscv_core(Reader& reader, BoardSpec& spec) {
+  std::string type;
+  reader.string("type", type);
+  RiscvCoreSpec core;
+  std::string profile = "generic";
+  reader.string("profile", profile);
+  if (profile == "esp32-c6-hp") {
+    core.config = riscv::esp32c6_hp();
+  } else if (profile != "generic") {
+    throw BoardFileError(reader.line(), "[core]: profile must be generic or esp32-c6-hp");
+  }
+  if (const toml::Value* given = reader.get("extensions")) {
+    if (profile != "generic") {
+      throw BoardFileError(given->line, "[core]: the extensions of " + profile +
+                                            " are fixed, so it takes no extensions key");
+    }
+    std::vector<std::string> names;
+    reader.strings("extensions", names);
+    // Without the key, a generic hart is RV32IMC. With it, the list is all there is.
+    std::uint32_t extensions = 0;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      const std::string& name = names[i];
+      if (std::find(names.begin(), names.begin() + static_cast<std::ptrdiff_t>(i), name) !=
+          names.begin() + static_cast<std::ptrdiff_t>(i)) {
+        throw BoardFileError(given->line, "[core]: extension " + name + " is listed twice");
+      }
+      if (name == "m") {
+        extensions |= riscv::kM;
+      } else if (name == "a") {
+        extensions |= riscv::kA;
+      } else if (name == "c") {
+        extensions |= riscv::kC;
+      } else if (name != "zicsr" && name != "zifencei") {
+        // Zicsr and Zifencei are always there: firmware needs them to set up its traps.
+        throw BoardFileError(given->line, "[core]: unknown extension '" + name + "'");
+      }
+    }
+    core.config.extensions = extensions;
+  }
+  std::string boot = "elf-entry";
+  reader.string("boot", boot);
+  if (boot != "elf-entry" && boot != "reset-pc") {
+    throw BoardFileError(reader.line(), "[core]: boot must be elf-entry or reset-pc");
+  }
+  core.elf_entry = boot == "elf-entry";
+  const bool has_reset_pc = reader.get("reset-pc") != nullptr;
+  if (has_reset_pc != !core.elf_entry) {
+    throw BoardFileError(reader.line(), core.elf_entry
+                                            ? "[core]: reset-pc needs boot = \"reset-pc\""
+                                            : "[core]: boot = \"reset-pc\" needs reset-pc");
+  }
+  reader.integer("reset-pc", core.config.reset_pc);
+  reader.finish();
+  if (const std::string_view problem = riscv::validate(core.config); !problem.empty()) {
+    throw BoardFileError(reader.line(), "[core]: " + std::string(problem));
+  }
+  spec.riscv = core;
+  spec.cores = 1;
+  spec.core.irq_count = 32;  // The hart's mip lines.
 }
 
 MemorySpec read_memory(const toml::Value& table) {
@@ -274,15 +349,28 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
     reader.choice("unmodelled", spec.unmodelled, kPolicies);
     // [core] for cores that are all alike, or [[core]] tables for kinds that differ.
     if (const toml::Value* core = reader.get("core")) {
+      const auto riscv = [](const toml::Value& table) {
+        const toml::Value* type = table.find("type");
+        const auto* name = type == nullptr ? nullptr : std::get_if<std::string>(&type->data);
+        return name != nullptr && *name == "riscv32";
+      };
       if (std::holds_alternative<toml::Table>(core->data)) {
         Reader core_reader(*core, "[core]");
-        read_core(core_reader, spec.core, spec.cores);
+        if (riscv(*core)) {
+          read_riscv_core(core_reader, spec);
+        } else {
+          read_core(core_reader, spec.core, spec.cores);
+        }
       } else if (const auto* kinds = std::get_if<toml::Array>(&core->data);
                  kinds != nullptr && !kinds->empty() &&
                  std::all_of(kinds->begin(), kinds->end(), [](const toml::Value& v) {
                    return std::holds_alternative<toml::Table>(v.data);
                  })) {
         for (std::size_t i = 0; i < kinds->size(); ++i) {
+          if (riscv((*kinds)[i])) {
+            throw BoardFileError((*kinds)[i].line,
+                                 "an RV32 hart is the board's only core, in one [core] table");
+          }
           Reader core_reader((*kinds)[i], "[[core]]");
           if (i == 0) {
             read_core(core_reader, spec.core, spec.cores);
@@ -378,6 +466,9 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
     for (const Addr alias : p.aliases) {
       placed.push_back(
           {.name = &p.name, .base = alias, .size = p.size, .line = p.table.line, .alias = true});
+    }
+    if (spec.riscv && (p.type == "core-control" || p.type == "mcxn-cpu-control")) {
+      throw BoardFileError(p.table.line, p.type + " starts Arm cores, and this board has an RV32 hart");
     }
     if (p.type == "core-control") {
       for (unsigned core = 0; core < core_count(spec); ++core) {

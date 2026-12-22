@@ -24,7 +24,7 @@ Last updated: 2026-12-22
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
 | M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. Mixed benchmark now reproducible on silicon and in Fluffy. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
-| M15 RISC-V and the ESP32-C6 | Started. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) and writes the same 248 results as the chip. Not yet on boards, the CLI, suites, GDB or the C interface. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
+| M15 RISC-V and the ESP32-C6 | Started. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. Board files and `fluffy run` support it, with semihosting. Suites, GDB and the C interface do not yet. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | In progress. The experimental x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4 and M33 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation). |
 
 ## Cortex-M4 dynamic translation
@@ -256,6 +256,15 @@ its counter `mpccr` counts only cycles and instructions.
 
 `parse_elf` takes the machine to expect, Arm unless told otherwise, and rejects RISC-V files
 that need a floating-point or RV32E ABI.
+
+A board file's `[core]` with `type = "riscv32"` gives the board one hart, in place of Arm
+cores, with peripheral interrupts on its `mip` lines. `Board::hart()` gives it, and
+`Board::cpu()` throws on such a board. `fluffy run --board` parses the ELF for the board's
+architecture, checks its C flag against the hart, and starts at the ELF's entry when the
+board says `boot = "elf-entry"`. Semihosting takes RISC-V's sequence of `slli x0, x0, 0x1f`,
+`EBREAK` and `srai x0, x0, 7` in machine mode, through `Hart::Hooks::ebreak`. The RV32
+firmware tests build `tests/firmware/riscv` with any RISC-V GCC that CMake finds; CI uses
+Ubuntu's `gcc-riscv64-unknown-elf`.
 
 ## Cortex-M7 bring-up
 
@@ -644,9 +653,9 @@ the same area of code:
 
 For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 
-- The hart came before the common core view (step 1). Boards, the CLI, suites, GDB and the C
-  interface still know only the Arm `Cpu`, so the hart runs from tests that build a `System`
-  for it.
+- The hart came before the common core view (step 1). A board has either Arm cores or one
+  hart, and the CLI has a separate path for the hart. Suites, GDB and the C interface still
+  know only the Arm `Cpu`, and refuse RV32 boards.
 - Instructions are decoded by a switch, not by tables built from extension descriptors, so
   there is no vendor extension yet.
 - Atomic instructions are made by the hart as a read and a write, with its own reservation,
@@ -1322,8 +1331,7 @@ either would wipe the bootloader.
 - Bit-band aliases are reached by single loads and stores, not `LDM` and `STM`.
 - The DWT has only the cycle counter. Its comparators, and the ITM, are not modelled.
 - The licence of any third-party test suite must be checked before use.
-- The RV32 hart runs only from code that builds a `System` for it: there is no board file,
-  CLI, suite, GDB or C interface support yet.
+- Suites, GDB and the C interface do not support RV32 harts yet. `fluffy run` does.
 - RV32 timing is one cycle for each instruction plus its bus accesses, not measured.
 - On the ESP32-C6, the interrupt matrix, interrupt priorities, system timer, UART0 and other
   devices are not modelled, nor are the PMP, triggers or most of `mpccr`'s events. With

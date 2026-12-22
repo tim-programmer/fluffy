@@ -14,7 +14,7 @@ jobs:
         preset: [gcc, clang, sanitize]
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libgtest-dev gcc-arm-none-eabi libnewlib-arm-none-eabi
+      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libgtest-dev gcc-arm-none-eabi libnewlib-arm-none-eabi gcc-riscv64-unknown-elf
       - run: cmake --preset ${{ matrix.preset }}
       - run: cmake --build --preset ${{ matrix.preset }}
       - run: ctest --preset ${{ matrix.preset }}

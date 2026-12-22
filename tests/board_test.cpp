@@ -9,8 +9,8 @@
 #include <vector>
 
 #include "board/svd.hpp"
-#include "board/xml.hpp"
 #include "board/toml.hpp"
+#include "board/xml.hpp"
 
 namespace fluffy {
 namespace {
@@ -137,7 +137,8 @@ base = 0
 size = 4096
 aliases = [8192]
 unknown = true
-)"), BoardFileError);
+)"),
+               BoardFileError);
 }
 
 TEST(Toml, LimitsDottedKeys) {
@@ -605,8 +606,9 @@ TEST(Board, HardensTomlXmlSvdAndBoardSpecEdgeCases) {
   EXPECT_TRUE(std::holds_alternative<toml::Error>(toml::parse(deep)));
 
   // Duplicate table after [[array]] must be rejected.
-  const auto dup = toml::parse("[core]\ntype = \"cortex-m0plus\"\n[[memory]]\nname = \"a\"\n"
-                               "[core]\nirqs = 16\n");
+  const auto dup = toml::parse(
+      "[core]\ntype = \"cortex-m0plus\"\n[[memory]]\nname = \"a\"\n"
+      "[core]\nirqs = 16\n");
   EXPECT_TRUE(std::holds_alternative<toml::Error>(dup));
 
   // Quoted dotted key must not collide with nested table.
@@ -618,10 +620,10 @@ TEST(Board, HardensTomlXmlSvdAndBoardSpecEdgeCases) {
                BoardFileError);
   EXPECT_THROW((void)parse_board("[[memory]]\nname = \"m\"\nbase = 0\nsize = 0x1000\nbanks = 3\n"),
                BoardFileError);
-  EXPECT_THROW((void)parse_board(
-                   "[core]\ntype = \"cortex-m33\"\ntrustzone = true\n"
-                   "[[idau]]\nbase = 0xF0000000\nsize = 0x20000000\nsecurity = \"secure\"\n"),
-               BoardFileError);
+  EXPECT_THROW(
+      (void)parse_board("[core]\ntype = \"cortex-m33\"\ntrustzone = true\n"
+                        "[[idau]]\nbase = 0xF0000000\nsize = 0x20000000\nsecurity = \"secure\"\n"),
+      BoardFileError);
 
   // XML overlapping comment/PI delimiters and NUL/surrogate refs must fail; UTF-8 BOM passes.
   EXPECT_TRUE(std::holds_alternative<xml::Error>(xml::parse("<!--><root/>")));
@@ -633,7 +635,8 @@ TEST(Board, HardensTomlXmlSvdAndBoardSpecEdgeCases) {
   // SVD UINT64_MAX dimIndex, 64-bit register resetValue, and cluster explosion must not hang/crash.
   const std::string max_dim =
       "<device><peripherals><peripheral><name>P</name><baseAddress>0</baseAddress><registers>"
-      "<register><name>R%s</name><addressOffset>0</addressOffset><dim>1</dim><dimIncrement>4</dimIncrement>"
+      "<register><name>R%s</name><addressOffset>0</addressOffset><dim>1</dim><dimIncrement>4</"
+      "dimIncrement>"
       "<dimIndex>0xFFFFFFFFFFFFFFFF-0xFFFFFFFFFFFFFFFF</dimIndex></register>"
       "</registers></peripheral></peripherals></device>";
   EXPECT_NO_THROW((void)parse_svd(max_dim));
@@ -654,6 +657,98 @@ TEST(Board, HardensTomlXmlSvdAndBoardSpecEdgeCases) {
       "<field><name>F</name><bitRange>[-1:-2]</bitRange></field>"
       "</fields></register></registers></peripheral></peripherals></device>";
   EXPECT_THROW((void)parse_svd(bad_range), SvdError);
+}
+
+}  // namespace
+}  // namespace fluffy
+
+namespace fluffy {
+namespace {
+
+// The message alone, without the line.
+std::string board_message(std::string_view text) {
+  try {
+    (void)parse_board(text);
+  } catch (const BoardFileError& error) {
+    return error.message();
+  }
+  return "";
+}
+
+TEST(RiscvBoard, ReadsRv32Cores) {
+  const BoardSpec c6 = parse_board("[core]\ntype = \"riscv32\"\nprofile = \"esp32-c6-hp\"\n");
+  ASSERT_TRUE(c6.riscv);
+  EXPECT_EQ(c6.riscv->config.profile, riscv::Profile::Esp32C6Hp);
+  EXPECT_EQ(c6.riscv->config.extensions, riscv::kM | riscv::kA | riscv::kC);
+  EXPECT_TRUE(c6.riscv->elf_entry);
+
+  const BoardSpec generic = parse_board(
+      "[core]\ntype = \"riscv32\"\nextensions = [\"c\", \"zicsr\"]\nboot = \"reset-pc\"\n"
+      "reset-pc = 0x8000_0002\n");
+  ASSERT_TRUE(generic.riscv);
+  EXPECT_EQ(generic.riscv->config.profile, riscv::Profile::Generic);
+  EXPECT_EQ(generic.riscv->config.extensions, riscv::kC);
+  EXPECT_FALSE(generic.riscv->elf_entry);
+  EXPECT_EQ(generic.riscv->config.reset_pc, 0x80000002U);
+
+  const BoardSpec plain = parse_board("[core]\ntype = \"riscv32\"\n");
+  EXPECT_EQ(plain.riscv->config.extensions, riscv::kM | riscv::kC);
+  EXPECT_EQ(parse_board("[core]\ntype = \"riscv32\"\nextensions = []\n").riscv->config.extensions,
+            0U);
+}
+
+TEST(RiscvBoard, RejectsWhatAnRv32CoreCannotHave) {
+  const std::string core = "[core]\ntype = \"riscv32\"\n";
+  EXPECT_EQ(board_message(core + "extensions = [\"m\", \"f\"]\n"), "[core]: unknown extension 'f'");
+  EXPECT_EQ(board_message(core + "extensions = [\"m\", \"m\"]\n"),
+            "[core]: extension m is listed twice");
+  EXPECT_EQ(board_message(core + "profile = \"esp32-c6-hp\"\nextensions = [\"m\"]\n"),
+            "[core]: the extensions of esp32-c6-hp are fixed, so it takes no extensions key");
+  EXPECT_EQ(board_message(core + "profile = \"k210\"\n"),
+            "[core]: profile must be generic or esp32-c6-hp");
+  EXPECT_EQ(board_message(core + "boot = \"reset-pc\"\n"),
+            "[core]: boot = \"reset-pc\" needs reset-pc");
+  EXPECT_EQ(board_message(core + "reset-pc = 0\n"), "[core]: reset-pc needs boot = \"reset-pc\"");
+  EXPECT_EQ(board_message(core + "boot = \"reset-pc\"\nreset-pc = 1\n"),
+            "[core]: the reset address is not aligned");
+  EXPECT_EQ(board_message(core + "mpu = true\n"), "unknown key 'mpu' in [core]");
+  EXPECT_EQ(board_message("[[core]]\ntype = \"riscv32\"\n"),
+            "an RV32 hart is the board's only core, in one [core] table");
+  EXPECT_EQ(board_message(core + "[[peripheral]]\nname = \"c\"\ntype = \"core-control\"\nbase = 0\n"
+                                 "irqs = [2]\n"),
+            "core-control starts Arm cores, and this board has an RV32 hart");
+  EXPECT_EQ(board_message(core + "[[peripheral]]\nname = \"u\"\ntype = \"uart\"\nbase = 0\n"
+                                 "irqs = [32]\n"),
+            "u uses interrupt 32, but core 0 has 32");
+}
+
+TEST(RiscvBoard, RunsTheHartAndRoutesInterruptsToIt) {
+  Board board(
+      parse_board("[core]\ntype = \"riscv32\"\nboot = \"reset-pc\"\nreset-pc = 0x8000_0000\n"
+                  "[[memory]]\nname = \"ram\"\nbase = 0x8000_0000\nsize = 0x1000\n"
+                  "[[peripheral]]\nname = \"uart0\"\ntype = \"uart\"\nbase = 0x4000_4000\n"
+                  "irqs = [16, 17]\n"),
+      {});
+  ASSERT_NE(board.hart(), nullptr);
+  EXPECT_EQ(board.cores(), 0U);
+  EXPECT_THROW((void)board.cpu(), std::out_of_range);
+  // ADDI x1, x0, 7, then WFI.
+  const std::array<std::uint8_t, 8> code{0x93, 0x00, 0x70, 0x00, 0x73, 0x00, 0x50, 0x10};
+  ASSERT_TRUE(board.system().debug_write(board.port(), 0x8000'0000, code));
+  EXPECT_EQ(board.system().run(1000), StopReason::Asleep);
+  EXPECT_EQ(board.hart()->reg(1), 7U);
+  EXPECT_EQ(board.hart()->pc(), 0x8000'0008U);
+  board.hart()->set_reset_pc(0x8000'0004);
+  board.reset();
+  EXPECT_EQ(board.hart()->pc(), 0x8000'0004U);
+  EXPECT_EQ(board.hart()->reg(1), 0U);
+  // The UART's receive interrupt reaches mip line 16.
+  auto& uart = *static_cast<Uart*>(board.device("uart0"));
+  (void)uart.access({.addr = 0x08, .data = 0x0A, .write = true});  // CTRL: RXEN and RXINTEN
+  uart.receive("x");
+  EXPECT_EQ(*board.hart()->csr(0x344) & (1U << 16), 0U);
+  (void)board.system().run(board.system().now() + 10'000);
+  EXPECT_NE(*board.hart()->csr(0x344) & (1U << 16), 0U);
 }
 
 }  // namespace

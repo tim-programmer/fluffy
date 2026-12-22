@@ -699,6 +699,10 @@ bool Hart::execute32(std::uint32_t insn, Cycle now) {
                  esp32c6() ? instruction_ : 0);
             return true;
           case 0x0010'0073:  // EBREAK
+            if (hooks_.ebreak && hooks_.ebreak()) {
+              retire(next);
+              return true;
+            }
             trap(kBreakpoint, esp32c6() ? instruction_ : instruction_pc_);
             return true;
           case 0x3020'0073: {  // MRET

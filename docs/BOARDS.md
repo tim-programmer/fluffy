@@ -101,6 +101,28 @@ region = 1
 [hw/mcxn947/board.toml](../hw/mcxn947/board.toml) has the MCXN947's. The IDAU belongs to the
 cores with `trustzone`.
 
+### RV32 harts
+
+A `[core]` with `type = "riscv32"` makes the board's one core an RV32 hart, in place of
+Arm cores. It has 32 interrupt lines, bits of `mip`, which peripherals' `irqs` drive.
+Core-control peripherals, `[[core]]` tables and Arm keys are errors.
+
+```toml
+[core]
+type = "riscv32"
+profile = "generic"    # Or "esp32-c6-hp", the ESP32-C6's HP CPU, whose extensions are fixed.
+extensions = ["m", "c", "zicsr", "zifencei"]  # Generic only: "m", "a" and "c". Default m and c.
+boot = "reset-pc"      # Or "elf-entry" (the default): start at the ELF's entry address.
+reset-pc = 0x8000_0000 # Only with boot = "reset-pc".
+```
+
+`zicsr` and `zifencei` may be listed, but are always there. A generic hart runs in machine
+mode only, and traps on misaligned accesses. [boards/riscv32.toml](../boards/riscv32.toml) is
+a generic hart with RAM and a UART, and [boards/esp32c6.toml](../boards/esp32c6.toml) the
+ESP32-C6's CPU and SRAM. `fluffy run --board` loads a RISC-V ELF on either. Firmware can print
+and exit through RISC-V semihosting. Suites, GDB and the C interface do not support RV32 harts
+yet.
+
 ### Peripheral types
 
 | Type | What it is | Keys of its own |

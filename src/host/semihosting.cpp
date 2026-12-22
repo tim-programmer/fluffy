@@ -51,22 +51,45 @@ constexpr std::uint32_t kLongestString = 1U << 16;
 
 bool Semihosting::handle(Cpu& cpu, PortId port, std::uint32_t comment) {
   if (comment != kComment) return false;
-  cpu_ = &cpu;
+  allowed_ = [&cpu](Addr addr, std::size_t size, bool write) {
+    return cpu.can_access(addr, size, write);
+  };
   port_ = port;
   const std::uint32_t result = call(cpu.reg(0), cpu.reg(1));
-  cpu_ = nullptr;
+  allowed_ = nullptr;
   cpu.set_reg(0, result);
   return true;
 }
 
+bool Semihosting::handle(riscv::Hart& hart, PortId port) {
+  // The RISC-V semihosting sequence: three uncompressed instructions, the EBREAK in the middle.
+  constexpr std::uint32_t kBefore = 0x01F0'1013;  // slli x0, x0, 0x1f
+  constexpr std::uint32_t kAfter = 0x4070'5013;   // srai x0, x0, 7
+  const Addr at = hart.current_instruction();
+  if (hart.privilege() != riscv::Privilege::Machine || at < 4) return false;
+  std::array<std::uint8_t, 12> code{};
+  if (!system_.debug_read(port, at - 4, code)) return false;
+  const auto word = [&](unsigned i) {
+    return static_cast<std::uint32_t>(code[4 * i] | code[4 * i + 1] << 8 | code[4 * i + 2] << 16 |
+                                      code[4 * i + 3] << 24);
+  };
+  if (word(0) != kBefore || word(1) != 0x0010'0073 || word(2) != kAfter) return false;
+  allowed_ = [](Addr, std::size_t, bool) { return true; };  // No PMP is enforced.
+  port_ = port;
+  const std::uint32_t result = call(hart.reg(10), hart.reg(11));
+  allowed_ = nullptr;
+  hart.set_reg(10, result);
+  return true;
+}
+
 bool Semihosting::guest_read(Addr addr, std::span<std::uint8_t> out) const {
-  return cpu_ != nullptr && cpu_->can_access(addr, out.size(), false) &&
+  return allowed_ && allowed_(addr, out.size(), false) &&
          system_.can_access_memory(port_, addr, out.size(), false) &&
          system_.debug_read(port_, addr, out);
 }
 
 bool Semihosting::guest_write(Addr addr, std::span<const std::uint8_t> in) const {
-  return cpu_ != nullptr && cpu_->can_access(addr, in.size(), true) &&
+  return allowed_ && allowed_(addr, in.size(), true) &&
          system_.can_access_memory(port_, addr, in.size(), true) &&
          system_.debug_write(port_, addr, in);
 }

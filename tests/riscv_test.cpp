@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "core/riscv/hart.hpp"
+#include "board/board.hpp"
 #include "host/elf.hpp"
 #include "system/system.hpp"
 
@@ -436,23 +437,24 @@ TEST(RiscvElf, AcceptsRiscvExecutablesOnlyWhenAskedFor) {
   EXPECT_TRUE(std::holds_alternative<ElfError>(parse_elf(embedded, ElfMachine::RiscV)));
 }
 
-// The probe in hw/esp32c6, run as it was on an ESP32-C6 revision v0.1: the same ELF, and the
-// signature it wrote there. Unmapped addresses read as zero and ignore writes, as on the chip.
+// The probe in hw/esp32c6, run as it was on an ESP32-C6 revision v0.1: the same ELF, on the
+// board file for the chip, and the signature it wrote there.
 TEST(Esp32C6, ProbeMatchesTheChip) {
   const auto file = read_file(FLUFFY_SOURCE_DIR "/hw/captures/esp32c6-probe.elf");
   const auto parsed = parse_elf(file, ElfMachine::RiscV);
   ASSERT_TRUE(std::holds_alternative<ElfImage>(parsed));
   const auto& image = std::get<ElfImage>(parsed);
 
-  Hart hart(esp32c6_hp(image.entry));
-  System system;
-  const PortId port = system.add_master(hart);
-  system.map_all(0x4080'0000, 512 * 1024, system.add_device<Memory>(512 * 1024));
-  system.on_problem([](const AccessProblem& problem) {
-    return problem.kind == AccessProblem::Kind::Unmapped ? Resolution::Ignore : Resolution::Default;
-  });
+  unsigned warnings = 0;  // The probe reads and writes address 0 on purpose.
+  Board board(load_board(FLUFFY_SOURCE_DIR "/boards/esp32c6.toml"),
+              {.warn = [&](const AccessProblem&) { ++warnings; }});
+  ASSERT_NE(board.hart(), nullptr);
+  Hart& hart = *board.hart();
+  System& system = board.system();
+  const PortId port = board.port();
   ASSERT_EQ(load_elf(image, system, port), "");
-  hart.reset(0);
+  hart.set_reset_pc(image.entry);
+  board.reset();
   Addr done = 0;
   for (const CodeSymbol& symbol : code_symbols(file)) {
     if (symbol.name == "done") done = symbol.address;
@@ -461,6 +463,7 @@ TEST(Esp32C6, ProbeMatchesTheChip) {
   hart.add_breakpoint(done);
   ASSERT_EQ(system.run(10'000'000), StopReason::Stopped);
   ASSERT_EQ(hart.pc(), done);
+  EXPECT_EQ(warnings, 5U);
 
   std::vector<std::pair<std::uint32_t, std::uint32_t>> expected;
   std::ifstream capture(FLUFFY_SOURCE_DIR "/hw/captures/esp32c6-probe.txt");

@@ -514,6 +514,32 @@ else()
   message(STATUS "arm-none-eabi-gcc not found: firmware tests are disabled")
 endif()
 
+# RV32 firmware needs a RISC-V GCC: any that can make 32-bit images, found apart from Arm's.
+find_program(RISCV_GCC NAMES riscv64-unknown-elf-gcc riscv32-unknown-elf-gcc riscv64-elf-gcc
+                             riscv32-elf-gcc riscv32-esp-elf-gcc)
+if(RISCV_GCC)
+  set(rv32 ${CMAKE_CURRENT_SOURCE_DIR}/firmware/riscv)
+  foreach(code 0 3)
+    set(elf ${CMAKE_CURRENT_BINARY_DIR}/riscv_hello${code}.elf)
+    add_custom_command(OUTPUT ${elf}
+      COMMAND ${RISCV_GCC} -march=rv32imc_zicsr -mabi=ilp32 -nostdlib -nostartfiles -Wl,-N
+              -Wl,--no-warn-rwx-segments
+              -Wl,-Ttext=0x80000000 -DEXIT_CODE=${code} ${rv32}/hello.S -o ${elf}
+      DEPENDS ${rv32}/hello.S VERBATIM)
+    add_custom_target(firmware_riscv_hello${code} ALL DEPENDS ${elf})
+    add_test(NAME riscv_exit${code} COMMAND ${CMAKE_COMMAND}
+      -D COMMAND=$<TARGET_FILE:fluffy> -D ELF=${elf} -D EXPECTED=${code}
+      "-D OPTIONS=--board;${PROJECT_SOURCE_DIR}/boards/riscv32.toml"
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/run_firmware.cmake)
+  endforeach()
+  add_test(NAME riscv_semihosting COMMAND fluffy run --board ${PROJECT_SOURCE_DIR}/boards/riscv32.toml
+           ${CMAKE_CURRENT_BINARY_DIR}/riscv_hello0.elf)
+  set_tests_properties(riscv_semihosting PROPERTIES
+    PASS_REGULAR_EXPRESSION "hello from rv32\necall returned\n")
+else()
+  message(STATUS "RISC-V GCC not found: RV32 firmware tests are disabled")
+endif()
+
 gtest_discover_tests(fluffy_tests PROPERTIES TIMEOUT 300)
 endif()
 

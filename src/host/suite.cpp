@@ -422,6 +422,7 @@ int run_suite(const SuiteOptions& options) {
   const auto name = text(root, "name", path.stem().string());
   const auto spec = root.find("board") ? load_board(path.parent_path() / text(root, "board"))
                                        : GenericBoard::describe({});
+  if (spec.riscv) throw runtime_error("suites do not support RV32 harts yet");
   const auto& cases = get<toml::Array>(root, "test");
   if (cases.empty()) throw runtime_error("empty test suite");
   std::set<string> names;

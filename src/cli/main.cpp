@@ -162,6 +162,61 @@ std::optional<SuiteOptions> parse_suite(const std::vector<std::string_view>& arg
   return options;
 }
 
+int exit_status(std::uint32_t code) {
+  return code != 0 && (code & 0xFF) == 0 ? 1 : static_cast<int>(code & 0xFF);
+}
+
+// Runs an ELF on a board's RV32 hart. There is no GDB server for it yet.
+int run_riscv(const Options& options, Board& board, riscv::Hart& hart, const ElfImage& image,
+              Semihosting& semihosting, Bench& bench) {
+  if (options.gdb_port) {
+    std::fprintf(stderr, "fluffy: --gdb does not support RV32 harts yet\n");
+    return kCannotRun;
+  }
+  if ((image.flags & kElfRiscvCompressed) != 0 && (hart.config().extensions & riscv::kC) == 0) {
+    std::fprintf(stderr, "fluffy: %s: needs the C extension, which the hart does not have\n",
+                 options.path.c_str());
+    return kCannotRun;
+  }
+  const std::string problem = load_elf(image, board.system(), board.port());
+  if (!problem.empty()) {
+    std::fprintf(stderr, "fluffy: %s: %s\n", options.path.c_str(), problem.c_str());
+    return kCannotRun;
+  }
+  if (board.spec().riscv->elf_entry) hart.set_reset_pc(image.entry);
+  board.on_ebreak = [&] { return semihosting.handle(hart, board.port()); };
+  board.reset();
+
+  const Cycle start = board.system().now();
+  const Cycle until = !options.max_cycles || *options.max_cycles >= kNever - start
+                          ? kNever
+                          : start + *options.max_cycles;
+  const auto started = std::chrono::steady_clock::now();
+  const RunEnd reason = bench.run(board, until);
+  const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - started;
+  std::fflush(stdout);
+  if (options.stats) {
+    const double mips = elapsed.count() > 0.0
+                            ? static_cast<double>(hart.instructions()) / elapsed.count() / 1e6
+                            : 0.0;
+    std::fprintf(stderr, "%llu instructions, %llu cycles, %.1f million instructions per second\n",
+                 static_cast<unsigned long long>(hart.instructions()),
+                 static_cast<unsigned long long>(board.system().now()), mips);
+  }
+  if (reason == RunEnd::Timeout) {
+    std::fprintf(stderr, "fluffy: host timeout at pc 0x%08X\n", hart.pc());
+    return kLimitReached;
+  }
+  if (const auto code = semihosting.exit_code()) return exit_status(*code);
+  if (reason == RunEnd::Limit) {
+    std::fprintf(stderr, "fluffy: cycle limit reached at pc 0x%08X\n", hart.pc());
+    return kLimitReached;
+  }
+  std::fprintf(stderr, "fluffy: firmware is asleep with nothing to wake it at pc 0x%08X\n",
+               hart.pc());
+  return kFirmwareStuck;
+}
+
 int run(const Options& options) {
   std::ifstream stream(options.path, std::ios::binary);
   const std::vector<std::uint8_t> file{std::istreambuf_iterator<char>(stream), {}};
@@ -169,12 +224,6 @@ int run(const Options& options) {
     std::fprintf(stderr, "fluffy: cannot read %s\n", options.path.c_str());
     return kCannotRun;
   }
-  const auto parsed = parse_elf(file);
-  if (const auto* error = std::get_if<ElfError>(&parsed)) {
-    std::fprintf(stderr, "fluffy: %s: %s\n", options.path.c_str(), error->message.c_str());
-    return kCannotRun;
-  }
-
   const unsigned cores = options.cores.value_or(1);
   if (cores == 0 || cores > GenericBoard::kMaxCores) {
     std::fprintf(stderr, "fluffy: --cores must be from 1 to %u\n", GenericBoard::kMaxCores);
@@ -222,10 +271,18 @@ int run(const Options& options) {
   }
   Board& board = *created;
   described = &board;
+  const auto parsed = parse_elf(file, board.hart() ? ElfMachine::RiscV : ElfMachine::Arm);
+  if (const auto* error = std::get_if<ElfError>(&parsed)) {
+    std::fprintf(stderr, "fluffy: %s: %s\n", options.path.c_str(), error->message.c_str());
+    return kCannotRun;
+  }
   if (options.slice != 0) board.system().set_slice(options.slice);
   Semihosting semihosting(board.system(), [](std::string_view text) {
     std::fwrite(text.data(), 1, text.size(), stdout);
   });
+  if (riscv::Hart* hart = board.hart()) {
+    return run_riscv(options, board, *hart, std::get<ElfImage>(parsed), semihosting, bench);
+  }
   board.on_breakpoint = [&](unsigned core, std::uint32_t comment) {
     return semihosting.handle(board.cpu(core), board.port(core), comment);
   };
@@ -260,9 +317,6 @@ int run(const Options& options) {
       std::fprintf(stderr, "fluffy: %s\n", failure.c_str());
       return kCannotRun;
     }
-    const auto exit_status = [](std::uint32_t code) {
-      return code != 0 && (code & 0xFF) == 0 ? 1 : static_cast<int>(code & 0xFF);
-    };
     const auto code = semihosting.exit_code();
     if (code || !session.detached()) return code ? exit_status(*code) : 0;
     std::fprintf(stderr, "fluffy: GDB has detached, so the firmware runs on\n");
@@ -303,9 +357,7 @@ int run(const Options& options) {
     std::fprintf(stderr, "fluffy: host timeout at pc 0x%08X\n", cpu.reg(15));
     return kLimitReached;
   }
-  if (const auto code = semihosting.exit_code()) {
-    return *code != 0 && (*code & 0xFF) == 0 ? 1 : static_cast<int>(*code & 0xFF);
-  }
+  if (const auto code = semihosting.exit_code()) return exit_status(*code);
   if (reason == RunEnd::Limit) {
     std::fprintf(stderr, "fluffy: cycle limit reached at pc 0x%08X\n", cpu.reg(15));
     return kLimitReached;

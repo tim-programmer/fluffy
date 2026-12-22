@@ -481,6 +481,9 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
                        "a board file describes its own cores, coprocessors and IDAU");
       }
       spec = fluffy::load_board(given.board_file);
+      if (spec.riscv) {
+        return f->fail(FLUFFY_ERROR_UNSUPPORTED, "the C interface does not support RV32 harts yet");
+      }
     } else if (given.core_options_count != 0) {
       if (given.core_options == nullptr) {
         return f->fail(FLUFFY_ERROR_ARGUMENT, "core_options is null");

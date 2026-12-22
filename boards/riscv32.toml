@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+# A generic RV32IMC hart with RAM and a UART, independent of any chip. See docs/BOARDS.md.
+name = "riscv32"
+
+[core]
+type = "riscv32"
+profile = "generic"
+extensions = ["m", "c", "zicsr", "zifencei"]
+boot = "elf-entry"
+
+[[memory]]
+name = "ram"
+base = 0x8000_0000
+size = 0x40_0000
+
+# CMSDK UART, as on the generic Arm board: receive on mip line 16, transmit on 17.
+[[peripheral]]
+name = "uart0"
+type = "uart"
+base = 0x4000_4000
+irqs = [16, 17]

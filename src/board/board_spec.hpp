@@ -11,6 +11,7 @@
 
 #include "board/toml.hpp"
 #include "core/config.hpp"
+#include "core/riscv/config.hpp"
 #include "system/device.hpp"
 #include "system/system.hpp"
 
@@ -50,6 +51,14 @@ struct PeripheralSpec {
   toml::Value table{toml::Table{}, 0};
 };
 
+// An RV32 hart, from a [core] table with type = "riscv32". It is the board's only core.
+struct RiscvCoreSpec {
+  riscv::Config config{};
+  // Start at the ELF's entry address, which the host gives through Board::set_entry. Otherwise
+  // start at config.reset_pc.
+  bool elf_entry = true;
+};
+
 // What a board file describes. See docs/BOARDS.md.
 struct BoardSpec {
   std::string name;
@@ -57,6 +66,8 @@ struct BoardSpec {
   unsigned cores = 1;  // How many have it.
   // Cores after those, each with its own configuration, from further [[core]] tables.
   std::vector<CoreConfig> other_cores;
+  // In place of the Arm cores: one RV32 hart. `core` then only gives its 32 interrupt lines.
+  std::optional<RiscvCoreSpec> riscv;
   std::vector<MemorySpec> memories;
   std::vector<PeripheralSpec> peripherals;
   Unmodelled unmapped = Unmodelled::Fault;    // Storage is not allowed here.
