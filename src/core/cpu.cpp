@@ -2231,7 +2231,9 @@ template <dbt::Core C>
   }
   const Cycle deadline = std::min(horizon_, next_interrupt_);
   // An interrupt within BL's three cycles is taken before it, however fast its branch.
-  const Cycle needed = block.cycles + block.taken_extra + (block.last == OpKind::Bl ? 1U : 0U);
+  // One as a load of several words ends undoes it.
+  const Cycle needed = block.cycles + block.taken_extra +
+                       (block.last == OpKind::Bl || block.restartable ? 1U : 0U);
   if (t_ >= deadline || deadline - t_ < needed) {
     FLUFFY_DBT_COUNT(rejected_deadline);
     return false;
@@ -2290,9 +2292,13 @@ template <dbt::Core C>
       const bool running =
           access.store &&
           page_->current_version == &w->versions[offset / DirectWindow::kPageSize];
-      const bool inside = std::uint64_t{offset} + access.size <= w->size;
+      const std::uint32_t bytes = std::uint32_t{access.size} * access.count;
+      const bool inside = std::uint64_t{offset} + bytes <= w->size;
       ok = inside && !(addr & (access.size - 1U)) &&
-           t_ + access.phase >= w->arbiter(offset).free_at && !(access.guarded && running);
+           t_ + access.phase >= w->arbiter(offset).free_at && !(access.guarded && running) &&
+           // Several words in one bank and one page, whose version one step changes.
+           (access.count == 1 ||
+            (w->bank_mask == 0 && offset % DirectWindow::kPageSize + bytes <= DirectWindow::kPageSize));
       elsewhere = !inside;
       at_fault = i;
       // After a store to the code being run, nothing more of it may run.
@@ -2401,7 +2407,9 @@ template <dbt::Core C>
   pc_ += last->bytes;
   instructions_ += last->count;
   translated_ += last->count;
-  if (taken) {
+  if (last->indirect) {
+    if (M4 && !returns_from_exception(flags.target)) m4_pending_ |= kM4CheckTarget;
+  } else if (taken) {
     pc_ += last->displacement;
     // Decoded early, so its target is fetched during the instruction before
     // unless that took only a cycle. In a two-instruction block that one
@@ -2438,14 +2446,36 @@ template <dbt::Core C>
     const bool store = last->last_loaded == dbt::kNone;
     m4_accessed(store, 0x2000'0000, store ? kNoRegister : last->last_loaded);
   }
-  m4_previous_cycles_ = last->last_cycles + (taken ? last->taken_extra : 0);
+  m4_previous_cycles_ = last->last_cycles;
   m4_previous_end_ = t_;
+  if (last->last_words != 0) {
+    m4_previous_end_ -= last->last_words + (taken ? last->taken_extra : 0U);
+  } else if (taken) {
+    m4_previous_cycles_ += last->taken_extra;
+  }
   m4_previous_kind_ = last->last;
 #ifdef FLUFFY_DBT_PROFILE
   if (taken) ++dbt::profile.taken;
   if (m4_pending_ != 0) ++dbt::profile.pending_after;
 #endif
   entry.run = true;
+  if (last->indirect) {
+    if (last->last == OpKind::Blx) {
+      pc_ = flags.target & ~1U;
+      thumb_ = (flags.target & 1) != 0;
+      if (!thumb_) attention_ = true;
+    } else {
+      // BX that returns from an exception takes no refill on the Cortex-M4.
+      const bool returns = M4 && last->last == OpKind::Bx && returns_from_exception(flags.target);
+      if (returns) t_ -= last->taken_extra;
+      const Cycle issued = t_ - last->last_cycles;
+      branch_exchange(flags.target);
+      if (returns) {
+        m4_previous_cycles_ = t_ - issued;
+        m4_previous_end_ = t_;
+      }
+    }
+  }
   return true;
 }
 // Runs the translated block at `pc_`, if there is one and it may run, then those that follow
@@ -2461,7 +2491,7 @@ template <dbt::Core C>
       // MPU off: nothing native code runs can change the others.
       for (;;) {
         const std::uint32_t at = pc_ % DirectWindow::kPageSize;
-        if (attention_ || !page_ || page_->number != pc_ / DirectWindow::kPageSize ||
+        if (attention_ || phase_ != Phase::Running || !page_ || page_->number != pc_ / DirectWindow::kPageSize ||
             at >= page_->bytes)
           break;
         const Op& next = page_->ops[at / 2];

@@ -873,15 +873,15 @@ TEST(Dbt, CortexM4CbzMatchesTracedInterpreterAtEveryLimit) {
 
 // Random programs of 16-bit instructions with loads and stores of one register and several,
 // stack frames, calls, returns, conditional branches and a device's register, over several
-// pages, with an interrupt now and then. Translated and traced, they stop at the same random
+// pages, with an interrupt now and then and SysTick's at an odd period, which comes inside
+// instructions too. Translated and traced, they stop at the same random
 // cycles and must agree at each.
 class RandomProgram {
  public:
-  static constexpr Addr kCode = 0x100, kRam = 0x1fff'f000, kDevice = 0x4000'0000;
-  static constexpr Addr kData = kRam + 0x400;
+  static constexpr Addr kCode = 0x100, kDevice = 0x4000'0000;
 
-  explicit RandomProgram(unsigned seed) : random_(seed) {
-    const std::array<std::uint32_t, 2> start{kRam + 0x2000, kCode | 1};
+  RandomProgram(unsigned seed, Addr ram) : random_(seed) {
+    const std::array<std::uint32_t, 2> start{ram + 0x2000, kCode | 1};
     std::memcpy(image.data(), start.data(), sizeof start);
     at_ = kCode;
     const unsigned entry = at_;
@@ -902,16 +902,22 @@ class RandomProgram {
     for (unsigned i = 0; i < 6; ++i) piece(nullptr);
     put(0xbd10);
     const std::uint32_t vector = handler | 1;
+    std::memcpy(image.data() + 60, &vector, 4);  // SysTick's.
     std::memcpy(image.data() + 64, &vector, 4);
     while (at_ % 4) put(0xbf00);
     const unsigned main = at_;
     at_ = entry;
     branch_link(main);
     at_ = main;
-    literal(7, kData);
+    literal(7, ram + 0x7b0);  // Near a page's end.
     literal(5, 0xe000'e100);
     put(0x2001);                 // MOVS r0,#1
     put(0x6028);                 // STR r0,[r5]: interrupt 0 enabled
+    literal(5, 0xe000'e010);
+    literal(0, 300 + pick(700));
+    put(0x6068);                 // STR r0,[r5,#4]
+    put(0x2007);
+    put(0x6028);                 // STR r0,[r5]: SysTick on, with its interrupt
     const unsigned loop = at_;
     while (at_ - loop < 1500) piece(&functions);
     put(0xe000 | (((loop - (at_ + 4)) / 2) & 0x7ff));
@@ -984,8 +990,13 @@ class RandomProgram {
         break;
       }
       default:
-        put(0x463e);                                       // MOV r6,r7
-        put(0xc000 | pick(2) << 11 | 6 << 8 | list());     // STM or LDM r6!
+        put(0x463e);                 // MOV r6,r7
+        put(0x3600 | pick(64) * 4);  // ADDS r6,#n: over the end of a page, some of them.
+        if (pick(2)) {
+          put(0xc000 | 6 << 8 | list());  // STM r6!
+        } else {
+          put(0xc800 | 6 << 8 | list() | pick(2) << 6);  // LDM, with its base loaded or not.
+        }
         break;
     }
   }
@@ -1036,11 +1047,11 @@ INSTANTIATE_TEST_SUITE_P(Cores, DbtRandomPrograms,
 
 TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
   struct Machine {
-    Machine(CoreType core, const RandomProgram& program, bool trace)
-        : cpu(config(core)) {
+    Machine(CoreType core, const RandomProgram& program, Addr memory, bool trace)
+        : ram(memory), cpu(config(core)) {
       port = system.add_master(cpu);
       system.map(port, 0, 0x1000, system.add_device<Memory>(0x1000));
-      system.map(port, RandomProgram::kRam, 0x3000, system.add_device<Memory>(0x3000));
+      system.map(port, ram, 0x3000, system.add_device<Memory>(0x3000));
       system.map(port, RandomProgram::kDevice, 0x1000,
                  system.add_device<CallbackDevice>(
                      [this](std::uint64_t offset, unsigned) {
@@ -1066,21 +1077,24 @@ TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
       for (unsigned r = 0; r < 16; ++r)
         if (cpu.reg(r) != other.cpu.reg(r)) return false;
       std::vector<std::uint8_t> mine(0x3000), theirs(0x3000);
-      EXPECT_TRUE(system.debug_read(port, RandomProgram::kRam, mine));
-      EXPECT_TRUE(other.system.debug_read(port, RandomProgram::kRam, theirs));
+      EXPECT_TRUE(system.debug_read(port, ram, mine));
+      EXPECT_TRUE(other.system.debug_read(port, ram, theirs));
       return cpu.cycle() == other.cpu.cycle() && cpu.xpsr() == other.cpu.xpsr() &&
              cpu.instructions() == other.cpu.instructions() && accesses == other.accesses &&
              written == other.written && mine == theirs;
     }
+    Addr ram;
     Cpu cpu;
     System system;
     PortId port{};
     std::uint64_t accesses = 0, written = 0;
   };
-  std::uint64_t translated = 0, instructions = 0;
+  std::uint64_t translated = 0, instructions = 0, accesses = 0;
   for (unsigned seed = 0; seed < 24; ++seed) {
-    const RandomProgram program(seed);
-    Machine traced(GetParam(), program, true), native(GetParam(), program, false);
+    // Where a Kinetis has it, and in the one region that the Cortex-M4's blocks may use.
+    const Addr ram = GetParam() == CoreType::CortexM4 ? 0x2000'0000 : 0x1fff'f000;
+    const RandomProgram program(seed, ram);
+    Machine traced(GetParam(), program, ram, true), native(GetParam(), program, ram, false);
     std::mt19937 random(seed + 1000);
     const auto pick = [&](unsigned n) {
       return std::uniform_int_distribution<unsigned>(0, n - 1)(random);
@@ -1104,9 +1118,83 @@ TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
     EXPECT_EQ(traced.cpu.translated_instructions(), 0u);
     translated += native.cpu.translated_instructions();
     instructions += native.cpu.instructions();
+    accesses += native.accesses;
   }
+  EXPECT_GT(accesses, 24u * 100);  // None stopped in a fault.
+  RecordProperty("instructions", static_cast<int>(instructions));
+  RecordProperty("accesses", static_cast<int>(accesses));
   RecordProperty("translated_percent", static_cast<int>(100 * translated / instructions));
   EXPECT_GT(translated * 100, instructions * 30);
+}
+
+// SysTick's interrupt at each cycle of a POP that ends its block, and of what is about it: one
+// in the POP's last cycle undoes it.
+TEST(Dbt, InterruptInPopMatchesTracedInterpreter) {
+  constexpr Addr base = 0x2000'0000;
+  const std::array<std::uint32_t, 2> start{base + 4096, base + 257};
+  // LDR r5,=SysTick; LDR r0,=period; STR r0,[r5,#4]; MOVS r0,#7; STR r0,[r5]
+  // loop: SUB sp,#16; ADDS r1,#1; POP {r0,r2,r3,r4}; REV r1,r1; ADDS r6,r0; B loop
+  // The handler: ADDS r7,#1; BX lr
+  constexpr std::array<std::uint16_t, 14> code{0x4d06, 0x4807, 0x6068, 0x2007, 0x6028, 0xb084, 0x3101,
+                                               0xbc1d, 0xba09, 0x1836, 0xe7f9, 0x46c0, 0x3701, 0x4770};
+  for (std::uint32_t period = 40; period < 80; ++period) {
+    std::vector<std::uint8_t> image(4096);
+    std::memcpy(image.data(), start.data(), sizeof start);
+    const std::uint32_t handler = base + 256 + 24 + 1;
+    std::memcpy(image.data() + 60, &handler, 4);
+    std::memcpy(image.data() + 256, code.data(), sizeof code);
+    const std::array<std::uint32_t, 2> literals{0xe000'e010, period};
+    std::memcpy(image.data() + 256 + 28, literals.data(), sizeof literals);
+    const auto run = [&](bool trace) {
+      Cpu cpu({.type = CoreType::CortexM0Plus, .vector_table = base});
+      System system;
+      const auto port = system.add_master(cpu);
+      system.map(port, base, 4096, system.add_device<Memory>(4096));
+      EXPECT_TRUE(system.debug_write(port, base, image));
+      cpu.use_direct_memory(system.direct_memory(port));
+      if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+      system.run(5000);
+      EXPECT_GT(cpu.reg(7), 50u);
+      return std::tuple{cpu.cycle(), cpu.instructions(), cpu.reg(1), cpu.reg(7), cpu.reg(13), cpu.reg(15)};
+    };
+    ASSERT_TRUE(run(false) == run(true)) << period;
+  }
+}
+
+// STM goes on past the end of memory in a loop of one linked block, and faults.
+TEST(Dbt, SeveralWordsPastTheEndOfMemoryMatchTracedInterpreterAtEveryLimit) {
+  constexpr Addr base = 0x2000'0000;
+  const std::array<std::uint32_t, 4> vectors{base + 512, base + 257, 0, base + 321};
+  // LDR r6,=end - 0x1b0; loop: ADDS r0,#1; STM r6!,{r0-r4}; CMP r0,#99; BNE loop. The fault: WFI
+  constexpr std::array<std::uint16_t, 8> code{0x4e01, 0xe003, 0, 0, 0, 0, 0, 0};
+  std::vector<std::uint8_t> image(4096);
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 256, code.data(), sizeof code);
+  const std::uint32_t from = base + 4096 - 0x1b0;
+  std::memcpy(image.data() + 264, &from, 4);
+  constexpr std::array<std::uint16_t, 5> loop{0x3001, 0xc61f, 0x2863, 0xd1fb, 0xbf30};
+  std::memcpy(image.data() + 268, loop.data(), sizeof loop);
+  image[320] = 0x30;
+  image[321] = 0xbf;
+  const auto run = [&](bool trace, Cycle limit) {
+    Cpu cpu({.type = CoreType::CortexM0Plus, .vector_table = base});
+    System system;
+    const auto port = system.add_master(cpu);
+    system.map(port, base, 4096, system.add_device<Memory>(4096));
+    EXPECT_TRUE(system.debug_write(port, base, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+    if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+    const StopReason reason = system.run(limit);
+    std::vector<std::uint8_t> memory(4096);
+    EXPECT_TRUE(system.debug_read(port, base, memory));
+    return std::tuple{reason, cpu.cycle(), cpu.reg(0), cpu.reg(6), cpu.reg(13), cpu.reg(15),
+                      cpu.xpsr(), memory};
+  };
+  const auto whole = run(true, 100000);
+  EXPECT_EQ(std::get<0>(whole), StopReason::Asleep);
+  EXPECT_EQ(std::get<2>(whole), 22u);  // 21 times 20 bytes fit, and part of the next.
+  for (Cycle limit = 1; limit < std::get<1>(whole) + 2; ++limit)
+    ASSERT_TRUE(run(false, limit) == run(true, limit)) << limit;
 }
 
 // A block that loads from RAM below 0x20000000, with nothing there, and is linked to one that

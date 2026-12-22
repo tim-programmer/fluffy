@@ -2,6 +2,7 @@
 #include "core/dbt.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <utility>
 
 #include <optional>
@@ -79,6 +80,29 @@ std::optional<Single> single(const Op& op) {
   }
   return s;
 }
+
+// A load or store of several registers with its base, 16-bit forms only.
+struct Several {
+  std::uint32_t list;
+  std::uint8_t base;
+  bool store, down;
+};
+std::optional<Several> several(const Op& op) {
+  switch (op.kind) {
+    case OpKind::Push:
+      return Several{op.imm, 13, true, true};
+    case OpKind::Pop:
+    case OpKind::PopPc:
+      return Several{op.imm, 13, false, false};
+    case OpKind::Stm:
+    case OpKind::Ldm:
+      return Several{op.imm, op.b, op.kind == OpKind::Stm, false};
+    default:
+      return {};
+  }
+}
+
+constexpr bool is_several(OpKind kind) { return kind >= OpKind::Push && kind <= OpKind::Ldm; }
 
 // Only register operations with a fixed one-cycle cost. SP and PC have
 // special read/write semantics and never become native register offsets.
@@ -305,8 +329,9 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     return nullptr;
   }
   constexpr unsigned kLimit = 16;
-  // A writeback adds an operation, and so does BL.
-  std::array<Operation, kLimit + Block::kAccesses + 1> ir;
+  // One instruction makes eleven operations at most: POP's nine words, SP's and the jump.
+  constexpr unsigned kMost = 11;
+  std::array<Operation, kLimit + 5 * kMost> ir;
   unsigned size = 0;
   Block block;
   block.index = static_cast<std::uint16_t>(index);
@@ -343,6 +368,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
   while (block.count < kLimit && index + block.bytes / 2 < ops.size()) {
     const auto& op = ops[index + block.bytes / 2];
     if (block.count != 0 && splits_[index + block.bytes / 2]) break;
+    if (size + kMost > ir.size()) break;
     const unsigned start = block.cycles;
     const bool m4 = core_ == Core::M4, m33 = core_ == Core::M33;
     // Armv6-M translates 16-bit ones, and BL.
@@ -367,6 +393,15 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       // With the Cortex-M4's timing only.
       if (!m4) break;
       item = Operation{Kind::BranchZero, Flags::Keep, kNone, op.a, kNone, op.c != 0 ? 1U : 0U};
+    } else if ((op.kind == OpKind::Bx || op.kind == OpKind::Blx) && !m33) {
+      if (!valid(op.c) || (op.kind == OpKind::Blx && code_ == nullptr)) break;
+      ir[size++] = {Kind::Target, Flags::Keep, kNone, op.c, kNone, 0};
+      if (op.kind == OpKind::Blx)
+        ir[size++] = {Kind::Move, Flags::Keep, 14, kNone, kNone, (address_ + here + 2) | 1};
+      item = Operation{Kind::Jump, Flags::Keep, kNone, kNone, kNone, 0};
+      block.indirect = true;
+      // As the Cortex-M4's branches to an address in a register, it refills.
+      block.taken_extra = m4 ? 2 : 1;
     } else if (op.kind == OpKind::AdjustSp && !m33) {
       // The Cortex-M33 checks the stack limit.
       item = Operation{Kind::Add, Flags::Keep, 13, 13, kNone, op.imm};
@@ -494,6 +529,50 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       block.last_accesses = true;
       block.last_loaded = op.a;
       block.literals = true;
+    } else if (const auto many = m33 ? std::nullopt : several(op)) {
+      // Nothing overlaps these on either core.
+      if (block.words == Block::kAccesses || (block.fp && many->store)) break;
+      const Value origin = values[many->base];
+      if (origin.reg == kUnknown) break;
+      auto& access = block.accesses[block.words];
+      const auto words = static_cast<unsigned>(std::popcount(many->list));
+      access = {};
+      access.word.base = origin.reg;
+      access.word.offset = origin.add + (many->down ? 0U - words * 4 : 0U);
+      access.size = 4;
+      access.count = static_cast<std::uint8_t>(words);
+      access.loaded = kNone;
+      access.store = many->store;
+      access.at = static_cast<std::uint8_t>(block.bytes / 2);
+      const bool returns = (many->list >> 15) != 0;
+      unsigned word = 0;
+      for (std::uint32_t list = many->list; list != 0; list &= list - 1, ++word) {
+        const auto r = static_cast<std::uint8_t>(std::countr_zero(list));
+        const std::uint32_t slot = block.words | 4U << 8 | word << kWordShift;
+        if (many->store) {
+          ir[size++] = {Kind::Store, Flags::Keep, kNone, r, kNone, slot};
+        } else if (r == 15) {
+          ir[size++] = {Kind::LoadTarget, Flags::Keep, kNone, kNone, kNone, slot};
+        } else {
+          ir[size++] = {Kind::Load, Flags::Keep, r, kNone, kNone, slot};
+          values[r].reg = kUnknown;
+        }
+      }
+      if (many->store || (many->list >> many->base & 1) == 0) {
+        ir[size++] = {Kind::Add, Flags::Keep, many->base, many->base, kNone,
+                      many->down ? 0U - words * 4 : words * 4};
+        follow(ir[size - 1]);
+      }
+      if (returns) {
+        ir[size++] = {Kind::Jump, Flags::Keep, kNone, kNone, kNone, 0};
+        block.indirect = true;
+        block.taken_extra = m4 ? 3 : 2;
+      }
+      access.phase = static_cast<std::uint8_t>(block.cycles + 1);
+      block.cycles += 1 + words;
+      before = Before::Other;
+      block.last_accesses = false;
+      ++block.words;
     } else {
       const auto s = single(op);
       if (!s || block.words == Block::kAccesses || (block.fp && s->access.store)) break;
@@ -540,10 +619,15 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     ++block.count;
     block.earlier_cycles = block.last_cycles;
     block.last_cycles = static_cast<std::uint8_t>(block.cycles - start);
+    // The interpreter counts one before its words, for the branch or IT that follows.
+    block.last_words = is_several(op.kind) ? static_cast<std::uint8_t>(block.last_cycles - 1) : 0;
+    block.last_cycles = static_cast<std::uint8_t>(block.last_cycles - block.last_words);
     block.last_offset = block.bytes;
     block.bytes += is_wide_kind(op) ? 4U : 2U;
     block.last = op.kind;
+    block.restartable = op.kind == OpKind::Pop || op.kind == OpKind::Ldm;
     block.last_it = 0;
+    if (block.indirect) break;
     if (m33) {
       // As Cpu::m33_after. `block.count` is at least 2 at a branch, and a block of 2 is not
       // entered at an odd branch target, so the instruction before has set the state.
@@ -591,7 +675,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
                                        i + 1 == block.words);
   }
 #ifdef FLUFFY_DBT_PROFILE
-  block.natural =
+  block.natural = block.indirect ||
       block.last == OpKind::BCond || block.last == OpKind::B || block.last == OpKind::Cbz;
   if (!block.natural && block.count < kLimit && index + block.bytes / 2 < ops.size())
     block.stop = ops[index + block.bytes / 2].kind;

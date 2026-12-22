@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #ifdef FLUFFY_DBT_PROFILE
 #include <unistd.h>
 
@@ -59,7 +60,8 @@ static_assert(offsetof(Results, nz) == 0 &&
               offsetof(Results, limit) == 36 && offsetof(Results, data) == 40 &&
               offsetof(Results, versions) == 48 && offsetof(Results, code_version) == 56 &&
               offsetof(Results, fp) == 64 && offsetof(Results, fp_bad) == 72 &&
-              offsetof(Results, host_mxcsr) == 76 && offsetof(Results, mxcsr) == 80);
+              offsetof(Results, host_mxcsr) == 76 && offsetof(Results, mxcsr) == 80 &&
+              offsetof(Results, target) == 84);
 
 // System V x86-64. RDI points to the guest registers and RSI to Results.
 // RDX points to the checked host pointers of the block's loads and stores.
@@ -78,6 +80,7 @@ class Writer {
   };
   std::array<Slot, 4> live{};
   std::uint8_t cached = kNone;
+  int pointed_ = -1;  // The access whose pointer RCX holds.
 
   // Repeated reads before the first definition share an input register.
   void inputs(std::span<const Operation> ops) {
@@ -207,8 +210,13 @@ class Writer {
     const auto load = [&](unsigned r) {
       if (r != cached) operand(0x8b, r);
     };
+    // The words of one access follow each other, so RCX is loaded for the first.
+    const int pointed = std::exchange(pointed_, -1);
     const auto pointer = [&](std::uint32_t slot) {
-      put({0x48, 0x8b, 0x4a, static_cast<std::uint8_t>((slot & 255) * 8)});  // mov rcx,[rdx+slot*8]
+      pointed_ = static_cast<int>(slot & 255);
+      if (pointed_ != pointed)
+        put({0x48, 0x8b, 0x4a, static_cast<std::uint8_t>(pointed_ * 8)});  // mov rcx,[rdx+slot*8]
+      return static_cast<std::uint8_t>((slot >> kWordShift) * 4);
     };
     // The host's CF for ADC, or for SBB, which subtracts it where ARM adds C.
     const auto carry_in = [&] {
@@ -244,10 +252,10 @@ class Writer {
     }
     switch (op.kind) {
       case Kind::Load: {
-        pointer(op.imm);
+        const std::uint8_t at = pointer(op.imm);
         const unsigned width = op.imm >> 8 & 7;
         if (width == 4) {
-          put({0x8b, 0x01});  // mov eax,[rcx]
+          put({0x8b, 0x41, at});  // mov eax,[rcx+disp8]
         } else {
           // movzx or movsx eax, byte or word [rcx]
           const unsigned opcode = (op.imm & kSignedLoad ? 0xbe : 0xb6) + (width == 2 ? 1 : 0);
@@ -263,10 +271,11 @@ class Writer {
         for (auto& slot : live) {
           if (slot.last_use == &op) slot = {};
         }
-        pointer(op.imm);
+        const std::uint8_t at = pointer(op.imm);
         const unsigned width = op.imm >> 8 & 7;
         if (width == 2) put({0x66});
-        put({static_cast<std::uint8_t>(width == 1 ? 0x88 : 0x89), 0x01});  // mov [rcx],eax/ax/al
+        // mov [rcx+disp8],eax/ax/al
+        put({static_cast<std::uint8_t>(width == 1 ? 0x88 : 0x89), 0x41, at});
         return;
       }
       case Kind::Move:
@@ -397,6 +406,20 @@ class Writer {
         put({0x0f, static_cast<std::uint8_t>(op.imm != 0 ? 0x95 : 0x94), 0xc0});  // setne/sete al
         put({0x0f, 0xb6, 0xc0});  // movzx eax,al
         return;
+      case Kind::Target:
+        load(op.lhs);
+        cached = op.lhs;
+        for (auto& slot : live) {
+          if (slot.last_use == &op) slot = {};
+        }
+        put({0x89, 0x46, 0x54});  // mov [rsi+84],eax
+        return;
+      case Kind::LoadTarget: {
+        const std::uint8_t at = pointer(op.imm);
+        put({0x8b, 0x41, at, 0x89, 0x46, 0x54});  // mov eax,[rcx+disp8]; mov [rsi+84],eax
+        cached = kNone;
+        return;
+      }
       case Kind::Jump:
         put({0xb8, 1, 0, 0, 0});
         return;
@@ -468,7 +491,7 @@ bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memor
   if (writer.bytes.size() > kCapacity) return false;
   block.used = static_cast<std::uint16_t>(writer.bytes.size());
   // The CPU must see how a block with floating point ended before more run.
-  if (block.fp) block.exits = {};
+  if (block.fp || block.indirect) block.exits = {};
   std::uint8_t* mapping = memory.allocate(writer.bytes.size());
   if (mapping != nullptr) std::memcpy(mapping, writer.bytes.data(), writer.bytes.size());
   // If the host will not make it executable again, the caller finds `memory` not sealed.
@@ -527,6 +550,14 @@ void link(Block& from, unsigned exit, bool taken, const Block& to, unsigned numb
     if (access.size > 1) {
       w.put({0xa8, static_cast<std::uint8_t>(access.size - 1)});  // test al,size-1
       fail(0x85);                                                 // jnz
+    }
+    if (access.count > 1) {
+      // The last word must fit too, and all of them in one page.
+      const auto more = static_cast<std::uint8_t>((access.count - 1) * 4);
+      w.put({0x8d, 0x48, more, 0x3b, 0x4e, 0x24});  // lea ecx,[rax+more]; cmp ecx,[rsi+36]
+      fail(0x83);                                   // jae
+      w.put({0x31, 0xc1, 0x81, 0xe1, 0x00, 0xfc, 0xff, 0xff});  // xor ecx,eax; and ecx,~1023
+      fail(0x85);                                               // jnz
     }
     w.put({0x3b, 0x46, 0x24});  // cmp eax,[rsi+36]
     fail(0x83);                 // jae

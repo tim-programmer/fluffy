@@ -36,6 +36,8 @@ enum class Kind {
   Float,     // Single precision, on the S registers named in `imm`.
   Branch,  // On condition `imm`, from the flags in Results.
   BranchZero,  // If `lhs` is zero, or with `imm` 1 if it is not.
+  Target,      // `lhs` is where the Jump that follows goes.
+  LoadTarget,  // As Load, of the same.
   Jump
 };
 // Whose timing a page's blocks follow.
@@ -51,6 +53,7 @@ inline constexpr std::uint8_t kM33Flags = 2;
 enum class Flags { Keep, NZ, NZC, NZCV };
 constexpr std::uint8_t kNone = 0xff;
 constexpr std::uint32_t kSignedLoad = 1U << 16;
+constexpr unsigned kWordShift = 20;  // Above it in a Load's or Store's `imm`, which word.
 constexpr std::uint32_t kMultiplyTopLhs = 1;  // With kMultiplyHalves: the top half, not the low.
 constexpr std::uint32_t kMultiplyTopRhs = 2;
 constexpr std::uint32_t kMultiplyHalves = 4;     // Of signed halfwords.
@@ -141,6 +144,7 @@ struct Results {
   std::uint8_t fp_bad = 0;
   std::uint32_t host_mxcsr = 0;
   std::uint32_t mxcsr = 0x1f80;
+  std::uint32_t target = 0;  // Where a block that is `indirect` goes.
 
   static std::uint64_t pack(std::uint32_t n, std::uint32_t z) { return n | std::uint64_t{z} << 32; }
   std::uint32_t n() const { return static_cast<std::uint32_t>(nz); }
@@ -161,11 +165,12 @@ struct Word {
   }
 };
 
-// One single load or store of a block.
+// One load or store of a block: of one register, or of several words in a row.
 struct Access {
   Word word;
-  std::uint8_t size = 0;    // In bytes.
-  std::uint8_t loaded = 0;  // The register a load writes.
+  std::uint8_t size = 0;    // In bytes, of each.
+  std::uint8_t count = 1;   // Words, for PUSH, POP, STM and LDM.
+  std::uint8_t loaded = 0;  // The register a load of one writes.
   std::uint8_t phase = 0;   // Cycles from block entry to its data phase.
   bool store = false;
   bool guarded = false;  // A store that must not change the code being run.
@@ -173,7 +178,7 @@ struct Access {
 };
 
 struct Block {
-  static constexpr unsigned kAccesses = 4;
+  static constexpr unsigned kAccesses = 8;
   // Returns 1 for a taken branch. The last argument has a host pointer
   // for each access, checked for this call only.
   // A linked block writes its own pointers there.
@@ -209,9 +214,14 @@ struct Block {
   std::uint8_t m33_state = 0;
   std::uint16_t m33_late = 0;
   std::uint32_t displacement = 0;
+  // It ends in BX, BLX or POP {pc}, which leave the address in Results.
+  bool indirect = false;
+  // It ends in a load of several words that an interrupt in its last cycle undoes.
+  bool restartable = false;
   // Cortex-M4 timing with no wait states, fixed when the block is made.
   unsigned cycles = 0;              // For the block, without a taken branch's refill.
   std::uint8_t last_cycles = 0;     // For its last instruction, likewise.
+  std::uint8_t last_words = 0;      // Not in that: the words of a PUSH, POP, STM or LDM.
   std::uint8_t earlier_cycles = 0;  // For the instruction before that.
   bool last_accesses = false;       // The last instruction is a load or store.
   std::uint8_t last_loaded = kNone;  // The register it loads, if a load.
