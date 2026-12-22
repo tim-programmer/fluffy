@@ -15,6 +15,7 @@
 #include "core/debug.hpp"
 #include "core/riscv/config.hpp"
 #include "core/riscv/decode.hpp"
+#include "core/riscv/timing.hpp"
 
 namespace fluffy::riscv {
 
@@ -218,7 +219,7 @@ class Hart final : public Master {
   // Runs what it can without the bus. True if `action` is what comes next, or false, having done
   // nothing, if the next instruction has to be run over the bus.
   bool run_direct(Cycle now, Cycle horizon, Action& action);
-  template <bool Checked>
+  template <bool Checked, bool Pipelined>
   bool run_decoded(Cycle now, Cycle horizon, Action& action);
   CodePage* turn_page(Addr pc);
   const DirectWindow* window(Addr addr);
@@ -236,6 +237,11 @@ class Hart final : public Master {
   void end_instruction(bool counts);
   void trap(std::uint32_t cause, std::uint32_t value);
   void retire(Addr next);
+  // With a pipeline: how long the fetched instruction waits, and once it has ended, what it adds
+  // to the time.
+  Cycle begin_instruction(Cycle now);
+  void add_time(Addr next);
+  void leave_trap(Addr to);
   // Executes the fetched instruction. Returns false if it waits for the bus or sleeps.
   bool execute(Cycle now);
   bool execute32(std::uint32_t insn, Cycle now);
@@ -264,6 +270,16 @@ class Hart final : public Master {
   Cycle reset_at_ = 0;
   Cycle now_ = 0;  // Of the last advance(), for CSR reads from the host.
   MemoryOp memory_{};
+
+  // With a pipeline.
+  Timing timing_{};
+  Pipeline pipeline_{};
+  Op op_{};                    // The one executing.
+  bool begun_ = false;         // Its wait is over, or has begun.
+  unsigned extra_ = 0;         // Cycles that only executing it shows.
+  std::uint32_t hazards_ = 0;  // Counted for mpccr, as those of `pipeline_` are.
+  std::uint32_t uncounted_ = 0;
+  std::array<std::uint32_t, 3> events_seen_{};
 
   // Direct memory.
   DirectMemory* direct_ = nullptr;

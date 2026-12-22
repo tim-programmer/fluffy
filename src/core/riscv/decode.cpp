@@ -223,6 +223,29 @@ Op decode(std::uint32_t bits, std::uint32_t extensions) {
     default:
       break;
   }
+  switch (insn & 0x7F) {
+    case 0x03:
+      op.address = op.rs1;
+      break;
+    case 0x23:
+    case 0x2F:
+      op.address = op.rs1;
+      op.data2 = op.rs2;
+      break;
+    case 0x33:
+    case 0x63:
+      op.data2 = op.rs2;
+      [[fallthrough]];
+    case 0x13:
+    case 0x67:
+      op.data1 = op.rs1;
+      break;
+    case 0x73:
+      if (funct3 < 4) op.data1 = op.rs1;
+      break;
+    default:
+      break;
+  }
   return op;
 }
 

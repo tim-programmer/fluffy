@@ -91,6 +91,9 @@ class Peripheral : public Device {
   // calls on_reset().
   void reset();
 
+  // For devices that take longer to write than to read.
+  void set_write_wait_states(std::uint32_t wait_states) { write_wait_states_ = wait_states; }
+
   // While silent, every read gives zero and writes are ignored, as for a device whose bus clock is
   // off.
   void set_silent(bool silent) { silent_ = silent; }
@@ -100,7 +103,8 @@ class Peripheral : public Device {
   void set_unmodelled(Unmodelled policy, std::uint32_t span = 0x1000);
 
  protected:
-  explicit Peripheral(std::uint32_t wait_states = 0) : wait_states_(wait_states) {}
+  explicit Peripheral(std::uint32_t wait_states = 0)
+      : wait_states_(wait_states), write_wait_states_(wait_states) {}
 
   // For use in constructors. The reference stays valid for the peripheral's life.
   // Throws std::invalid_argument if the register is malformed or overlaps another.
@@ -119,6 +123,7 @@ class Peripheral : public Device {
 
   std::vector<std::unique_ptr<Register>> registers_;  // Sorted by offset.
   std::uint32_t wait_states_;
+  std::uint32_t write_wait_states_;
   Unmodelled unmodelled_ = Unmodelled::Fault;
   std::vector<std::uint8_t> storage_;
   bool silent_ = false;

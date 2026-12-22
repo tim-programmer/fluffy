@@ -24,7 +24,7 @@ Last updated: 2026-12-22
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
 | M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. Mixed benchmark now reproducible on silicon and in Fluffy. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
-| M15 RISC-V and the ESP32-C6 | Started. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
+| M15 RISC-V and the ESP32-C6 | Started. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing). Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | In progress. The experimental x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4 and M33 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation). |
 
 ## Cortex-M4 dynamic translation
@@ -285,15 +285,18 @@ or above the threshold, and `Hart::Hooks::take_interrupt` lets it choose which t
 the highest priority, then the lowest number. They follow the
 [interrupt probe](../hw/esp32c6/README.md#interrupts), whose 855 results
 `Esp32C6.InterruptProbeMatchesTheChip` compares. Lines that `mideleg` delegates never interrupt
-machine mode. Interrupt latency is not measured.
+machine mode. A change reaches the hart 14 cycles later, as measured.
 
 Lines 0, 3, 4 and 7 come from the CPU's CLINT (`esp32c6_clint.hpp`), which drives the hart
-directly. INTPRI's model still chooses among pending lines, and puts these after all others. The
+directly, after 7 cycles. INTPRI's model still chooses among pending lines, and puts these after all others. The
 CLINT's one event comes at its counter's next compare value or overflow.
 
 The system timer (`esp32c6_systimer.hpp`) and UART0 (`esp32c6_uart.hpp`) follow their own probes
 in the same way. UART0 sends to the board's `uart_output`, except in loopback, and
-`receive` gives it input. Timer alarms are events, so a running counter costs nothing.
+`receive` gives it input. Timer alarms are events, so a running counter costs nothing. In loopback
+UART0 sends and samples each bit, so that errors and breaks come from the line itself. Otherwise a
+frame is one event, bytes from the host never have errors, and only software flow control can stop
+the transmitter: the host cannot see RTS, and CTS is low.
 
 The clock registers (`esp32c6_clocks.hpp`) follow the [clock probe](../hw/esp32c6/README.md#clocks).
 The system counts CPU cycles, so `Clock` keeps the time that the devices use, in periods of the
@@ -301,6 +304,14 @@ The system counts CPU cycles, so `Clock` keeps the time that the devices use, in
 therefore not a measure of time once firmware changes that clock. Without the `esp32c6-pcr`
 peripheral, the clocks stay as a reset halt leaves them: the CPU at 80 MHz, the timer at 16 MHz and
 the UART at 40 MHz. The registers of devices that Fluffy does not have are missing, and warn.
+
+The C6's hart has a pipeline (`src/core/riscv/timing.hpp`). `Timing` holds what each kind of
+instruction costs beyond one cycle, and `Pipeline` what earlier instructions leave behind: results
+that come late, the four remembered jump targets, and landing on a split instruction. Both the bus path and
+the direct path use it, and `tests/riscv_direct_test.cpp` compares them. Its fetches are marked
+`ahead`, since the chip has a separate bus for them: they take only wait states and leave the
+memory free. [Timing](../hw/esp32c6/README.md#timing) has the costs and the comparison with the chip:
+0 to 5% too few cycles in pieces of real code.
 
 `parse_elf` takes the machine to expect, Arm unless told otherwise, and rejects RISC-V files
 that need a floating-point or RV32E ABI.
@@ -1426,8 +1437,8 @@ either would wipe the bootloader.
 - Bit-band aliases are reached by single loads and stores, not `LDM` and `STM`.
 - The DWT has only the cycle counter. Its comparators, and the ITM, are not modelled.
 - The licence of any third-party test suite must be checked before use.
-- RV32 timing is one cycle for each instruction plus its bus accesses, not measured.
+- A generic RV32 hart takes one cycle for each bus access, fetches included. Only the ESP32-C6's
+  timing is measured, and [some of it](../hw/esp32c6/README.md#timing) is not modelled.
 - On the ESP32-C6, devices without a probe are not modelled, nor are their clocks, UART0's
-  parity errors, breaks, flow control and RS-485, the PMAs and access permission controllers, or
-  `mpccr`'s load waits, idle cycles and mispredictions.
+  IrDA mode and baud rate detection, or the PMAs and access permission controllers.
 - The ESP32-C6's low-power core is not modelled.

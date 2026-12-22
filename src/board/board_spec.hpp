@@ -42,6 +42,7 @@ struct PeripheralSpec {
   std::vector<Addr> aliases;  // Further addresses where the same registers appear.
   std::optional<Unmodelled> unmodelled;  // Otherwise the board's default.
   std::uint32_t wait_states = 0;
+  std::optional<std::uint32_t> write_wait_states{};  // The same, unless given.
   bool privileged_only = false;  // See kPrivilegedOnly.
   // For svd: the file, relative to the board file, and the peripheral's name in it.
   std::string svd;

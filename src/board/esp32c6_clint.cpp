@@ -16,10 +16,13 @@ constexpr std::uint32_t kOverflow = 1U << 3;
 // The longest wait for an event. The counter may need longer, and the event then comes again.
 constexpr std::uint64_t kLongest = std::uint64_t{1} << 62;
 
+// Cycles until the hart sees a line change, as hw/esp32c6/timing.py measures.
+constexpr Cycle kDelay = 7;
+
 }  // namespace
 
 Clint::Clint(riscv::Hart& hart, std::uint32_t wait_states)
-    : Peripheral(wait_states), hart_(hart), event_([this] { update(); }) {
+    : Peripheral(wait_states), delay_(hart, kDelay), event_([this] { update(); }) {
   const auto changed = [this](std::uint32_t, std::uint32_t) { update(); };
   for (unsigned n = 0; n < modes_.size(); ++n) {
     Mode& mode = modes_[n];
@@ -81,6 +84,7 @@ void Clint::on_reset() {
   running_ = false;
   set_time(0);
   update();
+  delay_.reset(system());
 }
 
 std::uint64_t Clint::time() const { return running_ ? base_ + (system().now() - since_) : base_; }
@@ -107,8 +111,8 @@ void Clint::update() {
   std::uint64_t wait = std::min(kLongest, ~at);
   if (wait < kLongest) ++wait;
   for (const Mode& mode : modes_) {
-    hart_.set_interrupt(mode.software_line, mode.software->value() != 0);
-    hart_.set_interrupt(mode.timer_line, timer_pending(mode));
+    delay_.set(system(), mode.software_line, mode.software->value() != 0);
+    delay_.set(system(), mode.timer_line, timer_pending(mode));
     const std::uint64_t compare =
         std::uint64_t{mode.compare_high->value()} << 32 | mode.compare_low->value();
     if (at <= compare && compare - at < wait) wait = compare - at + 1;

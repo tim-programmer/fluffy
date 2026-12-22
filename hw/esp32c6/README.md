@@ -1,9 +1,10 @@
 # ESP32-C6 HP CPU probes
 
-Eight RAM images for the ESP32-C6's high-performance RISC-V CPU: a CPU probe, described
+Eleven RAM images for the ESP32-C6's high-performance RISC-V CPU: a CPU probe, described
 first, and probes of [atomic instructions](#atomics), [user mode, the PMP and triggers](#privilege),
 the [interrupt controller](#interrupts), the [CLINT](#clint), the [system timer](#system-timer),
-[UART0](#uart0) and the [clocks](#clocks). Each runs on the chip over its built-in
+[UART0](#uart0), its [line](#uart0s-line), the [clocks](#clocks) and the CPU's
+[timing](#timing), with a small benchmark. Each runs on the chip over its built-in
 USB-Serial/JTAG, and on Fluffy's RV32 hart in a test that compares the two. The CPU probe's
 is `Esp32C6.ProbeMatchesTheChip`. Both sides run the same ELF, kept as
 [esp32c6-probe.elf](../captures/esp32c6-probe.elf) with its signature in
@@ -82,7 +83,7 @@ These are what the hart's `Esp32C6Hp` profile reproduces:
 - `dcsr` traps outside debug mode.
 - `tdata1` reads `0x23E00000`.
 
-Not yet measured: cycle timing.
+How long instructions take is under [Timing](#timing).
 
 ## Atomics
 
@@ -109,7 +110,7 @@ Nothing here writes memory from outside the CPU during a reservation.
 counter's events. `Esp32C6.PrivilegeProbeMatchesTheChip` runs
 [esp32c6-priv.elf](../captures/esp32c6-priv.elf) and compares it with
 [esp32c6-priv.txt](../captures/esp32c6-priv.txt), 916 pairs that three captures in a row gave. Build and
-capture it with `priv`. The test lists the 13 that Fluffy does not match, and why. On revision v0.1:
+capture it with `priv`. The test lists the 7 that Fluffy does not match, and why. On revision v0.1:
 
 **PMP.** 16 entries, as the standard says, with a grain of four bytes. User mode is refused where
 no entry matches. AMOs need both read and write, and fault as stores. Write without read is
@@ -207,13 +208,13 @@ delivery.
 
 At a reset halt, source 43 (UART0) is on line 5 and the rest of the matrix and INTPRI is zero.
 OpenOCD read these. The manual gives 0 for every source, and UART0 is already set for 115200
-baud, so the ROM has probably run before the halt. Not measured: how long the CPU takes to enter
-a handler, and user-mode interrupts.
+baud, so the ROM has probably run before the halt. How long the CPU takes to enter a
+handler is under [Timing](#timing).
 
 The [reference manual](https://www.espressif.com/sites/default/files/documentation/esp32-c6_technical_reference_manual_en.pdf),
 version 1.2, sections 1.6, 1.7 and 10, agrees with what was measured of INTPRI, claims and CLEAR.
 It does not mention the block at `0x20001000`. It
-gives a latency of 4 cycles from an interrupt to the CPU, not modelled. The [chip errata](https://docs.espressif.com/projects/esp-chip-errata/en/latest/esp32c6/index.html),
+gives a latency of 4 cycles from an interrupt to the CPU, less than was measured. The [chip errata](https://docs.espressif.com/projects/esp-chip-errata/en/latest/esp32c6/index.html),
 version 1.3, lists nothing on interrupts for v0.0 to v0.2. It does say that a misaligned load followed
 by a store can raise a load access fault when the PMP or PMA permissions of the two differ
 (CPU-863). Fluffy does not reproduce that.
@@ -295,8 +296,58 @@ The UART is at `0x60000000`, source 43.
 - RXFIFO_TOUT is set after the given number of bit times with no new byte, if any is unread. It is
   set again after INT_CLR until the FIFO is empty.
 
-Not measured: parity, stop bits and shorter characters, breaks, flow control, RS-485, wake-up,
-input from the pins, and whether loopback also drives the transmit pin.
+## UART0's line
+
+`line.c`, built with `line`, is compared by `Esp32C6.LineProbeMatchesTheChip`: 893 pairs, the same in
+four captures. It measures frame formats, errors, breaks, flow control, command characters and
+RS-485, also in loopback. There TXD_INV inverts what the receiver hears, so the probe draws
+frames that the transmitter would not send. Times are to half a bit.
+
+**Frames.** The receiver samples the middle of each bit, and has the byte, its errors and its
+interrupts half-way through the last stop bit. STOP_BIT_NUM 0 and 1 give one stop bit, 2 one and a
+half and 3 two, of which the receiver checks both.
+
+- PARITY_ERR: the byte is kept, even with ERR_WR_MASK.
+- FRM_ERR: a stop bit was low. The byte is kept unless ERR_WR_MASK is set. The receiver then
+  waits for the line to go high and low again.
+- BRK_DET: the whole frame was low, stop bit too. It gives a byte of 0, unless ERR_WR_MASK is set,
+  and no FRM_ERR. However long the line stays low, it is one break.
+- GLITCH_DET: the line went low, but not until the middle of the start bit.
+
+**Breaks.** With TXD_BRK set, each time the FIFO runs out the transmitter holds the line low for
+TX_BRK_NUM bits. TX_DONE comes before it and TX_BRK_DONE after it. Then nothing is sent for
+TX_IDLE_NUM bits, which end with TX_BRK_IDLE_DONE. That time does not apply between ordinary
+frames. It ends when a counter of ten bits *equals* TX_IDLE_NUM, so making it shorter than what has
+already passed stops the transmitter for up to 1024 bits.
+
+**Hardware flow control.** With TX_FLOW_EN a frame starts only while CTS is low. The next
+byte leaves the FIFO as the frame before it ends, even if CTS then holds it back, and resetting the
+FIFO does not drop it. With RX_FLOW_EN, RTS is high while the count is at least RX_FLOW_THRHD,
+and SW_RTS does nothing. In loopback CTS is RTS and DSR is DTR, after RTS_INV and DTR_INV. CTS_INV,
+DSR_INV and RXD_INV do nothing there.
+
+**Software flow control**, with SW_FLOW_CON_EN:
+
+- XOFF from the receiver stops the transmitter after the frame it is sending, and XON or
+  FORCE_XON starts it. Turning flow control off forgets the XOFF.
+- The characters also go into the FIFO, unless XONOFF_DEL is set.
+- More bytes than XOFF_THRESHOLD send XOFF, and fewer than XON_THRESHOLD send XON, once each until
+  the other. SEND_XON and SEND_XOFF do so by hand, with flow control off too, and clear once sent.
+- They go before waiting data, XOFF first. While stopped, they wait too, unless
+  XON_XOFF_STILL_SEND is set. A request stays even if its bit is written as 0.
+
+**Command characters.** AT_CMD_CHAR_DET comes POST_IDLE_NUM bits after the last of exactly CHAR_NUM
+characters, with at least PRE_IDLE_NUM idle bits before the first and at most RX_GAP_TOUT between
+two.
+
+**RS-485.** DTR is high while the transmitter sends. The receiver's input stays high then, unless
+RS485TX_RX_EN is set. With that set, and RS485RXBY_TX_EN clear, there is a gap of half a bit between
+frames, or two and a half with RS485_RX_DLY_NUM. DL0_EN and DL1_EN each add a bit to a frame.
+RS485_TX_DLY_NUM changed nothing here. RS485_CLASH is set if the receiver gets another byte than is
+being sent. Parity and framing errors use the ordinary interrupts.
+
+Not measured: IrDA, automatic baud rate detection, wake-up, DIS_RX_DAT_OVF, input from the pins,
+and whether loopback also drives the transmit pin.
 
 ## Clocks
 
@@ -331,3 +382,63 @@ UART0 at `0x00`, the system timer at `0x54` and the interrupt matrix at `0x90`.
 
 Not measured: source 2, the internal oscillator, which Fluffy takes to be 20 MHz, source 3 for the
 CPU, the speed of the buses, and the registers of other devices, which are not modelled.
+
+## Timing
+
+`timing.py` writes the timing probe: 169 short sequences, each run three times between two reads of
+`mpccr`, with the CPU at 80 MHz. Build and capture it with `timing`. `Esp32C6.TimingProbeIsCloseToTheChip`
+compares the captured cycles. Fluffy gives the same for 144 in all three runs, and is
+within 3 cycles for the rest. To list the cycles, and with a second file those of Fluffy beside them:
+
+```sh
+FLUFFY_WRITE_TIMING=/tmp/fluffy.txt build/gcc/tests/fluffy_tests --gtest_filter='*TimingProbe*'
+python3 hw/esp32c6/timing.py show hw/captures/esp32c6-timing.txt /tmp/fluffy.txt
+```
+
+Every instruction takes one cycle, and these add to it:
+
+| What | Cycles more |
+|---|---|
+| A branch back that is taken, or a jump, whose target is remembered | 0 |
+| The same, not remembered. The last four are, and jumps that were mispredicted or indirect are not | 1 |
+| A remembered one straight after another | 1 |
+| A branch on that is taken, a branch back that is not, `JALR`, `RET` | 2 |
+| Landing on a 32-bit instruction that crosses a word | 1 |
+| Using a load's result in the next instruction | 1 |
+| Using it as an address, in the next instruction, or the one after | 2, or 1 |
+| Using the result of `MUL` or a CSR read as an address in the next instruction | 1 |
+| `MULH`, `MULHU`, `MULHSU` | 1 |
+| `DIV`, `REM` and their unsigned forms, whatever the operands | 9 |
+| A load or store that crosses a word | 1 |
+| `LR.W`; `SC.W`, or one that fails; an AMO | 2; 2 or 3; 5 |
+| `FENCE`, `FENCE.I` | 4 |
+| An exception, up to its handler; `MRET` | 4; 5 |
+| `mstatus`, `ustatus`, `mideleg`, `uepc`, and the CSRs of the PMP, PMA and triggers, read or written | 3 |
+
+An interrupt reaches the CPU 14 cycles after a write to INTPRI's software interrupt, or 7 after one to
+the CLINT. It is then taken like an exception, once the instruction in progress ends.
+
+Loads and stores wait for devices: 1 cycle for LP SRAM, the CLINT and the block at `0x20001000`, 2 for
+INTPRI, and about 5 for a load and 7 for a store on the bus of the matrix, UART0, the system timer and
+PCR. That bus has its own clock, so an access takes up to a cycle more or less.
+
+`mix.c`, built with `mix`, times parts of the mixed benchmark, twice.
+`Esp32C6.BenchmarkTakesAboutAsLongAsOnTheChip` compares them. The instruction counts are the same.
+
+| Part | Chip | Fluffy |
+|---|---:|---:|
+| Fill text | 4,700 | 4,636 (-1.4%) |
+| CRC-32 of 256 bytes | 17,947 | 17,947 |
+| Fill an array | 3,227 | 3,100 (-3.9%) |
+| Sort 512 numbers | 64,320 | 64,013 (-0.5%) |
+| Fill two matrices | 2,039 | 1,946 (-4.6%) |
+| Multiply 16 by 16 matrices | 33,343 | 31,722 (-4.9%) |
+
+**Not modelled:**
+
+- Code and data in the same 128 KB of HP SRAM can want it in the same cycle. That costs up to about
+  one cycle in three accesses, and is most of the difference above, where the two share a bank.
+- Which target makes room for a fifth. Fluffy replaces the oldest, which gives 3 to 4% too
+  many cycles in a loop with five or more call sites.
+- The wait states change with the CPU's clock on the chip, but not here.
+- Flash and its cache, and interrupts taken during a division, which are up to 3 cycles sooner.

@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "system/system.hpp"
+
 namespace fluffy::esp32c6 {
 namespace {
 
@@ -14,6 +16,10 @@ constexpr unsigned kMie = 0x304;
 constexpr unsigned kMideleg = 0x303;
 
 std::uint32_t delegated(const riscv::Hart& hart) { return hart.csr(kMideleg).value_or(0); }
+
+// Cycles from a source changing until the hart sees it, as hw/esp32c6/timing.py measures for a
+// software interrupt.
+constexpr Cycle kDelay = 14;
 
 }  // namespace
 
@@ -61,8 +67,38 @@ void InterruptMatrix::update() {
   on_lines(lines);
 }
 
+void LineDelay::set(System& system, unsigned line, bool level) {
+  if (level == ((levels_ >> line & 1) != 0)) return;
+  levels_ ^= 1U << line;
+  system_ = &system;
+  changes_.push_back({system.now() + delay_, line, level});
+  if (!event_.pending()) system.schedule(event_, delay_);
+}
+
+void LineDelay::arrive() {
+  const Cycle now = system_->now();
+  while (!changes_.empty() && changes_.front().at <= now) {
+    const Change change = changes_.front();
+    changes_.pop_front();
+    arrived_ ^= 1U << change.line;
+    hart_.set_interrupt(change.line, change.level);
+  }
+  if (!changes_.empty() && !event_.pending()) {
+    system_->schedule(event_, changes_.front().at - now);
+  }
+}
+
+void LineDelay::reset(System& system) {
+  changes_.clear();
+  if (event_.pending()) system.cancel(event_);
+  for (unsigned line = 0; line < 32; ++line) {
+    if (arrived_ >> line & 1) hart_.set_interrupt(line, false);
+  }
+  levels_ = arrived_ = 0;
+}
+
 InterruptController::InterruptController(riscv::Hart& hart, std::uint32_t wait_states)
-    : Peripheral(wait_states), hart_(hart) {
+    : Peripheral(wait_states), hart_(hart), delay_(hart, kDelay) {
   const auto changed = [this](std::uint32_t, std::uint32_t) { update(); };
   enable_ = &add_register({.name = "ENABLE", .offset = 0x00}).on_write(changed);
   type_ = &add_register({.name = "TYPE", .offset = 0x04}).on_write(changed);
@@ -93,6 +129,7 @@ void InterruptController::on_reset() {
   latched_ = claimed_ = taken_ = 0;
   for (Signal& signal : software) signal.set(false);
   update();
+  delay_.reset(system());
 }
 
 void InterruptController::set_lines(std::uint32_t lines) {
@@ -117,7 +154,7 @@ void InterruptController::update() {
   const std::uint32_t changed = outputs ^ outputs_;
   outputs_ = outputs;
   for (unsigned line = 0; line < 32; ++line) {
-    if (changed >> line & 1) hart_.set_interrupt(line, (outputs >> line & 1) != 0);
+    if (changed >> line & 1) delay_.set(system(), line, (outputs >> line & 1) != 0);
   }
 }
 

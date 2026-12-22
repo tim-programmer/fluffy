@@ -46,6 +46,9 @@ struct BusRequest {
   // The master can go on in the last cycle of the access instead of after it, because it is
   // only fetching ahead. The next call to advance() is then for cycle `done - 1`.
   bool pipelined = false;
+  // The master fetched this in an earlier cycle, over a bus of its own. The access takes only the
+  // memory's wait states, and leaves the memory free.
+  bool ahead = false;
   Atomic atomic = Atomic::None;
   std::uint32_t master = 0;  // Which port the request came through. Set by the system.
 };

@@ -96,19 +96,22 @@ bool Hart::run_direct(Cycle now, Cycle horizon, Action& action) {
       !watchpoints_.empty() || interrupted()) {
     return false;
   }
-  if (!breakpoints_.empty() || !code_hooks_.empty()) {
-    return run_decoded<true>(now, horizon, action);
+  const bool checked = !breakpoints_.empty() || !code_hooks_.empty();
+  if (timing_.pipeline) {
+    return checked ? run_decoded<true, true>(now, horizon, action)
+                   : run_decoded<false, true>(now, horizon, action);
   }
-  return run_decoded<false>(now, horizon, action);
+  return checked ? run_decoded<true, false>(now, horizon, action)
+                 : run_decoded<false, false>(now, horizon, action);
 }
 
-// `Checked` looks for breakpoints and code hooks.
+// `Checked` looks for breakpoints and code hooks, and `Pipelined` is for a hart with a pipeline.
 //
 // Nothing outside the hart changes before `horizon`, and nothing here changes what interrupts
 // it takes, so those are checked once, before. The bus would grant each access in the same
 // cycle as here if the memory is free then, and if the access ends before the last cycle below
 // the horizon: see DirectWindow.
-template <bool Checked>
+template <bool Checked, bool Pipelined>
 bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
   // The instruction that reaches a limit is run over the bus, which then stops.
   const std::uint64_t most = limit_left_ == kNever ? kNever : limit_left_ - 1;
@@ -152,8 +155,13 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
       op = decode(have < 2 ? 0 : read(page->data + at, have), config_.extensions);
       if (op.length > have) op.kind = OpKind::Slow;
       if (op.kind == OpKind::Slow) break;
+      op.extra = Pipelined ? extra_cycles(timing_, op) : 0;
     }
-    const Cycle ready = t + op.fetches * page->cost;
+    // When the fetch and any wait end, and the instruction acts.
+    const Cycle ready =
+        Pipelined ? t + op.fetches * (page->cost - 1) +
+                        pipeline_.stall(timing_, op, pc, t + op.fetches * (page->cost - 1)).cycles()
+                  : t + op.fetches * page->cost;
     if (ready >= horizon) break;
     if (!use(page->window, pc - page->window.base, t)) break;
     if (op.fetches == 2 && !use(page->window, pc + 2 - page->window.base, t)) break;
@@ -161,7 +169,8 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
     const std::uint32_t a = x[op.rs1];
     const std::uint32_t b = x[op.rs2];
     Addr next = pc + op.length;
-    Cycle done = ready;
+    Cycle done = ready + (Pipelined ? 1 : 0);
+    std::uint8_t came = Pipeline::kStraight;
 
     // Both leave the loop if the address is misaligned, before anything has happened. Without
     // direct memory at the address, or time for the access before the horizon, the
@@ -184,6 +193,11 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
       memory_ = memory;
       phase_ = Phase::Waiting;
       at_ = ready;
+      if constexpr (Pipelined) {
+        op_ = op;
+        begun_ = true;
+        extra_ = 0;
+      }
       action = Action::access(ready, next_request());
       return true;
     };
@@ -203,6 +217,9 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
     type value;                                                                            \
     std::memcpy(&value, w->data + (addr - w->base), sizeof value);                         \
     x[op.rd] = static_cast<std::uint32_t>(value);                                          \
+    if constexpr (Pipelined) {                                                             \
+      pipeline_.produce(op.rd, done, timing_.load_to_data, timing_.load_to_address);       \
+    }                                                                                      \
     break;                                                                                 \
   }
 #define FLUFFY_STORE(type)                                                                   \
@@ -231,6 +248,7 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
       pc += self.length;                                                                     \
       t = done;                                                                              \
       ++count;                                                                               \
+      if constexpr (Pipelined) pipeline_.followed(came);                                     \
       continue;                                                                              \
     }                                                                                        \
     break;                                                                                   \
@@ -252,15 +270,19 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
         if ((target & misaligned) != 0) goto out;
         x[op.rd] = next;
         next = target;
+        if constexpr (Pipelined) done += pipeline_.flow(timing_, op, pc, next, came);
         break;
       }
-#define FLUFFY_BRANCH(name, condition)           \
-  case OpKind::name:                             \
-    if (condition) {                             \
-      next = pc + op.imm;                        \
-      if ((next & misaligned) != 0) [[unlikely]] \
-        goto out;                                \
-    }                                            \
+#define FLUFFY_BRANCH(name, condition)                     \
+  case OpKind::name:                                       \
+    if (condition) {                                       \
+      next = pc + op.imm;                                  \
+      if ((next & misaligned) != 0) [[unlikely]]           \
+        goto out;                                          \
+    }                                                      \
+    if constexpr (Pipelined) {                             \
+      done += pipeline_.flow(timing_, op, pc, next, came); \
+    }                                                      \
     break;
         FLUFFY_BRANCH(Beq, a == b)
         FLUFFY_BRANCH(Bne, a != b)
@@ -344,6 +366,7 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
         break;
       case OpKind::Mul:
         x[op.rd] = a * b;
+        if constexpr (Pipelined) pipeline_.produce(op.rd, done, 0, timing_.late_to_address);
         break;
       case OpKind::Mulh:
         x[op.rd] = static_cast<std::uint32_t>(
@@ -371,11 +394,20 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
         x[op.rd] = b == 0 ? a : a % b;
         break;
       case OpKind::Fence:  // Accesses complete in order, and code that changes is seen at once.
+        if constexpr (Pipelined) {
+          came = Pipeline::kLanded;
+          ++uncounted_;
+        }
         break;
     }
 #undef FLUFFY_LOAD
 #undef FLUFFY_STORE
     x[0] = 0;
+    if constexpr (Pipelined) {
+      if (op.extra != 0) [[unlikely]]
+        done += op.extra;
+      pipeline_.followed(came);
+    }
     last = pc;
     pc = next;
     t = done;
@@ -384,7 +416,7 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
 out:
   leave();
   if (t == now) return false;
-  action = Action::yield(t);
+  action = Action::yield(std::min(t, horizon));
   return true;
 }
 

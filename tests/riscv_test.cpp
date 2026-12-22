@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
@@ -631,14 +632,27 @@ TEST(RiscvElf, AcceptsRiscvExecutablesOnlyWhenAskedFor) {
   EXPECT_TRUE(std::holds_alternative<ElfError>(parse_elf(embedded, ElfMachine::RiscV)));
 }
 
-// Runs one of the probes in hw/esp32c6 as it ran on an ESP32-C6 revision v0.1: the same ELF, on
-// the board file for the chip, and compares the signature it wrote there. `name` is that of the
-// files in hw/captures, and `expected_warnings` the accesses to unmapped addresses. `not_modelled`
-// has the tags of values that are not expected to match.
-void compare_with_chip(const std::string& name, unsigned expected_warnings,
-                       const std::vector<std::uint32_t>& not_modelled = {}) {
-  const std::string path = FLUFFY_SOURCE_DIR "/hw/captures/" + name;
-  const auto file = read_file(path + ".elf");
+using Pairs = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+
+// The signature that a probe wrote on an ESP32-C6 revision v0.1. `name` is that of the files in
+// hw/captures.
+Pairs captured(const std::string& name) {
+  Pairs pairs;
+  std::ifstream capture(FLUFFY_SOURCE_DIR "/hw/captures/" + name + ".txt");
+  for (std::string line; std::getline(capture, line);) {
+    if (line.empty() || line[0] == '#') continue;
+    std::istringstream fields(line);
+    std::string tag, value;
+    fields >> tag >> value;
+    pairs.emplace_back(std::stoul(tag, nullptr, 16), std::stoul(value, nullptr, 16));
+  }
+  return pairs;
+}
+
+// Runs the same ELF on the board file for the chip, and gives the signature it writes.
+// `expected_warnings` are the accesses to unmapped addresses.
+void run_probe(const std::string& name, unsigned expected_warnings, Pairs& pairs) {
+  const auto file = read_file(FLUFFY_SOURCE_DIR "/hw/captures/" + name + ".elf");
   const auto parsed = parse_elf(file, ElfMachine::RiscV);
   ASSERT_TRUE(std::holds_alternative<ElfImage>(parsed));
   const auto& image = std::get<ElfImage>(parsed);
@@ -659,20 +673,9 @@ void compare_with_chip(const std::string& name, unsigned expected_warnings,
   }
   ASSERT_NE(done, 0U);
   hart.add_breakpoint(done);
-  ASSERT_EQ(system.run(10'000'000), StopReason::Stopped);
+  ASSERT_EQ(system.run(40'000'000), StopReason::Stopped);
   ASSERT_EQ(hart.pc(), done);
   EXPECT_EQ(warnings, expected_warnings);
-
-  std::vector<std::pair<std::uint32_t, std::uint32_t>> expected;
-  std::ifstream capture(path + ".txt");
-  for (std::string line; std::getline(capture, line);) {
-    if (line.empty() || line[0] == '#') continue;
-    std::istringstream fields(line);
-    std::string tag, value;
-    fields >> tag >> value;
-    expected.emplace_back(std::stoul(tag, nullptr, 16), std::stoul(value, nullptr, 16));
-  }
-  ASSERT_FALSE(expected.empty());
 
   std::array<std::uint8_t, 4> word{};
   const auto read = [&](Addr addr) {
@@ -680,11 +683,22 @@ void compare_with_chip(const std::string& name, unsigned expected_warnings,
     return static_cast<std::uint32_t>(word[0] | word[1] << 8 | word[2] << 16 | word[3] << 24);
   };
   const Addr signature = 0x4080'E000;
-  const std::uint32_t count = read(signature);
-  EXPECT_EQ(count, expected.size());
-  for (std::uint32_t n = 0; n < std::min<std::size_t>(count, expected.size()); ++n) {
-    const std::uint32_t tag = read(signature + 4 + 8 * n);
-    const std::uint32_t value = read(signature + 8 + 8 * n);
+  const std::uint32_t count = std::min(read(signature), 1023U);
+  for (std::uint32_t n = 0; n < count; ++n) {
+    pairs.emplace_back(read(signature + 4 + 8 * n), read(signature + 8 + 8 * n));
+  }
+}
+
+// Expects both to match. `not_modelled` has the tags of values that are not expected to.
+void compare_with_chip(const std::string& name, unsigned expected_warnings,
+                       const std::vector<std::uint32_t>& not_modelled = {}) {
+  const Pairs expected = captured(name);
+  ASSERT_FALSE(expected.empty());
+  Pairs pairs;
+  ASSERT_NO_FATAL_FAILURE(run_probe(name, expected_warnings, pairs));
+  EXPECT_EQ(pairs.size(), expected.size());
+  for (std::size_t n = 0; n < std::min(pairs.size(), expected.size()); ++n) {
+    const auto [tag, value] = pairs[n];
     EXPECT_EQ(tag, expected[n].first) << "pair " << n;
     if (std::find(not_modelled.begin(), not_modelled.end(), tag) != not_modelled.end()) continue;
     EXPECT_EQ(value, expected[n].second) << "tag 0x" << std::hex << tag;
@@ -708,21 +722,60 @@ TEST(Esp32C6, ClockProbeMatchesTheChip) {
   compare_with_chip("esp32c6-clock", 0, {0x4000'0000, 0x4007'0000});
 }
 
+TEST(Esp32C6, LineProbeMatchesTheChip) { compare_with_chip("esp32c6-line", 0); }
+
+// Cycles. Each pair holds those of three runs of a sequence, and its instructions.
+TEST(Esp32C6, TimingProbeIsCloseToTheChip) {
+  const Pairs chip = captured("esp32c6-timing");
+  Pairs pairs;
+  ASSERT_NO_FATAL_FAILURE(run_probe("esp32c6-timing", 0, pairs));
+  ASSERT_EQ(pairs.size(), chip.size());
+  // `hw/esp32c6/timing.py show` lists such a file beside the capture.
+  if (const char* path = std::getenv("FLUFFY_WRITE_TIMING")) {
+    std::ofstream out(path);
+    out << std::hex << std::showbase;
+    for (const auto& [a, b] : pairs) out << a << ' ' << b << '\n';
+  }
+  unsigned exact = 0;
+  for (std::size_t n = 0; n < pairs.size(); ++n) {
+    if (pairs[n] == chip[n]) ++exact;
+    const std::array<std::uint32_t, 3> runs{pairs[n].first & 0xFFFF, pairs[n].first >> 16,
+                                            pairs[n].second & 0xFFFF};
+    const std::array<std::uint32_t, 3> real{chip[n].first & 0xFFFF, chip[n].first >> 16,
+                                            chip[n].second & 0xFFFF};
+    for (unsigned run = 0; run < 3; ++run) {
+      EXPECT_NEAR(runs[run], real[run], 3) << "case " << n << ", run " << run;
+    }
+  }
+  EXPECT_EQ(chip.size(), 169U);
+  EXPECT_EQ(exact, 144U);  // Raise it when the model improves.
+}
+
+// Whole pieces of code: text, CRC, random numbers, sorting, matrix filling and multiplication,
+// each as (cycles, instructions), twice, then the result of all.
+TEST(Esp32C6, BenchmarkTakesAboutAsLongAsOnTheChip) {
+  const Pairs chip = captured("esp32c6-mix");
+  Pairs pairs;
+  ASSERT_NO_FATAL_FAILURE(run_probe("esp32c6-mix", 0, pairs));
+  ASSERT_EQ(pairs.size(), 13U);
+  ASSERT_EQ(chip.size(), 13U);
+  EXPECT_EQ(pairs.back(), chip.back());
+  for (std::size_t n = 0; n < 12; ++n) {
+    EXPECT_EQ(pairs[n].second, chip[n].second) << "part " << n;
+    // Fluffy has no conflicts between code and data in one bank of SRAM.
+    const double ratio = static_cast<double>(pairs[n].first) / chip[n].first;
+    EXPECT_GT(ratio, 0.95) << "part " << n;
+    EXPECT_LT(ratio, 1.001) << "part " << n;
+  }
+}
+
 TEST(Esp32C6, PrivilegeProbeMatchesTheChip) {
   compare_with_chip(
       "esp32c6-priv", 17,  // Address 0, the ROM, and gaps between registers.
       {
-          // The counter's cycles, load hazards, idle cycles and mispredictions.
-          0x7000'0000,
-          0x7002'0000,
-          0x7004'0000,
-          0x700C'0000,
           // An interrupt from user mode leaves the instruction it interrupted in mtval.
           0x3007'0001,
           0x3008'0001,
-          // A line that the CLINT raises takes a moment to show in mip.
-          0x5004'000A,
-          0x5005'000A,
           // A load whose second word may not be read changes its register all the same.
           0x2002'0400,
           0x2004'0400,
@@ -770,6 +823,57 @@ TEST(Esp32C6, DevicesKeepTimeWhenTheCpuClockChanges) {
   EXPECT_EQ(timer.access({.addr = 0x68}).data & 1, 0U);
   system.run(10'510);
   EXPECT_EQ(timer.access({.addr = 0x68}).data & 1, 1U);
+}
+
+// Bytes from the host can stop and start the transmitter, and form a command.
+TEST(Esp32C6, UartObeysFlowControlFromTheHost) {
+  std::string output;
+  Board board(load_board(FLUFFY_SOURCE_DIR "/boards/esp32c6.toml"),
+              {.uart_output = [&](char c) { output += c; }});
+  System& system = board.system();
+  const std::array<std::uint8_t, 4> spin{0x6F, 0, 0, 0};
+  ASSERT_TRUE(system.debug_write(board.port(), 0x4080'0000, spin));
+  board.hart()->set_reset_pc(0x4080'0000);
+  board.reset();
+  auto& uart = static_cast<esp32c6::Uart&>(*board.device("uart0"));
+  const auto write = [&](Addr offset, std::uint32_t data) {
+    uart.access({.addr = offset, .data = data, .write = true});
+  };
+  const auto raw = [&] { return uart.access({.addr = 0x04}).data; };
+  constexpr Cycle kFrame = 6945;
+  write(0x3C, 0x1311 | 1U << 17 | 1U << 18);  // Software flow control, its bytes deleted.
+  write(0x54, 20);
+  write(0x98, 1);
+  uart.receive("\x13");
+  system.run(2 * kFrame);
+  write(0, 'a');
+  system.run(6 * kFrame);
+  EXPECT_EQ(output, "");
+  EXPECT_EQ(raw() >> 9 & 3, 2U);
+  uart.receive("\x11");
+  system.run(9 * kFrame);
+  EXPECT_EQ(output, "a");
+  EXPECT_EQ(raw() >> 9 & 3, 3U);
+  EXPECT_EQ(uart.access({.addr = 0x1C}).data & 0xFF, 0U);
+
+  // After the idle time that the reset value of PRE_IDLE_NUM asks for.
+  system.run(300 * kFrame);
+  uart.receive("+++");
+  system.run(304 * kFrame);
+  EXPECT_EQ(raw() >> 18 & 1, 0U);
+  system.run(306 * kFrame);
+  EXPECT_EQ(raw() >> 18 & 1, 1U);
+
+  // CTS is low. Inverted, it stops the transmitter.
+  write(0x20, 0x0014'001C | 1U << 13);
+  write(0x24, 0x6001 | 1U << 16);
+  write(0x98, 1);
+  write(0, 'b');
+  system.run(310 * kFrame);
+  EXPECT_EQ(output, "a");
+  write(0x24, 0x6001);
+  system.run(312 * kFrame);
+  EXPECT_EQ(output, "ab");
 }
 
 // What the probe cannot see from inside the chip: bytes to and from the host, and their timing.
@@ -859,15 +963,21 @@ TEST(Esp32C6, PeripheralsDriveMatrixSources) {
     write("i", 0, 1U << 31);
     EXPECT_TRUE(board.hart()->set_csr(0x304, 0xFFFF'FFFF));
   };
+  // The hart sees a change 14 cycles later.
+  const auto run = [&](Cycle cycles) { board.system().run(board.system().now() + cycles); };
   setup();
   EXPECT_EQ(board.hart()->csr(0x344), 0U);
   line.set(true);
+  run(13);
+  EXPECT_EQ(board.hart()->csr(0x344), 0U);
+  run(2);
   EXPECT_EQ(board.hart()->csr(0x344), 1U << 31);
   EXPECT_EQ(board.device("m")->access({.addr = 0x13C}).data, 1U << 12);
   board.reset();
   EXPECT_TRUE(board.hart()->set_csr(0x304, 0xFFFF'FFFF));
   EXPECT_EQ(board.hart()->csr(0x344), 0U);
   setup();
+  run(15);
   EXPECT_EQ(board.hart()->csr(0x344), 1U << 31);
 }
 

@@ -66,6 +66,11 @@ struct Op {
   std::uint32_t imm = 0;
   std::uint8_t length = 0;   // In bytes: 2 or 4.
   std::uint8_t fetches = 0;  // Accesses to fetch it.
+  std::uint8_t extra = 0;    // Cycles that it adds in a pipeline, whatever comes before it.
+  // The registers that it reads, or 0: as an address of memory, and otherwise.
+  std::uint8_t address = 0;
+  std::uint8_t data1 = 0;
+  std::uint8_t data2 = 0;
 };
 
 // The 32-bit instruction that a compressed one stands for, or 0 for one that is reserved or

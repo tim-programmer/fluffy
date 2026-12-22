@@ -85,6 +85,18 @@ Atomic atomic_operation(std::uint32_t funct5) {
 // allows for, and the LR.W itself. Measured on the ESP32-C6.
 constexpr std::uint32_t kReservationReach = 68;
 
+bool is_csr_instruction(const Op& op, std::uint32_t insn) {
+  return op.kind == OpKind::Slow && (insn & 0x7F) == 0x73 && (insn >> 12 & 3) != 0;
+}
+
+// mstatus and mideleg, user mode's ustatus and uepc, and those of the PMP, PMA and triggers, as
+// measured on the ESP32-C6.
+bool is_slow_csr(unsigned number) {
+  return number == 0x300 || number == 0x303 || number == 0x000 || number == 0x041 ||
+         (number >= 0x3A0 && number < 0x3C0) || (number >= 0x7A1 && number <= 0x7A5) ||
+         (number >= 0xBC0 && number < 0xBE0);
+}
+
 }  // namespace
 
 std::string_view profile_name(Profile profile) {
@@ -149,6 +161,13 @@ void Hart::reset(Cycle at) {
   length_ = 0;
   at_ = reset_at_ = now_ = at;
   reservation_.reset();
+  timing_ = esp32c6() ? kEsp32C6Timing : Timing{};
+  pipeline_ = {};
+  op_ = {};
+  begun_ = false;
+  extra_ = 0;
+  hazards_ = uncounted_ = 0;
+  events_seen_ = {};
   retired_ = 0;
   hooks_ran_ = stop_next_ = stepping_ = discard_fetch_ = false;
   resume_at_.reset();
@@ -350,19 +369,23 @@ Action Hart::advance(Cycle now, Cycle horizon) {
         if (at_breakpoint()) return stop_at_breakpoint(now);
         instruction_pc_ = pc_;
         if (pmp_applies() && !pmp_allows(pc_, kPmpExecute)) {
+          if (timing_.pipeline) at_ = now + 1;
           trap(kFetchFault, pc_);
-          at_ = now + 1;  // Takes some time, as one from the bus does.
+          if (!timing_.pipeline) at_ = now + 1;  // Takes some time, as one from the bus does.
           break;
         }
         phase_ = Phase::Waiting;
         const bool compressed = has(kC);
+        begun_ = false;
         return Action::access(now, {.addr = pc_,
                                     .size = compressed ? AccessSize::Half : AccessSize::Word,
                                     .instruction = true,
-                                    .privileged = privilege_ == Privilege::Machine});
+                                    .privileged = privilege_ == Privilege::Machine,
+                                    .ahead = timing_.pipeline});
       }
       case Phase::FetchHigh:
         if (pmp_applies() && !pmp_allows(pc_ + 2, kPmpExecute)) {
+          if (timing_.pipeline) at_ = now + 1;
           trap(kFetchFault, pc_ + 2);
           break;
         }
@@ -370,11 +393,18 @@ Action Hart::advance(Cycle now, Cycle horizon) {
         return Action::access(now, {.addr = pc_ + 2,
                                     .size = AccessSize::Half,
                                     .instruction = true,
-                                    .privileged = privilege_ == Privilege::Machine});
+                                    .privileged = privilege_ == Privilege::Machine,
+                                    .ahead = timing_.pipeline});
       case Phase::Execute:
         // One may have been added since the fetch, if a run ended during it.
         if (at_breakpoint()) return stop_at_breakpoint(now);
+        if (timing_.pipeline && !begun_) {
+          begun_ = true;
+          at_ = now + begin_instruction(now);
+          if (at_ != now) break;
+        }
         if (trace_) trace_(now, pc_);
+        if (timing_.pipeline) at_ = now + 1;
         if (!execute(now)) {
           if (phase_ == Phase::Asleep) break;
           phase_ = Phase::Waiting;
@@ -458,9 +488,16 @@ void Hart::complete(const BusResult& result) {
     case MemoryOp::Kind::LoadReserved:
       reservation_ = op.addr;
       reservation_pc_ = instruction_pc_;
-      [[fallthrough]];
+      extra_ += timing_.load_reserved;
+      set_reg(op.rd, result.data);
+      break;
     case MemoryOp::Kind::StoreConditional:
+      extra_ += timing_.store_conditional + (timing_.pipeline ? result.data : 0U);
+      set_reg(op.rd, result.data);
+      break;
     case MemoryOp::Kind::Atomic:
+      // The bus has taken a second cycle for the write.
+      extra_ += timing_.atomic - (timing_.atomic != 0 ? 1U : 0U);
       set_reg(op.rd, result.data);
       break;
   }
@@ -482,6 +519,8 @@ BusRequest Hart::next_request() const {
     request.size = AccessSize::Byte;
     request.write = op.kind == MemoryOp::Kind::Store;
     request.data = op.store >> (8 * op.done) & 0xFF;
+    // The chip makes one access for each word.
+    request.ahead = timing_.pipeline && op.done != 0 && request.addr % 4 != 0;
   }
   return request;
 }
@@ -498,6 +537,7 @@ bool Hart::interrupted() const {
 bool Hart::take_interrupt() {
   if (!interrupted()) return false;
   called_host_ = true;
+  if (timing_.pipeline) at_ = now_ + 1;
   const bool machine = machine_interrupted();
   const std::uint32_t pending_bits = machine ? pending() : user_pending();
   // The standard order: external, software, timer. Then other lines, lowest first. The
@@ -613,6 +653,11 @@ void Hart::count_events(Addr next) {
   }
   const bool branch = opcode == 0x63;
   std::uint64_t count = 0;
+  const std::array<std::uint32_t, 3> now{hazards_, pipeline_.idle, pipeline_.mispredictions};
+  if (mpcer_ & 1U << 2) count += now[0] - events_seen_[0];
+  if (mpcer_ & 1U << 4) count += now[1] - events_seen_[1];
+  if (mpcer_ & 1U << 12) count += now[2] - events_seen_[2];
+  events_seen_ = now;
   if (mpcer_ & 1U << 5) count += loads;
   if (mpcer_ & 1U << 6) count += stores;
   if ((mpcer_ & 1U << 8) && branch) ++count;
@@ -652,14 +697,57 @@ void Hart::trap(std::uint32_t cause, std::uint32_t value) {
   tcontrol_ = (tcontrol_ & kMte) != 0 ? kMpte : 0;
   privilege_ = Privilege::Machine;
   const Addr base = mtvec_ & ~3U;
+  if (timing_.pipeline) {
+    at_ += timing_.trap;
+    pipeline_.followed(Pipeline::kLanded);
+  }
   pc_ = (cause & kInterruptBit) != 0 && (mtvec_ & 1) != 0 ? base + 4 * (cause & 0x1F) : base;
   phase_ = Phase::Boundary;
   instruction_ = 0;
   length_ = 0;
 }
 
+Cycle Hart::begin_instruction(Cycle now) {
+  op_ = decode(instruction_, config_.extensions);
+  extra_ = 0;
+  const Pipeline::Stall stall = pipeline_.stall(timing_, op_, pc_, now);
+  if (stall.hazard != 0) ++hazards_;
+  if (stall.split != 0) ++pipeline_.idle;
+  return stall.cycles();
+}
+
+void Hart::add_time(Addr next) {
+  std::uint8_t came = Pipeline::kStraight;
+  extra_ += extra_cycles(timing_, op_);
+  if (op_.kind >= OpKind::Jal && op_.kind <= OpKind::Bgeu) {
+    extra_ += pipeline_.flow(timing_, op_, instruction_pc_, next, came);
+  } else if (op_.kind == OpKind::Fence) {
+    ++uncounted_;
+    ++pipeline_.idle;
+    came = Pipeline::kLanded;
+  }
+  at_ += extra_;
+  if (op_.kind >= OpKind::Lb && op_.kind <= OpKind::Lhu) {
+    pipeline_.produce(op_.rd, at_, timing_.load_to_data, timing_.load_to_address);
+  } else if (op_.kind == OpKind::Mul || is_csr_instruction(op_, instruction_)) {
+    pipeline_.produce(op_.rd, at_, 0, timing_.late_to_address);
+  }
+  pipeline_.followed(came);
+}
+
+void Hart::leave_trap(Addr to) {
+  extra_ += timing_.trap_return;
+  if (timing_.pipeline) {
+    ++uncounted_;
+    ++pipeline_.idle;
+  }
+  retire(to);
+  pipeline_.followed(Pipeline::kLanded);
+}
+
 void Hart::retire(Addr next) {
   ++retired_;
+  if (timing_.pipeline) add_time(next);
   if (counts_events()) count_events(next);
   end_instruction(true);
   if (next <= instruction_pc_) reservation_.reset();
@@ -939,6 +1027,7 @@ bool Hart::execute32(std::uint32_t insn, Cycle now) {
         if (!reservation_ || *reservation_ != a ||
             instruction_pc_ - reservation_pc_ > kReservationReach) {
           reservation_.reset();
+          extra_ += timing_.store_conditional + (timing_.pipeline ? 1U : 0U);
           return done(rd, 1);
         }
         return start_memory({.kind = MemoryOp::Kind::StoreConditional,
@@ -978,14 +1067,14 @@ bool Hart::execute32(std::uint32_t insn, Cycle now) {
             mstatus_ = status;
             tcontrol_ = kMpte | ((tcontrol_ & kMpte) != 0 ? kMte : 0U);
             privilege_ = previous;
-            retire(mepc_);
+            leave_trap(mepc_);
             return true;
           }
           case 0x0020'0073:  // URET
             if (!esp32c6()) return illegal();
             mstatus_ = (mstatus_ & ~kUie) | kUpie | ((mstatus_ & kUpie) != 0 ? kUie : 0U);
             privilege_ = Privilege::User;
-            retire(uepc_);
+            leave_trap(uepc_);
             return true;
           case 0x1050'0073:  // WFI
             if (privilege_ == Privilege::User && (mstatus_ & kTw) != 0) return illegal();
@@ -1023,6 +1112,7 @@ bool Hart::csr_instruction(std::uint32_t insn, Cycle now) {
     const std::uint32_t value = op == 1 ? source : op == 2 ? (*old | source) : (*old & ~source);
     if (!write_csr(number, value, now)) return illegal();
   }
+  if (is_slow_csr(number)) extra_ += timing_.slow_csr;
   set_reg(rd, *old);
   retire(instruction_pc_ + length_);
   return true;
@@ -1049,7 +1139,7 @@ std::uint32_t Hart::esp_counter(Cycle now) const {
   if ((mpcmr_ & 1) == 0) return mpccr_;
   std::uint64_t events = 0;
   if (mpcer_ & 1) events += cycles(now) - mpccr_cycles_;
-  if (mpcer_ & 2) events += retired_ - mpccr_retired_;
+  if (mpcer_ & 2) events += retired_ - uncounted_ - mpccr_retired_;
   const std::uint64_t total = mpccr_ + events;
   if ((mpcmr_ & 2) != 0 && total > 0xFFFF'FFFF) return 0xFFFF'FFFF;
   return static_cast<std::uint32_t>(total);
@@ -1058,7 +1148,8 @@ std::uint32_t Hart::esp_counter(Cycle now) const {
 void Hart::fold_esp_counter(Cycle now) {
   mpccr_ = esp_counter(now);
   mpccr_cycles_ = cycles(now);
-  mpccr_retired_ = retired_;
+  mpccr_retired_ = retired_ - uncounted_;
+  events_seen_ = {hazards_, pipeline_.idle, pipeline_.mispredictions};
 }
 
 std::optional<std::uint32_t> Hart::read_csr(unsigned number, Cycle now) const {

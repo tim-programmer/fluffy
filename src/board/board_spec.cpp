@@ -281,9 +281,9 @@ PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type
     const std::string_view key = entry.key;
     const bool common = key == "name" || key == "type" || key == "base" || key == "size" ||
                         key == "irqs" || key == "cores" || key == "unmodelled" ||
-                        key == "wait-states" || key == "privileged-only" || key == "svd" ||
-                        key == "peripheral" || key == "library" || key == "options" ||
-                        key == "aliases";
+                        key == "wait-states" || key == "write-wait-states" ||
+                        key == "privileged-only" || key == "svd" || key == "peripheral" ||
+                        key == "library" || key == "options" || key == "aliases";
     if (built_in || common) std::get<toml::Table>(checked.data).push_back(entry);
   }
   Reader reader(checked, "[[peripheral]]");
@@ -300,6 +300,9 @@ PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type
   reader.choice("unmodelled", policy, kPolicies);
   if (table.find("unmodelled") != nullptr) peripheral.unmodelled = policy;
   reader.integer("wait-states", peripheral.wait_states, 0, 255);
+  if (table.find("write-wait-states") != nullptr) {
+    reader.integer("write-wait-states", peripheral.write_wait_states.emplace(), 0, 255);
+  }
   reader.boolean("privileged-only", peripheral.privileged_only);
   reader.string("svd", peripheral.svd);
   reader.string("peripheral", peripheral.svd_peripheral);

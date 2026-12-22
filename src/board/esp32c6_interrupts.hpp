@@ -3,9 +3,11 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 
 #include "core/riscv/hart.hpp"
+#include "system/event_queue.hpp"
 #include "system/peripheral.hpp"
 #include "system/signal.hpp"
 
@@ -39,6 +41,33 @@ class InterruptMatrix final : public Peripheral {
   std::array<Register*, kSources> map_{};
   std::array<bool, kSources> levels_{};
   std::uint32_t lines_ = 0;
+};
+
+// Interrupt lines on their way to the hart, each change of which arrives `delay` cycles later.
+class LineDelay {
+ public:
+  LineDelay(riscv::Hart& hart, Cycle delay)
+      : hart_(hart), delay_(delay), event_([this] { arrive(); }) {}
+
+  void set(System& system, unsigned line, bool level);
+  // Drops what is on its way, and every line.
+  void reset(System& system);
+
+ private:
+  struct Change {
+    Cycle at;
+    unsigned line;
+    bool level;
+  };
+  void arrive();
+
+  riscv::Hart& hart_;
+  Cycle delay_;
+  System* system_ = nullptr;
+  std::uint32_t levels_ = 0;   // As last sent,
+  std::uint32_t arrived_ = 0;  // and as the hart sees them.
+  std::deque<Change> changes_;
+  Event event_;
 };
 
 // INTPRI, at 0x600C5000: the controller that decides which lines reach the hart, and in what
@@ -84,6 +113,7 @@ class InterruptController final : public Peripheral {
   [[nodiscard]] unsigned highest(std::uint32_t lines) const;
 
   riscv::Hart& hart_;
+  LineDelay delay_;
   Register* enable_ = nullptr;
   Register* type_ = nullptr;
   Register* threshold_ = nullptr;

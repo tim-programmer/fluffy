@@ -144,7 +144,8 @@ either file, but loads no ELF, so with `boot = "elf-entry"` the caller gives the
 | `svd` | The registers of one SVD peripheral, with no behaviour | `svd`, `peripheral` |
 | `model` | A model library, see below | `library`, `options`, and optionally `svd`, `peripheral` |
 
-Every peripheral also takes `size` (default `0x1000`), `wait-states`, `aliases` (further
+Every peripheral also takes `size` (default `0x1000`), `wait-states`, `write-wait-states` (the same
+unless given), `aliases` (further
 addresses where the same registers appear, such as a Secure alias), and `unmodelled`,
 which decides what accesses to addresses with no register do:
 

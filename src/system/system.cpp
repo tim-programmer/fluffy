@@ -587,8 +587,9 @@ void System::grant(std::size_t index) {
     }
     result.data = response.data;
     result.fault = response.fault;
-    result.done = add_saturating(now_, Cycle{1} + response.wait_states);
-    p.arbiter->free_at = result.done;
+    const bool ahead = p.request.ahead && !result.fault;
+    result.done = add_saturating(now_, Cycle{ahead ? 0U : 1U} + response.wait_states);
+    if (!ahead) p.arbiter->free_at = result.done;
   }
   if (!hooks_.empty()) {
     const Atomic atomic = p.request.atomic;

@@ -87,6 +87,7 @@ Board::Board(const BoardSpec& spec, Options options)
       }
     }
     if (made.peripheral != nullptr) {
+      if (p.write_wait_states) made.peripheral->set_write_wait_states(*p.write_wait_states);
       const Unmodelled fallback = p.type == "registers" ? Unmodelled::Storage : spec_.unmodelled;
       made.peripheral->set_unmodelled(p.unmodelled.value_or(fallback), p.size);
       peripherals_.push_back(made.peripheral);

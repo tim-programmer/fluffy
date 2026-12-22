@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 
+#include "board/esp32c6_interrupts.hpp"
 #include "core/riscv/hart.hpp"
 #include "system/event_queue.hpp"
 #include "system/peripheral.hpp"
@@ -45,7 +46,7 @@ class Clint final : public Peripheral {
   // Brings the hart's lines up to date, and has the event come when they next change.
   void update();
 
-  riscv::Hart& hart_;
+  LineDelay delay_;
   std::array<Mode, 2> modes_;  // Machine, then user.
   bool running_ = false;
   std::uint64_t base_ = 0;  // The count at `since_`.
