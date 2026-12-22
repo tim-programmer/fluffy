@@ -2384,7 +2384,9 @@ template <dbt::Core C>
     instructions_ += flags.count;
     translated_ += flags.count;
     translated_words_ += flags.words;
-    if (flags.words + last->words != 0) sram.arbiters[0].last_granted = sram.port;
+    // Those of `block` itself may be in another window, and this one not be there.
+    if (flags.limit != 0 && flags.words + last->words != 0)
+      sram.arbiters[0].last_granted = sram.port;
   }
   native_exit_ = static_cast<std::uint16_t>(page_->native->number(*last) << 1 | (taken ? 1U : 0U));
   flag_n_ = flags.n();

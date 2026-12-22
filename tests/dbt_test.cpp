@@ -858,6 +858,32 @@ TEST(Dbt, CortexM4CbzMatchesTracedInterpreterAtEveryLimit) {
   EXPECT_GT(m4_matches_traced_interpreter(code, 40).first, 270u);
 }
 
+// A block that loads from RAM below 0x20000000, with nothing there, and is linked to one that
+// uses no memory.
+TEST(Dbt, LinkFromABlockOutsideTheSramWindow) {
+  constexpr Addr base = 0x1fff'f000;
+  std::vector<std::uint8_t> image(4096);
+  const std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  // MOVS r0,#0; LDR r5,=data
+  // loop: LDR r1,[r5]; ADDS r2,r2,r1; B next; next: ADDS r0,#1; CMP r0,#200; BNE loop; WFI
+  constexpr std::array<std::uint16_t, 10> code{0x2000, 0x4d04, 0x6829, 0x1852, 0xe7ff,
+                                               0x3001, 0x28c8, 0xd1f9, 0xbf30, 0};
+  constexpr std::array<std::uint32_t, 1> literals{base + 0x800};
+  std::memcpy(image.data() + 256, code.data(), sizeof code);
+  std::memcpy(image.data() + 256 + 20, literals.data(), sizeof literals);
+  image[0x800] = 3;
+  Cpu cpu({.type = CoreType::CortexM0Plus, .vector_table = base});
+  System system;
+  const auto port = system.add_master(cpu);
+  system.map(port, base, 4096, system.add_device<Memory>(4096));
+  EXPECT_TRUE(system.debug_write(port, base, image));
+  cpu.use_direct_memory(system.direct_memory(port));
+  EXPECT_EQ(system.run(100000), StopReason::Asleep);
+  EXPECT_EQ(cpu.reg(2), 600u);
+  EXPECT_GT(cpu.translated_instructions(), 1000u);
+}
+
 TEST(Dbt, DualMultipliesMatchScalarResults) {
   std::mt19937 random(909);
   constexpr std::array<std::uint32_t, 6> edges{0x80008000, 0x7fff7fff, 0x80007fff,
