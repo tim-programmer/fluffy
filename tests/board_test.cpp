@@ -9,8 +9,8 @@
 #include <vector>
 
 #include "board/svd.hpp"
-#include "board/toml.hpp"
 #include "board/xml.hpp"
+#include "board/toml.hpp"
 
 namespace fluffy {
 namespace {
@@ -137,8 +137,7 @@ base = 0
 size = 4096
 aliases = [8192]
 unknown = true
-)"),
-               BoardFileError);
+)"), BoardFileError);
 }
 
 TEST(Toml, LimitsDottedKeys) {
@@ -606,9 +605,8 @@ TEST(Board, HardensTomlXmlSvdAndBoardSpecEdgeCases) {
   EXPECT_TRUE(std::holds_alternative<toml::Error>(toml::parse(deep)));
 
   // Duplicate table after [[array]] must be rejected.
-  const auto dup = toml::parse(
-      "[core]\ntype = \"cortex-m0plus\"\n[[memory]]\nname = \"a\"\n"
-      "[core]\nirqs = 16\n");
+  const auto dup = toml::parse("[core]\ntype = \"cortex-m0plus\"\n[[memory]]\nname = \"a\"\n"
+                               "[core]\nirqs = 16\n");
   EXPECT_TRUE(std::holds_alternative<toml::Error>(dup));
 
   // Quoted dotted key must not collide with nested table.
@@ -620,10 +618,10 @@ TEST(Board, HardensTomlXmlSvdAndBoardSpecEdgeCases) {
                BoardFileError);
   EXPECT_THROW((void)parse_board("[[memory]]\nname = \"m\"\nbase = 0\nsize = 0x1000\nbanks = 3\n"),
                BoardFileError);
-  EXPECT_THROW(
-      (void)parse_board("[core]\ntype = \"cortex-m33\"\ntrustzone = true\n"
-                        "[[idau]]\nbase = 0xF0000000\nsize = 0x20000000\nsecurity = \"secure\"\n"),
-      BoardFileError);
+  EXPECT_THROW((void)parse_board(
+                   "[core]\ntype = \"cortex-m33\"\ntrustzone = true\n"
+                   "[[idau]]\nbase = 0xF0000000\nsize = 0x20000000\nsecurity = \"secure\"\n"),
+               BoardFileError);
 
   // XML overlapping comment/PI delimiters and NUL/surrogate refs must fail; UTF-8 BOM passes.
   EXPECT_TRUE(std::holds_alternative<xml::Error>(xml::parse("<!--><root/>")));
@@ -635,8 +633,7 @@ TEST(Board, HardensTomlXmlSvdAndBoardSpecEdgeCases) {
   // SVD UINT64_MAX dimIndex, 64-bit register resetValue, and cluster explosion must not hang/crash.
   const std::string max_dim =
       "<device><peripherals><peripheral><name>P</name><baseAddress>0</baseAddress><registers>"
-      "<register><name>R%s</name><addressOffset>0</addressOffset><dim>1</dim><dimIncrement>4</"
-      "dimIncrement>"
+      "<register><name>R%s</name><addressOffset>0</addressOffset><dim>1</dim><dimIncrement>4</dimIncrement>"
       "<dimIndex>0xFFFFFFFFFFFFFFFF-0xFFFFFFFFFFFFFFFF</dimIndex></register>"
       "</registers></peripheral></peripherals></device>";
   EXPECT_NO_THROW((void)parse_svd(max_dim));
