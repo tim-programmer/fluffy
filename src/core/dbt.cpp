@@ -317,6 +317,9 @@ Page::~Page() { clear(); }
 
 void Page::clear() {
   budget_ += static_cast<unsigned>(blocks_.size());
+  if (origin_.dispatch != nullptr) {
+    for (const auto& block : blocks_) origin_.dispatch->forget(block->address | 1);
+  }
   blocks_.clear();
   memory_.clear();
   entries_.fill(0);
@@ -335,6 +338,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
   unsigned size = 0;
   Block block;
   block.index = static_cast<std::uint16_t>(index);
+  block.address = address_ + index * 2;
   // What each register holds, in terms of the registers at entry, so that an address made
   // in the block can still be checked before it: `reg` plus `add`, or with no `reg` a
   // constant.
@@ -680,8 +684,8 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
   if (!block.natural && block.count < kLimit && index + block.bytes / 2 < ops.size())
     block.stop = ops[index + block.bytes / 2].kind;
 #endif
-  blocks_.push_back(block);
-  auto& result = blocks_.back();
+  blocks_.push_back(std::make_unique<Block>(block));
+  auto& result = *blocks_.back();
   if (!emit(std::span(ir).first(size), result, memory_)) {
     blocks_.pop_back();
     if (!memory_.sealed()) {
@@ -692,6 +696,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     }
     return nullptr;
   }
+  if (origin_.dispatch != nullptr && !result.fp) enter(result, origin_, memory_);
   --budget_;
   entries_[index] = static_cast<std::uint8_t>(kFirstBlock + blocks_.size() - 1);
   return &result;
@@ -699,8 +704,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
 
 // The cycles between the two blocks follow m4_before for the second one's
 // first instruction, given what the first block leaves pending.
-void Page::connect(const Ops& ops, unsigned from, bool taken, const Block& to) {
-  Block& block = blocks_[from];
+void Page::connect(const Ops& ops, Block& block, bool taken, const Block& to) {
   const unsigned exit = std::exchange(block.exits[taken], std::uint16_t{0});
   const Op& first = ops[to.index];
   int delta = 0;
@@ -747,9 +751,16 @@ void Page::connect(const Ops& ops, unsigned from, bool taken, const Block& to) {
   }
   // Every link must use up some of the budget.
   if (static_cast<int>(block.cycles) + (taken ? block.taken_extra : 0) + delta < 1) return;
-  // The CPU must see how a block with floating point ended before more run, and check
-  // before one that loads literals.
-  if (to.fp || to.literals) return;
-  dbt::link(block, exit, taken, to, number(to), delta, memory_);
+  // The CPU must see how a block with floating point ended before more run.
+  if (to.fp || (to.literals && core_ == Core::M33)) return;
+  if (block.address / DirectWindow::kPageSize != to.address / DirectWindow::kPageSize) {
+    // The other page may come to hold other code, so on the Cortex-M4 only where what is
+    // there makes no difference to the cycles between.
+    const bool fixed = core_ == Core::M0Plus || (taken ? (to.index & 1) == 0 : !block.last_accesses);
+    if (origin_.dispatch != nullptr && fixed)
+      link_far(block, exit, taken, to.address | 1, delta, memory_);
+    return;
+  }
+  dbt::link(block, exit, taken, to, delta, memory_);
 }
 }  // namespace fluffy::dbt

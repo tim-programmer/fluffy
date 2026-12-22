@@ -1707,6 +1707,46 @@ give it: 1.8 % of the simulator's M0+ card's samples. `fluffy_cycles`
 returns the one. In that host 47.5 thousand million cycles against 49.0,
 from one run of the second.
 
+### Entries, not instructions
+
+After the changes above the card simulator's M0+ card ran 79 % of its
+instructions translated and gained little by it. A count of how each
+stretch of translated code ended, over 337 million instructions, gave 40
+million entries of 6.6 instructions, and 69 % of them ended at an
+instruction with no block. An entry took some 110 host cycles, so each
+of those cost more than what it interrupted. Three changes, as thousand
+million CPU cycles for 30 s of the card's time, with the M4 card beside:
+
+| | M0+ card | M4 card |
+|---|---|---|
+| Before | 47.5 | 21.6 |
+| More one-cycle instructions, blocks of one, splitting | 47.4 | 20.4 |
+| `PUSH`, `POP`, `STM`, `LDM`, `BX`, `BLX`, `POP {pc}` | 41.3 | 20.4 |
+| On through returns, pages and literals, by `Dispatch` | 37.4 | 19.6 |
+| Unicorn 2.1.4, for comparison | 40.0 | 18.4 |
+
+The first alone gains nothing on the M0+: a block of one instruction
+costs what interpreting it does. The last halves the entries, to 20
+million in 371 million instructions, 93 % of them translated; what still
+ends a stretch is mostly a device's register.
+
+`mixed`, host cycles in millions for the whole program: M0+ 1,467 to
+482, M4 817 to 825 and M33 1,572 to 1,577. Host-slices takes 1.45 to
+1.60 s translated, from 1.81 to 1.86. The interpreter is as it was, to
+within its runs' spread.
+
+Two traps on the way. `dbt::Results` grew past the size at which GCC
+clears a structure with `REP STOS`, whose start-up at every entry made
+the M4 and M33 5 to 9 % slower; it now has a constructor, and what need
+not be cleared is not. And whether a page's literals can be read was
+worked out at each entry; what does not change of it is now kept with
+the page.
+
+Not caught by a test: with the change left out, the count of cycles that
+a return from an exception by `BX` leaves for a branch straight after it
+on the M4, and the rule for links to other pages on the M4. Both concern
+one cycle.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661
@@ -1720,10 +1760,10 @@ order until a profile suggests a better one.
    in generated code, so an FP loop need not return to the CPU on every
    pass. Then the instructions around the arithmetic: VLDR, VSTR, VMOV,
    and VMLA and VFMA with their longer timing.
-2. **Remaining coverage, by the profile.** Candidates are `PUSH`, `POP`
-   and `STM`, which lead what the M0+ interprets; `BX` and `POP {pc}`,
-   which need a block that ends in an indirect branch and the checks
-   for an exception return; on the M33, `B<cond>` after a load or
+2. **Remaining coverage, by the profile.** `PUSH`, `POP`, `STM`, `BX`
+   and `POP {pc}` are done on the M0+ and M4. Candidates are blocks of one
+   instruction on the M4, whose timing needs the instruction before; the
+   same endings on the M33, and there `B<cond>` after a load or
    store, IT blocks and `MULS`; an IT block at the start of a block;
    and a conditional branch alone in a block. Byte and halfword transfers and the halfword DSP multiplies are
    done. Other saturating DSP forms need Q and GE tests against the

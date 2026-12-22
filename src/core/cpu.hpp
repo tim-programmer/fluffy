@@ -22,6 +22,7 @@ namespace fluffy {
 namespace dbt {
 enum class Core : std::uint8_t;
 struct Block;
+struct Dispatch;
 }
 
 namespace m7 {
@@ -344,6 +345,7 @@ class Cpu final : public Master {
   bool run_native(const dbt::Block& block, Cycle start);
   template <dbt::Core C>
   bool run_translated(const Op& op, bool hooked, Cycle start);
+  bool turn_page();
 #endif
 
   // Execution.
@@ -853,7 +855,9 @@ class Cpu final : public Master {
   void forget_translations();
   std::uint64_t translated_ = 0;
   std::uint64_t translated_words_ = 0;
-  std::uint16_t native_exit_ = 0;  // The last native block's number, then whether it branched.
+  const dbt::Block* native_last_ = nullptr;  // The last native block, and whether it branched.
+  bool native_taken_ = false;
+  std::unique_ptr<dbt::Dispatch> dispatch_;  // Must outlive pages_ too.
 #endif
   std::vector<std::unique_ptr<CodePage>> pages_;
   CodePage* page_ = nullptr;  // The page being executed, if known to be current.

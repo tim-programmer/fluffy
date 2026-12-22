@@ -895,12 +895,15 @@ class RandomProgram {
       if (frame) put(0xb500 | (list() & 0x30));  // PUSH {..,lr}
       const std::uint32_t saved = halfword(at_ - 2) & 0xff;
       for (unsigned i = 0; i < 4 + pick(20); ++i) piece(nullptr);
+      patched_[n] = at_;
+      put(0x2000 | low() << 8 | pick(256));  // MOVS, which main changes.
       put(frame ? 0xbd00 | saved : 0x4770);  // POP {..,pc} or BX lr
     }
     const unsigned handler = at_;
-    put(0xb510);  // PUSH {r4,lr}
+    const bool leaf = seed % 2 != 0;
+    if (!leaf) put(0xb510);  // PUSH {r4,lr}
     for (unsigned i = 0; i < 6; ++i) piece(nullptr);
-    put(0xbd10);
+    put(leaf ? 0x4770 : 0xbd10);  // BX lr or POP {r4,pc}
     const std::uint32_t vector = handler | 1;
     std::memcpy(image.data() + 60, &vector, 4);  // SysTick's.
     std::memcpy(image.data() + 64, &vector, 4);
@@ -919,7 +922,14 @@ class RandomProgram {
     put(0x2007);
     put(0x6028);                 // STR r0,[r5]: SysTick on, with its interrupt
     const unsigned loop = at_;
-    while (at_ - loop < 1500) piece(&functions);
+    while (at_ - loop < 1500) {
+      piece(&functions);
+      if (seed % 3 == 0 && pick(300) == 0) {  // Another MOVS in place of a function's.
+        literal(4, 0x2000 | low() << 8 | pick(256));
+        literal(5, patched_[pick(5)]);
+        put(0x802c);  // STRH r4,[r5]
+      }
+    }
     put(0xe000 | (((loop - (at_ + 4)) / 2) & 0x7ff));
     EXPECT_LT(at_, 0x1000u);
   }
@@ -1038,6 +1048,7 @@ class RandomProgram {
   }
 
   std::mt19937 random_;
+  std::array<unsigned, 5> patched_{};
   unsigned at_ = 0;
 };
 
@@ -1101,6 +1112,7 @@ TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
     };
     Cycle until = 0;
     bool level = false;
+    std::uint64_t hook = 0, hooked = 0;
     for (unsigned stop = 0; stop < 150; ++stop) {
       // Most stops are far apart, so that linked blocks run on; the rest are anywhere.
       until += pick(3) ? 200 + pick(2000) : 1 + pick(40);
@@ -1108,6 +1120,18 @@ TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
         level = !level;
         traced.cpu.set_irq(0, level, traced.system.now());
         native.cpu.set_irq(0, level, native.system.now());
+      }
+      // A hook that does nothing, on some code for a while. It changes no timing.
+      if (hook != 0) {
+        native.cpu.remove_code_hook(std::exchange(hook, 0));
+      } else if (pick(25) == 0) {
+        const Addr from = 0x100 + 2 * pick(800);
+        hook = native.cpu.add_code_hook(from, from + 64, [&](Addr) { ++hooked; });
+        // A hooked Cortex-M4 instruction that overlaps the one before does not start in the
+        // cycle that a run ends in, as it would without, so there it goes at once: what was
+        // decoded is still forgotten.
+        if (GetParam() == CoreType::CortexM4)
+          native.cpu.remove_code_hook(std::exchange(hook, 0));
       }
       const StopReason expected = traced.system.run(until);
       ASSERT_EQ(native.system.run(until), expected);
@@ -1161,6 +1185,235 @@ TEST(Dbt, InterruptInPopMatchesTracedInterpreter) {
   }
 }
 
+// A loop on one page that calls a function on another, by way of Dispatch once both are
+// translated, with what may come between: the function's code changed by the loop, or by
+// itself, or from outside; and a hook put on it, and taken off.
+class DbtDispatch : public testing::TestWithParam<std::tuple<CoreType, unsigned>> {};
+INSTANTIATE_TEST_SUITE_P(Variants, DbtDispatch,
+                         testing::Combine(testing::Values(CoreType::CortexM0Plus, CoreType::CortexM4),
+                                          testing::Range(0U, 8U)));
+
+TEST_P(DbtDispatch, MatchesTracedInterpreterAtEveryLimit) {
+  constexpr Addr base = 0x2000'0000, device = 0x4000'0000;
+  const auto [core, variant] = GetParam();
+  const bool reads = (variant & 1) != 0;   // A device's register before the loop's store.
+  const bool itself = (variant & 2) != 0;  // The function stores, not the loop.
+  const bool wide = (variant & 4) != 0 && core == CoreType::CortexM4;  // It returns to an ADD.W.
+  const auto either = [](bool first, std::uint16_t yes, std::uint16_t no) { return first ? yes : no; };
+  std::vector<std::uint8_t> image(4096);
+  const std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  // LDR r5,=function + 2 or + 14; LDR r7,=device; MOVS r0,#0; MOVS r6,#0
+  // loop: ADDS r0,#1; LSLS r1,r0,#28; BNE skip; NOP or LDR r2,[r7]; LDRH r4,[r5]; ADDS r4,#1;
+  // STRH r4,[r5] or NOP
+  // skip: BL function; ADDS r6,r6,r3 twice or ADD.W r6,r6,r3; ADDS r6,r6,r0; MOVS r1,#160;
+  // CMP r0,r1; BNE loop; WFI
+  std::vector<std::uint16_t> code{0x4d0b, 0x4f0c, 0x2000, 0x2600, 0x3001, 0x0701, 0xd103,
+                                  either(reads, 0x683a, 0xbf00), 0x882c, 0x3401,
+                                  either(itself, 0xbf00, 0x802c)};
+  const auto call = 0x400 - (0x100 + 2 * static_cast<unsigned>(code.size()) + 4);
+  code.push_back(0xf000);
+  code.push_back(static_cast<std::uint16_t>(0xf800 | call / 2));
+  if (wide) {
+    code.insert(code.end(), {0xeb06, 0x0603});
+  } else {
+    code.insert(code.end(), {0x18f6, 0x18f6});
+  }
+  const std::size_t after = code.size();
+  code.insert(code.end(), {0x1836, 0x21a0, 0x4288, 0, 0xbf30});
+  code[after + 3] = static_cast<std::uint16_t>(0xd100 | ((4 - static_cast<int>(after + 3) - 2) & 0xff));
+  while (code.size() < 24) code.push_back(0);
+  const std::array<std::uint32_t, 2> literals{base + (itself ? 0x40e : 0x402), device};
+  std::memcpy(image.data() + 256, code.data(), code.size() * 2);
+  std::memcpy(image.data() + 256 + 48, literals.data(), sizeof literals);
+  // function: PUSH {r4,lr}; MOVS r3,#0; LSLS r1,r0,#28; BNE out; LDRH r4,[r5]; ADDS r4,#1;
+  // STRH r4,[r5] or NOP; out: MOVS r3,#0, which that changes, or ADDS r3,r3,r3; POP {r4,pc}
+  const std::array<std::uint16_t, 9> function{
+      0xb510, 0x2300, 0x0701, 0xd102, 0x882c, 0x3401, either(itself, 0x802c, 0xbf00),
+      either(itself, 0x2300, 0x18db), 0xbd10};
+  std::memcpy(image.data() + 0x400, function.data(), sizeof function);
+  struct Result {
+    Cycle cycle;
+    std::uint64_t instructions, hooked;
+    std::array<std::uint32_t, 16> regs;
+    bool operator==(const Result&) const = default;
+  };
+  std::uint64_t translated = 0;
+  // `between` is done in place of nothing at half the limit.
+  const auto run = [&](bool trace, Cycle limit, unsigned between) {
+    CoreConfig config;
+    config.type = core;
+    config.dsp = core == CoreType::CortexM4;
+    config.vector_table = base;
+    Cpu cpu(config);
+    System system;
+    const auto port = system.add_master(cpu);
+    system.map(port, base, 4096, system.add_device<Memory>(4096));
+    system.map(port, device, 4096,
+               system.add_device<CallbackDevice>([](std::uint64_t, unsigned) { return 1; }, nullptr));
+    EXPECT_TRUE(system.debug_write(port, base, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+    if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+    Result result{};
+    system.run(limit / 2);
+    if (between == 1) {
+      cpu.add_code_hook(base + 0x400, base + 0x402, [&](Addr) { ++result.hooked; });
+    } else if (between == 2) {
+      cpu.remove_code_hook(cpu.add_code_hook(base, base + 2, [](Addr) {}));
+    } else if (between == 3) {
+      EXPECT_TRUE(system.debug_write(port, base + 0x40e, std::span(image).subspan(0x40e, 2)));
+    }
+    system.run(limit);
+    result.cycle = cpu.cycle();
+    result.instructions = cpu.instructions();
+    for (unsigned r = 0; r < 16; ++r) result.regs[r] = cpu.reg(r);
+    translated = cpu.translated_instructions();
+    return result;
+  };
+  const Result whole = run(true, 100000, 0);
+  EXPECT_EQ(whole.regs[0], 160u);
+  EXPECT_TRUE(run(false, 100000, 0) == whole);
+  EXPECT_GT(translated, itself || !reads ? 500u : 400u);
+  for (Cycle limit = 1; limit < whole.cycle; limit += limit < 600 ? 1 : 7)
+    ASSERT_TRUE(run(false, limit, 0) == run(true, limit, 0)) << limit;
+  for (unsigned between = 1; between < 4; ++between) {
+    // Where a run ends on a hooked Cortex-M4 instruction is not the same: so only whole ones.
+    for (Cycle limit = 2 * whole.cycle - 1500; limit < 2 * whole.cycle - 1400; limit += 3)
+      ASSERT_TRUE(run(false, limit, between) == run(true, limit, between)) << between << ' ' << limit;
+  }
+}
+
+// A function called through a register each 32nd turn of a loop, so that the loop is translated
+// again between a hook put on the function and its next call.
+TEST(Dbt, HookOnAFunctionRarelyCalledIsCalled) {
+  constexpr Addr base = 0x2000'0000;
+  std::vector<std::uint8_t> image(4096);
+  const std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  // LDR r5,=often; LDR r7,=rarely; MOVS r0,#0; NOP
+  // loop: ADDS r0,#1; MOV r4,r5; LSLS r1,r0,#27; BNE call; MOV r4,r7; call: BLX r4; B loop
+  constexpr std::array<std::uint16_t, 11> code{0x4d05, 0x4f06, 0x2000, 0xbf00, 0x3001, 0x462c,
+                                               0x06c1, 0xd100, 0x463c, 0x47a0, 0xe7f8};
+  constexpr std::array<std::uint32_t, 2> literals{base + 0x401, base + 0x801};
+  constexpr std::array<std::uint16_t, 2> often{0x3201, 0x4770}, rarely{0x3301, 0x4770};
+  std::memcpy(image.data() + 256, code.data(), sizeof code);
+  std::memcpy(image.data() + 256 + 24, literals.data(), sizeof literals);
+  std::memcpy(image.data() + 0x400, often.data(), sizeof often);
+  std::memcpy(image.data() + 0x800, rarely.data(), sizeof rarely);
+  Cpu cpu({.type = CoreType::CortexM0Plus, .vector_table = base});
+  System system;
+  const auto port = system.add_master(cpu);
+  system.map(port, base, 4096, system.add_device<Memory>(4096));
+  EXPECT_TRUE(system.debug_write(port, base, image));
+  cpu.use_direct_memory(system.direct_memory(port));
+  // Just after a call, whatever has been decoded since.
+  while (cpu.reg(3) < 20) system.run(cpu.cycle() + 40);
+  EXPECT_GT(cpu.translated_instructions(), cpu.instructions() / 2);
+  unsigned calls = 0;
+  const std::uint32_t before = cpu.reg(3);
+  cpu.add_code_hook(base + 0x800, base + 0x802, [&](Addr) { ++calls; });
+  system.run(cpu.cycle() + 5000);
+  EXPECT_GT(calls, 5u);
+  EXPECT_EQ(calls, cpu.reg(3) - before);
+}
+
+// A block that loads from RAM below 0x20000000, with nothing there, and is linked to one that
+// uses no memory.
+TEST(Dbt, LinkFromABlockOutsideTheSramWindow) {
+  constexpr Addr base = 0x1fff'f000;
+  std::vector<std::uint8_t> image(4096);
+  const std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  // MOVS r0,#0; LDR r5,=data
+  // loop: LDR r1,[r5]; ADDS r2,r2,r1; B next; next: ADDS r0,#1; CMP r0,#200; BNE loop; WFI
+  constexpr std::array<std::uint16_t, 10> code{0x2000, 0x4d04, 0x6829, 0x1852, 0xe7ff,
+                                               0x3001, 0x28c8, 0xd1f9, 0xbf30, 0};
+  constexpr std::array<std::uint32_t, 1> literals{base + 0x800};
+  std::memcpy(image.data() + 256, code.data(), sizeof code);
+  std::memcpy(image.data() + 256 + 20, literals.data(), sizeof literals);
+  image[0x800] = 3;
+  Cpu cpu({.type = CoreType::CortexM0Plus, .vector_table = base});
+  System system;
+  const auto port = system.add_master(cpu);
+  system.map(port, base, 4096, system.add_device<Memory>(4096));
+  EXPECT_TRUE(system.debug_write(port, base, image));
+  cpu.use_direct_memory(system.direct_memory(port));
+  EXPECT_EQ(system.run(100000), StopReason::Asleep);
+  EXPECT_EQ(cpu.reg(2), 600u);
+  EXPECT_GT(cpu.translated_instructions(), 1000u);
+}
+
+// A function whose VMUL's result is doubtful, so that the block is undone and interpreted, and
+// which returns to a store: that must not have run.
+TEST(Dbt, FloatBlockThatReturnsMatchesTracedInterpreter) {
+  constexpr Addr base = 0x2000'0000;
+  std::vector<std::uint8_t> image(4096);
+  const std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  // LDR r5,=CPACR; LDR r0,=enable; STR r0,[r5]; DSB; ISB; LDR r5,=data; MOVS r0,#0
+  // loop: ADDS r0,#1; VMOV s1,r0; BL function; LDR r1,[r5]; ADDS r1,#1; STR r1,[r5]; B loop
+  constexpr std::array<std::uint16_t, 20> code{
+      0x4d09, 0x480a, 0x6028, 0xf3bf, 0x8f4f, 0xf3bf, 0x8f6f, 0x4d08, 0x2000, 0x3001,
+      0xee00, 0x0a90, 0xf000, 0xf972, 0x6829, 0x3101, 0x6029, 0xe7f6, 0xbf00, 0xbf00};
+  constexpr std::array<std::uint32_t, 3> literals{0xe000'ed88, 0x00f0'0000, base + 0x800};
+  // function: VMUL.F32 s0,s1,s1; ADDS r3,#1; BX lr
+  constexpr std::array<std::uint16_t, 4> function{0xee20, 0x0aa0, 0x3301, 0x4770};
+  std::memcpy(image.data() + 256, code.data(), sizeof code);
+  std::memcpy(image.data() + 256 + 40, literals.data(), sizeof literals);
+  std::memcpy(image.data() + 0x400, function.data(), sizeof function);
+  const auto run = [&](bool trace, Cycle limit) {
+    Cpu cpu({.type = CoreType::CortexM4, .fpu = true, .dsp = true, .vector_table = base});
+    System system;
+    const auto port = system.add_master(cpu);
+    system.map(port, base, 4096, system.add_device<Memory>(4096));
+    EXPECT_TRUE(system.debug_write(port, base, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+    if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+    system.run(limit);
+    std::vector<std::uint8_t> count(4);
+    EXPECT_TRUE(system.debug_read(port, base + 0x800, count));
+    return std::tuple{cpu.cycle(), cpu.instructions(), cpu.reg(0), cpu.reg(1), cpu.reg(15), count};
+  };
+  EXPECT_GT(std::get<2>(run(true, 3000)), 50u);
+  for (Cycle limit = 1; limit < 3000; limit += 7)
+    ASSERT_TRUE(run(false, limit) == run(true, limit)) << limit;
+}
+
+// A function reached from another page that stores to data, and each 32nd time to the
+// instruction after the store.
+TEST(Dbt, FunctionThatChangesItsNextInstructionMatchesTracedInterpreter) {
+  constexpr Addr base = 0x2000'0000;
+  std::vector<std::uint8_t> image(4096);
+  const std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  // LDR r7,=function; MOVS r0,#0
+  // loop: ADDS r0,#1; LDR r5,=data; LSLS r1,r0,#27; BNE call; LDR r5,=function + 6;
+  // call: BLX r7; B loop
+  constexpr std::array<std::uint16_t, 10> code{0x4f04, 0x2000, 0x3001, 0x4d04, 0x06c1,
+                                               0xd100, 0x4d03, 0x47b8, 0xe7f8, 0};
+  constexpr std::array<std::uint32_t, 3> literals{base + 0x401, base + 0x800, base + 0x406};
+  // function: LDRH r4,[r5]; ADDS r4,#1; STRH r4,[r5]; MOVS r3,#0; ADDS r6,r6,r3; BX lr
+  constexpr std::array<std::uint16_t, 6> function{0x882c, 0x3401, 0x802c, 0x2300, 0x18f6, 0x4770};
+  std::memcpy(image.data() + 256, code.data(), sizeof code);
+  std::memcpy(image.data() + 256 + 20, literals.data(), sizeof literals);
+  std::memcpy(image.data() + 0x400, function.data(), sizeof function);
+  const auto run = [&](bool trace, Cycle limit) {
+    Cpu cpu({.type = CoreType::CortexM0Plus, .vector_table = base});
+    System system;
+    const auto port = system.add_master(cpu);
+    system.map(port, base, 4096, system.add_device<Memory>(4096));
+    EXPECT_TRUE(system.debug_write(port, base, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+    if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+    system.run(limit);
+    EXPECT_TRUE(trace || limit < 10000 || cpu.translated_instructions() > cpu.instructions() / 3);
+    return std::tuple{cpu.cycle(), cpu.instructions(), cpu.reg(0), cpu.reg(3), cpu.reg(6), cpu.reg(15)};
+  };
+  EXPECT_GT(std::get<4>(run(true, 10000)), 0u);
+  for (Cycle limit = 1000; limit < 10000; limit += 331)
+    ASSERT_TRUE(run(false, limit) == run(true, limit)) << limit;
+}
+
 // STM goes on past the end of memory in a loop of one linked block, and faults.
 TEST(Dbt, SeveralWordsPastTheEndOfMemoryMatchTracedInterpreterAtEveryLimit) {
   constexpr Addr base = 0x2000'0000;
@@ -1195,32 +1448,6 @@ TEST(Dbt, SeveralWordsPastTheEndOfMemoryMatchTracedInterpreterAtEveryLimit) {
   EXPECT_EQ(std::get<2>(whole), 22u);  // 21 times 20 bytes fit, and part of the next.
   for (Cycle limit = 1; limit < std::get<1>(whole) + 2; ++limit)
     ASSERT_TRUE(run(false, limit) == run(true, limit)) << limit;
-}
-
-// A block that loads from RAM below 0x20000000, with nothing there, and is linked to one that
-// uses no memory.
-TEST(Dbt, LinkFromABlockOutsideTheSramWindow) {
-  constexpr Addr base = 0x1fff'f000;
-  std::vector<std::uint8_t> image(4096);
-  const std::array<std::uint32_t, 2> vectors{base + 4096, base + 257};
-  std::memcpy(image.data(), vectors.data(), sizeof vectors);
-  // MOVS r0,#0; LDR r5,=data
-  // loop: LDR r1,[r5]; ADDS r2,r2,r1; B next; next: ADDS r0,#1; CMP r0,#200; BNE loop; WFI
-  constexpr std::array<std::uint16_t, 10> code{0x2000, 0x4d04, 0x6829, 0x1852, 0xe7ff,
-                                               0x3001, 0x28c8, 0xd1f9, 0xbf30, 0};
-  constexpr std::array<std::uint32_t, 1> literals{base + 0x800};
-  std::memcpy(image.data() + 256, code.data(), sizeof code);
-  std::memcpy(image.data() + 256 + 20, literals.data(), sizeof literals);
-  image[0x800] = 3;
-  Cpu cpu({.type = CoreType::CortexM0Plus, .vector_table = base});
-  System system;
-  const auto port = system.add_master(cpu);
-  system.map(port, base, 4096, system.add_device<Memory>(4096));
-  EXPECT_TRUE(system.debug_write(port, base, image));
-  cpu.use_direct_memory(system.direct_memory(port));
-  EXPECT_EQ(system.run(100000), StopReason::Asleep);
-  EXPECT_EQ(cpu.reg(2), 600u);
-  EXPECT_GT(cpu.translated_instructions(), 1000u);
 }
 
 TEST(Dbt, DualMultipliesMatchScalarResults) {
@@ -1405,7 +1632,7 @@ TEST(Dbt, LinkedLoopStopsAtBudgetAndChecksStores) {
   ASSERT_NE(block, nullptr);
   ASSERT_EQ(block->count, 4u);
   ASSERT_EQ(block->words, 1u);
-  page.link(ops, page.number(*block), true, *block);
+  page.link(ops, *block, true, *block);
   const std::int32_t edge = static_cast<std::int32_t>(block->cycles) + 1;
 
   alignas(4) std::array<std::uint8_t, 2048> memory{};
@@ -1439,7 +1666,7 @@ TEST(Dbt, LinkedLoopStopsAtBudgetAndChecksStores) {
   EXPECT_EQ(result.flags.count, 9u * 4);
   EXPECT_EQ(result.flags.words, 9u);
   EXPECT_EQ(result.flags.cycles, 9 * edge);
-  EXPECT_EQ(result.flags.last, page.number(*block));
+  EXPECT_EQ(result.flags.last, block);
   EXPECT_EQ(result.flags.delta, 0);
   EXPECT_EQ(versions[1], 9u);
   EXPECT_EQ(versions[0], 0u);

@@ -5,6 +5,7 @@
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -114,6 +115,8 @@ extern Profile profile;
 // groups it writes, and a conditional branch tests the final values.
 // N and Z share one 64-bit field that each side writes and reads whole:
 // a load wider than the store before it would stall the host.
+struct Block;
+struct Dispatch;
 struct Results {
   std::uint64_t nz;  // Low half: negative if bit 31 is set. High half: zero if zero.
   std::uint8_t carry, overflow;
@@ -128,7 +131,7 @@ struct Results {
   std::int32_t cycles = 0;   // Of the blocks before the last, with what each link added.
   std::uint32_t count = 0;   // Their instructions.
   std::uint32_t words = 0;   // Their loads and stores.
-  std::uint8_t last = 0;     // The number of the block that ran last, if `count` is not 0.
+  std::uint8_t unused = 0;
   std::int8_t delta = 0;     // What the link into it added to `cycles`.
   std::uint32_t base = 0;    // The window's first guest address.
   std::uint32_t limit = 0;   // Offsets below this may hold a word. 0 for no window.
@@ -140,11 +143,22 @@ struct Results {
   // rounding and no exception flags, and leaves the flags it raised in
   // `mxcsr`. `fp_bad` is set if a result was a NaN, an infinity, subnormal
   // or the smallest normal number, where the host and the core can differ.
-  std::uint32_t* fp = nullptr;  // S0 to S31.
+  std::uint32_t* fp;  // S0 to S31.
   std::uint8_t fp_bad = 0;
-  std::uint32_t host_mxcsr = 0;
+  std::uint32_t host_mxcsr;  // Kept there while the block runs.
   std::uint32_t mxcsr = 0x1f80;
-  std::uint32_t target = 0;  // Where a block that is `indirect` goes.
+  std::uint32_t target;  // Where a block that is `indirect` goes, once it has run.
+  std::uint8_t literals = 0;      // The page's literals could be read: blocks with some may run.
+  std::uint8_t literals_ran = 0;  // One was linked to, and did.
+  std::uint32_t code_base;        // The window that they are in.
+  const Dispatch* dispatch;       // Where blocks look for one on another page.
+  const Block* last;              // The block that ran last, if `count` is not 0.
+
+  // Not an aggregate, which would clear the members above that need not be: with them GCC
+  // clears the whole with REP STOS, some 30 cycles at each entry to a block.
+  Results() = default;
+  Results(std::uint64_t nz_flags, std::uint8_t c, std::uint8_t v, std::uint8_t saturated = 0)
+      : nz(nz_flags), carry(c), overflow(v), q(saturated) {}
 
   static std::uint64_t pack(std::uint32_t n, std::uint32_t z) { return n | std::uint64_t{z} << 32; }
   std::uint32_t n() const { return static_cast<std::uint32_t>(nz); }
@@ -198,6 +212,9 @@ struct Block {
   }
 
   Code code = nullptr;
+  // Generated code that Dispatch leads to, which checks that the block may run, and runs it.
+  const std::uint8_t* entry = nullptr;
+  Addr address = 0;
   std::uint16_t index = 0;  // Of its first halfword in the page.
   std::uint16_t used = 0;   // Bytes of generated code.
   // Where the jump for a branch not taken, and taken, can be redirected to
@@ -276,12 +293,49 @@ class CodeMemory {
   std::vector<Chunk> chunks_;
 };
 
+// The blocks that generated code can go on to by their address: after a return or a call
+// through a register, and on another page. A slot for each of an address's low bits, which
+// the CPU fills with the block it last entered there. What a slot leads to makes its own
+// checks, so all it has to be is a block of a page still there.
+struct Dispatch {
+  static constexpr unsigned kSlots = 4096;
+  struct Slot {
+    std::uint32_t target;  // The block's address with bit 0 set, as a branch has it.
+    const std::uint8_t* entry;
+  };
+  std::array<Slot, kSlots> slots;
+
+  Dispatch() { clear(); }
+  static unsigned slot(std::uint32_t target) { return target >> 1 & (kSlots - 1); }
+  void set(std::uint32_t target, const std::uint8_t* entry) { slots[slot(target)] = {target, entry}; }
+  void forget(std::uint32_t target) {
+    if (slots[slot(target)].target == target) slots[slot(target)] = empty(slot(target));
+  }
+  void clear() {
+    for (unsigned i = 0; i < kSlots; ++i) slots[i] = empty(i);
+  }
+  // With an address that belongs in another slot, so that nothing looked for is found.
+  static Slot empty(unsigned i) { return {i == 0 ? 2U : 0U, nullptr}; }
+};
+// What a page's blocks need to be entered from others: the version that its code had when
+// they were made, and the window that it is in.
+struct Origin {
+  Dispatch* dispatch = nullptr;  // Null for a page whose blocks are not.
+  const std::uint32_t* current_version = nullptr;
+  std::uint32_t version = 0;
+  std::uint32_t window = 0;
+};
+
 // Fills in the block's `code`, `used` and `exits`, with its code in `memory`.
 bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memory);
-// Makes `from` jump to `to`, block `number` of the page, when it leaves by
-// `exit`. `delta` is what the Cortex-M4 pipeline adds between the two. Both blocks' code
+// Fills in its `entry`.
+void enter(Block& block, const Origin& origin, CodeMemory& memory);
+// Makes `from` go to whatever block Dispatch has for `target` when it leaves by `exit`.
+void link_far(Block& from, unsigned exit, bool taken, std::uint32_t target, int delta,
+              CodeMemory& memory);
+// Makes `from` jump to `to`, on the same page, when it leaves by `exit`. `delta` is what the Cortex-M4 pipeline adds between the two. Both blocks' code
 // is in `memory`, and so is what this adds.
-void link(Block& from, unsigned exit, bool taken, const Block& to, unsigned number, int delta,
+void link(Block& from, unsigned exit, bool taken, const Block& to, int delta,
           CodeMemory& memory);
 
 class Page {
@@ -289,28 +343,27 @@ class Page {
   // `code` is the page's memory and `address` where it is, for literal loads and BL.
   // Without them neither is translated.
   explicit Page(unsigned& budget, Core core = Core::M4, const std::uint8_t* code = nullptr,
-                std::uint32_t bytes = 0, Addr address = 0)
-      : budget_(budget), core_(core), code_(code), bytes_(bytes), address_(address) {}
+                std::uint32_t bytes = 0, Addr address = 0, const Origin& origin = {})
+      : budget_(budget), core_(core), code_(code), bytes_(bytes), address_(address),
+        origin_(origin) {}
   Page(const Page&) = delete;
   Page& operator=(const Page&) = delete;
   ~Page();
 
   using Ops = std::array<Op, DirectWindow::kPageSize / 2>;
-  const Block* lookup(const Ops& ops, unsigned index) {
+  [[gnu::always_inline]] const Block* lookup(const Ops& ops, unsigned index) {
     const auto state = entries_[index];
-    if (state >= kFirstBlock) return &blocks_[state - kFirstBlock];
+    if (state >= kFirstBlock) return blocks_[state - kFirstBlock].get();
     if (state < kCold && ++entries_[index] == kCold) return compile(ops, index);
     return nullptr;
   }
 #ifdef FLUFFY_DBT_PROFILE
   bool failed(unsigned index) const { return entries_[index] == kCold; }
 #endif
-  const Block& block(unsigned number) const { return blocks_[number]; }
-  unsigned number(const Block& block) const { return static_cast<unsigned>(&block - blocks_.data()); }
-  // Once `to` has followed block `from` leaving that way, lets generated
-  // code go from one to the other. Each way out is tried once.
-  void link(const Ops& ops, unsigned from, bool taken, const Block& to) {
-    if (blocks_[from].exits[taken] != 0) connect(ops, from, taken, to);
+  // Once `to` has followed `from`, one of this page's, leaving that way, lets generated code
+  // go from one to the other. Each way out is tried once. `ops` are of the page `to` is on.
+  void link(const Ops& ops, const Block& from, bool taken, const Block& to) {
+    if (from.exits[taken] != 0) connect(ops, const_cast<Block&>(from), taken, to);
   }
   // Releases the page's blocks and forgets its visits and failed starts, as a new page has
   // none. Not while one of its blocks runs.
@@ -326,20 +379,21 @@ class Page {
   }
 
  private:
-  void connect(const Ops& ops, unsigned from, bool taken, const Block& to);
+  void connect(const Ops& ops, Block& from, bool taken, const Block& to);
   // Count visits, then remember either a failed translation or a block index.
   static constexpr unsigned kCold = 8;
   static constexpr unsigned kFirstBlock = kCold + 1;
   const Block* compile(const Ops& ops, unsigned index);
   std::array<std::uint8_t, DirectWindow::kPageSize / 2> entries_{};
   std::bitset<DirectWindow::kPageSize / 2> splits_;  // Where no block goes on: split().
-  std::vector<Block> blocks_;
+  std::vector<std::unique_ptr<Block>> blocks_;  // Generated code has their addresses.
   CodeMemory memory_;
   unsigned& budget_;
   Core core_;
   const std::uint8_t* code_;
   std::uint32_t bytes_;
   Addr address_;
+  Origin origin_;
 };
 
 }  // namespace fluffy::dbt

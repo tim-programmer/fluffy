@@ -174,6 +174,11 @@ struct Cpu::CodePage {
   std::array<Op, DirectWindow::kPageSize / 2> ops{};
 #ifdef FLUFFY_DBT
   std::unique_ptr<dbt::Page> native;
+  // Of the window that the page is in: whether its literals can be read as direct() would,
+  // if this bank is free. Null if they cannot.
+  Arbiter* literals = nullptr;
+  std::size_t port = 0;
+  Addr window = 0;
 #endif
   using Timing = std::array<m7::Issue, DirectWindow::kPageSize / 2>;
   std::unique_ptr<Timing> timing;  // M7 only. Refreshed together with each decoded op.
@@ -424,6 +429,9 @@ void Cpu::forget_decoded() {
   for (const auto& page : pages_) {
     if (page != nullptr) page->current_version = nullptr;
   }
+#ifdef FLUFFY_DBT
+  if (dispatch_ != nullptr) dispatch_->clear();
+#endif
 }
 
 std::uint32_t Cpu::special(std::uint32_t number) const {
@@ -2251,13 +2259,14 @@ template <dbt::Core C>
     if (!ok) return false;
   }
   std::array<std::uint32_t, dbt::Block::kAccesses> offsets;
-  const DirectWindow* code = nullptr;
+  // Whether the page's literals can be read, by this block or one linked to it, with nothing
+  // pending for access_v7 to pipeline. No link leads to one on the Cortex-M33.
+  Arbiter* const code = page_->literals;
+  const std::size_t code_port = page_->port;
+  const bool literals = code != nullptr && direct_data_ && !watching_ && code->free_at <= t_;
   if (block.literals) {
-    // As direct() needs to read them, with nothing pending for access_v7 to pipeline.
-    code = window(pc_);
     const Addr first = pc_ / DirectWindow::kPageSize * DirectWindow::kPageSize;
-    if (!direct_data_ || watching_ || m4_pending_ != 0 || code == nullptr || !code->readable ||
-        code->wait_states != 0 || code->bank_mask != 0 || code->arbiters[0].free_at > t_ ||
+    if (!literals || m4_pending_ != 0 ||
         (M33 && !(data_known(first) && data_known(first + DirectWindow::kPageSize - 1)))) {
       FLUFFY_DBT_COUNT(rejected_memory);
       return false;
@@ -2353,6 +2362,15 @@ template <dbt::Core C>
     flags.versions = sram.versions;
   }
   flags.code_version = page_->current_version;
+  flags.literals = literals;
+  flags.code_base = page_->window;
+  flags.dispatch = dispatch_.get();
+  // What the block stores changes its pages' versions first, for blocks linked to it that
+  // are on them.
+  for (unsigned i = 0; i < block.words; ++i) {
+    w->arbiter(offsets[i]).last_granted = w->port;
+    if (block.accesses[i].store) ++w->versions[offsets[i] / DirectWindow::kPageSize];
+  }
   flags.fp = s_.data();
   decltype(regs_) core;
   decltype(s_) fpu;
@@ -2361,7 +2379,7 @@ template <dbt::Core C>
     fpu = s_;
   }
   const bool taken = block.run(regs_.data(), flags, host.data());
-  if (code != nullptr) code->arbiters[0].last_granted = code->port;
+  if (block.literals || flags.literals_ran) code->last_granted = code_port;
   if (block.fp) {
     // Where the host's result or flags could differ from the core's, undo
     // the block and interpret it: an invalid operation, a subnormal
@@ -2385,10 +2403,12 @@ template <dbt::Core C>
   if (flags.count != 0) {
     // Linked blocks ran. `block` and any between finished before `last`,
     // which generated code checked and whose page versions it has changed.
-    last = &page_->native->block(flags.last);
+    last = flags.last;
     t_ += static_cast<Cycle>(flags.cycles);
     start = t_ - static_cast<Cycle>(std::int64_t{flags.delta});
-    pc_ = pc_ / DirectWindow::kPageSize * DirectWindow::kPageSize + last->index * 2U;
+    pc_ = last->address;
+    if (page_->number != pc_ / DirectWindow::kPageSize)
+      page_ = pages_[pc_ / DirectWindow::kPageSize % kCachedPages].get();
     instructions_ += flags.count;
     translated_ += flags.count;
     translated_words_ += flags.words;
@@ -2396,7 +2416,8 @@ template <dbt::Core C>
     if (flags.limit != 0 && flags.words + last->words != 0)
       sram.arbiters[0].last_granted = sram.port;
   }
-  native_exit_ = static_cast<std::uint16_t>(page_->native->number(*last) << 1 | (taken ? 1U : 0U));
+  native_last_ = last;
+  native_taken_ = taken;
   flag_n_ = flags.n();
   flag_z_ = flags.z();
   flag_c_ = flags.carry != 0;
@@ -2432,15 +2453,7 @@ template <dbt::Core C>
     }
   }
   translated_words_ += last->words;
-  for (unsigned i = 0; i < block.words; ++i) {
-    w->arbiter(offsets[i]).last_granted = w->port;
-    if (block.accesses[i].store) {
-      // Match direct(), including for aliases of the code being run.
-      auto& version = w->versions[offsets[i] / DirectWindow::kPageSize];
-      ++version;
-      if (page_ && page_->current_version == &version) page_ = nullptr;
-    }
-  }
+  if (!linkable) page_ = nullptr;  // The block stored to its own page, and none followed it.
   if ((M4 || M33) && last->last_accesses) {
     // The address only tells the buses apart, and none of these is the private one.
     const bool store = last->last_loaded == dbt::kNone;
@@ -2478,6 +2491,18 @@ template <dbt::Core C>
   }
   return true;
 }
+// Moves to the page at `pc_` if it is as it was when it was decoded, as fetch_miss does.
+[[gnu::always_inline]] inline bool Cpu::turn_page() {
+  const Addr number = pc_ / DirectWindow::kPageSize;
+  CodePage* const page = pages_[number % kCachedPages].get();
+  if (security_ || native_budget_ == 0 || page == nullptr || page->number != number ||
+      page->native == nullptr || page->current_version == nullptr ||
+      page->version != *page->current_version)
+    return false;
+  page_ = page;
+  return true;
+}
+
 // Runs the translated block at `pc_`, if there is one and it may run, then those that follow
 // it on the page. False if the interpreter must run `op`, the instruction there.
 template <dbt::Core C>
@@ -2491,16 +2516,20 @@ template <dbt::Core C>
       // MPU off: nothing native code runs can change the others.
       for (;;) {
         const std::uint32_t at = pc_ % DirectWindow::kPageSize;
-        if (attention_ || phase_ != Phase::Running || !page_ || page_->number != pc_ / DirectWindow::kPageSize ||
-            at >= page_->bytes)
-          break;
+        if (attention_ || phase_ != Phase::Running) break;
+        [[maybe_unused]] CodePage* const left = page_;
+        if ((!page_ || page_->number != pc_ / DirectWindow::kPageSize) && !turn_page()) break;
+        if (at >= page_->bytes) break;
         const Op& next = page_->ops[at / 2];
         if (next.kind == OpKind::NotDecoded || next.kind >= OpKind::Breakpoint) break;
         if (t_ + kRecognitionDelay > next_interrupt_) break;
         block = page_->native->lookup(page_->ops, at / 2);
         if (!block) break;
 #ifndef FLUFFY_DBT_PROFILE  // Which counts every block.
-        page_->native->link(page_->ops, native_exit_ >> 1, (native_exit_ & 1) != 0, *block);
+        if (left != nullptr) left->native->link(page_->ops, *native_last_, native_taken_, *block);
+        // On the Cortex-M4 not one that a branch there takes a cycle more to reach.
+        if (block->entry != nullptr && (C == dbt::Core::M0Plus || (pc_ & 2) == 0 || !is_wide_kind(next)))
+          dispatch_->set(pc_ | 1, block->entry);
 #endif
         const Cycle before = t_;
         const std::uint8_t waiting = m4_pending_;
@@ -2857,13 +2886,20 @@ template <bool Secure>
         slot->bytes = static_cast<std::uint32_t>(std::min<std::uint64_t>(kPage, w->size - start));
         slot->ops.fill({});
 #ifdef FLUFFY_DBT
+        // Not on the Cortex-M33, whose state between blocks these entries know nothing of.
+        if (dispatch_ == nullptr && config_.type != CoreType::CortexM33)
+          dispatch_ = std::make_unique<dbt::Dispatch>();
+        slot->literals = w->readable && w->wait_states == 0 && w->bank_mask == 0 ? w->arbiters : nullptr;
+        slot->port = w->port;
+        slot->window = w->base;
+        const dbt::Origin origin{dispatch_.get(), version, *version, w->base};
         // A block gives a multiply one cycle, so not with the 32-cycle multiplier.
         if (config_.type == CoreType::CortexM4) {
           slot->native = std::make_unique<dbt::Page>(native_budget_, dbt::Core::M4, slot->data,
-                                                     slot->bytes, number * kPage);
+                                                     slot->bytes, number * kPage, origin);
         } else if (config_.type == CoreType::CortexM0Plus && !config_.slow_multiplier) {
-          slot->native = std::make_unique<dbt::Page>(native_budget_, dbt::Core::M0Plus,
-                                                     slot->data, slot->bytes, number * kPage);
+          slot->native = std::make_unique<dbt::Page>(native_budget_, dbt::Core::M0Plus, slot->data,
+                                                     slot->bytes, number * kPage, origin);
         } else if (config_.type == CoreType::CortexM33) {
           slot->native = std::make_unique<dbt::Page>(native_budget_, dbt::Core::M33, slot->data,
                                                      slot->bytes, number * kPage);

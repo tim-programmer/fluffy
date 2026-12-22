@@ -55,13 +55,16 @@ static_assert(offsetof(Results, nz) == 0 &&
               offsetof(Results, carry) == 8 && offsetof(Results, overflow) == 9 &&
               offsetof(Results, q) == 10 && offsetof(Results, budget) == 12 &&
               offsetof(Results, cycles) == 16 && offsetof(Results, count) == 20 &&
-              offsetof(Results, words) == 24 && offsetof(Results, last) == 28 &&
+              offsetof(Results, words) == 24 &&
               offsetof(Results, delta) == 29 && offsetof(Results, base) == 32 &&
               offsetof(Results, limit) == 36 && offsetof(Results, data) == 40 &&
               offsetof(Results, versions) == 48 && offsetof(Results, code_version) == 56 &&
               offsetof(Results, fp) == 64 && offsetof(Results, fp_bad) == 72 &&
               offsetof(Results, host_mxcsr) == 76 && offsetof(Results, mxcsr) == 80 &&
-              offsetof(Results, target) == 84);
+              offsetof(Results, target) == 84 && offsetof(Results, literals) == 88 &&
+              offsetof(Results, literals_ran) == 89 && offsetof(Results, code_base) == 92 &&
+              offsetof(Results, dispatch) == 96 && offsetof(Results, last) == 104 &&
+              sizeof(Dispatch::Slot) == 16 && offsetof(Dispatch::Slot, entry) == 8);
 
 // System V x86-64. RDI points to the guest registers and RSI to Results.
 // RDX points to the checked host pointers of the block's loads and stores.
@@ -449,6 +452,10 @@ class Writer {
 };
 }  // namespace
 
+namespace {
+void dispatch(Writer& w, const Block& from, bool taken, int delta);
+}  // namespace
+
 bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memory) {
   Writer writer;
   writer.put({0xf3, 0x0f, 0x1e, 0xfa});  // endbr64
@@ -478,6 +485,11 @@ bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memor
                      operations.subspan(i + 1));
   }
   if (block.fp) writer.put({0x0f, 0xae, 0x5e, 0x50, 0x0f, 0xae, 0x56, 0x4c});  // stmxcsr [rsi+80]; ldmxcsr [rsi+76]
+  if (block.indirect && !block.fp) {
+    // The block has left the address in Results. dispatch() is below.
+    writer.put({0x8b, 0x46, 0x54});  // mov eax,[rsi+84]
+    dispatch(writer, block, true, 0);
+  }
   // Each way out is a jump to the return, which link() can redirect.
   if (last == Kind::Branch || last == Kind::BranchZero) {
     writer.put({0x85, 0xc0, 0x0f, 0x85, 5, 0, 0, 0});  // test eax,eax; jnz return
@@ -513,24 +525,34 @@ bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memor
   return true;
 }
 
-// The code added to `from` checks that `to` may run, as Cpu::run_native
-// does for a first block, before it changes anything. If not, it returns
-// as the unlinked block would. RAX, RCX and R8 are free between blocks.
-void link(Block& from, unsigned exit, bool taken, const Block& to, unsigned number, int delta,
-          CodeMemory& memory) {
-  Writer w;
-  std::vector<std::size_t> fails;
-  const auto fail = [&](std::uint8_t condition) {
-    w.put({0x0f, condition, 0, 0, 0, 0});  // jcc fail
-    fails.push_back(w.bytes.size());
-  };
-  const auto disp = [](unsigned i) { return static_cast<std::uint8_t>(i * 8); };
-  const std::uint32_t edge =
-      from.cycles + (taken ? from.taken_extra : 0U) + static_cast<std::uint32_t>(delta);
-  w.put({0x8b, 0x46, 0x10, 0x05});  // mov eax,[rsi+16]; add eax,imm32
-  w.immediate(edge + to.cycles);
-  w.put({0x3b, 0x46, 0x0c});  // cmp eax,[rsi+12]
-  fail(0x8f);                 // jg
+namespace {
+constexpr std::uint8_t slot_of(unsigned i) { return static_cast<std::uint8_t>(i * 8); }
+
+// Jumps to be sent to what follows, once that is reached.
+struct Fails {
+  Writer& w;
+  std::vector<std::size_t> at;
+  void operator()(std::uint8_t condition) {
+    w.put({0x0f, condition, 0, 0, 0, 0});  // jcc
+    at.push_back(w.bytes.size());
+  }
+  void here() {
+    for (const auto from : at) {
+      const auto offset = static_cast<std::uint32_t>(w.bytes.size() - from);
+      std::memcpy(w.bytes.data() + from - 4, &offset, 4);
+    }
+  }
+};
+
+void pointer_immediate(Writer& w, const void* pointer) {
+  const auto value = reinterpret_cast<std::uintptr_t>(pointer);
+  w.immediate(static_cast<std::uint32_t>(value));
+  w.immediate(static_cast<std::uint32_t>(value >> 32));
+}
+
+// The checks of a block's loads and stores, as Cpu::run_native makes them for a first block,
+// which leave their host pointers. RAX, RCX and R8 are free between blocks.
+void check_memory(Writer& w, const Block& to, Fails& fail) {
   for (unsigned i = 0; i < to.words; ++i) {
     const auto& access = to.accesses[i];
     if (access.word.base == kNone) {
@@ -569,36 +591,52 @@ void link(Block& from, unsigned exit, bool taken, const Block& to, unsigned numb
       fail(0x84);                             // je
     }
     w.put({0x48, 0x03, 0x46, 0x28});     // add rax,[rsi+40]
-    w.put({0x48, 0x89, 0x42, disp(i)});  // mov [rdx+i*8],rax
+    w.put({0x48, 0x89, 0x42, slot_of(i)});  // mov [rdx+i*8],rax
   }
-  w.put({0x81, 0x46, 0x10});  // add dword [rsi+16],imm32
-  w.immediate(edge);
-  w.put({0x81, 0x46, 0x14});  // add dword [rsi+20],imm32
-  w.immediate(from.count);
-  if (from.words != 0) {
-    w.put({0x81, 0x46, 0x18});  // add dword [rsi+24],imm32
-    w.immediate(from.words);
-  }
-  // mov word [rsi+28],imm16: `last`, then `delta`.
-  w.put({0x66, 0xc7, 0x46, 0x1c, static_cast<std::uint8_t>(number),
-         static_cast<std::uint8_t>(delta)});
+}
+
+// What follows them, and the jump to the block, on this page or from another: its stores
+// change their pages' versions.
+void start(Writer& w, const Block& to) {
+  if (to.literals) w.put({0xc6, 0x46, 0x59, 0x01});  // mov byte [rsi+89],1
+  w.put({0x48, 0xb8});                               // mov rax,imm64
+  pointer_immediate(w, &to);
+  w.put({0x48, 0x89, 0x46, 0x68});  // mov [rsi+104],rax
   for (unsigned i = 0; i < to.words; ++i) {
     if (!to.accesses[i].store) continue;
-    w.put({0x48, 0x8b, 0x42, disp(i)});            // mov rax,[rdx+i*8]
+    w.put({0x48, 0x8b, 0x42, slot_of(i)});            // mov rax,[rdx+i*8]
     w.put({0x48, 0x2b, 0x46, 0x28});               // sub rax,[rsi+40]
     w.put({0x48, 0xc1, 0xe8, 0x0a});               // shr rax,10
     w.put({0x48, 0x8b, 0x4e, 0x30, 0xff, 0x04, 0x81});  // mov rcx,[rsi+48]; inc dword [rcx+rax*4]
   }
   w.put({0x48, 0xb8});  // mov rax,imm64
-  const auto target = reinterpret_cast<std::uintptr_t>(to.code);
-  w.immediate(static_cast<std::uint32_t>(target));
-  w.immediate(static_cast<std::uint32_t>(target >> 32));
+  pointer_immediate(w, reinterpret_cast<const void*>(to.code));
   w.put({0xff, 0xe0});  // jmp rax
-  for (const auto at : fails) {
-    const auto offset = static_cast<std::uint32_t>(w.bytes.size() - at);
-    std::memcpy(w.bytes.data() + at - 4, &offset, 4);
-  }
+}
+
+// Looks for the block at the target in EAX. R9D has the cycles that the block being left adds,
+// R10D its instructions, and R11D its loads and stores, then what the pipeline adds, which is
+// in the cycles, and whether it branched. If there is none, returns as the block would.
+void dispatch(Writer& w, const Block& from, bool taken, int delta) {
+  w.put({0x41, 0xb9});  // mov r9d,imm32
+  w.immediate(from.cycles + (taken ? from.taken_extra : 0U) + static_cast<std::uint32_t>(delta));
+  w.put({0x41, 0xba});  // mov r10d,imm32
+  w.immediate(from.count);
+  w.put({0x41, 0xbb});  // mov r11d,imm32
+  w.immediate(from.words | std::uint32_t{static_cast<std::uint8_t>(delta)} << 8 |
+              (taken ? 1U : 0U) << 16);
+  w.put({0x89, 0xc1, 0xd1, 0xe9, 0x81, 0xe1});  // mov ecx,eax; shr ecx,1; and ecx,imm32
+  w.immediate(Dispatch::kSlots - 1);
+  w.put({0xc1, 0xe1, 0x04});              // shl ecx,4
+  w.put({0x48, 0x03, 0x4e, 0x60});        // add rcx,[rsi+96]
+  w.put({0x3b, 0x01, 0x75, 0x03});        // cmp eax,[rcx]; jne over
+  w.put({0xff, 0x61, 0x08});              // jmp [rcx+8]
   w.put({0xb8, static_cast<std::uint8_t>(taken ? 1 : 0), 0, 0, 0, 0xc3});  // mov eax,taken; ret
+}
+static_assert(offsetof(Dispatch, slots) == 0);
+
+// Puts the code where there is room, and the jump at `exit` of the block to it.
+void add(Block& from, unsigned exit, const Writer& w, CodeMemory& memory) {
   // The added code goes wherever there is room, and the block's jump at `exit` to it.
   auto* code = reinterpret_cast<std::uint8_t*>(from.code);
   if (std::uint8_t* added = memory.allocate(w.bytes.size()); added != nullptr) {
@@ -609,6 +647,89 @@ void link(Block& from, unsigned exit, bool taken, const Block& to, unsigned numb
       const auto jump = static_cast<std::int32_t>(offset);
       std::memcpy(code + exit, &jump, 4);
     }
+  }
+  // The CPU must not run the page's blocks if this fails, and cannot.
+  if (!memory.seal()) std::abort();
+}
+}  // namespace
+
+// The code added to `from` checks that `to` may run, as Cpu::run_native
+// does for a first block, before it changes anything. If not, it returns
+// as the unlinked block would.
+void link(Block& from, unsigned exit, bool taken, const Block& to, int delta,
+          CodeMemory& memory) {
+  Writer w;
+  Fails fail{w, {}};
+  const std::uint32_t edge =
+      from.cycles + (taken ? from.taken_extra : 0U) + static_cast<std::uint32_t>(delta);
+  w.put({0x8b, 0x46, 0x10, 0x05});  // mov eax,[rsi+16]; add eax,imm32
+  w.immediate(edge + to.cycles);
+  w.put({0x3b, 0x46, 0x0c});  // cmp eax,[rsi+12]
+  fail(0x8f);                 // jg
+  if (to.literals) {
+    w.put({0x80, 0x7e, 0x58, 0x00});  // cmp byte [rsi+88],0
+    fail(0x84);                       // je
+  }
+  check_memory(w, to, fail);
+  w.put({0x81, 0x46, 0x10});  // add dword [rsi+16],imm32
+  w.immediate(edge);
+  w.put({0x81, 0x46, 0x14});  // add dword [rsi+20],imm32
+  w.immediate(from.count);
+  if (from.words != 0) {
+    w.put({0x81, 0x46, 0x18});  // add dword [rsi+24],imm32
+    w.immediate(from.words);
+  }
+  w.put({0xc6, 0x46, 0x1d, static_cast<std::uint8_t>(delta)});  // mov byte [rsi+29],delta
+  start(w, to);
+  fail.here();
+  w.put({0xb8, static_cast<std::uint8_t>(taken ? 1 : 0), 0, 0, 0, 0xc3});  // mov eax,taken; ret
+  add(from, exit, w, memory);
+}
+
+void link_far(Block& from, unsigned exit, bool taken, std::uint32_t target, int delta,
+              CodeMemory& memory) {
+  Writer w;
+  w.put({0xb8});  // mov eax,imm32
+  w.immediate(target);
+  dispatch(w, from, taken, delta);
+  add(from, exit, w, memory);
+}
+
+// The block's checks, with what the block before it adds in registers: see dispatch().
+void enter(Block& block, const Origin& origin, CodeMemory& memory) {
+  Writer w;
+  Fails fail{w, {}};
+  w.put({0xf3, 0x0f, 0x1e, 0xfa});  // endbr64
+  w.put({0x49, 0xb8});              // mov r8,imm64
+  pointer_immediate(w, origin.current_version);
+  w.put({0x41, 0x81, 0x38});  // cmp dword [r8],imm32
+  w.immediate(origin.version);
+  fail(0x85);                             // jne
+  w.put({0x4c, 0x89, 0x46, 0x38});        // mov [rsi+56],r8
+  w.put({0x8b, 0x46, 0x10, 0x44, 0x01, 0xc8, 0x05});  // mov eax,[rsi+16]; add eax,r9d; add eax,imm32
+  w.immediate(block.cycles);
+  w.put({0x3b, 0x46, 0x0c});  // cmp eax,[rsi+12]
+  fail(0x8f);                 // jg
+  // In the window that the literals' check was for, for the blocks linked to this one too.
+  w.put({0x81, 0x7e, 0x5c});  // cmp dword [rsi+92],imm32
+  w.immediate(origin.window);
+  fail(0x85);  // jne
+  if (block.literals) {
+    w.put({0x80, 0x7e, 0x58, 0x00});  // cmp byte [rsi+88],0
+    fail(0x84);                       // je
+  }
+  check_memory(w, block, fail);
+  w.put({0x44, 0x01, 0x4e, 0x10});              // add [rsi+16],r9d
+  w.put({0x44, 0x01, 0x56, 0x14});              // add [rsi+20],r10d
+  w.put({0x41, 0x0f, 0xb6, 0xc3, 0x01, 0x46, 0x18});  // movzx eax,r11b; add [rsi+24],eax
+  w.put({0x44, 0x89, 0xd8, 0xc1, 0xe8, 0x08, 0x88, 0x46, 0x1d});  // mov eax,r11d; shr eax,8; mov [rsi+29],al
+  start(w, block);
+  fail.here();
+  w.put({0x44, 0x89, 0xd8, 0xc1, 0xe8, 0x10, 0xc3});  // mov eax,r11d; shr eax,16; ret
+  std::uint8_t* const code = memory.allocate(w.bytes.size());
+  if (code != nullptr) {
+    std::memcpy(code, w.bytes.data(), w.bytes.size());
+    block.entry = code;
   }
   // The CPU must not run the page's blocks if this fails, and cannot.
   if (!memory.seal()) std::abort();

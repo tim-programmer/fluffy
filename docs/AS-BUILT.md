@@ -114,12 +114,13 @@ make a mapping executable again once blocks are in it, the process
 stops. A failed start is retried only after page
 refresh. A block refused eight times running because one of its accesses
 is not in memory that a block may use, a device's register mostly, is
-given up in the same way. Cold code, code hooks, breakpoints and undecoded slots terminate
+split: blocks made from then on end before that instruction, and one
+that starts with it is given up in the same way. Cold code, code hooks, breakpoints and undecoded slots terminate
 translation. The interpreter handles other IT blocks, tracing, stepping,
 instruction limits, timed fetches, MPU-enabled execution, the other DSP
 instructions, the rest of floating point and exceptions.
 
-A block can hold up to four single loads and stores, anywhere in it.
+A block can hold up to eight loads and stores, anywhere in it.
 They can be bytes, halfwords or words, with sign extension, an immediate
 offset, a shifted register index, or immediate writeback before or after
 the access. Each address is checked before the block runs, so it must
@@ -130,10 +131,20 @@ base or index is anything else starts a new block. SP can be the base
 of an immediate offset. PC, privilege overrides and writeback to the
 loaded or stored register are excluded.
 
+`PUSH`, `POP`, `STM` and `LDM` are each one access of several words on
+the M0+ and M4, checked as one, in one page and one bank. An interrupt
+in the last cycle of a `POP` or `LDM` undoes it, so a block that ends in
+one runs only with a cycle more to spare. `BX`, `BLX` and `POP {pc}` end
+a block on those cores. It leaves the address in `dbt::Results`, and
+the CPU goes on through `branch_exchange`, so that an exception's return
+and an even address are the interpreter's. A block on the M0+ may be of
+one instruction.
+
 A literal load becomes a constant, read from the page when the block
 is made: a write to the page discards its blocks. The literal must be
-in the block's own page. The CPU checks before such a block that the
-code's memory could be read at once, and no link leads to one. A load
+in the block's own page. The CPU checks before a block that the code's
+memory could be read at once, and a link to one with literals tests what
+it found; on the M33 no link leads to one. A load
 through a pointer that came from a literal has a constant address. `BL`
 ends a block as `B` does, after setting LR. `CBZ` and `CBNZ` end a
 Cortex-M4 block as `B<cond>` does, on the register and not the flags,
@@ -167,6 +178,22 @@ unaligned target of a two-instruction block. At the end of a chain the
 CPU adds the totals the blocks kept and treats the last block as if it
 had run alone. Links never leave a page, so they go when its blocks do.
 The profiling build makes no links.
+
+On the M0+ and M4 generated code also goes on after a return or a call
+through a register, and to another page. It looks the address up in
+`dbt::Dispatch`, a table of 4,096 blocks that the CPU fills as it enters
+them. An entry leads to code of the block's own (`dbt::enter`) that
+makes the checks of a link, and that the page's code still has the
+version it was translated from and is in the window that the chain
+started in; if one fails, the block before returns as it would have.
+A block's stores change their pages' versions before it runs, so that a
+chain sees code changed within it. A page's blocks leave the table when
+the page is replaced, and all of them when hooks, breakpoints or the map
+change. On the M4 a link to another page is made only where the cycles
+between do not depend on the code there, which may be replaced, and no
+entry is a 32-bit instruction at an unaligned address, which takes a
+cycle more after a branch. A block with floating point is not entered in
+this way and does not go on.
 
 A block can hold single-precision VMUL, VADD and VSUB. Such a block has
 no stores and is never linked, so the CPU can undo it. It runs only
