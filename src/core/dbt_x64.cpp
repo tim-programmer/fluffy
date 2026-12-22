@@ -97,6 +97,7 @@ class Writer {
     std::uint8_t n, m;
   };
   std::vector<Doubt> doubts;
+  std::vector<std::size_t> wrong;  // Jumps to be sent to where the block is undone.
 
   // `reg` and `rm` are XMM registers, or one of them a core register below R8.
   void sse(std::uint8_t prefix, std::uint8_t opcode, unsigned reg, unsigned rm) {
@@ -127,7 +128,7 @@ class Writer {
           const std::uint32_t what = op.imm & 255;
           if (what < kFloatCopy) use(op.imm >> 16 & 31, true);
           use(op.imm >> 24, true);
-          use(op.imm >> 8 & 31, what >= kFloatMultiplyAdd && what < kFloatCopy);
+          use(op.imm >> 8 & 31, what >= kFloatMultiplyAdd && what < kFloatDivide);
           changed |= 1U << (op.imm >> 8 & 31);
           break;
         }
@@ -140,6 +141,16 @@ class Writer {
         case Kind::FloatToCore:
         case Kind::FloatStore:
           use(op.s, true);
+          break;
+        case Kind::FloatSelect:
+          use(op.imm & 31, true);
+          use(op.imm >> 8 & 31, true);
+          use(op.s, false);
+          changed |= 1U << op.s;
+          break;
+        case Kind::FloatCompare:
+          use(op.s, true);
+          if (op.imm < 32) use(op.imm, true);
           break;
         default:
           break;
@@ -164,6 +175,56 @@ class Writer {
     put({0x0f, 0x83, 0, 0, 0, 0});  // jae
     doubts.push_back({bytes.size(), bytes.size(), product, n, m});
   }
+  // Undoes the block if the condition holds, as in Jcc.
+  void undo_if(std::uint8_t condition) {
+    put({0x0f, condition, 0, 0, 0, 0});
+    wrong.push_back(bytes.size());
+  }
+  // The host's compare tells what the core's does, but for the flags that a NaN sets.
+  void compare_floats(std::uint8_t s, std::uint32_t with) {
+    if (with >= 32) put({0x0f, 0x57, 0xc9});           // xorps xmm1,xmm1
+    sse(0, 0x2e, xmm[s], with >= 32 ? 1 : xmm[with]);  // ucomiss
+    undo_if(0x8a);                                     // jp
+    put({0xb8});                                       // mov eax,imm32: greater
+    immediate(0x2000'0000);
+    put({0xb9});  // mov ecx,imm32: less
+    immediate(0x8000'0000);
+    put({0x0f, 0x42, 0xc1, 0xb9});  // cmovb eax,ecx; mov ecx,imm32: equal
+    immediate(0x6000'0000);
+    put({0x0f, 0x44, 0xc1, 0x89, 0x86});  // cmove eax,ecx; mov [rsi+disp32],eax
+    immediate(offsetof(Results, fp_status));
+  }
+  void convert(std::uint32_t what, std::uint8_t d, std::uint8_t m) {
+    const auto rex = static_cast<std::uint8_t>(m >> 3);
+    if (what < kFloatToInteger) {
+      sse(0x66, 0x7e, m, 1);    // movd ecx,xmm
+      put({0x0f, 0x57, 0xc0});  // xorps xmm0,xmm0
+      // cvtsi2ss xmm0,ecx or, for one without a sign, rcx
+      if (what == kFloatFromInteger) {
+        put({0xf3, 0x0f, 0x2a, 0xc1});
+      } else {
+        put({0xf3, 0x48, 0x0f, 0x2a, 0xc1});
+      }
+      sse(0, 0x28, d, 0);
+      return;
+    }
+    // cvttss2si or cvtss2si ecx or rcx,xmm
+    const bool wide = ((what - kFloatToInteger) & 1) != 0;
+    put({0xf3, static_cast<std::uint8_t>(0x40 | (wide ? 8 : 0) | rex), 0x0f,
+         static_cast<std::uint8_t>(what >= kFloatToInteger + 2 ? 0x2d : 0x2c),
+         static_cast<std::uint8_t>(0xc8 | (m & 7))});
+    if (wide) {
+      // Neither negative nor too large.
+      put({0x48, 0x89, 0xc8, 0x48, 0xc1, 0xe8, 0x20});  // mov rax,rcx; shr rax,32
+      undo_if(0x85);                                    // jnz
+    } else {
+      // What the host gives for one that does not fit.
+      put({0x81, 0xf9});  // cmp ecx,0x80000000
+      immediate(0x8000'0000);
+      undo_if(0x84);  // je
+    }
+    sse(0x66, 0x6e, d, 1);  // movd xmm,ecx
+  }
   void arithmetic(std::uint32_t imm) {
     const std::uint32_t what = imm & 255;
     const std::uint8_t d = xmm[imm >> 8 & 31], n = xmm[imm >> 16 & 31], m = xmm[imm >> 24];
@@ -178,13 +239,37 @@ class Writer {
       mask(true);
       put({0x0f, 0x57, 0xc1});  // xorps xmm0,xmm1
     };
-    if (what >= kFloatCopy) {
+    if (what >= kFloatFromInteger) {
+      convert(what, d, m);
+      return;
+    }
+    if (what == kFloatRoot) {
+      sse(0xf3, 0x51, 0, m);  // sqrtss
+      check(false);
+    } else if (what >= kFloatCopy) {
       sse(0, kMove, 0, m);
       if (what == kFloatNegate) negate();
       if (what == kFloatAbsolute) {
         mask(false);
         put({0x0f, 0x54, 0xc1});  // andps xmm0,xmm1
       }
+    } else if (what >= kFloatMaximum) {
+      const bool least = what == kFloatMinimum;
+      sse(0, 0x2e, n, m);  // ucomiss
+      undo_if(0x8a);       // jp
+      sse(0, kMove, 0, n);
+      sse(0xf3, least ? 0x5d : 0x5f, 0, m);  // minss or maxss, which leave the flags
+      put({0x75, 0});                        // jne over
+      const std::size_t from = bytes.size();
+      // The same, or zeros of either sign.
+      sse(0, kMove, 0, n);
+      sse(0, least ? 0x56 : 0x54, 0, m);  // orps or andps
+      bytes[from - 1] = static_cast<std::uint8_t>(bytes.size() - from);
+    } else if (what == kFloatDivide) {
+      // What it gives by zero is seen to be infinite.
+      sse(0, kMove, 0, n);
+      sse(0xf3, 0x5e, 0, m);  // divss
+      check(true, n, m);
     } else if (what >= kFloatFused) {
       // As VFMA, VFMS, VFNMA and VFNMS: the product's sign, then the accumulator's.
       constexpr std::uint8_t opcodes[]{0xb9, 0xbd, 0xbf, 0xbb};
@@ -550,6 +635,34 @@ class Writer {
       }
       case Kind::Float:
         arithmetic(op.imm);
+        if ((op.imm & 255) >= kFloatToInteger) cached = kNone;
+        return;
+      case Kind::FloatCompare:
+        compare_floats(op.s, op.imm);
+        cached = kNone;
+        return;
+      case Kind::FloatSelect: {
+        condition(op.imm >> 16);
+        sse(0, 0x28, 0, xmm[op.imm >> 8 & 31]);  // movaps
+        put({0x85, 0xc0, 0x74, 0});              // test eax,eax; jz over
+        const std::size_t from = bytes.size();
+        sse(0, 0x28, 0, xmm[op.imm & 31]);
+        bytes[from - 1] = static_cast<std::uint8_t>(bytes.size() - from);
+        sse(0, 0x28, xmm[op.s], 0);
+        cached = kNone;
+        return;
+      }
+      case Kind::FloatFlags:
+        put({0x8b, 0x86});  // mov eax,[rsi+disp32]
+        immediate(offsetof(Results, fp_status));
+        put({0x0f, 0xba, 0xe0, 0x1d, 0x0f, 0x92, 0x46, 0x08});  // bt eax,29; setc [rsi+8]
+        put({0x0f, 0xba, 0xe0, 0x1c, 0x0f, 0x92, 0x46, 0x09});  // bt eax,28; setc [rsi+9]
+        // Not 0 in the high half if Z is clear.
+        put({0x89, 0xc1, 0xf7, 0xd1, 0x81, 0xe1});  // mov ecx,eax; not ecx; and ecx,imm32
+        immediate(0x4000'0000);
+        put({0x48, 0xc1, 0xe1, 0x20});              // shl rcx,32
+        put({0x48, 0x09, 0xc1, 0x48, 0x89, 0x0e});  // or rcx,rax; mov [rsi],rcx
+        cached = kNone;
         return;
       case Kind::FloatConstant:
         if (op.imm == 0) {
@@ -710,6 +823,8 @@ constexpr std::uint32_t kUndo = offsetof(Results, undo),
                         kEdgeBefore = offsetof(Results, edge_before),
                         kFlagsBefore = offsetof(Results, flags_before),
                         kNzBefore = offsetof(Results, nz_before),
+                        kStatus = offsetof(Results, fp_status),
+                        kStatusBefore = offsetof(Results, fp_status_before),
                         kRegsBefore = offsetof(Results, regs_before);
 
 // What a block with floating point has besides its operations: the S registers in host ones,
@@ -717,9 +832,11 @@ constexpr std::uint32_t kUndo = offsetof(Results, undo),
 struct FloatBlock {
   Writer& w;
   std::span<const Operation> operations;
-  bool rounds = false;      // It has arithmetic, whose results can be inexact or doubtful.
+  bool rounds = false;      // It has arithmetic, whose results can be inexact.
+  bool doubtful = false;    // It has something that may undo it.
   std::uint32_t saved = 0;  // Core registers that it changes before its last such result.
   bool flags = false;       // It changes those too.
+  bool status = false;      // And FPSCR's.
   std::size_t set = 0, set_back = 0, inexact = 0, inexact_back = 0;
 
   // An instruction with [rsi+disp32], and EAX, RAX or RCX.
@@ -741,10 +858,17 @@ struct FloatBlock {
   void begin() {
     std::size_t last = 0;
     for (std::size_t i = 0; i < operations.size(); ++i) {
-      if (operations[i].kind == Kind::Float && (operations[i].imm & 255) < kFloatCopy) last = i + 1;
+      const auto& op = operations[i];
+      const std::uint32_t what = op.imm & 255;
+      const bool computes = op.kind == Kind::Float && (what < kFloatCopy || what > kFloatNegate);
+      rounds = rounds || computes;
+      if (op.kind == Kind::FloatCompare ||
+          (computes && (what < kFloatFromInteger || what >= kFloatToInteger)))
+        last = i + 1;
     }
-    rounds = last != 0;
+    doubtful = last != 0;
     for (const auto& op : operations.first(last)) {
+      status = status || op.kind == Kind::FloatCompare;
       if (op.dst != kNone) saved |= 1U << op.dst;
       flags = flags || op.flags != Flags::Keep || op.kind == Kind::Multiply;
     }
@@ -763,6 +887,10 @@ struct FloatBlock {
       if (save) w.put({0x8b, 0x47, at});  // mov eax,[rdi+r*4]
       with_results({static_cast<std::uint8_t>(save ? 0x89 : 0x8b), 0x86}, kRegsBefore + r * 4);
       if (!save) w.put({0x89, 0x47, at});  // mov [rdi+r*4],eax
+    }
+    if (status) {
+      with_results({0x8b, 0x86}, save ? kStatus : kStatusBefore);
+      with_results({0x89, 0x86}, save ? kStatusBefore : kStatus);
     }
     if (!flags) return;
     if (save) {
@@ -786,7 +914,10 @@ struct FloatBlock {
   }
   // What is seldom run, after the block's returns.
   void rest() const {
-    if (!rounds) return;
+    if (rounds) rest_of_rounding();
+    if (doubtful) undoing();
+  }
+  void rest_of_rounding() const {
     aim(set);
     w.put({0x0f, 0xae, 0x5e, 0x4c, 0x0f, 0xae, 0x56, 0x50});  // stmxcsr [rsi+76]; ldmxcsr [rsi+80]
     w.put({0xc6, 0x46, 0x49, 0x01});                          // mov byte [rsi+73],1
@@ -796,8 +927,9 @@ struct FloatBlock {
            0x20});                                // stmxcsr [rsi+80]; test byte [rsi+80],32
     w.put({0x74, 0x04, 0xc6, 0x46, 0x4a, 0x01});  // jz over; mov byte [rsi+74],1
     back(inexact_back);
-
-    std::vector<std::size_t> undone;
+  }
+  void undoing() const {
+    std::vector<std::size_t> undone = w.wrong;
     for (const auto& doubt : w.doubts) {
       aim(doubt.from);
       w.put({0x66, 0x0f, 0x7e, 0xc1, 0x01, 0xc9, 0x0f, 0x85, 0, 0, 0,
@@ -843,7 +975,7 @@ bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memor
     for (std::size_t i = from + 1; i < operations.size(); ++i) {
       const auto& next = operations[i];
       if (next.cond != kNone || next.kind == Kind::Branch || next.kind == Kind::AddCarry ||
-          next.kind == Kind::SubCarry)
+          next.kind == Kind::SubCarry || next.kind == Kind::FloatSelect)
         return true;
       if (next.flags >= least) return false;
     }

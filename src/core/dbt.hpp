@@ -40,10 +40,15 @@ enum class Kind {
   FloatToCore,    // `dst` becomes `s`.
   FloatLoad,      // As Load, to `s`.
   FloatStore,     // As Store, of `s`.
-  Branch,         // On condition `imm`, from the flags in Results.
-  BranchZero,     // If `lhs` is zero, or with `imm` 1 if it is not.
-  Target,         // `lhs` is where the Jump that follows goes.
-  LoadTarget,     // As Load, of the same.
+  FloatCompare,   // `s` with the S register `imm`, or with zero if that is 32, to FPSCR's flags.
+  FloatFlags,     // The flags become FPSCR's.
+  // `s` becomes one of two S registers: the one in the low byte of `imm` if the condition in the
+  // third byte holds, or the one in the second.
+  FloatSelect,
+  Branch,      // On condition `imm`, from the flags in Results.
+  BranchZero,  // If `lhs` is zero, or with `imm` 1 if it is not.
+  Target,      // `lhs` is where the Jump that follows goes.
+  LoadTarget,  // As Load, of the same.
   Jump,
   // For RV32, which has no flags. A right operand of kNone is `imm`, where that is not taken.
   SetLess,       // 1 if `lhs` is less than the right operand, signed, or 0.
@@ -91,7 +96,12 @@ constexpr std::uint32_t kFloatMultiply = 0, kFloatAdd = 1, kFloatSubtract = 2,
     kFloatMultiplyAdd = 4, kFloatMultiplySubtract = 5, kFloatNegatedMultiplyAdd = 6,
                         kFloatNegatedMultiplySubtract = 7,
                         // The same, rounded once: these need host_fuses().
-    kFloatFused = 8, kFloatCopy = 12, kFloatAbsolute = 13, kFloatNegate = 14;
+    kFloatFused = 8, kFloatDivide = 12, kFloatMaximum = 13, kFloatMinimum = 14,
+                        // Of Sm alone, from here on. The first three are always right.
+    kFloatCopy = 16, kFloatAbsolute = 17, kFloatNegate = 18, kFloatRoot = 19,
+                        // From an integer, + 1 if unsigned, and to one, + 1 if unsigned and
+                        // + 2 if rounded to nearest and not to zero.
+    kFloatFromInteger = 20, kFloatToInteger = 22;
 bool host_fuses();
 // The most S registers of a block, each of which has a host register while it runs.
 constexpr unsigned kFloatRegisters = 14;
@@ -201,6 +211,8 @@ struct Results {
   std::uint32_t flags_before;  // C, V and Q.
   std::uint64_t nz_before;
   std::array<std::uint32_t, 16> regs_before;
+  // FPSCR's N, Z, C and V, in its top bits, which VCMP replaces.
+  std::uint32_t fp_status, fp_status_before;
   std::uint32_t stack_limit;  // For the Cortex-M33: a block that takes SP below it may not run.
 
   // Not an aggregate, which would clear the members above that need not be: with them GCC
@@ -240,7 +252,7 @@ struct Access {
   std::uint8_t at = 0;   // Its instruction's first halfword, from the block's.
 };
 
-// When the Cortex-M4's FPU has finished what it was given: 0 for already, or a number of cycles.
+// When the FPU has finished what it was given: 0 for already, or a number of cycles.
 struct FpState {
   std::uint8_t free = 0;                 // When it can start another instruction.
   std::uint8_t status = 0;               // When FPSCR has its flags.
@@ -253,10 +265,19 @@ struct FpState {
 // A floating-point instruction's part in that, as m4_fp_issue and m4_fp_done have it.
 struct FpStep {
   std::uint32_t reads = 0, late = 0, writes = 0;  // S registers. Of those read, a cycle late.
-  std::uint8_t busy = 0, latency = 1;             // With no `busy`, the FPU does not take part.
+  // How long the FPU takes, if it takes part, and then until what it writes is ready, and
+  // FPSCR's flags, if it sets those.
+  std::uint8_t busy = 0, latency = 1, status = 0;
   std::uint8_t words = 0;                         // That it loads or stores.
   std::uint8_t stored = kNone;                    // The first S register of a VSTM.
   bool overlaps = false;                          // Its address phase, the load or store before it.
+  bool reads_status = false;                      // VMRS.
+  // On the Cortex-M33 the core hands it over a cycle before what it reads is ready, and VSTM
+  // needs each register a cycle sooner.
+  bool early = false, m33 = false;
+  // In an IT block, so it may be skipped. That takes the same time if settled() at `cycles`.
+  bool conditional = false;
+  [[nodiscard]] bool settled(unsigned cycles, const FpState& state) const;
   // Cycles from the end of the one before it in the block, or the block's start, to where it
   // would begin, and its place in the block.
   std::int8_t gap = 0;
@@ -443,6 +464,8 @@ class Page {
   ~Page();
 
   using Ops = std::array<Op, DirectWindow::kPageSize / 2>;
+  // Whether any of its blocks has floating point.
+  [[nodiscard]] bool floats() const { return floats_; }
   [[gnu::always_inline]] const Block* lookup(const Ops& ops, unsigned index) {
     const auto state = entries_[index];
     if (state >= kFirstBlock) return blocks_[state - kFirstBlock].get();
@@ -478,6 +501,7 @@ class Page {
   const Block* compile(const Ops& ops, unsigned index);
   std::array<std::uint8_t, DirectWindow::kPageSize / 2> entries_{};
   std::bitset<DirectWindow::kPageSize / 2> splits_;  // Where no block goes on: split().
+  bool floats_ = false;
   std::vector<std::unique_ptr<Block>> blocks_;  // Generated code has their addresses.
   CodeMemory memory_;
   unsigned& budget_;

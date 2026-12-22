@@ -43,7 +43,7 @@ cycles. Its blocks load and store through any direct window below
 alike: a Kinetis has RAM from 0x1ffff000. The M4's stay in
 0x20000000–0x21ffffff, and the M33's in 0x20000000–0x3fffffff, where its
 Secure SRAM may be. The M33 uses it too, with or without the Security extension,
-for the same instructions as the M4 but floating point. A block follows
+for the same instructions as the M4. A block follows
 the M33's timing: a wait for a late result, what may overlap a load or
 store of one or several words, and what a 16-bit instruction issued alone
 saves the `NOP`, `IT` or 16-bit branch after it. Where the first two
@@ -185,7 +185,7 @@ the M33.
 At entry the CPU resolves every address using the current registers.
 Only aligned transfers that all fall in one direct data window inside
 0x20000000–0x21ffffff, with appropriate permissions, a free bank at
-their data phase and zero wait states, can run natively. A Cortex-M4
+their data phase and zero wait states, can run natively. A Cortex-M4 or M33
 block whose first load or store is pipelined with the one before the
 block starts a cycle early, as `m4_pipelines` has it. Watchpoints and
 failed checks use the interpreter for the whole block. The emitter receives checked pointers for this
@@ -202,9 +202,10 @@ the recognition delay, and that its loads and stores are aligned, inside
 the SRAM window and not to the page being run. If a check fails the
 first block returns as before and the CPU decides. The cycles the M4
 pipeline adds or removes between two blocks are fixed when the link is
-made. A link is not made where they depend on run-time state: a load or
-store straight after another block's, or a wide instruction at an
-unaligned target of a two-instruction block. At the end of a chain the
+made: a load or store straight after another block's overlaps it as two
+in a block do. A link is not made where they depend on run-time state,
+as for a wide instruction at an unaligned target of a two-instruction
+block. At the end of a chain the
 CPU adds the totals the blocks kept and treats the last block as if it
 had run alone. Links never leave a page, so they go when its blocks do.
 The profiling build makes no links.
@@ -224,33 +225,42 @@ between do not depend on the code there, which may be replaced, and no
 entry is a 32-bit instruction at an unaligned address, which takes a
 cycle more after a branch.
 
-A Cortex-M4 block can hold single-precision VMUL, VNMUL, VADD, VSUB,
-VMLA, VMLS, VNMLA, VNMLS, the fused VFMA, VFMS, VFNMA and VFNMS if the
-host has FMA3, VMOV of a register, a constant or a core register, VABS,
-VNEG, VLDR and VSTR of one or two words, and VLDM and VSTM of up to
-eight. Double precision, VDIV, VSQRT, VCMP, VCVT and VMRS are the
-interpreter's, and so is all floating point on the other cores. A block
-runs only where the interpreter's checks would do nothing: the FPU is
-enabled, its context belongs to the running code with nothing left to
-save, FPSCR selects round to nearest without flush-to-zero or default
-NaN, and the FPU has finished what it was given.
+A Cortex-M4 or M33 block can hold single-precision VMUL, VNMUL, VADD,
+VSUB, VDIV, VSQRT, VMLA, VMLS, VNMLA, VNMLS, the fused VFMA, VFMS, VFNMA
+and VFNMS if the host has FMA3, VCMP and VCMPE, VCVT and VCVTR between a
+number and a 32-bit integer, VMOV of a register, a constant or a core
+register, VABS, VNEG, VMRS to the flags, VLDR and VSTR of one or two
+words, and VLDM and VSTM of up to eight. On the M33 also VSEL, VMAXNM and
+VMINNM. An IT block can hold VMOV between S registers. Double precision,
+VCVT with fraction bits or of half precision, VRINT, VCVT with a rounding
+mode of its own, VMOV of two core registers, VMSR and VMRS to a core
+register are the interpreter's, and so is all floating point on the M7. A
+block runs only where the interpreter's checks would do nothing: the FPU
+is enabled, its context belongs to the running code and security state
+with nothing left to save, FPSCR selects round to nearest without
+flush-to-zero or default NaN, and the FPU has finished what it was given.
 
 The block keeps up to 14 S registers in XMM2 to XMM15 and writes back
 those it changes at its end. The host computes with SSE under its
 default rounding. The first block of a chain with arithmetic sets the
 control word, and the CPU restores its own afterwards. Generated code
 looks at each result: a NaN, an infinity, a subnormal or the smallest
-normal number, or a product of zero with neither factor zero, undoes the
-block, because there the host's result or flags can differ from the
-core's. The block restores the core registers and flags that it changed.
+normal number, or a product or quotient of zero with neither operand
+zero, undoes the block, because there the host's result or flags can
+differ from the core's. So does a comparison with a NaN, or a number too
+large for the integer it is converted to. The block restores the core registers and flags that it changed.
 If it followed another, the link's own code takes it off the totals and
 the chain ends with the block before; otherwise the CPU interprets it.
 So that nothing else has to be undone, arithmetic does not follow a
-store in a block. The only flag left is inexact, which the CPU adds to
-FPSCR.
+store in a block. The only cumulative flag left is inexact, which the CPU
+adds to FPSCR. VCMP's N, Z, C and V are kept in `dbt::Results`, where VMRS
+finds them, and go to FPSCR at the end.
 
 `dbt::FpStep` times these instructions as `m4_fp_issue` and `m4_fp_done`
-do, for an FPU that has finished at entry. A block's `FpState` is when
+do, for an FPU that has finished at entry. On the M33 the core hands most
+of them over a cycle before what they read is ready. In an IT block a VMOV
+takes the same time run or skipped only if the FPU and its registers are
+ready when it comes, so otherwise the IT block stays out. A block's `FpState` is when
 the FPU, FPSCR's flags and each S register are ready afterwards. Where a
 block ends before that, a link on the same page runs the steps of the
 next one from that state and adds the cycles that it waits. There is no

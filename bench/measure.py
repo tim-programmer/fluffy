@@ -15,7 +15,7 @@ parser.add_argument("--images", type=Path, default=Path("build/gcc/tests"))
 parser.add_argument("--repeat", type=int, default=3)
 parser.add_argument("--m7", action="store_true", help="include the generic Cortex-M7 image")
 parser.add_argument("--mpu", action="store_true", help="include Cortex-M0+, Cortex-M4 and Cortex-M33 with MPU enabled")
-parser.add_argument("--fpu", action="store_true", help="include single-precision loops on the Cortex-M4")
+parser.add_argument("--fpu", action="store_true", help="include single-precision loops on the Cortex-M4 and M33")
 parser.add_argument("--rv32", action="store_true", help="include the generic RV32IMC image")
 args = parser.parse_args()
 if args.repeat < 1:
@@ -29,8 +29,10 @@ cases = {
     "trace": ["test", args.images / "freertos-suite.toml", "--trace", os.devnull],
 }
 if args.fpu:
-    for name in ("fir", "biquad", "matrix"):
-        cases[name] = ["run", "--stats", "--core", "cortex-m4", args.images / f"m4_float_{name}.elf"]
+    for core in ("m4", "m33"):
+        for name in ("fir", "biquad", "matrix", "control"):
+            cases[f"{core} {name}"] = ["run", "--stats", "--core", f"cortex-{core}",
+                                       args.images / f"{core}_float_{name}.elf"]
 if args.m7:
     cases["M7"] = ["run", "--stats", "--core", "cortex-m7", args.images / "mixed_m7.elf"]
 if args.rv32:

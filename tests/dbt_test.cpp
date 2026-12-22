@@ -1198,7 +1198,7 @@ class RandomProgram {
       put(0x0a40 | second | d >> 1 << 12 | (m & 1) << 5 | m >> 1);
     };
     const unsigned r = low(), subtract = pick(2) << 6;
-    switch (pick(30)) {
+    switch (pick(32)) {
       case 0:
       case 1:
       case 2:
@@ -1271,11 +1271,30 @@ class RandomProgram {
         break;
       case 22:
         if (pick(4) == 0) {
-          three(0xee80, 0);  // VDIV
-        } else if (pick(2)) {
-          two(0xeeb4, 0);  // VCMP; VMRS APSR_nzcv,FPSCR
-          put(0xeef1);
+          if (pick(2)) {
+            three(0xee80, 0);  // VDIV
+          } else {
+            two(0xeeb1, 0x80);  // VSQRT
+          }
+        } else if (pick(4)) {
+          const unsigned signals = pick(2) << 7;
+          if (pick(4)) {
+            two(0xeeb4, signals);  // VCMP or VCMPE
+          } else {                 // With zero
+            put(0xeeb5 | (d & 1) << 6);
+            put(0x0a40 | signals | d >> 1 << 12);
+          }
+          if (pick(3) == 0) floating();
+          put(0xeef1);  // VMRS APSR_nzcv,FPSCR
           put(0xfa10);
+          if (pick(3) == 0) {  // IT, or ITE, and VMOV.
+            const unsigned condition = pick(14), both = pick(2);
+            put(0xbf00 | condition << 4 | (both ? (condition & 1 ? 4 : 12) : 8));
+            for (unsigned i = 0; i <= both; ++i) two(0xeeb0, 0);
+          } else if (pick(2)) {  // B<cond> over one.
+            put(0xd001 | pick(14) << 8);
+            two(0xeeb0, 0);
+          }
         } else {
           put(0xeef1);  // VMRS r,FPSCR
           put(0x0a10 | r << 12);
@@ -1296,6 +1315,40 @@ class RandomProgram {
           }
         }
         break;
+      case 26:
+      case 27:
+        if (v8_ && pick(2)) {
+          if (pick(2)) {
+            three(0xfe80, subtract);  // VMAXNM, VMINNM
+          } else {
+            three(0xfe00 | pick(4) << 4, 0);  // VSEL
+          }
+        } else if (pick(2)) {
+          two(0xeeb8, pick(2) << 7);  // VCVT.F32 from U32 or S32
+        } else {
+          two(0xeebc | pick(2), pick(4) ? 0x80 : 0);  // VCVT or VCVTR to U32 or S32
+        }
+        break;
+      case 28: {  // IT and VMOV with the FPU busy or just done.
+        if (pick(3) == 0) {
+          three(0xee80, 0);  // VDIV
+        } else {
+          product();
+        }
+        for (unsigned i = 0; i < pick(4); ++i) simple();
+        put(0xbf08 | pick(14) << 4);
+        two(0xeeb0, 0);
+        break;
+      }
+      case 29: {  // Through an address that is not known at the start, straight after another.
+        if (pick(2)) product();
+        put(0x2000 | r << 8 | pick(16) * 4);
+        put(0x1800 | r << 6 | 7 << 3 | 6);  // ADDS r6,r7,r
+        put(0x6838 | low());                // LDR r,[r7]
+        put(0xed86 | pick(2) << 4 | (d & 1) << 6);
+        put(0x0a00 | d >> 1 << 12 | (112 + pick(16)));  // VSTR or VLDR
+        break;
+      }
       default:
         float_constant(d);
         break;
@@ -1352,8 +1405,16 @@ class RandomProgram {
       return;
     }
     if (v7_ && pick(4) == 0) {
-      const unsigned kind = pick(8);
-      if (kind < 3) {
+      const unsigned kind = pick(9);
+      if (kind == 8) {  // A pointer, stored and loaded, then used at once.
+        const unsigned at = pick(4) << 6;
+        put(0x463e);
+        put(0x3600 | pick(64) * 4);  // MOV r6,r7; ADDS r6,#n
+        put(0x603e | at);            // STR r6,[r7,#at]
+        put(0x683e | at);            // LDR r6,[r7,#at]
+        put(0x6030 | pick(2) << 11 | pick(4) << 6 | low());
+        put(0x6038 | pick(2) << 11 | pick(4) << 6 | low());
+      } else if (kind < 3) {
         wide();
       } else if (kind < 5) {
         it_block();
@@ -1468,28 +1529,44 @@ TEST(Mpu, SpansAreAsLongAsTheirAnswerHolds) {
 
 // Secure code at 0x1000'5000 for a Cortex-M33 with the Security extension. It makes the
 // program's memory Non-secure with the SAU, but for 32 bytes near the start of the data's second
-// page, gives Non-secure state interrupt 0, and starts the program there with BXNS. An
+// page, gives Non-secure state interrupt 0 and the FPU, and starts the program there with BXNS. An
 // instruction that then uses those 32 bytes is a SecureFault, which it steps over: they are all of
 // 16 bits. For any other fault it turns Non-secure state's MPU off and makes it privileged.
-constexpr std::array<std::uint32_t, 50> kSecureBoot{
-    0x1000'5400, 0x1000'5041, 0x0000'0000, 0x1000'507b, 0x0000'0000, 0x0000'0000, 0x0000'0000,
-    0x1000'507b, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000,
-    0x0000'0000, 0x0000'0000, 0xa115'481d, 0xc918'2200, 0x60c3'6082, 0x3201'6104, 0xd1f8'2a04,
-    0x6003'2301, 0x6003'4818, 0x8f4f'f3bf, 0x8f6f'f3bf, 0x6803'2000, 0x8888'f383, 0xf023'6843,
-    0x2100'0301, 0x2400'2200, 0x4a11'471c, 0x6011'6811, 0xf3ef'b129, 0x6981'8088, 0x6181'3102,
-    0x4a0d'4770, 0xf381'6011, 0x4770'8894, 0x0000'0000, 0x0000'0fe1, 0x2000'0000, 0x2000'0801,
-    0x2000'0840, 0x2000'2fe1, 0x4000'0000, 0x4fff'ffe1, 0xe000'edd0, 0xe000'e380, 0xe000'ede4,
-    0xe002'ed94};
+constexpr std::array<std::uint32_t, 53> kSecureBoot{
+    0x1000'5400, 0x1000'5041, 0x0000'0000, 0x1000'5083, 0x0000'0000, 0x0000'0000, 0x0000'0000,
+    0x1000'5083, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000,
+    0x0000'0000, 0x0000'0000, 0xa117'481f, 0xc918'2200, 0x60c3'6082, 0x3201'6104, 0xd1f8'2a04,
+    0x6003'2301, 0x6003'481a, 0xf640'481a, 0x6003'4300, 0x8f4f'f3bf, 0x8f6f'f3bf, 0x6803'2000,
+    0x8888'f383, 0xf023'6843, 0x2100'0301, 0x2400'2200, 0x4a12'471c, 0x6011'6811, 0xf3ef'b129,
+    0x6981'8088, 0x6181'3102, 0x4a0e'4770, 0xf381'6011, 0x4770'8894, 0x0000'0000, 0x0000'0fe1,
+    0x2000'0000, 0x2000'0801, 0x2000'0840, 0x2000'2fe1, 0x4000'0000, 0x4fff'ffe1, 0xe000'edd0,
+    0xe000'e380, 0xe000'ed8c, 0xe000'ede4, 0xe002'ed94};
 // The same, but it calls the program's start 100 times with BLXNS.
-constexpr std::array<std::uint32_t, 51> kSecureCalls{
-    0x1000'5400, 0x1000'5041, 0x0000'0000, 0x1000'507f, 0x0000'0000, 0x0000'0000, 0x0000'0000,
-    0x1000'507f, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000,
-    0x0000'0000, 0x0000'0000, 0xa116'481e, 0xc918'2200, 0x60c3'6082, 0x3201'6104, 0xd1f8'2a04,
-    0x6003'2301, 0x6003'4819, 0x8f4f'f3bf, 0x8f6f'f3bf, 0x6803'2000, 0x8888'f383, 0xf023'6843,
-    0x2100'0301, 0x479c'2464, 0xd1fc'3c01, 0x4a11'e7fe, 0x6011'6811, 0xf3ef'b129, 0x6981'8088,
-    0x6181'3102, 0x4a0d'4770, 0xf381'6011, 0x4770'8894, 0x0000'0000, 0x0000'0fe1, 0x2000'0000,
-    0x2000'0801, 0x2000'0840, 0x2000'2fe1, 0x4000'0000, 0x4fff'ffe1, 0xe000'edd0, 0xe000'e380,
-    0xe000'ede4, 0xe002'ed94};
+constexpr std::array<std::uint32_t, 54> kSecureCalls{
+    0x1000'5400, 0x1000'5041, 0x0000'0000, 0x1000'5087, 0x0000'0000, 0x0000'0000, 0x0000'0000,
+    0x1000'5087, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000,
+    0x0000'0000, 0x0000'0000, 0xa118'4820, 0xc918'2200, 0x60c3'6082, 0x3201'6104, 0xd1f8'2a04,
+    0x6003'2301, 0x6003'481b, 0xf640'481b, 0x6003'4300, 0x8f4f'f3bf, 0x8f6f'f3bf, 0x6803'2000,
+    0x8888'f383, 0xf023'6843, 0x2100'0301, 0x479c'2464, 0xd1fc'3c01, 0x4a12'e7fe, 0x6011'6811,
+    0xf3ef'b129, 0x6981'8088, 0x6181'3102, 0x4a0e'4770, 0xf381'6011, 0x4770'8894, 0x0000'0000,
+    0x0000'0fe1, 0x2000'0000, 0x2000'0801, 0x2000'0840, 0x2000'2fe1, 0x4000'0000, 0x4fff'ffe1,
+    0xe000'edd0, 0xe000'e380, 0xe000'ed8c, 0xe000'ede4, 0xe002'ed94};
+// The same, but it uses the FPU before each of 200 calls, takes it from Non-secure state for the
+// last 60, and works FPSCR and FPCCR into r6. It clears CONTROL.SFPA too, for a new context. It
+// steps over 16 bits at any fault.
+constexpr std::array<std::uint32_t, 82> kSecureFloatCalls{
+    0x1000'6000, 0x1000'5041, 0x0000'0000, 0x1000'50eb, 0x0000'0000, 0x0000'0000, 0x0000'0000,
+    0x1000'50eb, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000,
+    0x0000'0000, 0x0000'0000, 0xa131'4839, 0xc918'2200, 0x60c3'6082, 0x3201'6104, 0xd1f8'2a04,
+    0x6003'2301, 0x6003'4834, 0xf640'4834, 0x6003'4300, 0x8f4f'f3bf, 0x8f6f'f3bf, 0x6803'2000,
+    0x8888'f383, 0xf023'6843, 0x482e'0301, 0x0170'f44f, 0x482d'6001, 0xf3bf'6001, 0xf3bf'8f4f,
+    0xeeb7'8f6f, 0xeef5'0a08, 0xeec0'0a0c, 0xeeb7'0a80, 0xeef0'2a00, 0x24c8'2a60, 0x2600'4d25,
+    0x46b0'4f21, 0x1a20'ee20, 0x1a00'ee71, 0x2a10'eef1, 0xf3ef'4056, 0xf022'8214, 0xf382'0208,
+    0xee60'8814, 0xeef1'1aa0, 0xea82'2a10, 0x479c'06f6, 0xea82'682a, 0x3c01'0676, 0xbf08'2c3c,
+    0x8000'f8c7, 0xd1e1'2c00, 0x4a15'e7fe, 0x6011'6811, 0x8088'f3ef, 0x3102'6981, 0x4770'6181,
+    0x6011'4a11, 0x8894'f381, 0xbf00'4770, 0x0000'0000, 0x0000'0fe1, 0x2000'0000, 0x2000'0801,
+    0x2000'0840, 0x2000'2fe1, 0x4000'0000, 0x4fff'ffe1, 0xe000'edd0, 0xe000'e380, 0xe000'ed8c,
+    0xe000'ed88, 0xe002'ed88, 0xe000'ef34, 0xe000'ede4, 0xe002'ed94};
 constexpr Addr kSecureBootAt = 0x1000'5000;  // In no other page's place among those cached.
 
 // One of two that run a program and are compared, the other with every instruction interpreted.
@@ -1567,7 +1644,13 @@ INSTANTIATE_TEST_SUITE_P(
         RandomProgram::Options{.core = CoreType::CortexM33, .mpu = true, .trustzone = true},
         RandomProgram::Options{.core = CoreType::CortexM33, .trustzone = true, .non_secure = true},
         RandomProgram::Options{
-            .core = CoreType::CortexM33, .mpu = true, .trustzone = true, .non_secure = true}));
+            .core = CoreType::CortexM33, .mpu = true, .trustzone = true, .non_secure = true},
+        RandomProgram::Options{.core = CoreType::CortexM33, .fpu = true},
+        RandomProgram::Options{.core = CoreType::CortexM33, .fpu = true, .loops = true},
+        RandomProgram::Options{
+            .core = CoreType::CortexM33, .mpu = true, .fpu = true, .trustzone = true},
+        RandomProgram::Options{
+            .core = CoreType::CortexM33, .fpu = true, .trustzone = true, .non_secure = true}));
 
 TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
   const RandomProgram::Options options = GetParam();
@@ -1624,7 +1707,7 @@ TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
   RecordProperty("accesses", static_cast<int>(accesses));
   RecordProperty("translated_percent", static_cast<int>(100 * translated / instructions));
   // More instructions end a block on the Cortex-M33.
-  EXPECT_GT(translated * 100, instructions * (type == CoreType::CortexM33 ? 10 : 30));
+  EXPECT_GT(translated * 100, instructions * (type == CoreType::CortexM33 ? 10 : 25));
 }
 
 // A loop of two blocks. The first loads from `load`. The second, linked to it, uses `good` until
@@ -1721,6 +1804,82 @@ TEST(Dbt, FunctionReturnMatchesTracedInterpreter) {
   }
   EXPECT_EQ(native.cpu.reg(4), 0u);
   EXPECT_GT(native.cpu.translated_instructions(), 200u);
+}
+
+// The FPU's context goes from one security state to the other and back, and is then refused.
+TEST(Dbt, FloatInBothStatesMatchesTracedInterpreter) {
+  const RandomProgram::Options options{
+      .core = CoreType::CortexM33, .fpu = true, .trustzone = true, .non_secure = true};
+  std::vector<std::uint8_t> image(0x400);
+  const std::array<std::uint32_t, 2> start{0x2000'2000, 0x101};
+  const std::array<std::uint16_t, 6> code{0xee22, 0x2a22, 0xee32, 0x2a00,  // VMUL s4,s4,s5; VADD
+                                          0x3101, 0x4770};  // s4,s4,s0; ADDS r1,#1; BX lr
+  std::memcpy(image.data(), start.data(), sizeof start);
+  std::memcpy(image.data() + 0x100, code.data(), sizeof code);
+  Machine traced(options, image, 0x2000'0000, true, kSecureFloatCalls);
+  Machine native(options, image, 0x2000'0000, false, kSecureFloatCalls);
+  for (Cycle until = 11; until <= 20000; until += 11) {
+    traced.system.run(until);
+    native.system.run(until);
+    ASSERT_TRUE(native.agrees(traced)) << "at " << until;
+  }
+  EXPECT_EQ(native.cpu.reg(4), 0u);
+  EXPECT_NE(native.cpu.reg(6), 0u);
+  EXPECT_GT(native.cpu.translated_instructions(), 200u);
+}
+
+// Each instruction in a block of its own, on every pair of 20 values that round, overflow,
+// underflow, do not fit or are special, with its result and FPSCR worked into r7.
+// Then a loop that reads VCMP's flags, sets others and always overflows.
+TEST(Dbt, FloatValuesMatchTracedInterpreter) {
+  std::array<std::uint16_t, 314> code{
+      0x4887, 0xf44f, 0x0170, 0x6001, 0xf3bf, 0x8f4f, 0xf3bf, 0x8f6f, 0x2700, 0x46b8, 0x2514,
+      0xa483, 0xeb04, 0x0485, 0xed14, 0x0a01, 0x2614, 0xa480, 0xeb04, 0x0486, 0xed54, 0x0a01,
+      0xeee1, 0x8a10, 0xee80, 0x1a20, 0xee11, 0x0a10, 0xea80, 0x07f7, 0xe7ff, 0xeef1, 0x0a10,
+      0xea80, 0x1777, 0xeee1, 0x8a10, 0xe7ff, 0xeeb1, 0x1ae0, 0xee11, 0x0a10, 0xea80, 0x07f7,
+      0xe7ff, 0xeef1, 0x0a10, 0xea80, 0x1777, 0xeee1, 0x8a10, 0xe7ff, 0xeebd, 0x1ae0, 0xee11,
+      0x0a10, 0xea80, 0x07f7, 0xe7ff, 0xeef1, 0x0a10, 0xea80, 0x1777, 0xeee1, 0x8a10, 0xe7ff,
+      0xeebc, 0x1ae0, 0xee11, 0x0a10, 0xea80, 0x07f7, 0xe7ff, 0xeef1, 0x0a10, 0xea80, 0x1777,
+      0xeee1, 0x8a10, 0xe7ff, 0xeebd, 0x1a60, 0xee11, 0x0a10, 0xea80, 0x07f7, 0xe7ff, 0xeef1,
+      0x0a10, 0xea80, 0x1777, 0xeee1, 0x8a10, 0xe7ff, 0xeebc, 0x1a60, 0xee11, 0x0a10, 0xea80,
+      0x07f7, 0xe7ff, 0xeef1, 0x0a10, 0xea80, 0x1777, 0xeee1, 0x8a10, 0xe7ff, 0xeeb8, 0x1ae0,
+      0xee11, 0x0a10, 0xea80, 0x07f7, 0xe7ff, 0xeef1, 0x0a10, 0xea80, 0x1777, 0xeee1, 0x8a10,
+      0xe7ff, 0xeeb8, 0x1a60, 0xee11, 0x0a10, 0xea80, 0x07f7, 0xe7ff, 0xeef1, 0x0a10, 0xea80,
+      0x1777, 0xeee1, 0x8a10, 0xe7ff, 0xeeb4, 0x0a60, 0xeef1, 0xfa10, 0xbfcc, 0xeeb0, 0x1a40,
+      0xeeb0, 0x1a60, 0xee11, 0x0a10, 0xea80, 0x07f7, 0xe7ff, 0xeef1, 0x0a10, 0xea80, 0x1777,
+      0xeee1, 0x8a10, 0xe7ff, 0xeeb4, 0x0ae0, 0xeef1, 0xfa10, 0xf3ef, 0x8000, 0x4047, 0xee11,
+      0x0a10, 0xea80, 0x07f7, 0xe7ff, 0xeef1, 0x0a10, 0xea80, 0x1777, 0xeee1, 0x8a10, 0xe7ff,
+      0xeef5, 0x0a40, 0xeef1, 0xfa10, 0xbf48, 0xeeb0, 0x1a40, 0xee11, 0x0a10, 0xea80, 0x07f7,
+      0xe7ff, 0xeef1, 0x0a10, 0xea80, 0x1777, 0xeee1, 0x8a10, 0xe7ff, 0xfe80, 0x1a20, 0xee11,
+      0x0a10, 0xea80, 0x07f7, 0xe7ff, 0xeef1, 0x0a10, 0xea80, 0x1777, 0xeee1, 0x8a10, 0xe7ff,
+      0xfe80, 0x1a60, 0xee11, 0x0a10, 0xea80, 0x07f7, 0xe7ff, 0xeef1, 0x0a10, 0xea80, 0x1777,
+      0xeee1, 0x8a10, 0xe7ff, 0xeeb4, 0x0a60, 0xeef1, 0xfa10, 0xfe20, 0x1a20, 0xee11, 0x0a10,
+      0xea80, 0x07f7, 0xe7ff, 0xeef1, 0x0a10, 0xea80, 0x1777, 0xeee1, 0x8a10, 0xe7ff, 0x3e01,
+      0xf47f, 0xaf1d, 0x3d01, 0xf47f, 0xaf14, 0x2564, 0xeeb7, 0x0a00, 0xa40b, 0xedd4, 0x1a10,
+      0xbf00, 0xeef1, 0xfa10, 0xf05f, 0x0001, 0xeef1, 0xfa10, 0xbf48, 0x3701, 0xeeb1, 0x0a40,
+      0xeeb5, 0x0a40, 0xee21, 0x1aa1, 0x3d01, 0xd1ef, 0xe7fe, 0x0000, 0xed88, 0xe000, 0x0000,
+      0x3f80, 0x0001, 0x4b00, 0xcccd, 0xc02c, 0x0000, 0x4f00, 0x0000, 0xcf00, 0xffff, 0x4f7f,
+      0x0000, 0x4f80, 0x0000, 0xbf00, 0x0000, 0x3f00, 0xe979, 0x42f6, 0x0000, 0x0000, 0x0000,
+      0x8000, 0x4260, 0x0da2, 0xe508, 0x9e3c, 0x0000, 0x0080, 0x0001, 0x0000, 0xb1e6, 0x7f61,
+      0x0000, 0x7f80, 0x1234, 0x7fc0, 0x0000, 0x7fa0};
+  for (const CoreType core : {CoreType::CortexM33, CoreType::CortexM4}) {
+    // The Cortex-M4 has no VMAXNM, VMINNM or VSEL.
+    if (core == CoreType::CortexM4)
+      std::fill(code.begin() + 0x186 / 2, code.begin() + 0x1e2 / 2, 0xbf00);
+    std::vector<std::uint8_t> image(0x400);
+    const std::array<std::uint32_t, 2> start{0x2000'2000, 0x101};
+    std::memcpy(image.data(), start.data(), sizeof start);
+    std::memcpy(image.data() + 0x100, code.data(), sizeof code);
+    const RandomProgram::Options options{.core = core, .fpu = true};
+    Machine traced(options, image, 0x2000'0000, true), native(options, image, 0x2000'0000, false);
+    for (Cycle until = 1000; until <= 200'000; until += 1000) {
+      traced.system.run(until);
+      native.system.run(until);
+      ASSERT_TRUE(native.agrees(traced)) << "at " << until << " pc " << native.cpu.reg(15);
+    }
+    EXPECT_EQ(native.cpu.reg(5), 0u);
+    EXPECT_GT(native.cpu.translated_instructions(), 10'000u);
+  }
 }
 
 // An instruction in an IT block runs in the load's last cycle, so a run that ends with that

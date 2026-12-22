@@ -164,13 +164,19 @@ if(ARM_GCC)
   build_firmware(m4f m4_kernels ${PROJECT_SOURCE_DIR}/bench/firmware/m4_kernels.c -ffp-contract=off)
   add_test(NAME firmware_m4_kernels COMMAND fluffy run --core cortex-m4
     ${CMAKE_CURRENT_BINARY_DIR}/m4_kernels.elf)
-  set(kernel 0)
-  foreach(name fir biquad matrix)
-    build_firmware(m4f m4_float_${name} ${PROJECT_SOURCE_DIR}/bench/firmware/m4_float.c
-      -DKERNEL=${kernel} -ffp-contract=off)
-    add_test(NAME firmware_m4_float_${name} COMMAND fluffy run --core cortex-m4
-      ${CMAKE_CURRENT_BINARY_DIR}/m4_float_${name}.elf)
-    math(EXPR kernel "${kernel} + 1")
+  foreach(core m4 m33)
+    set(kernel 0)
+    set(flags ${core})
+    if(core STREQUAL m4)
+      set(flags m4f)
+    endif()
+    foreach(name fir biquad matrix control)
+      build_firmware(${flags} ${core}_float_${name} ${PROJECT_SOURCE_DIR}/bench/firmware/m4_float.c
+        -DKERNEL=${kernel} -ffp-contract=off -fno-math-errno)
+      add_test(NAME firmware_${core}_float_${name} COMMAND fluffy run --core cortex-${core}
+        ${CMAKE_CURRENT_BINARY_DIR}/${core}_float_${name}.elf)
+      math(EXPR kernel "${kernel} + 1")
+    endforeach()
   endforeach()
   foreach(core m4 m4f)
     add_firmware_for(${core} ${CMAKE_CURRENT_SOURCE_DIR}/firmware/hello.c 42)

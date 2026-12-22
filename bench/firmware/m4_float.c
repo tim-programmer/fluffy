@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Single-precision loops as firmware has them, one for each image: KERNEL is 0 for a FIR filter,
-// 1 for a biquad and 2 for a 4x4 matrix product. The fused products are written out, so that the
+// 1 for a biquad, 2 for a 4x4 matrix product and 3 for a controller that limits, scales by a
+// quotient and converts from and to integers. The fused products are written out, so that the
 // result does not depend on the compiler.
 #include <stdint.h>
 #include <string.h>
@@ -32,6 +33,26 @@ __attribute__((noinline)) static void kernel(void) {
   }
   state[0] = s;
   state[1] = t;
+}
+#elif KERNEL == 3
+enum { kPasses = 60000 };
+static int32_t raw[16];
+static const uint32_t expected = 0x49c2eeb9u;
+__attribute__((noinline)) static void kernel(void) {
+  float integral = 0, last = 0, peak = 0;
+  for (int i = 0; i < 16; i++) {
+    const float error = (float)raw[i] * 0.01f - x[i];
+    integral += error * 0.05f;
+    if (integral > 4.0f) integral = 4.0f;
+    if (integral < -4.0f) integral = -4.0f;
+    float out = error * 1.5f + integral + (error - last) * 0.2f;
+    last = error;
+    const float size = __builtin_fabsf(out);
+    if (size > peak) peak = size;
+    out /= 1.0f + size;
+    y[i] = __builtin_sqrtf(size) + peak;
+    raw[i] = (int32_t)(out * 1000.0f) + i;
+  }
 }
 #else
 enum { kPasses = 60000 };

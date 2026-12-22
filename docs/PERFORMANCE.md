@@ -1863,9 +1863,43 @@ interpreted. To repeat this, with the images in `build/gcc/tests`:
 taskset -c 3 python3 bench/measure.py --fpu /tmp/fluffy-before build/gcc/fluffy
 ```
 
-What still leaves generated code is `VDIV`, `VSQRT`, `VCMP`, `VCVT` and
-`VMRS`, double precision, and any loop whose results are NaNs,
-infinities or subnormals.
+### Floating point on the Cortex-M33, and the rest of single precision
+
+The M33 interpreted all of its floating point. Its blocks now hold what
+the M4's do, with its own timing. Blocks on both also hold `VDIV`,
+`VSQRT`, `VCMP`, `VMRS` to the flags, `VCVT` to and from integers, and
+`VMOV` between S registers in an IT block, and on the M33 `VSEL`, `VMAXNM`
+and `VMINNM`. A block that starts with a load or store straight after
+another's can be linked to it, which it could not before.
+
+`bench/firmware/m4_float.c` has a fourth loop, a controller that limits,
+divides, takes a square root and converts from and to integers, and is
+built for both cores. Medians of five runs, one for the interpreter,
+pinned, in MIPS as `--stats` gives them:
+
+| Workload | Interpreter | DBT before | DBT after |
+|---|---:|---:|---:|
+| M33 FIR filter | 26.5 | 22.6 | 715.8 |
+| M33 biquad | 25.0 | 21.7 | 1,103.0 |
+| M33 matrix product | 35.6 | 32.6 | 909.2 |
+| M33 controller | 28.8 | 25.6 | 1,065.3 |
+| M4 FIR filter | 29.6 | 709.3 | 709.9 |
+| M4 biquad | 26.1 | 913.7 | 919.0 |
+| M4 matrix product | 39.6 | 779.9 | 763.5 |
+| M4 controller | 33.0 | 62.1 | 1,060.7 |
+| FreeRTOS with TrustZone | 62.7 | 195.6 | 220.6 |
+| M33 | 71.0 | 573.0 | 575.1 |
+| M33 MPU | 34.9 | 422.3 | 411.7 |
+| M4 | 90.5 | 622.3 | 618.5 |
+| M4 MPU | 63.6 | 487.4 | 500.8 |
+| M0+ | 142.6 | 1,479.4 | 1,480.7 |
+
+Instructions and cycles were the same in all three. The M33 pays some 2%
+with the MPU on, where its blocks are entered most often.
+
+What still leaves generated code is double precision, conversions with
+fraction bits, `VRINT`, `VMOV` of two core registers, `VMSR`, and any loop
+whose results are NaNs, infinities or subnormals.
 
 ### M16 future experiments and speed targets
 
@@ -1876,9 +1910,8 @@ stores inside blocks, multiplies, IT blocks and shifts, and linked
 blocks. Mixed measures 591 MIPS on an idle host. Use the following
 order until a profile suggests a better one.
 
-1. **The rest of single precision on the M4.** Loops of the common
-   instructions are done: see "Floating point on the Cortex-M4". VCMP with
-   VMRS, VCVT and VDIV are left, and floating point on the M33.
+1. **Single precision.** Done on the M4 and M33: see "Floating point on
+   the Cortex-M33, and the rest of single precision" for what is left.
 2. **Remaining coverage, by the profile.** `PUSH`, `POP`, `STM`, `BX`
    and `POP {pc}` are done. Candidates are blocks of one
    instruction on the M4, whose timing needs the instruction before, a

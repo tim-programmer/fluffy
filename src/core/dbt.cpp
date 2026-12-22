@@ -102,14 +102,14 @@ std::optional<Several> several(const Op& op) {
   }
 }
 
-// A floating-point instruction that a block for the Cortex-M4 can hold, single precision but
+// A floating-point instruction that a block can hold, single precision but
 // for loads and stores of a D register.
 struct Floating {
   Operation operation;  // Not for a load or store.
   FpStep step;
   bool checked = false;  // The result can be one that the interpreter must give.
 };
-std::optional<Floating> floating(const Op& op) {
+std::optional<Floating> floating(const Op& op, bool m33) {
   const auto bit = [](unsigned s) { return 1U << (s & 31); };
   const auto registers = [](std::uint32_t kind, const Op& o) {
     return Operation{
@@ -122,6 +122,8 @@ std::optional<Floating> floating(const Op& op) {
   };
   const auto general = [](unsigned r) { return r < 13 || r == 14; };
   Floating f;
+  f.step.m33 = m33;
+  f.step.early = m33;
   switch (op.kind) {
     case OpKind::VArith: {
       if ((op.a & kDouble) != 0) return {};
@@ -168,10 +170,22 @@ std::optional<Floating> floating(const Op& op) {
         case FpOp::Vfnms:
           kind = kFloatFused + 3;
           break;
+        case FpOp::Vdiv:
+          kind = kFloatDivide;
+          accumulates = false;
+          break;
+        case FpOp::Vmaxnm:
+          kind = kFloatMaximum;
+          accumulates = false;
+          break;
+        case FpOp::Vminnm:
+          kind = kFloatMinimum;
+          accumulates = false;
+          break;
         default:
           return {};
       }
-      if (kind >= kFloatFused && !host_fuses()) return {};
+      if (kind >= kFloatFused && kind < kFloatDivide && !host_fuses()) return {};
       f.operation = registers(kind, op);
       f.step.reads = bit(op.b) | bit(op.c);
       if (accumulates) {
@@ -180,17 +194,74 @@ std::optional<Floating> floating(const Op& op) {
         f.step.reads |= bit(op.a);
       }
       f.step.writes = bit(op.a);
-      f.step.busy = accumulates ? 3 : 1;
-      f.step.latency = accumulates ? 4 : 2;
+      f.step.busy = accumulates ? 3 : kind == kFloatDivide ? 14 : 1;
+      f.step.latency = f.step.status = f.step.busy + 1;
       f.checked = true;
       return f;
     }
     case OpKind::VUnary:
-      if ((op.a & kDouble) != 0 || op.imm > 2) return {};
+      if ((op.a & kDouble) != 0 || op.imm > 3) return {};
       f.operation = registers(kFloatCopy + op.imm, op);
       f.step.reads = bit(op.c);
       f.step.writes = bit(op.a);
       f.step.busy = 1;
+      if (op.imm == 3) {
+        f.step.busy = 14;
+        f.step.latency = 15;
+        f.checked = true;
+      }
+      f.step.status = f.step.latency;
+      return f;
+    case OpKind::VCvt: {
+      // Between an integer of 32 bits and a number, with no fraction bits.
+      constexpr std::uint32_t kPlain = 15 | kCvtUnsigned | kCvtFpscrRounding;
+      if ((op.a & kDouble) != 0 || (op.imm & ~kPlain) != 0) return {};
+      const std::uint32_t with_sign = (op.imm & kCvtUnsigned) != 0 ? 1 : 0;
+      const bool nearest = (op.imm & kCvtFpscrRounding) != 0;
+      if (static_cast<CvtKind>(op.imm & 15) == CvtKind::FromFixed) {
+        f.operation = registers(kFloatFromInteger + with_sign, op);
+      } else if (static_cast<CvtKind>(op.imm & 15) == CvtKind::ToFixed) {
+        f.operation = registers(kFloatToInteger + with_sign + (nearest ? 2 : 0), op);
+        f.checked = true;
+      } else {
+        return {};
+      }
+      f.step.reads = bit(op.c);
+      f.step.writes = bit(op.a);
+      f.step.busy = 1;
+      f.step.latency = f.step.status = 2;
+      return f;
+    }
+    case OpKind::VCmp: {
+      if ((op.a & kDouble) != 0) return {};
+      const bool zero = (op.imm & 2) != 0;
+      f.operation = {Kind::FloatCompare, Flags::Keep, kNone, kNone, kNone, zero ? 32U : op.c};
+      f.operation.s = op.a;
+      f.step.reads = bit(op.a) | (zero ? 0 : bit(op.c));
+      f.step.busy = m33 ? 1 : 0;
+      f.step.status = m33 ? 2 : 1;
+      f.checked = true;
+      return f;
+    }
+    case OpKind::VSel:
+      if ((op.a & kDouble) != 0) return {};
+      f.operation = {Kind::FloatSelect,
+                     Flags::Keep,
+                     kNone,
+                     kNone,
+                     kNone,
+                     std::uint32_t{op.b} | std::uint32_t{op.c} << 8 | op.imm << 16};
+      f.operation.s = op.a;
+      f.step.reads = bit(op.b) | bit(op.c);
+      f.step.writes = bit(op.a);
+      f.step.busy = 1;
+      f.step.latency = f.step.status = 2;
+      return f;
+    case OpKind::VMrs:
+      if (op.a != 15) return {};
+      f.operation = {Kind::FloatFlags, Flags::NZCV, kNone, kNone, kNone, 0};
+      f.step.reads_status = true;
+      f.step.early = false;
       return f;
     case OpKind::VMovImm:
       if ((op.a & kDouble) != 0) return {};
@@ -209,10 +280,12 @@ std::optional<Floating> floating(const Op& op) {
       f.operation = {Kind::FloatToCore, Flags::Keep, op.a, kNone, kNone, 0};
       f.operation.s = op.b;
       f.step.reads = bit(op.b);
+      f.step.early = false;
       return f;
     case OpKind::VLdr:
     case OpKind::VStr: {
       const std::uint32_t moved = (op.c == 2 ? 3U : 1U) << op.a;
+      f.step.early = false;
       (op.kind == OpKind::VLdr ? f.step.writes : f.step.reads) = moved;
       f.step.words = op.c;
       return f;
@@ -221,6 +294,7 @@ std::optional<Floating> floating(const Op& op) {
     case OpKind::VStm: {
       if (op.imm > 8) return {};
       const std::uint32_t moved = ((1U << op.imm) - 1) << op.a;
+      f.step.early = false;
       (op.kind == OpKind::VLdm ? f.step.writes : f.step.reads) = moved;
       f.step.words = static_cast<std::uint8_t>(op.imm);
       if (op.kind == OpKind::VStm) f.step.stored = op.a;
@@ -434,6 +508,7 @@ void Page::clear() {
   memory_.clear();
   entries_.fill(0);
   splits_.reset();
+  floats_ = false;
 }
 
 const Block* Page::compile(const Ops& ops, unsigned index) {
@@ -494,7 +569,6 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     const std::uint8_t traits = m33::kTraits[static_cast<unsigned>(op.kind)];
     const bool nop = m33 && op.kind == OpKind::Nop && op.imm == 0;
     if (m33) {
-      // Not yet with the Cortex-M33's timing: floating point.
       if (op.kind == OpKind::Udf) break;
       // Its cycles depend on how the instruction before issued. As the first, it is timed for
       // one that a branch leads to, or that follows one not issued alone. As the second, for a
@@ -554,7 +628,8 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
                    !valid(item->acc)))
         break;
     }
-    if (auto f = m4 ? floating(op) : std::nullopt) {
+    if (auto f = m4 || m33 ? floating(op, m33) : std::nullopt) {
+      if (block.cycles > 200) break;  // An FpState counts to 255.
       // A block must be undone if a result is doubtful, so what can give one follows no store.
       if (f->checked && block.stores) break;
       const std::uint32_t used = fp_used | f->step.reads | f->step.writes;
@@ -611,13 +686,16 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       }
       fp_used = used;
       block.fp = true;
+      if (m33 && (block.m33_late & m33::reads(op)) != 0) ++block.cycles;
       if (transfers) {
         // Its address phase is in the data phase of a single load or store before it, unless
-        // it has to wait or the address uses what that loaded.
-        f->step.overlaps = words == 1 && !several &&
+        // it has to wait or the address uses what that loaded. On the Cortex-M33 those of
+        // several words overlap too.
+        f->step.overlaps = (m33 || (words == 1 && !several)) &&
                            (before == Before::Store ||
                             (before == Before::Load && !m4::addresses_with(op, loaded)));
-      } else if (before == Before::Store) {
+      } else if (before == Before::Store ||
+                 (m33 && before == Before::Load && (m33::reads(op) & m33::bit(loaded)) == 0)) {
         --block.cycles;  // It runs in the data phase of a store before it.
       }
       f->step.gap =
@@ -627,7 +705,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       block.fp_steps.push_back(f->step);
       if (transfers && op.b != 15)
         block.accesses[block.words++].phase = static_cast<std::uint8_t>(block.cycles - words);
-      const bool single = transfers && words == 1;
+      const bool single = transfers && (m33 || words == 1);
       block.last_accesses = single;
       before = !single ? Before::Other : store ? Before::Store : Before::Load;
       loaded = kLoadsFloat;
@@ -647,7 +725,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       // what that one left. Otherwise it is one itself.
       const bool folds = m33 && (block.m33_state & kM33Alone) != 0;
       unsigned cycles = block.cycles, own = 1;  // The last one's.
-      Before pending = before;
+      Before pending = m33 ? before : Before::Other;
       std::uint16_t late = block.m33_late;
       std::uint8_t state = block.m33_state;
       if (m33 && !folds) {
@@ -655,11 +733,55 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
         pending = Before::Other;
         late = 0;
       }
+      // On the M4 it runs in the data phase of a store before it. Otherwise it takes
+      // no time after a 16-bit instruction that took one cycle of its own.
+      if (m4 && before != Before::Store &&
+          !(block.last_cycles == 1 && block.last_words == 0 &&
+            m4::kFoldsIt[static_cast<unsigned>(block.last)]))
+        ++cycles;
+      FpState fp_state = block.fp_state;
+      std::vector<FpStep> fp_steps;
+      std::uint32_t used = fp_used, written = 0;
+      unsigned end = fp_end;
       for (std::uint32_t it = op.imm; ok && it != 0;
            it = (it & 7) == 0 ? 0 : (it & 0xE0) | (it << 1 & 0x1F)) {
         const unsigned at = index + (block.bytes + bytes) / 2;
         const unsigned cond = it >> 4;
         auto inner = at < ops.size() ? lower(ops[at]) : std::nullopt;
+        // A move between S registers.
+        if (at < ops.size() && ops[at].kind == OpKind::VUnary && ops[at].imm == 0 && cond < 14) {
+          const auto move = floating(ops[at], m33);
+          ok = move.has_value();
+          if (!ok) break;
+          FpStep step = move->step;
+          used |= step.reads | step.writes;
+          written |= step.writes;
+          step.conditional = true;
+          const unsigned from = cycles - (pending == Before::Other ? 0 : 1);
+          step.gap = static_cast<std::int8_t>(static_cast<int>(from) - static_cast<int>(end));
+          step.place = static_cast<std::uint8_t>(block.count + 1 + length);
+          ok = std::popcount(used) <= static_cast<int>(kFloatRegisters) &&
+               step.settled(from, fp_state);
+          if (!ok) break;
+          own = from + 1 - cycles;
+          cycles = end = step.run(from, fp_state);
+          fp_steps.push_back(step);
+          pending = Before::Other;
+          late = 0;
+          state = 0;
+          Operation select{Kind::FloatSelect,
+                           Flags::Keep,
+                           kNone,
+                           kNone,
+                           kNone,
+                           std::uint32_t{ops[at].c} | (ops[at].a & 31U) << 8 | cond << 16};
+          select.s = ops[at].a & 31;
+          last_it = static_cast<std::uint8_t>(it);
+          sizes[length] = 4;
+          bytes += 4;
+          body[length++] = select;
+          continue;
+        }
         // Narrow instructions leave the flags alone in an IT block. The rest
         // must do so anyway, and must write a register.
         ok = inner && cond != 15 && conditional(inner->kind) && inner->dst != kNone &&
@@ -682,6 +804,8 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
           pending = Before::Other;
           late = m33::late(ops[at]);
           state = is_wide_kind(ops[at]) ? 0 : kM33Alone;
+        } else {
+          ++cycles;  // One each, run or skipped.
         }
         last_it = static_cast<std::uint8_t>(it);
         sizes[length] = is_wide_kind(ops[at]) ? 4 : 2;
@@ -689,20 +813,23 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
         body[length++] = *inner;
       }
       if (!ok || block.count + 1 + length > kLimit) break;
-      // IT runs in the data phase of a store before it. Otherwise it takes
-      // no time after a 16-bit instruction that took one cycle of its own.
+      block.cycles = cycles;
       if (m33) {
-        block.cycles = cycles;
         block.m33_state = state;
         block.m33_late = late;
-      } else if (before != Before::Store && !(block.last_cycles == 1 && block.last_words == 0 &&
-                                              m4::kFoldsIt[static_cast<unsigned>(block.last)]))
-        ++block.cycles;
+      }
+      if (!fp_steps.empty()) {
+        block.fp = true;
+        block.fp_state = fp_state;
+        block.fp_steps.insert(block.fp_steps.end(), fp_steps.begin(), fp_steps.end());
+        block.fp_written |= written;
+        fp_used = used;
+        fp_end = end;
+      }
       for (unsigned i = 0; i < length; ++i) {
         ir[size++] = body[i];
         follow(body[i]);
       }
-      if (!m33) block.cycles += length;  // One each, run or skipped.
       block.last_cycles = static_cast<std::uint8_t>(own);
       block.last_words = 0;
       block.count += 1 + length;
@@ -932,6 +1059,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     return nullptr;
   }
   if (origin_.dispatch != nullptr) enter(result, origin_, memory_);
+  floats_ = floats_ || block.fp;
   --budget_;
   entries_[index] = static_cast<std::uint8_t>(kFirstBlock + blocks_.size() - 1);
   return &result;
@@ -950,27 +1078,36 @@ FpState FpState::after(int cycles) const {
   return result;
 }
 
+bool FpStep::settled(unsigned cycles, const FpState& state) const {
+  if (state.free > cycles || state.status > cycles) return false;
+  // What it writes is ready if FPSCR is.
+  for (std::uint32_t left = reads; left != 0; left &= left - 1)
+    if (state.ready[static_cast<unsigned>(std::countr_zero(left))] > cycles) return false;
+  return true;
+}
+
 unsigned FpStep::run(unsigned cycles, FpState& state) const {
   // The FPU starts it a cycle before the core's cycle for it ends, or when it is free and what
   // it reads is ready, if that is later. The accumulator of a product may be a cycle later
   // still, and VSTM reads each register as it stores it.
-  unsigned issue = std::max(cycles, unsigned{state.free});
+  const unsigned start = std::max(cycles, unsigned{state.free});
+  unsigned data = reads_status ? state.status : 0;
   for (std::uint32_t left = reads; left != 0; left &= left - 1) {
     const auto s = static_cast<unsigned>(std::countr_zero(left));
-    const unsigned ahead = stored != kNone ? 1 + s - stored : late >> s & 1;
+    const unsigned ahead = stored != kNone ? (m33 ? 0 : 1) + s - stored : late >> s & 1;
     const unsigned ready = state.ready[s];
-    issue = std::max(issue, ready - std::min(ready, ahead));
+    data = std::max(data, ready - std::min(ready, ahead));
   }
+  const unsigned issue = std::max(start, data);
+  const unsigned handed = early && data > start ? data - 1 : issue;
   const auto at = [&](unsigned more) { return static_cast<std::uint8_t>(issue + more); };
-  if (busy != 0) {
-    state.free = at(busy);
-    state.status = at(latency);
-  }
+  if (busy != 0) state.free = at(busy);
+  if (status != 0) state.status = at(status);
   // What it loads is ready when it ends.
   for (std::uint32_t left = writes; left != 0; left &= left - 1)
     state.ready[static_cast<unsigned>(std::countr_zero(left))] =
         words != 0 ? std::uint8_t{0} : at(latency);
-  return issue + 1 + words - (overlaps && issue == cycles ? 1 : 0);
+  return handed + 1 + words - (overlaps && handed == cycles ? 1 : 0);
 }
 
 namespace {
@@ -984,6 +1121,7 @@ std::optional<unsigned> fp_waits(const Block& block, FpState waiting) {
     cycles = static_cast<unsigned>(static_cast<int>(cycles) + step.gap);
     usual = static_cast<unsigned>(static_cast<int>(usual) + step.gap);
     const unsigned more = cycles - usual;
+    if (step.conditional && !step.settled(cycles, waiting)) return {};
     cycles = step.run(cycles, waiting);
     usual = step.run(usual, ready);
     if (cycles - usual != more && step.place + 2U >= block.count) return {};
@@ -1002,6 +1140,12 @@ void Page::connect(const Ops& ops, Block& block, bool taken, const Block& to) {
   const unsigned exit = std::exchange(block.exits[taken], std::uint16_t{0});
   const Op& first = ops[to.index];
   int delta = 0;
+  // The second block starts with a load or store whose address phase is in the data phase of
+  // the one that ends the first, unless the address uses what that loaded.
+  const auto pipelined = [&] {
+    return block.last_loaded == kNone || !m4::addresses_with(first, block.last_loaded);
+  };
+  bool overlaps = false;
   if (core_ == Core::M0Plus) {
     // Nothing carries over from one instruction to the next.
   } else if (core_ == Core::M33) {
@@ -1015,10 +1159,11 @@ void Page::connect(const Ops& ops, Block& block, bool taken, const Block& to) {
       return;
     } else if (block.last_accesses) {
       const auto kind = m4::kind_of(first);
-      if (kind == m4::Kind::Single || kind == m4::Kind::Memory) return;  // The interpreter's.
       if ((block.m33_late & m33::reads(first)) != 0) return;
-      if (block.last_loaded == kNone || kind == m4::Kind::Nop ||
-          (m33::reads(first) & m33::bit(block.last_loaded)) == 0)
+      if (kind == m4::Kind::Single || kind == m4::Kind::Memory) {
+        overlaps = pipelined();
+      } else if (block.last_loaded == kNone || kind == m4::Kind::Nop ||
+                 (m33::reads(first) & m33::bit(block.last_loaded)) == 0)
         delta = -1;
     } else if ((block.m33_late & m33::reads(first)) != 0) {
       delta = 1;
@@ -1037,9 +1182,11 @@ void Page::connect(const Ops& ops, Block& block, bool taken, const Block& to) {
     }
   } else if (block.last_accesses) {
     switch (m4::kind_of(first)) {
-      case m4::Kind::Single:  // Pipelined, which the interpreter handles.
+      case m4::Kind::Single:
+        overlaps = pipelined();
+        break;
       case m4::Kind::Memory:
-        return;
+        break;
       case m4::Kind::Nop:
         delta = -1;
         break;
@@ -1047,6 +1194,14 @@ void Page::connect(const Ops& ops, Block& block, bool taken, const Block& to) {
         if (block.last_loaded == kNone) delta = -1;
         break;
     }
+  }
+  if (overlaps) {
+    // Not if the FPU makes it wait, seen from the cycle that it starts in.
+    if (!to.fp_steps.empty() && to.fp_steps.front().place == 0) {
+      FpState waiting = block.fp_state.after(static_cast<int>(block.cycles) - 1), ready;
+      if (to.fp_steps.front().run(0, waiting) != to.fp_steps.front().run(0, ready)) return;
+    }
+    delta = -1;
   }
   // Every link must use up some of the budget.
   if (static_cast<int>(block.cycles) + (taken ? block.taken_extra : 0) + delta < 1) return;

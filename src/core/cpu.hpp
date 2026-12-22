@@ -506,9 +506,13 @@ class Cpu final : public Master {
   // must round as FPSCR says too: to nearest, with subnormals and NaNs kept.
   [[nodiscard]] bool fp_native() const {
     const std::uint32_t access = cpacr_ >> 20 & 3;
-    return config_.fpu && m4_fp_latest_ <= t_ && !security_ &&
-           (access == 3 || (access == 1 && privileged())) && (fpccr_ & kFpccrLspact) == 0 &&
-           ((fpccr_ & kFpccrAspen) == 0 || fpca_) && (fpscr_ & 0x03c0'0000U) == 0;
+    if (!config_.fpu || m4_fp_latest_ > t_ || (access != 3 && (access != 1 || !privileged())) ||
+        (fpccr_ & kFpccrLspact) != 0 || ((fpccr_ & kFpccrAspen) != 0 && !fpca_) ||
+        (fpscr_ & 0x03c0'0000U) != 0)
+      return false;
+    return !security_ ||
+           ((secure_ || (nsacr_ & 0x400) != 0) && ((fpccr_ & kFpccrSecure) != 0) == secure_ &&
+            (!secure_ || sfpa_ || (fpccr_ & kFpccrAspen) == 0));
   }
 #endif
   void m4_fp_done(const Op& op, Cycle issue);

@@ -2233,7 +2233,7 @@ template <dbt::Core C, bool Guarded>
       }
     }
   } entry{*this, t_, m4_pending_};
-  if constexpr (M4) {
+  if constexpr (M4 || M33) {
     if (m4_pending_ == kM4Pipelining && (block.words != 0 || block.literals)) {
       m4_pending_ = 0;
       if (!m4_access_private_) --t_;
@@ -2278,7 +2278,8 @@ template <dbt::Core C, bool Guarded>
     FLUFFY_DBT_COUNT(rejected_deadline);
     return false;
   }
-  const bool floating = M4 && fp_native();
+  // On the Cortex-M33 the blocks linked to this one are on its page.
+  const bool floating = (M4 || (M33 && page_->native->floats())) && fp_native();
   if (block.fp && !floating) return false;
   std::array<std::uint32_t, dbt::Block::kAccesses> offsets;
   // Whether the page's literals can be read, by this block or one linked to it, with nothing
@@ -2442,13 +2443,17 @@ template <dbt::Core C, bool Guarded>
     flags.inexact = (fpscr_ & 0x10) != 0;
     flags.mxcsr = 0x1f80;
     flags.fp = s_.data();
+    flags.fp_status = fpscr_;
     flags.undo = nullptr;
   }
   const unsigned left = block.run(regs_.data(), flags, host.data());
   if (block.literals || flags.literals_ran) code->last_granted = code_port;
-  if (floating && flags.fp_on != 0) {
-    __builtin_ia32_ldmxcsr(flags.host_mxcsr);
-    if (flags.inexact != 0) fpscr_ |= 0x10;
+  if (floating) {
+    if (flags.fp_on != 0) {
+      __builtin_ia32_ldmxcsr(flags.host_mxcsr);
+      if (flags.inexact != 0) fpscr_ |= 0x10;
+    }
+    fpscr_ = (fpscr_ & 0x0FFF'FFFF) | (flags.fp_status & 0xF000'0000);
   }
   // The first block's floating point had a result for the interpreter to give. A linked
   // block's leaves it as if that had not been followed.
@@ -2471,7 +2476,7 @@ template <dbt::Core C, bool Guarded>
     if (flags.limit != 0 && flags.words + last->words != 0)
       sram.arbiters[0].last_granted = sram.port;
   }
-  if (M4 && last->fp) {
+  if ((M4 || M33) && last->fp) {
     // As m4_fp_done leaves them. What earlier blocks did was finished before this one.
     m4_fpu_free_at_ = t_ + last->fp_state.free;
     m4_fpscr_ready_at_ = t_ + last->fp_state.status;
