@@ -153,6 +153,10 @@ which decides what accesses to addresses with no register do:
 | `warn` | Reads return zero and writes are ignored, with a warning naming the peripheral and offset |
 | `storage` | Plain memory, so that firmware reads back what it wrote |
 
+Memories and peripherals may have `privileged-only = true`: unprivileged accesses then read zero and
+write nothing, with no fault, as in the ESP32-C6's user mode. Such memory runs more slowly, as
+every access goes over the bus.
+
 Programs that build boards in C++ can add types of their own through
 `Board::Options::types`. Their entries may hold any keys, which the factory reads from
 `PeripheralSpec::table`.

@@ -92,7 +92,8 @@ bool Hart::wanted(Addr pc) const {
 }
 
 bool Hart::run_direct(Cycle now, Cycle horizon, Action& action) {
-  if (direct_ == nullptr || stepping_ || trace_ || !watchpoints_.empty() || interrupted()) {
+  if (direct_ == nullptr || watched_by_csrs() || stepping_ || trace_ || reservation_ ||
+      !watchpoints_.empty() || interrupted()) {
     return false;
   }
   if (!breakpoints_.empty() || !code_hooks_.empty()) {

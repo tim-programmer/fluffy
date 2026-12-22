@@ -8,6 +8,31 @@
 namespace fluffy {
 namespace {
 
+std::uint32_t combine(Atomic operation, std::uint32_t old, std::uint32_t operand) {
+  const auto signed_old = static_cast<std::int32_t>(old);
+  const auto signed_operand = static_cast<std::int32_t>(operand);
+  switch (operation) {
+    case Atomic::Add:
+      return old + operand;
+    case Atomic::Xor:
+      return old ^ operand;
+    case Atomic::And:
+      return old & operand;
+    case Atomic::Or:
+      return old | operand;
+    case Atomic::Min:
+      return signed_old < signed_operand ? old : operand;
+    case Atomic::Max:
+      return signed_old > signed_operand ? old : operand;
+    case Atomic::MinU:
+      return std::min(old, operand);
+    case Atomic::MaxU:
+      return std::max(old, operand);
+    default:
+      return operand;
+  }
+}
+
 constexpr std::uint64_t kAddressSpace = std::uint64_t{1} << 32;
 
 // An error response takes one cycle longer than a normal one on AHB.
@@ -118,7 +143,10 @@ void System::protect(PortId id, Addr base, std::uint64_t size, std::uint8_t perm
   check_range(base, size);
   auto& regions = port(id).regions;
   const auto [first, last] = split(regions, base, size);
-  for (std::size_t i = first; i < last; ++i) regions[i].permissions = permissions;
+  for (std::size_t i = first; i < last; ++i) {
+    std::uint8_t& old = regions[i].permissions;
+    old = static_cast<std::uint8_t>(permissions | (old & kPrivilegedOnly));
+  }
   // Coalesce adjacent regions that now share the same device, offset continuity, and permissions.
   for (std::size_t i = 0; i + 1 < regions.size();) {
     Region& a = regions[i];
@@ -173,6 +201,7 @@ void System::remove_access_hook(HookId id) {
 // Masters forget what they knew of the map, and requests waiting for the bus are looked up
 // again.
 void System::changed() {
+  for (Port& p : ports_) p.reserved = nullptr;
   for (Port& p : ports_) {
     if (p.state == State::Requesting) route(p);
     p.master->map_changed();
@@ -190,10 +219,13 @@ void System::route(Port& p) {
   const std::uint8_t needed = p.request.instruction ? kPermitExecute
                               : p.request.write     ? kPermitWrite
                                                     : kPermitRead;
-  if ((region->permissions & needed) == 0) {
+  const bool reads_too = p.request.atomic > Atomic::StoreConditional;
+  if ((region->permissions & needed) == 0 ||
+      (reads_too && (region->permissions & kPermitRead) == 0)) {
     p.forbidden = true;
     return;
   }
+  p.ignored = (region->permissions & kPrivilegedOnly) != 0 && !p.request.privileged;
   p.device = region->device;
   p.request.addr = p.addr - region->base + region->offset;
   auto& arbiters = p.device->arbiters_;
@@ -236,6 +268,7 @@ DirectWindow System::PortMemory::window(Addr addr) {
   if (region->base % kPage != 0 || region->offset % kPage != 0) return {};
   DirectWindow window = region->device->direct();
   if (window.data == nullptr) return no_window(addr);
+  if ((region->permissions & kPrivilegedOnly) != 0) return {};
   if (window.versions == nullptr || region->offset + (addr - region->base) >= window.size) {
     return {};
   }
@@ -472,6 +505,41 @@ bool System::wins_over(std::size_t challenger, std::size_t holder, const Arbiter
   return distance(challenger) < distance(holder);
 }
 
+// Makes both halves of an atomic access. A read and a write take the device for as long as two
+// ordinary accesses do.
+DeviceResponse System::access_atomically(Port& p) {
+  BusRequest request = p.request;
+  const DirectWindow window = p.device->direct();
+  const std::uint32_t* const version =
+      window.versions != nullptr ? &window.versions[request.addr / DirectWindow::kPageSize]
+                                 : nullptr;
+  if (request.atomic == Atomic::LoadReserved) {
+    const DeviceResponse response = p.device->access(request);
+    p.reserved = response.fault ? nullptr : version;
+    if (p.reserved != nullptr) p.reserved_version = *version;
+    return response;
+  }
+  if (request.atomic == Atomic::StoreConditional) {
+    const bool lost =
+        version != nullptr && (p.reserved != version || p.reserved_version != *version);
+    p.reserved = nullptr;
+    if (lost) return {.data = 1, .wait_states = window.wait_states};
+    DeviceResponse response = p.device->access(request);
+    response.data = 0;
+    return response;
+  }
+  request.write = false;
+  const DeviceResponse read = p.device->access(request);
+  if (read.fault) return read;
+  request.write = true;
+  request.data = p.request.data = combine(request.atomic, read.data, request.data);
+  const DeviceResponse write = p.device->access(request);
+  return {.data = read.data,
+          .fault = write.fault,
+          .wait_states = read.wait_states + 1 + write.wait_states,
+          .unmodelled = read.unmodelled || write.unmodelled};
+}
+
 void System::grant(std::size_t index) {
   Port& p = ports_[index];
   BusResult result{.fault = true, .granted = now_, .done = add_saturating(now_, kUnmappedCycles)};
@@ -509,7 +577,9 @@ void System::grant(std::size_t index) {
   }
   if (p.device != nullptr) {
     p.arbiter->last_granted = index;
-    DeviceResponse response = p.device->access(p.request);
+    DeviceResponse response = p.ignored                          ? DeviceResponse{}
+                              : p.request.atomic == Atomic::None ? p.device->access(p.request)
+                                                                 : access_atomically(p);
     if (response.unmodelled) {
       const Resolution resolution = problem(AccessProblem::Kind::Unmodelled, response.fault);
       if (resolution == Resolution::Fault) response.fault = true;
@@ -520,7 +590,17 @@ void System::grant(std::size_t index) {
     result.done = add_saturating(now_, Cycle{1} + response.wait_states);
     p.arbiter->free_at = result.done;
   }
-  if (!hooks_.empty()) report(index, result);
+  if (!hooks_.empty()) {
+    const Atomic atomic = p.request.atomic;
+    if (atomic > Atomic::StoreConditional && !result.fault) {
+      p.request.write = false;
+      report(index, result);
+      p.request.write = true;
+    }
+    if (atomic != Atomic::StoreConditional || result.fault || result.data == 0) {
+      report(index, result);
+    }
+  }
   // A master held by its own access never sees the result, even if already released.
   if (p.holds != holds) return;
   p.at = p.request.pipelined && result.done > 0 ? result.done - 1 : result.done;

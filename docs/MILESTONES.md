@@ -179,4 +179,21 @@ identical instruction counts, cycle totals, return value and RAM digest.
 Report the results for MPU-enabled, memory, DSP and floating-point workloads
 separately before considering wider deployment.
 
+Also translate the RV32 hart's instructions, with the timing measured on the ESP32-C6, and M4
+code that runs with the MPU enabled, which the interpreter runs today.
+
 See the [M16 experiment plan and speed targets](PERFORMANCE.md#m16-future-experiments-and-speed-targets) for the next profiling and optimisation steps.
+
+## M17: The ESP32-C6's low-power core
+
+After M15. The chip's second RV32IMAC hart, which runs from LP SRAM at up to 20 MHz while the main
+CPU sleeps.
+
+- Allow a board to have more than one hart, each with its own profile, map and clock. Time is one
+  count of cycles today.
+- Probe the LP core's CSRs, reset address, traps and interrupts from the main CPU, writing RAM only.
+- Model what starts, stops and wakes it, the interrupts between the two, and the LP UART and
+  timer.
+
+**Exit:** the same pair of images gives the same results on both cores of the chip and of Fluffy,
+including a wake of each by the other and a shared counter kept with atomic instructions.

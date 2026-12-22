@@ -30,7 +30,7 @@ done:   j done
 // address to go on at once.
         .bss
         .balign 4
-        .globl trap_record, trap_count, trap_resume
+        .globl trap_save, trap_record, trap_count, trap_resume
 trap_save:      .space 16
 trap_record:    .space 16  // mcause, mepc, mtval, mstatus
 trap_count:     .space 4

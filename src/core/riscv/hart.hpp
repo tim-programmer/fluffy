@@ -161,11 +161,10 @@ class Hart final : public Master {
     Addr addr = 0;
     unsigned bytes = 4;
     bool sign = false;
-    std::uint32_t store = 0;   // Value to store, or the AMO's operand.
-    std::uint32_t funct5 = 0;  // The AMO's operation.
-    unsigned done = 0;         // Bytes transferred so far.
-    std::uint32_t value = 0;   // Bytes loaded so far.
-    bool writing = false;      // An AMO has read, and is writing.
+    std::uint32_t store = 0;       // Value to store, or the AMO's operand.
+    Atomic atomic = Atomic::None;  // For all kinds but Load and Store.
+    unsigned done = 0;             // Bytes transferred so far.
+    std::uint32_t value = 0;       // Bytes loaded so far.
   };
 
   [[nodiscard]] bool has(std::uint32_t extension) const {
@@ -177,8 +176,33 @@ class Hart final : public Master {
   [[nodiscard]] std::uint32_t pending() const { return mip_ & mie_ & ~mideleg_; }
   [[nodiscard]] Cycle cycles(Cycle now) const { return now - reset_at_; }
 
-  // Whether an interrupt would be taken before the next instruction.
+  // Lines that mideleg delegates and uie enables. Only user mode takes them, to its own handler.
+  [[nodiscard]] std::uint32_t user_pending() const {
+    return esp32c6() ? mip_ & mideleg_ & uie_ : 0U;
+  }
+  // Whether WFI goes on.
+  [[nodiscard]] bool wakes() const { return pending() != 0 || user_pending() != 0; }
+  // Whether an interrupt for machine mode, and any interrupt, would be taken before the next
+  // instruction.
+  [[nodiscard]] bool machine_interrupted() const;
   [[nodiscard]] bool interrupted() const;
+
+  // Whether something that only the bus path does is on for each instruction.
+  [[nodiscard]] bool watched_by_csrs() const {
+    return pmp_applies() || triggers_armed_ || counts_events();
+  }
+  // Whether the PMP checks accesses made now. User mode needs a matching entry for each.
+  [[nodiscard]] bool pmp_applies() const { return privilege_ == Privilege::User || pmp_locked_; }
+  // Whether the PMP allows the aligned word at `addr` to be accessed. `need` is a pmpcfg's R, W
+  // and X bits.
+  [[nodiscard]] bool pmp_allows(Addr addr, std::uint32_t need) const;
+  void write_pmpcfg(unsigned index, std::uint32_t value);
+  // Whether a trigger of a kind, tdata1's bits for load, store or execute, matches an access.
+  bool triggered(Addr addr, std::uint32_t size, std::uint32_t kinds);
+  // Whether the performance counter counts more than cycles and instructions.
+  [[nodiscard]] bool counts_events() const { return (mpcmr_ & 1) != 0 && (mpcer_ & ~3U) != 0; }
+  void count_events(Addr next);
+  void user_trap(std::uint32_t code);
 
   // A page of code in a window, decoded as it is reached.
   struct CodePage {
@@ -286,7 +310,11 @@ class Hart final : public Master {
   Addr watched_address_ = 0;
   Watch watched_kind_ = Watch::Access;
 
+  // The word that LR.W reserved, and where that LR.W was. The hart gives it up at any other
+  // access, fence, trap or jump back, as the ESP32-C6 does and the standard allows. Writes by
+  // others are for the bus to notice.
   std::optional<Addr> reservation_;
+  Addr reservation_pc_ = 0;
   std::uint64_t retired_ = 0;
   std::optional<Trap> last_trap_;
 
@@ -302,16 +330,33 @@ class Hart final : public Master {
   std::uint32_t mideleg_ = 0;
   std::uint64_t cycle_offset_ = 0;    // mcycle minus cycles since reset.
   std::uint64_t instret_offset_ = 0;  // minstret minus instructions retired.
-  // ESP32-C6: PMP registers, stored but not enforced, the trigger select and its data, and
-  // the performance counter with its event and mode registers.
+  // ESP32-C6: the PMP, user mode's own trap registers, the triggers, and the performance counter
+  // with its event and mode registers.
   std::array<std::uint32_t, 4> pmpcfg_{};
   std::array<std::uint32_t, 16> pmpaddr_{};
-  std::uint32_t tdata2_ = 0;
+  bool pmp_locked_ = false;  // An entry is locked, which binds machine mode too.
+  std::uint32_t uie_ = 0;
+  std::uint32_t utvec_ = 0;
+  std::uint32_t uepc_ = 0;
+  std::uint32_t ucause_ = 0;
+  struct Trigger {
+    std::uint32_t control = 0;  // tdata1
+    std::uint32_t address = 0;  // tdata2
+  };
+  std::array<Trigger, 4> triggers_{};
+  unsigned tselect_ = 0;
+  std::uint32_t tcontrol_ = 0;
+  bool triggers_armed_ = false;
+  // Registers that hold what is written, and do nothing: the PMA's at 0xBC0, and user mode's
+  // counter and GPIO at 0x800.
+  std::array<std::uint32_t, 32> pma_{};
+  std::array<std::uint32_t, 6> user_csrs_{};
   std::uint32_t mpcer_ = 0;
   std::uint32_t mpcmr_ = 0;
   std::uint32_t mpccr_ = 0;  // As of the last change to any of the three.
   Cycle mpccr_cycles_ = 0;   // Cycles since reset at that change.
   std::uint64_t mpccr_retired_ = 0;
+  std::uint64_t counting_from_ = 0;  // Instructions retired when it was last turned on.
 };
 
 }  // namespace fluffy::riscv

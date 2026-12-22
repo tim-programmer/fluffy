@@ -17,6 +17,24 @@ inline constexpr Cycle kNever = std::numeric_limits<Cycle>::max();
 
 enum class AccessSize : std::uint8_t { Byte = 1, Half = 2, Word = 4 };
 
+// What a request does to a word in one step, which no other access can come between. All but
+// LoadReserved have `write` set.
+enum class Atomic : std::uint8_t {
+  None,              // An ordinary access.
+  LoadReserved,      // Also remembers the word, for this master.
+  StoreConditional,  // Writes only if nothing has written near the word since. Gives 0, or 1 if
+                     // it did not write.
+  Swap,              // This and the rest write a result made from the word and `data`, and give
+  Add,               // the word as it was.
+  Xor,
+  And,
+  Or,
+  Min,
+  Max,
+  MinU,
+  MaxU,
+};
+
 struct BusRequest {
   Addr addr = 0;
   std::uint32_t data = 0;  // Writes only, in the low bits.
@@ -28,6 +46,7 @@ struct BusRequest {
   // The master can go on in the last cycle of the access instead of after it, because it is
   // only fetching ahead. The next call to advance() is then for cycle `done - 1`.
   bool pipelined = false;
+  Atomic atomic = Atomic::None;
   std::uint32_t master = 0;  // Which port the request came through. Set by the system.
 };
 

@@ -633,8 +633,10 @@ TEST(RiscvElf, AcceptsRiscvExecutablesOnlyWhenAskedFor) {
 
 // Runs one of the probes in hw/esp32c6 as it ran on an ESP32-C6 revision v0.1: the same ELF, on
 // the board file for the chip, and compares the signature it wrote there. `name` is that of the
-// files in hw/captures, and `expected_warnings` the accesses to unmapped addresses.
-void compare_with_chip(const std::string& name, unsigned expected_warnings) {
+// files in hw/captures, and `expected_warnings` the accesses to unmapped addresses. `not_modelled`
+// has the tags of values that are not expected to match.
+void compare_with_chip(const std::string& name, unsigned expected_warnings,
+                       const std::vector<std::uint32_t>& not_modelled = {}) {
   const std::string path = FLUFFY_SOURCE_DIR "/hw/captures/" + name;
   const auto file = read_file(path + ".elf");
   const auto parsed = parse_elf(file, ElfMachine::RiscV);
@@ -684,6 +686,7 @@ void compare_with_chip(const std::string& name, unsigned expected_warnings) {
     const std::uint32_t tag = read(signature + 4 + 8 * n);
     const std::uint32_t value = read(signature + 8 + 8 * n);
     EXPECT_EQ(tag, expected[n].first) << "pair " << n;
+    if (std::find(not_modelled.begin(), not_modelled.end(), tag) != not_modelled.end()) continue;
     EXPECT_EQ(value, expected[n].second) << "tag 0x" << std::hex << tag;
   }
 }
@@ -695,6 +698,34 @@ TEST(Esp32C6, ProbeMatchesTheChip) {
 TEST(Esp32C6, InterruptProbeMatchesTheChip) { compare_with_chip("esp32c6-intc", 0); }
 
 TEST(Esp32C6, ClintProbeMatchesTheChip) { compare_with_chip("esp32c6-clint", 0); }
+
+TEST(Esp32C6, AtomicsProbeMatchesTheChip) {
+  compare_with_chip("esp32c6-atomic", 10);  // Address 0, and the CPU's PLIC block.
+}
+
+TEST(Esp32C6, PrivilegeProbeMatchesTheChip) {
+  compare_with_chip(
+      "esp32c6-priv", 17,  // Address 0, the ROM, and gaps between registers.
+      {
+          // The counter's cycles, load hazards, idle cycles and mispredictions.
+          0x7000'0000,
+          0x7002'0000,
+          0x7004'0000,
+          0x700C'0000,
+          // An interrupt from user mode leaves the instruction it interrupted in mtval.
+          0x3007'0001,
+          0x3008'0001,
+          // A line that the CLINT raises takes a moment to show in mip.
+          0x5004'000A,
+          0x5005'000A,
+          // A load whose second word may not be read changes its register all the same.
+          0x2002'0400,
+          0x2004'0400,
+          0x2006'0400,
+          0x2008'0400,
+          0x3108'0000,  // The ROM, which is not modelled.
+      });
+}
 
 TEST(Esp32C6, SystemTimerProbeMatchesTheChip) { compare_with_chip("esp32c6-systimer", 0); }
 

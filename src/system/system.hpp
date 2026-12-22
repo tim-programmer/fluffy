@@ -26,6 +26,9 @@ enum Permission : std::uint8_t {
   kPermitWrite = 2,
   kPermitExecute = 4,
   kPermitAll = kPermitRead | kPermitWrite | kPermitExecute,
+  // Not a permission of its own: unprivileged accesses read as zero and write nothing, with no
+  // fault. protect() leaves it as it is. Such memory has no direct windows.
+  kPrivilegedOnly = 8,
 };
 
 // An access that went wrong, as told to System::on_problem.
@@ -218,9 +221,14 @@ class System {
     Addr addr = 0;                  // Of the request, before translation into the device.
     Device* device = nullptr;       // Target of the request, or null if unmapped.
     bool forbidden = false;         // Mapped, but not with the needed permission.
+    bool ignored = false;           // Unprivileged, where only privileged accesses count.
     Arbiter* arbiter = nullptr;     // For the device, or the bank of it.
     std::vector<Region> regions{};  // Sorted by base.
     std::unique_ptr<PortMemory> memory{};
+    // The page of memory that a LoadReserved reserved, by its version, and that version then.
+    // Null if there is none, or if the device is not plain memory.
+    const std::uint32_t* reserved = nullptr;
+    std::uint32_t reserved_version = 0;
   };
 
   void attach(std::unique_ptr<Device> device);
@@ -229,6 +237,7 @@ class System {
   static const Region* find(const Port& port, Addr addr, std::uint64_t size);
   // Points the port's request at its device, or records why it cannot be.
   static void route(Port& port);
+  static DeviceResponse access_atomically(Port& port);
   // Cuts regions at both ends of the range, and returns the ones inside it.
   static std::pair<std::size_t, std::size_t> split(std::vector<Region>& regions, Addr base,
                                                    std::uint64_t size);

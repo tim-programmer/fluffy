@@ -249,6 +249,7 @@ MemorySpec read_memory(const toml::Value& table) {
   reader.boolean("writable", memory.writable);
   reader.integer("wait-states", memory.wait_states, 0, 255);
   reader.integer("fill", memory.fill, 0, 255);
+  reader.boolean("privileged-only", memory.privileged_only);
   reader.integer("banks", memory.banks, 1, 256);
   if (!std::has_single_bit(memory.banks)) {
     throw BoardFileError(table.line, "[[memory]] banks must be a power of two");
@@ -280,8 +281,9 @@ PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type
     const std::string_view key = entry.key;
     const bool common = key == "name" || key == "type" || key == "base" || key == "size" ||
                         key == "irqs" || key == "cores" || key == "unmodelled" ||
-                        key == "wait-states" || key == "svd" || key == "peripheral" ||
-                        key == "library" || key == "options" || key == "aliases";
+                        key == "wait-states" || key == "privileged-only" || key == "svd" ||
+                        key == "peripheral" || key == "library" || key == "options" ||
+                        key == "aliases";
     if (built_in || common) std::get<toml::Table>(checked.data).push_back(entry);
   }
   Reader reader(checked, "[[peripheral]]");
@@ -298,6 +300,7 @@ PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type
   reader.choice("unmodelled", policy, kPolicies);
   if (table.find("unmodelled") != nullptr) peripheral.unmodelled = policy;
   reader.integer("wait-states", peripheral.wait_states, 0, 255);
+  reader.boolean("privileged-only", peripheral.privileged_only);
   reader.string("svd", peripheral.svd);
   reader.string("peripheral", peripheral.svd_peripheral);
   reader.string("library", peripheral.library);

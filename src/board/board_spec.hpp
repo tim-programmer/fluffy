@@ -26,6 +26,7 @@ struct MemorySpec {
   std::uint8_t fill = 0;
   std::size_t banks = 1;
   std::uint8_t permissions = kPermitAll;
+  bool privileged_only = false;    // See kPrivilegedOnly.
   int line = 0;                    // In the board file.
   std::vector<Addr> aliases = {};  // Further addresses where the same memory appears.
 };
@@ -41,6 +42,7 @@ struct PeripheralSpec {
   std::vector<Addr> aliases;  // Further addresses where the same registers appear.
   std::optional<Unmodelled> unmodelled;  // Otherwise the board's default.
   std::uint32_t wait_states = 0;
+  bool privileged_only = false;  // See kPrivilegedOnly.
   // For svd: the file, relative to the board file, and the peripheral's name in it.
   std::string svd;
   std::string svd_peripheral;

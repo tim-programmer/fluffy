@@ -24,7 +24,7 @@ Last updated: 2026-12-22
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
 | M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. Mixed benchmark now reproducible on silicon and in Fluffy. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
-| M15 RISC-V and the ESP32-C6 | Started. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) and [UART0](../hw/esp32c6/README.md#uart0). Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
+| M15 RISC-V and the ESP32-C6 | Started. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0), [atomics](../hw/esp32c6/README.md#atomics) and [privilege](../hw/esp32c6/README.md#privilege). Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | In progress. The experimental x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4 and M33 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation). |
 
 ## Cortex-M4 dynamic translation
@@ -261,8 +261,22 @@ read-only zeros for the other counters, and traps for misaligned accesses. The
 `Esp32C6Hp` profile follows what the chip showed, listed in
 [hw/esp32c6](../hw/esp32c6/README.md#results-on-revision-v01): its CSRs and their writable
 bits, misaligned accesses that complete, and instruction bits in `mtval` for `ECALL` and
-`EBREAK`. Its PMP registers are stored but not enforced, its trigger is not modelled, and
-its counter `mpccr` counts only cycles and instructions.
+`EBREAK`. Its PMP, triggers, user-mode interrupts and most of `mpccr`'s events follow the
+[privilege probe](../hw/esp32c6/README.md#privilege). While the PMP applies, in user mode or with
+a locked entry, or a trigger is armed or an event counted, every instruction runs over the bus,
+which is about ten times slower. The registers of the PMAs, and those of user mode at `0x800`,
+only hold what is written.
+
+An atomic instruction is one request, `BusRequest::atomic`, which `System` carries out as a read
+and a write under one grant, so nothing can come between them. It takes as long as two accesses.
+The hart gives up an `LR.W` reservation at any other access, fence, trap or jump back, and after 68
+bytes, as the [C6 does](../hw/esp32c6/README.md#atomics) and the standard allows. `System` notices
+writes by others from the version of the page of memory, which every write changes, however it is
+made. So a write elsewhere in the same 1 KiB by another master also makes an `SC.W` fail.
+
+`privileged-only` in a board file makes unprivileged accesses to a memory or peripheral read as
+zero and write nothing. The C6's board uses it for LP SRAM and the peripherals. Such memory is
+reached over the bus only.
 
 The C6's interrupt matrix, its INTPRI controller and the block at `0x20001000` are board
 devices (`src/board/esp32c6_interrupts.hpp`) that share their state. Peripherals' `irqs` drive
@@ -271,7 +285,7 @@ or above the threshold, and `Hart::Hooks::take_interrupt` lets it choose which t
 the highest priority, then the lowest number. They follow the
 [interrupt probe](../hw/esp32c6/README.md#interrupts), whose 855 results
 `Esp32C6.InterruptProbeMatchesTheChip` compares. Lines that `mideleg` delegates never interrupt
-machine mode. The chip's user-mode interrupts are not modelled, and interrupt latency is not measured.
+machine mode. Interrupt latency is not measured.
 
 Lines 0, 3, 4 and 7 come from the CPU's CLINT (`esp32c6_clint.hpp`), which drives the hart
 directly. INTPRI's model still chooses among pending lines, and puts these after all others. The
@@ -719,8 +733,8 @@ For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
   option of `fluffy_open`, as it has to open the system before it can load the ELF.
 - Instructions are decoded by a switch, not by tables built from extension descriptors, so
   there is no vendor extension yet.
-- Atomic instructions are made by the hart as a read and a write, with its own reservation,
-  not as one operation in `System`. They are atomic only while nothing else uses the bus.
+- A reservation covers a 1 KiB page for writes by others, not one word. Direct writable windows
+  need no restriction for it.
 
 ## Decisions
 
@@ -779,6 +793,7 @@ For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 | 2026-12-22 | Misaligned accesses on the C6 go to the bus as single bytes | As unaligned Arm accesses do. The chip completes them, and their timing is not measured |
 | 2026-12-22 | The C6's interrupt controller is a board device, and the hart asks it which line to take through one hook | Priorities belong to the chip, not to RISC-V, and other harts keep the standard order |
 | 2026-12-22 | A suite may not drive an interrupt that the board gives to a peripheral on an RV32 board | Two drivers of one level would undo each other |
+| 2026-12-22 | Every RV32 hart gives up a reservation as the C6 does, whatever its profile | The standard promises success only for such short sequences, so code that needs more is not portable |
 | 2026-12-22 | RV32 is part of C interface version 5, not a version of its own | Version 5 has not been released: 1.0.0 has version 4 |
 | 2026-12-22 | The C6's matrix, INTPRI and PLIC block are three peripheral types that a board must combine | Each has its own address and policy for unmodelled registers, but none works alone |
 
@@ -1408,6 +1423,6 @@ either would wipe the bootloader.
 - The licence of any third-party test suite must be checked before use.
 - RV32 timing is one cycle for each instruction plus its bus accesses, not measured.
 - On the ESP32-C6, the clock registers and other devices are not modelled, nor are UART0's
-  parity errors, breaks, flow control and RS-485, or user-mode interrupts, the PMP, triggers
-  or most of `mpccr`'s events.
-- RV32 atomic instructions are not atomic against other masters.
+  parity errors, breaks, flow control and RS-485, the PMAs and access permission controllers, or
+  `mpccr`'s load waits, idle cycles and mispredictions.
+- The ESP32-C6's low-power core is not modelled.

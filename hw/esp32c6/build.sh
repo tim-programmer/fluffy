@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# Usage: build.sh output.elf [riscv32-elf-gcc] [cpu|intc|clint|systimer|uart]
-# Builds the CPU, interrupt, CLINT, system timer or UART probe for RV32IMC, which
+# Usage: build.sh output.elf [riscv32-elf-gcc] [cpu|intc|clint|systimer|uart|atomic|priv]
+# Builds the CPU, interrupt, CLINT, system timer, UART, atomics or privilege probe for RV32IMC, which
 # both the ESP32-C6 and Fluffy's hart run.
 set -eu
 here=$(dirname "$0")
@@ -12,6 +12,8 @@ case ${3:-cpu} in
   clint) sources="$here/intc.S $here/clint.c" ;;
   systimer) sources="$here/intc.S $here/systimer.c" ;;
   uart) sources="$here/intc.S $here/uart.c" ;;
+  atomic) sources="$here/atomic.c" ;;
+  priv) sources="$here/priv.S $here/priv.c" ;;
   *) echo "unknown probe ${3}" >&2; exit 2 ;;
 esac
 "$compiler" -march=rv32imc_zicsr -mabi=ilp32 -O2 -ffreestanding -fno-builtin -nostdlib \

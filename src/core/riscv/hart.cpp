@@ -27,6 +27,26 @@ constexpr std::uint32_t kEspMstatusReset = 0x0020'1800;
 constexpr std::uint32_t kEspMisa = 0x4090'3105;  // RV32 IMAC, U, and non-standard (X).
 constexpr std::uint32_t kEspMideleg = 0x0000'0111;
 constexpr std::uint32_t kEspTdata1 = 0x23E0'0000;  // An address match trigger, as read.
+constexpr std::uint32_t kEspTdata1Writable = 0x0010'00CF;
+// tdata1's fields.
+constexpr std::uint32_t kTriggerLoad = 1U << 0;
+constexpr std::uint32_t kTriggerStore = 1U << 1;
+constexpr std::uint32_t kTriggerExecute = 1U << 2;
+constexpr std::uint32_t kTriggerUser = 1U << 3;
+constexpr std::uint32_t kTriggerMachine = 1U << 6;
+constexpr std::uint32_t kTriggerRange = 1U << 7;  // tdata2 is a base and size, as in pmpaddr.
+constexpr std::uint32_t kTriggerHit = 1U << 20;
+// tcontrol's: whether triggers work in machine mode, and whether they will after MRET.
+constexpr std::uint32_t kMte = 1U << 3;
+constexpr std::uint32_t kMpte = 1U << 7;
+// mstatus's, for user mode's own interrupts.
+constexpr std::uint32_t kUie = 1U << 0;
+constexpr std::uint32_t kUpie = 1U << 4;
+// pmpcfg's fields.
+constexpr std::uint32_t kPmpRead = 1U << 0;
+constexpr std::uint32_t kPmpWrite = 1U << 1;
+constexpr std::uint32_t kPmpExecute = 1U << 2;
+constexpr std::uint32_t kPmpLock = 1U << 7;
 constexpr std::uint32_t kEspMpcer = 0x0001'FFFF;
 constexpr std::uint32_t kEspMpcmr = 0x0000'0003;  // Count enable and saturation.
 
@@ -35,30 +55,35 @@ constexpr std::uint32_t sext(std::uint32_t value, unsigned bits) {
   return (value ^ sign) - sign;
 }
 
-std::uint32_t amo(std::uint32_t funct5, std::uint32_t old, std::uint32_t operand) {
-  const auto signed_old = static_cast<std::int32_t>(old);
-  const auto signed_operand = static_cast<std::int32_t>(operand);
+// What an AMO's funct5 stands for, or None if it is reserved.
+Atomic atomic_operation(std::uint32_t funct5) {
   switch (funct5) {
-    case 0x01:
-      return operand;  // AMOSWAP
     case 0x00:
-      return old + operand;
+      return Atomic::Add;
+    case 0x01:
+      return Atomic::Swap;
     case 0x04:
-      return old ^ operand;
-    case 0x0C:
-      return old & operand;
+      return Atomic::Xor;
     case 0x08:
-      return old | operand;
+      return Atomic::Or;
+    case 0x0C:
+      return Atomic::And;
     case 0x10:
-      return signed_old < signed_operand ? old : operand;  // AMOMIN
+      return Atomic::Min;
     case 0x14:
-      return signed_old > signed_operand ? old : operand;  // AMOMAX
+      return Atomic::Max;
     case 0x18:
-      return std::min(old, operand);  // AMOMINU
+      return Atomic::MinU;
+    case 0x1C:
+      return Atomic::MaxU;
     default:
-      return std::max(old, operand);  // AMOMAXU
+      return Atomic::None;
   }
 }
+
+// How far past its LR.W an SC.W can start: the 16 instructions between them that the standard
+// allows for, and the LR.W itself. Measured on the ESP32-C6.
+constexpr std::uint32_t kReservationReach = 68;
 
 }  // namespace
 
@@ -138,7 +163,15 @@ void Hart::reset(Cycle at) {
   cycle_offset_ = instret_offset_ = 0;
   pmpcfg_ = {};
   pmpaddr_ = {};
-  tdata2_ = 0;
+  pmp_locked_ = false;
+  uie_ = uepc_ = ucause_ = 0;
+  utvec_ = 1;
+  triggers_.fill({.control = kEspTdata1});
+  tselect_ = tcontrol_ = 0;
+  triggers_armed_ = false;
+  pma_ = {};
+  user_csrs_ = {0, kEspMpcmr};
+  counting_from_ = 0;
   mpcer_ = 0;
   mpcmr_ = esp32c6() ? kEspMpcmr : 0;
   mpccr_ = 0;
@@ -150,7 +183,7 @@ void Hart::set_interrupt(unsigned line, bool level) {
   if (line >= 32) return;
   const std::uint32_t bit = 1U << line;
   mip_ = level ? mip_ | bit : mip_ & ~bit;
-  if (level && phase_ == Phase::Asleep && pending() != 0) hooks_.wake();
+  if (level && phase_ == Phase::Asleep && wakes()) hooks_.wake();
 }
 
 void Hart::add_breakpoint(Addr addr) {
@@ -303,7 +336,7 @@ Action Hart::advance(Cycle now, Cycle horizon) {
     switch (phase_) {
       case Phase::Asleep:
         if (stop_next_) return stop(now);
-        if (pending() == 0) return Action::sleep(now);
+        if (!wakes()) return Action::sleep(now);
         phase_ = Phase::Boundary;
         break;
       case Phase::Boundary: {
@@ -316,6 +349,11 @@ Action Hart::advance(Cycle now, Cycle horizon) {
         }
         if (at_breakpoint()) return stop_at_breakpoint(now);
         instruction_pc_ = pc_;
+        if (pmp_applies() && !pmp_allows(pc_, kPmpExecute)) {
+          trap(kFetchFault, pc_);
+          at_ = now + 1;  // Takes some time, as one from the bus does.
+          break;
+        }
         phase_ = Phase::Waiting;
         const bool compressed = has(kC);
         return Action::access(now, {.addr = pc_,
@@ -324,6 +362,10 @@ Action Hart::advance(Cycle now, Cycle horizon) {
                                     .privileged = privilege_ == Privilege::Machine});
       }
       case Phase::FetchHigh:
+        if (pmp_applies() && !pmp_allows(pc_ + 2, kPmpExecute)) {
+          trap(kFetchFault, pc_ + 2);
+          break;
+        }
         phase_ = Phase::Waiting;
         return Action::access(now, {.addr = pc_ + 2,
                                     .size = AccessSize::Half,
@@ -414,22 +456,12 @@ void Hart::complete(const BusResult& result) {
       }
       break;
     case MemoryOp::Kind::LoadReserved:
-      set_reg(op.rd, result.data);
       reservation_ = op.addr;
-      break;
+      reservation_pc_ = instruction_pc_;
+      [[fallthrough]];
     case MemoryOp::Kind::StoreConditional:
-      set_reg(op.rd, 0);
-      reservation_.reset();
-      break;
     case MemoryOp::Kind::Atomic:
-      if (!op.writing) {
-        op.value = result.data;
-        op.store = amo(op.funct5, op.value, op.store);
-        op.writing = true;
-        phase_ = Phase::Data;
-        return;
-      }
-      set_reg(op.rd, op.value);
+      set_reg(op.rd, result.data);
       break;
   }
   retire(instruction_pc_ + length_);
@@ -442,9 +474,8 @@ BusRequest Hart::next_request() const {
   if (natural) {
     request.addr = op.addr;
     request.size = static_cast<AccessSize>(op.bytes);
-    request.write = op.kind == MemoryOp::Kind::Store ||
-                    op.kind == MemoryOp::Kind::StoreConditional ||
-                    (op.kind == MemoryOp::Kind::Atomic && op.writing);
+    request.write = op.kind != MemoryOp::Kind::Load && op.kind != MemoryOp::Kind::LoadReserved;
+    request.atomic = op.atomic;
     request.data = op.bytes == 4 ? op.store : op.store & ((1U << (8 * op.bytes)) - 1);
   } else {
     request.addr = op.addr + op.done;
@@ -455,14 +486,20 @@ BusRequest Hart::next_request() const {
   return request;
 }
 
-bool Hart::interrupted() const {
+bool Hart::machine_interrupted() const {
   return pending() != 0 && (privilege_ != Privilege::Machine || (mstatus_ & kMie) != 0);
+}
+
+bool Hart::interrupted() const {
+  return machine_interrupted() ||
+         (privilege_ == Privilege::User && (mstatus_ & kUie) != 0 && user_pending() != 0);
 }
 
 bool Hart::take_interrupt() {
   if (!interrupted()) return false;
   called_host_ = true;
-  const std::uint32_t pending_bits = pending();
+  const bool machine = machine_interrupted();
+  const std::uint32_t pending_bits = machine ? pending() : user_pending();
   // The standard order: external, software, timer. Then other lines, lowest first. The
   // ESP32-C6 takes lines of equal priority lowest first, and has a controller for the rest.
   unsigned code = 0;
@@ -480,11 +517,118 @@ bool Hart::take_interrupt() {
     code = static_cast<unsigned>(std::countr_zero(pending_bits));
   }
   instruction_pc_ = pc_;
-  trap(kInterruptBit | code, 0);
+  if (machine) {
+    trap(kInterruptBit | code, 0);
+  } else {
+    user_trap(code);
+  }
   return true;
 }
 
+// Takes an interrupt in user mode, which stays in user mode. Trap hooks see machine mode's only.
+void Hart::user_trap(std::uint32_t code) {
+  reservation_.reset();
+  end_instruction(false);
+  uepc_ = pc_;
+  ucause_ = kInterruptBit | code;
+  mstatus_ = (mstatus_ & ~(kUie | kUpie)) | ((mstatus_ & kUie) != 0 ? kUpie : 0U);
+  pc_ = (utvec_ & ~3U) + 4 * code;
+  phase_ = Phase::Boundary;
+}
+
+bool Hart::pmp_allows(Addr addr, std::uint32_t need) const {
+  const std::uint32_t word = addr >> 2;
+  for (unsigned i = 0; i < pmpaddr_.size(); ++i) {
+    const std::uint32_t config = pmpcfg_[i / 4] >> (8 * (i % 4)) & 0xFF;
+    const std::uint32_t address = pmpaddr_[i];
+    bool matches = false;
+    switch (config >> 3 & 3) {
+      case 0:
+        break;
+      case 1:  // From the address before it up to its own.
+        matches = word >= (i == 0 ? 0 : pmpaddr_[i - 1]) && word < address;
+        break;
+      case 2:
+        matches = word == address;
+        break;
+      default: {  // The ones at the end give the size.
+        const std::uint32_t inside = address ^ (address + 1);
+        matches = ((word ^ address) & ~inside) == 0;
+      }
+    }
+    if (!matches) continue;
+    if (privilege_ == Privilege::Machine && (config & kPmpLock) == 0) return true;
+    return (config & need) == need;
+  }
+  return privilege_ == Privilege::Machine;
+}
+
+void Hart::write_pmpcfg(unsigned index, std::uint32_t value) {
+  std::uint32_t& reg = pmpcfg_[index];
+  for (unsigned shift = 0; shift < 32; shift += 8) {
+    if ((reg >> shift & kPmpLock) == 0) {
+      reg = (reg & ~(0xFFU << shift)) | (value & 0xFFU << shift);
+    }
+  }
+  pmp_locked_ = std::any_of(pmpcfg_.begin(), pmpcfg_.end(),
+                            [](std::uint32_t r) { return (r & 0x8080'8080) != 0; });
+}
+
+bool Hart::triggered(Addr addr, std::uint32_t size, std::uint32_t kinds) {
+  if (!triggers_armed_) return false;
+  const bool machine = privilege_ == Privilege::Machine;
+  if (machine && (tcontrol_ & kMte) == 0) return false;
+  bool any = false;
+  for (Trigger& trigger : triggers_) {
+    if ((trigger.control & kinds) == 0) continue;
+    if ((trigger.control & (machine ? kTriggerMachine : kTriggerUser)) == 0) continue;
+    Addr first = trigger.address;
+    std::uint32_t inside = 0;  // The bits of the address that may differ.
+    if ((trigger.control & kTriggerRange) != 0) inside = first ^ (first + 1);
+    first &= ~inside;
+    // Whether [first, first + inside] and [addr, addr + size) overlap.
+    if (first - addr >= size && addr - first > inside) continue;
+    trigger.control |= kTriggerHit;
+    any = true;
+  }
+  return any;
+}
+
+// Counts the instruction that has just retired.
+void Hart::count_events(Addr next) {
+  const std::uint32_t insn = length_ == 2 ? expand(instruction_) : instruction_;
+  const std::uint32_t opcode = insn & 0x7F;
+  std::uint32_t loads = 0;
+  std::uint32_t stores = 0;
+  if (opcode == 0x03 || opcode == 0x23 || opcode == 0x2F) {
+    // One for each word that it touches.
+    const std::uint32_t words = memory_.addr % 4 + memory_.bytes > 4 ? 2 : 1;
+    const bool atomic = opcode == 0x2F;
+    if (opcode == 0x03 || (atomic && memory_.kind != MemoryOp::Kind::StoreConditional)) {
+      loads = words;
+    }
+    if (opcode == 0x23 || (atomic && memory_.kind != MemoryOp::Kind::LoadReserved)) {
+      stores = words;
+    }
+  }
+  const bool branch = opcode == 0x63;
+  std::uint64_t count = 0;
+  if (mpcer_ & 1U << 5) count += loads;
+  if (mpcer_ & 1U << 6) count += stores;
+  if ((mpcer_ & 1U << 8) && branch) ++count;
+  if ((mpcer_ & 1U << 9) && branch && next != instruction_pc_ + length_) ++count;
+  // These two miss the first instruction after the one that turns the counter on.
+  if (retired_ > counting_from_ + 2) {
+    if ((mpcer_ & 1U << 7) && (opcode == 0x6F || opcode == 0x67)) ++count;
+    if ((mpcer_ & 1U << 10) && length_ == 2) ++count;
+  }
+  const std::uint64_t total = mpccr_ + count;
+  mpccr_ =
+      (mpcmr_ & 2) != 0 && total > 0xFFFF'FFFF ? 0xFFFF'FFFF : static_cast<std::uint32_t>(total);
+}
+
 void Hart::trap(std::uint32_t cause, std::uint32_t value) {
+  reservation_.reset();
   called_host_ = true;
   const Addr epc = instruction_pc_;
   if (trap_hook_) {
@@ -505,6 +649,7 @@ void Hart::trap(std::uint32_t cause, std::uint32_t value) {
   if (mstatus_ & kMie) status |= kMpie;
   status |= static_cast<std::uint32_t>(privilege_) << kMppShift;
   mstatus_ = status;
+  tcontrol_ = (tcontrol_ & kMte) != 0 ? kMpte : 0;
   privilege_ = Privilege::Machine;
   const Addr base = mtvec_ & ~3U;
   pc_ = (cause & kInterruptBit) != 0 && (mtvec_ & 1) != 0 ? base + 4 * (cause & 0x1F) : base;
@@ -515,7 +660,9 @@ void Hart::trap(std::uint32_t cause, std::uint32_t value) {
 
 void Hart::retire(Addr next) {
   ++retired_;
+  if (counts_events()) count_events(next);
   end_instruction(true);
+  if (next <= instruction_pc_) reservation_.reset();
   pc_ = next;
   phase_ = Phase::Boundary;
   instruction_ = 0;
@@ -523,6 +670,10 @@ void Hart::retire(Addr next) {
 }
 
 bool Hart::execute(Cycle now) {
+  if (triggered(instruction_pc_, 1, kTriggerExecute)) {
+    trap(kBreakpoint, instruction_);
+    return true;
+  }
   if (length_ == 4) return execute32(instruction_, now);
   const std::uint32_t expanded = expand(instruction_);
   if (expanded == 0) {
@@ -549,7 +700,7 @@ bool Hart::start_memory(const MemoryOp& op) {
   if (op.addr % op.bytes != 0) {
     // The ESP32-C6 completes misaligned loads and stores, but not atomic operations.
     if (op.kind != Kind::Load && op.kind != Kind::Store) {
-      trap(load ? kLoadMisaligned : kStoreMisaligned, op.addr);
+      trap(load && !esp32c6() ? kLoadMisaligned : kStoreMisaligned, op.addr);
       return true;
     }
     if (!esp32c6()) {
@@ -562,6 +713,31 @@ bool Hart::start_memory(const MemoryOp& op) {
       watch(op.addr, op.bytes, false);
     if (!load) watch(op.addr, op.bytes, true);
   }
+  if (triggers_armed_) {
+    const std::uint32_t kinds = op.kind == Kind::Atomic ? kTriggerLoad | kTriggerStore
+                                : load                  ? kTriggerLoad
+                                                        : kTriggerStore;
+    if (triggered(op.addr, op.bytes, kinds)) {
+      trap(kBreakpoint, op.addr);
+      return true;
+    }
+  }
+  if (pmp_applies()) {
+    const std::uint32_t need = op.kind == Kind::Atomic ? kPmpRead | kPmpWrite
+                               : load                  ? kPmpRead
+                                                       : kPmpWrite;
+    // The chip checks the second word of a misaligned store as if it were a load.
+    const bool crosses = op.addr % 4 + op.bytes > 4;
+    if (!pmp_allows(op.addr, need)) {
+      trap(load ? kLoadFault : kStoreFault, op.addr);
+      return true;
+    }
+    if (crosses && !pmp_allows(op.addr + 4, kPmpRead)) {
+      trap(load ? kLoadFault : kStoreFault, op.addr + 4);
+      return true;
+    }
+  }
+  reservation_.reset();
   memory_ = op;
   phase_ = Phase::Data;
   return false;
@@ -742,42 +918,39 @@ bool Hart::execute32(std::uint32_t insn, Cycle now) {
     }
     case 0x0F:  // FENCE and FENCE.I. Accesses complete in order, and decoded code follows memory.
       if (funct3 > 1) return illegal();
+      reservation_.reset();
       retire(next);
       return true;
     case 0x2F: {  // Atomics
       if (!has(kA) || funct3 != 2) return illegal();
       const std::uint32_t funct5 = insn >> 27;
       if (funct5 == 0x02) {  // LR.W
-        if (rs2 != 0) return illegal();
-        return start_memory({.kind = MemoryOp::Kind::LoadReserved, .rd = rd, .addr = a});
+        if (rs2 != 0 && !esp32c6()) return illegal();
+        return start_memory({.kind = MemoryOp::Kind::LoadReserved,
+                             .rd = rd,
+                             .addr = a,
+                             .atomic = Atomic::LoadReserved});
       }
       if (funct5 == 0x03) {  // SC.W
         if ((a & 3) != 0) {
           trap(kStoreMisaligned, a);
           return true;
         }
-        if (!reservation_ || *reservation_ != a) {
+        if (!reservation_ || *reservation_ != a ||
+            instruction_pc_ - reservation_pc_ > kReservationReach) {
           reservation_.reset();
           return done(rd, 1);
         }
-        return start_memory(
-            {.kind = MemoryOp::Kind::StoreConditional, .rd = rd, .addr = a, .store = b});
+        return start_memory({.kind = MemoryOp::Kind::StoreConditional,
+                             .rd = rd,
+                             .addr = a,
+                             .store = b,
+                             .atomic = Atomic::StoreConditional});
       }
-      switch (funct5) {
-        case 0x00:
-        case 0x01:
-        case 0x04:
-        case 0x08:
-        case 0x0C:
-        case 0x10:
-        case 0x14:
-        case 0x18:
-        case 0x1C:
-          return start_memory(
-              {.kind = MemoryOp::Kind::Atomic, .rd = rd, .addr = a, .store = b, .funct5 = funct5});
-        default:
-          return illegal();
-      }
+      const Atomic operation = atomic_operation(funct5);
+      if (operation == Atomic::None) return illegal();
+      return start_memory(
+          {.kind = MemoryOp::Kind::Atomic, .rd = rd, .addr = a, .store = b, .atomic = operation});
     }
     case 0x73:
       if (funct3 == 0) {
@@ -803,14 +976,21 @@ bool Hart::execute32(std::uint32_t insn, Cycle now) {
             // MPP becomes the least privileged mode there is.
             if (!esp32c6()) status |= kMpp;
             mstatus_ = status;
+            tcontrol_ = kMpte | ((tcontrol_ & kMpte) != 0 ? kMte : 0U);
             privilege_ = previous;
             retire(mepc_);
             return true;
           }
+          case 0x0020'0073:  // URET
+            if (!esp32c6()) return illegal();
+            mstatus_ = (mstatus_ & ~kUie) | kUpie | ((mstatus_ & kUpie) != 0 ? kUie : 0U);
+            privilege_ = Privilege::User;
+            retire(uepc_);
+            return true;
           case 0x1050'0073:  // WFI
             if (privilege_ == Privilege::User && (mstatus_ & kTw) != 0) return illegal();
             retire(next);
-            if (pending() == 0) phase_ = Phase::Asleep;
+            if (!wakes()) phase_ = Phase::Asleep;
             return phase_ != Phase::Asleep;
           default:
             return illegal();
@@ -920,12 +1100,28 @@ std::optional<std::uint32_t> Hart::read_csr(unsigned number, Cycle now) const {
         return 0U;  // medeleg: present, and always zero.
       case 0x303:
         return mideleg_;
+      case 0x000:
+        return mstatus_ & (kUie | kUpie);
+      case 0x004:
+        return uie_;
+      case 0x005:
+        return utvec_;
+      case 0x041:
+        return uepc_;
+      case 0x042:
+        return ucause_;
+      case 0x043:
+        return 0U;  // utval. There is no uscratch.
+      case 0x044:
+        return user_pending();
       case 0x7A0:
-        return 0U;  // tselect: one trigger.
+        return tselect_;
       case 0x7A1:
-        return kEspTdata1;
+        return triggers_[tselect_].control;
       case 0x7A2:
-        return tdata2_;
+        return triggers_[tselect_].address;
+      case 0x7A5:
+        return tcontrol_;
       case 0x7E0:
         return mpcer_;
       case 0x7E1:
@@ -937,6 +1133,8 @@ std::optional<std::uint32_t> Hart::read_csr(unsigned number, Cycle now) const {
     }
     if (number >= 0x3A0 && number <= 0x3A3) return pmpcfg_[number - 0x3A0];
     if (number >= 0x3B0 && number <= 0x3BF) return pmpaddr_[number - 0x3B0];
+    if (number >= 0x800 && number <= 0x805) return user_csrs_[number - 0x800];
+    if (number >= 0xBC0 && number <= 0xBDF) return pma_[number - 0xBC0];
     return std::nullopt;
   }
   switch (number) {
@@ -976,9 +1174,8 @@ bool Hart::write_csr(unsigned number, std::uint32_t value, Cycle now) {
     case 0x300:
       if (esp32c6()) {
         std::uint32_t status = (mstatus_ & ~kEspMstatusWritable) | (value & kEspMstatusWritable);
-        // MPP holds only modes that exist: user or machine.
-        const std::uint32_t mpp = value >> kMppShift & 3;
-        if (mpp != 0 && mpp != 3) status = (status & ~kMpp) | (mstatus_ & kMpp);
+        // MPP holds only modes that exist, user or machine: its low bit decides.
+        status = (status & ~kMpp) | ((value & 1U << kMppShift) != 0 ? kMpp : 0U);
         mstatus_ = status;
       } else {
         mstatus_ = (value & (kMie | kMpie)) | kMpp;
@@ -1016,11 +1213,39 @@ bool Hart::write_csr(unsigned number, std::uint32_t value, Cycle now) {
       case 0x303:
         mideleg_ = value;
         return true;
+      case 0x000:
+        mstatus_ = (mstatus_ & ~(kUie | kUpie)) | (value & (kUie | kUpie));
+        return true;
+      case 0x004:
+        uie_ = value;
+        return true;
+      case 0x005:
+        utvec_ = (value & 0xFFFF'FF00) | 1;
+        return true;
+      case 0x041:
+        uepc_ = value;
+        return true;
+      case 0x042:
+        ucause_ = value & 0x8000'001F;
+        return true;
+      case 0x043:
+      case 0x044:
+        return true;  // uip follows the interrupt inputs.
       case 0x7A0:
+        if (value < triggers_.size()) tselect_ = value;
+        return true;
       case 0x7A1:
-        return true;  // Triggers are not modelled.
+        triggers_[tselect_].control = kEspTdata1 | (value & kEspTdata1Writable);
+        triggers_armed_ = std::any_of(triggers_.begin(), triggers_.end(), [](const Trigger& t) {
+          return (t.control & (kTriggerLoad | kTriggerStore | kTriggerExecute)) != 0 &&
+                 (t.control & (kTriggerUser | kTriggerMachine)) != 0;
+        });
+        return true;
       case 0x7A2:
-        tdata2_ = value;
+        triggers_[tselect_].address = value;
+        return true;
+      case 0x7A5:
+        tcontrol_ = value & (kMte | kMpte);
         return true;
       case 0x7E0:
         fold_esp_counter(now);
@@ -1028,6 +1253,7 @@ bool Hart::write_csr(unsigned number, std::uint32_t value, Cycle now) {
         return true;
       case 0x7E1:
         fold_esp_counter(now);
+        if ((mpcmr_ & 1) == 0 && (value & 1) != 0) counting_from_ = retired_;
         mpcmr_ = value & kEspMpcmr;
         return true;
       case 0x7E2:
@@ -1038,11 +1264,24 @@ bool Hart::write_csr(unsigned number, std::uint32_t value, Cycle now) {
         break;
     }
     if (number >= 0x3A0 && number <= 0x3A3) {
-      pmpcfg_[number - 0x3A0] = value;
+      write_pmpcfg(number - 0x3A0, value);
       return true;
     }
     if (number >= 0x3B0 && number <= 0x3BF) {
-      pmpaddr_[number - 0x3B0] = value;
+      // A locked entry keeps its address, and the one before it if that is its start.
+      const unsigned index = number - 0x3B0;
+      const auto config = [this](unsigned i) { return pmpcfg_[i / 4] >> (8 * (i % 4)) & 0xFF; };
+      const bool starts_locked =
+          index + 1 < pmpaddr_.size() && (config(index + 1) & 0x98) == (kPmpLock | 1U << 3);
+      if ((config(index) & kPmpLock) == 0 && !starts_locked) pmpaddr_[index] = value;
+      return true;
+    }
+    if (number >= 0x800 && number <= 0x805) {
+      user_csrs_[number - 0x800] = value;
+      return true;
+    }
+    if (number >= 0xBC0 && number <= 0xBDF) {
+      pma_[number - 0xBC0] = value;
       return true;
     }
     return false;

@@ -37,8 +37,10 @@ Board::Board(const BoardSpec& spec, Options options)
                                                            .wait_states = m.wait_states,
                                                            .fill = m.fill,
                                                            .banks = m.banks});
-    system_.map_all(m.base, m.size, memory, 0, m.permissions);
-    for (const Addr alias : m.aliases) system_.map_all(alias, m.size, memory, 0, m.permissions);
+    const auto permissions =
+        static_cast<std::uint8_t>(m.permissions | (m.privileged_only ? kPrivilegedOnly : 0));
+    system_.map_all(m.base, m.size, memory, 0, permissions);
+    for (const Addr alias : m.aliases) system_.map_all(alias, m.size, memory, 0, permissions);
     named_.push_back({m.name, m.base, m.size, &memory});
   }
 
@@ -91,8 +93,12 @@ Board::Board(const BoardSpec& spec, Options options)
       made.peripheral->set_unmodelled(p.unmodelled.value_or(fallback), p.size);
       peripherals_.push_back(made.peripheral);
     }
-    system_.map_all(p.base, p.size, *made.device);
-    for (const Addr alias : p.aliases) system_.map_all(alias, p.size, *made.device);
+    const auto permissions =
+        static_cast<std::uint8_t>(kPermitAll | (p.privileged_only ? kPrivilegedOnly : 0));
+    system_.map_all(p.base, p.size, *made.device, 0, permissions);
+    for (const Addr alias : p.aliases) {
+      system_.map_all(alias, p.size, *made.device, 0, permissions);
+    }
     named_.push_back({p.name, p.base, p.size, made.device});
   }
 

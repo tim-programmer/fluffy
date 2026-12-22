@@ -376,6 +376,104 @@ TEST(RiscvDirectMemory, ReturnsToTheSystemAfterACallback) {
   EXPECT_LE(m.harts[0]->reg(6), 1U);
 }
 
+constexpr std::uint32_t atomic(std::uint32_t funct5, unsigned rd, unsigned addr, unsigned src) {
+  return funct5 << 27 | src << 20 | addr << 15 | 2 << 12 | rd << 7 | 0x2F;
+}
+
+// Two harts add to one word, 500 times each, through different addresses for it.
+TEST(RiscvAtomics, HartsShareACounter) {
+  constexpr std::uint32_t kMinusOne = 0xFFF2'8293;  // addi x5, x5, -1
+  const std::vector<std::uint32_t> amo{
+      atomic(0x00, 6, 1, 2),  // amoadd.w x6, x2, (x1)
+      kMinusOne,
+      0xFE02'9CE3,  // bnez x5, amo
+      0x0000'006F,
+  };
+  const std::vector<std::uint32_t> lr_sc{
+      atomic(0x02, 6, 1, 0),  // lr.w x6, (x1)
+      0x0023'0333,            // add x6, x6, x2
+      atomic(0x03, 7, 1, 6),  // sc.w x7, x6, (x1)
+      0xFE03'9AE3,            // bnez x7, lr
+      kMinusOne,
+      0xFE02'96E3,  // bnez x5, lr
+      0x0000'006F,
+  };
+  for (const auto& code : {amo, lr_sc}) {
+    for (const bool direct : {false, true}) {
+      Machine m({.extensions = kM | kA | kC, .harts = 2}, direct);
+      write_words(*m.ram, code);
+      write_words(*m.slow, code);
+      for (unsigned i = 0; i < 2; ++i) {
+        m.harts[i]->set_reg(1, (i == 0 ? kCode : kAlias) + 0x800);
+        m.harts[i]->set_reg(2, 1);
+        m.harts[i]->set_reg(5, 500);
+      }
+      m.system.run(60'000);
+      std::array<std::uint8_t, 4> word{};
+      ASSERT_TRUE(m.ram->debug_read(0x800, word));
+      EXPECT_EQ(word[0] | word[1] << 8, 1000) << code.size() << direct;
+      EXPECT_EQ(m.harts[0]->reg(5) + m.harts[1]->reg(5), 0U);
+    }
+  }
+}
+
+// A write by anyone else to the reserved word makes SC.W fail, however it gets there.
+TEST(RiscvAtomics, OtherWritesEndAReservation) {
+  for (const std::uint32_t offset : {0x800U, 0x803U, 0xC00U}) {
+    Machine m({.extensions = kM | kA | kC}, true);
+    write_words(*m.ram, {atomic(0x02, 6, 1, 0), 0x0000'0013, atomic(0x03, 7, 1, 2), 0x0000'006F});
+    Hart& hart = *m.harts[0];
+    hart.set_reg(1, kCode + 0x800);
+    hart.set_reg(7, 9);
+    hart.set_instruction_limit(2);
+    ASSERT_EQ(m.system.run(90), StopReason::Stopped);
+    const std::array<std::uint8_t, 1> byte{0x55};
+    ASSERT_TRUE(m.system.debug_write(PortId{0}, kAlias + offset, byte));
+    hart.resume();
+    m.system.run(90);
+    EXPECT_EQ(hart.reg(7), offset == 0xC00 ? 0U : 1U);
+  }
+}
+
+// User mode needs the PMP's leave for every access, however the hart would have made it.
+TEST(RiscvDirectMemory, KeepsToThePmp) {
+  Machine m({.extensions = kM | kA | kC, .profile = Profile::Esp32C6Hp}, true);
+  write_words(*m.ram, {0x3020'0073,    // mret, to the next instruction in user mode
+                       0x0000'A303,    // lw x6, 0(x1)
+                       0x0000'0073});  // ecall
+  for (const bool allowed : {false, true}) {
+    Hart& hart = *m.harts[0];
+    hart.reset(m.system.now());
+    hart.set_reg(1, kSlow);
+    ASSERT_TRUE(hart.set_csr(0x3B0, kSlow >> 2));             // One word of data.
+    ASSERT_TRUE(hart.set_csr(0x3B1, (kCode + 0x1000) >> 2));  // Execute only, below.
+    ASSERT_TRUE(hart.set_csr(0x3A0, 0x0C00 | (allowed ? 0x11 : 0)));
+    ASSERT_TRUE(hart.set_csr(0x341, kCode + 4));
+    ASSERT_TRUE(hart.set_csr(0x305, kHandler));
+    ASSERT_TRUE(hart.set_csr(0x300, 0));
+    hart.set_instruction_limit(allowed ? 3 : 2);
+    write_words(*m.handler, {0x0000'006F});
+    m.system.run(m.system.now() + 60);
+    ASSERT_TRUE(hart.last_trap().has_value());
+    EXPECT_EQ(hart.last_trap()->cause, allowed ? 8U : 5U);
+  }
+}
+
+// Nothing is read from a word that may not be written.
+TEST(RiscvAtomics, FaultWithoutReading) {
+  Machine m({.extensions = kM | kA | kC}, true);
+  m.system.protect_all(kDevice, 0x100, kPermitRead);
+  write_words(*m.ram, {atomic(0x00, 6, 1, 2)});
+  write_words(*m.handler, {0x0000'006F});
+  Hart& hart = *m.harts[0];
+  hart.set_reg(1, kDevice);
+  ASSERT_TRUE(hart.set_csr(0x305, kHandler));
+  m.system.run(20);
+  ASSERT_TRUE(hart.last_trap().has_value());
+  EXPECT_EQ(hart.last_trap()->cause, 7U);
+  EXPECT_TRUE(m.device->log.empty());
+}
+
 INSTANTIATE_TEST_SUITE_P(Seeds, RiscvDirect,
                          testing::Combine(testing::Range(0, 5), testing::Range(1U, 9U)),
                          [](const testing::TestParamInfo<Case>& test) {

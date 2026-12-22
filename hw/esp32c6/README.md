@@ -1,7 +1,8 @@
 # ESP32-C6 HP CPU probes
 
-Five RAM images for the ESP32-C6's high-performance RISC-V CPU: a CPU probe, described
-first, and probes of the [interrupt controller](#interrupts), the [CLINT](#clint), the [system timer](#system-timer)
+Seven RAM images for the ESP32-C6's high-performance RISC-V CPU: a CPU probe, described
+first, and probes of [atomic instructions](#atomics), [user mode, the PMP and triggers](#privilege),
+the [interrupt controller](#interrupts), the [CLINT](#clint), the [system timer](#system-timer)
 and [UART0](#uart0). Each runs on the chip over its built-in
 USB-Serial/JTAG, and on Fluffy's RV32 hart in a test that compares the two. The CPU probe's
 is `Esp32C6.ProbeMatchesTheChip`. Both sides run the same ELF, kept as
@@ -81,8 +82,60 @@ These are what the hart's `Esp32C6Hp` profile reproduces:
 - `dcsr` traps outside debug mode.
 - `tdata1` reads `0x23E00000`.
 
-Not yet measured: cycle timing, atomic instructions, the PMP and user mode beyond
-`MRET`.
+Not yet measured: cycle timing.
+
+## Atomics
+
+`atomic.c` is the atomics probe. `Esp32C6.AtomicsProbeMatchesTheChip` runs
+[esp32c6-atomic.elf](../captures/esp32c6-atomic.elf) and compares all 378 pairs with
+[esp32c6-atomic.txt](../captures/esp32c6-atomic.txt), which two captures in a row gave. Build and
+capture it as above, with `atomic` as `build.sh`'s last argument. On revision v0.1:
+
+- The nine AMOs work as the standard says, in SRAM and also on the registers tried, of the
+  system timer, INTPRI and the CLINT.
+- `SC.W` succeeds only at the address of the last `LR.W`, and only if it starts within 68 bytes
+  after it: 16 full-size instructions between them, or 32 compressed ones.
+- Any load, store or atomic access in between ends the reservation, wherever it is. So do `FENCE`, `FENCE.I`, a
+  trap, a jump or taken branch back, and an `SC.W` that fails. CSR instructions, multiplication, division
+  and branches forward do not.
+- A misaligned address traps with `mcause` 6, a misaligned store, also for `LR.W`.
+- `LR.W` with a second source register, which is reserved, runs as `LR.W`.
+
+Nothing here writes memory from outside the CPU during a reservation.
+
+## Privilege
+
+`priv.S` and `priv.c` probe user mode, the PMP, user interrupts, triggers and the performance
+counter's events. `Esp32C6.PrivilegeProbeMatchesTheChip` runs
+[esp32c6-priv.elf](../captures/esp32c6-priv.elf) and compares it with
+[esp32c6-priv.txt](../captures/esp32c6-priv.txt), 916 pairs that three captures in a row gave. Build and
+capture it with `priv`. The test lists the 13 that Fluffy does not match, and why. On revision v0.1:
+
+**PMP.** 16 entries, as the standard says, with a grain of four bytes. User mode is refused where
+no entry matches. AMOs need both read and write, and fault as stores. Write without read is
+allowed. A misaligned access that crosses a word is checked word by word, with the second word's
+`mtval` four more than the address, and the second word of a store needs *read* permission, not
+write.
+
+**User mode.** `WFI` is illegal while `mstatus.TW` is set, as it is from reset. Writing `mstatus.MPP`
+keeps its low bit in both. After reset user mode cannot reach the system timer, INTPRI, the matrix
+or LP SRAM: reads give zero and writes do nothing, with no fault. It can reach the CLINT, the block at
+`0x20001000` and the ROM.
+
+**User interrupts.** `ustatus`, `uie`, `utvec`, `uepc`, `ucause`, `utval` (always zero) and `uip`
+exist, but not `uscratch`. A line that `mideleg` delegates and `uie` enables interrupts user mode
+only, if `ustatus.UIE` is set, and goes to `utvec` plus four times the line. `mie` has no part in
+it. `URET` returns.
+
+**Triggers.** Four, of type 2, for an address or a range, on loads, stores and execution, in either
+mode. In machine mode they work only while `tcontrol.MTE` is set, which a trap clears and `MRET`
+restores from `MPTE`. The exception is a breakpoint, before the instruction acts. `mtval` has the
+access's address, or the instruction for execution, and `tdata1` bit 20 is set.
+
+**`mpccr` events**, by bit of `mpcer`: 0 cycles, 1 instructions, 2 waits for a load's result, 4 idle
+cycles, 5 loads, 6 stores, 7 jumps, 8 branches, 9 branches taken, 10 compressed instructions, 12
+mispredicted branches. The rest counted nothing here. A misaligned access counts once for each word.
+Jumps and compressed instructions miss the first instruction after the counter is turned on.
 
 ## Interrupts
 

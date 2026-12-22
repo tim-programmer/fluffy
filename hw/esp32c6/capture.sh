@@ -21,6 +21,7 @@ cat > "$tcl" <<TCL
 init
 reset halt
 riscv set_ebreakm off
+riscv set_ebreaku off
 load_image $elf
 verify_image $elf
 resume $entry
