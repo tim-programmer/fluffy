@@ -112,12 +112,13 @@ Core-control peripherals, `[[core]]` tables and Arm keys are errors.
 [core]
 type = "riscv32"
 profile = "generic"    # Or "esp32-c6-hp", the ESP32-C6's HP CPU, whose extensions are fixed.
-extensions = ["m", "c", "zicsr", "zifencei"]  # Generic only: "m", "a" and "c". Default m and c.
+extensions = ["m", "c", "zicsr", "zifencei"]  # Generic only: "m", "a", "c", "xfluffy". Default m and c.
 boot = "reset-pc"      # Or "elf-entry" (the default): start at the ELF's entry address.
 reset-pc = 0x8000_0000 # Only with boot = "reset-pc".
 ```
 
-`zicsr` and `zifencei` may be listed, but are always there. A generic hart runs in machine
+`zicsr` and `zifencei` may be listed, but are always there. `xfluffy` is a sample of a vendor
+extension, with one instruction that rotates: see `src/core/riscv/vendor.hpp`. A generic hart runs in machine
 mode only, and traps on misaligned accesses. [boards/riscv32.toml](../boards/riscv32.toml) is
 a generic hart with RAM and a UART, and [boards/esp32c6.toml](../boards/esp32c6.toml) the
 ESP32-C6's CPU, SRAM, interrupt controller, CLINT, system timer, UART0 and clock registers. `fluffy run --board` loads a RISC-V ELF on either. Firmware can print

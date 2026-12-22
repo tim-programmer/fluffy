@@ -115,6 +115,8 @@ std::string set_extensions(Config& config, const std::vector<std::string>& names
     return "only the generic profile takes a list of extensions";
   }
   std::uint32_t extensions = 0;
+  std::array<const VendorExtension*, 4> vendor{};
+  std::size_t vendors = 0;
   for (auto name = names.begin(); name != names.end(); ++name) {
     if (std::find(names.begin(), name, *name) != name) {
       return "extension " + *name + " is listed twice";
@@ -125,17 +127,22 @@ std::string set_extensions(Config& config, const std::vector<std::string>& names
       extensions |= kA;
     } else if (*name == "c") {
       extensions |= kC;
+    } else if (const VendorExtension* found = vendor_extension(*name); found != nullptr) {
+      if (vendors == vendor.size()) return "too many vendor extensions";
+      vendor[vendors++] = found;
     } else if (*name != "zicsr" && *name != "zifencei") {
       // Zicsr and Zifencei are always there: firmware needs them to set up its traps.
       return "unknown extension '" + *name + "'";
     }
   }
   config.extensions = extensions;
+  config.vendor = vendor;
   return {};
 }
 
 std::string_view validate(const Config& config) noexcept {
   if ((config.extensions & ~kKnownExtensions) != 0) return "unknown extension";
+  if (const auto problem = validate(config.vendor); !problem.empty()) return problem;
   if (config.profile == Profile::Esp32C6Hp && config.extensions != (kM | kA | kC)) {
     return "the ESP32-C6 HP CPU is RV32IMAC: its extensions cannot be changed";
   }
@@ -707,6 +714,28 @@ void Hart::trap(std::uint32_t cause, std::uint32_t value) {
   length_ = 0;
 }
 
+bool Hart::vendor_instruction() {
+  for (const VendorExtension* extension : config_.vendor) {
+    if (extension == nullptr) continue;
+    for (const VendorInstruction& instruction : extension->instructions) {
+      if ((instruction_ & instruction.mask) != instruction.match) continue;
+      const auto result = instruction.execute({.bits = instruction_,
+                                               .rs1 = x_[instruction_ >> 15 & 31],
+                                               .rs2 = x_[instruction_ >> 20 & 31]});
+      if (!result) return false;
+      set_reg(instruction_ >> 7 & 31, *result);
+      if (timing_.pipeline) {
+        extra_ += instruction.extra_cycles;
+      } else {
+        at_ += instruction.extra_cycles;
+      }
+      retire(instruction_pc_ + 4);
+      return true;
+    }
+  }
+  return false;
+}
+
 Cycle Hart::begin_instruction(Cycle now) {
   op_ = decode(instruction_, config_.extensions);
   extra_ = 0;
@@ -1088,7 +1117,8 @@ bool Hart::execute32(std::uint32_t insn, Cycle now) {
       if (funct3 == 4) return illegal();
       return csr_instruction(insn, now);
     default:
-      return illegal();
+      // Compressed instructions never expand to these.
+      return vendor_instruction() || illegal();
   }
 }
 
@@ -1159,7 +1189,9 @@ std::optional<std::uint32_t> Hart::read_csr(unsigned number, Cycle now) const {
     case 0x300:
       return mstatus_;
     case 0x301:
-      return esp32c6() ? kEspMisa : 0x4000'0000U | 1U << ('I' - 'A') | config_.extensions;
+      return esp32c6() ? kEspMisa
+                       : 0x4000'0000U | 1U << ('I' - 'A') | config_.extensions |
+                             (config_.vendor[0] != nullptr ? 1U << ('X' - 'A') : 0U);
     case 0x304:
       return mie_;
     case 0x305:

@@ -56,14 +56,17 @@ struct Shape {
   Profile profile = Profile::Generic;
   unsigned harts = 1;
   std::size_t banks = 1;
+  bool vendor = false;  // With kXfluffy.
 };
 
 struct Machine {
   Machine(const Shape& setup, bool direct) : tick([this] { toggle(); }) {
     for (unsigned i = 0; i < setup.harts; ++i) {
-      harts.push_back(std::make_unique<Hart>(Config{.profile = setup.profile,
-                                                    .extensions = setup.extensions,
-                                                    .reset_pc = i == 0 ? kCode : kSlow}));
+      harts.push_back(
+          std::make_unique<Hart>(Config{.profile = setup.profile,
+                                        .extensions = setup.extensions,
+                                        .reset_pc = i == 0 ? kCode : kSlow,
+                                        .vendor = {setup.vendor ? &kXfluffy : nullptr}}));
       const PortId port = system.add_master(*harts.back());
       harts.back()->connect({.wake = [this, port] { system.wake(port); }});
     }
@@ -111,6 +114,7 @@ class Programs {
 
   std::uint32_t word() {
     const std::uint32_t f3 = below(8);
+    if (setup_.vendor && below(12) == 0) return reg() << 20 | reg() << 15 | rd() << 7 | 0x0B;
     switch (below(24)) {
       case 0:
         return below(1 << 20) << 12 | rd() << 7 | 0x37;
@@ -197,12 +201,14 @@ class Programs {
 };
 
 using Case = std::tuple<int, unsigned>;
-constexpr std::array<Shape, 5> kSetups{{
+constexpr std::array<Shape, 7> kSetups{{
     {},
     {.extensions = kM},
     {.extensions = kM | kA | kC, .profile = Profile::Esp32C6Hp},
     {.extensions = kM | kA | kC, .harts = 2, .banks = 4},
     {.extensions = kC, .harts = 2},
+    {.vendor = true},
+    {.extensions = kM | kA | kC, .profile = Profile::Esp32C6Hp, .vendor = true},
 }};
 
 class RiscvDirect : public testing::TestWithParam<Case> {};
@@ -475,7 +481,7 @@ TEST(RiscvAtomics, FaultWithoutReading) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Seeds, RiscvDirect,
-                         testing::Combine(testing::Range(0, 5), testing::Range(1U, 9U)),
+                         testing::Combine(testing::Range(0, 7), testing::Range(1U, 9U)),
                          [](const testing::TestParamInfo<Case>& test) {
                            return "setup" + std::to_string(std::get<0>(test.param)) + "_seed" +
                                   std::to_string(std::get<1>(test.param));

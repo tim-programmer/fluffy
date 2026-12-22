@@ -24,7 +24,7 @@ Last updated: 2026-12-22
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
 | M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. Mixed benchmark now reproducible on silicon and in Fluffy. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
-| M15 RISC-V and the ESP32-C6 | Started. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing). Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
+| M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | In progress. The experimental x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4 and M33 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation). |
 
 ## Cortex-M4 dynamic translation
@@ -312,6 +312,16 @@ the direct path use it, and `tests/riscv_direct_test.cpp` compares them. Its fet
 `ahead`, since the chip has a separate bus for them: they take only wait states and leave the
 memory free. [Timing](../hw/esp32c6/README.md#timing) has the costs and the comparison with the chip:
 0 to 5% too few cycles in pieces of real code.
+
+A vendor extension (`src/core/riscv/vendor.hpp`) is a table of instructions in the four opcodes that
+the standard leaves to vendors, each a mask, a match, a cycle cost and a function of two registers
+that gives a third. `Config::vendor` lists those a hart has. The hart looks there for what its own
+decoder does not know, on the bus path, and rejects two with the same encoding when it is built.
+The sample `xfluffy` rotates a register. An extension cannot yet reach memory or CSRs, and only C++
+hosts can add one of their own.
+
+`tests/firmware/riscv/portable.c` is one program built for the ESP32-C6, for a generic hart without
+atomics and for one with `xfluffy`. Each checks that what its hart lacks traps.
 
 `parse_elf` takes the machine to expect, Arm unless told otherwise, and rejects RISC-V files
 that need a floating-point or RV32E ABI.
@@ -747,8 +757,8 @@ For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 - The C interface's code hook does not give the instruction's width.
 - A C client starts a hart at an ELF's entry with the function `fluffy_set_reset_pc`, not with an
   option of `fluffy_open`, as it has to open the system before it can load the ELF.
-- Instructions are decoded by a switch, not by tables built from extension descriptors, so
-  there is no vendor extension yet.
+- Standard instructions are decoded by a switch, not by tables built from extension descriptors.
+  Only vendor extensions are tables.
 - A reservation covers a 1 KiB page for writes by others, not one word. Direct writable windows
   need no restriction for it.
 

@@ -126,8 +126,9 @@ typedef struct fluffy_riscv_options {
   uint32_t size;
   /* "generic", for machine mode with the standard CSRs, or "esp32-c6-hp". Null means generic. */
   const char* profile;
-  /* What the hart has beyond RV32I: `extension_count` names from "m", "a", "c", "zicsr" and
-   * "zifencei", for the generic profile only. The last two are always there. Null means the
+  /* What the hart has beyond RV32I: `extension_count` names from "m", "a", "c", "zicsr",
+   * "zifencei" and "xfluffy", a sample vendor extension, for the generic profile only. Zicsr and
+   * Zifencei are always there. Null means the
    * profile's own: M and C for generic. For RV32I alone, point to any array and give a count
    * of 0. */
   const char* const* extensions;

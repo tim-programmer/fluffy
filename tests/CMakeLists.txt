@@ -554,6 +554,23 @@ if(RISCV_GCC)
     0x80000000 0x80100000)
   add_riscv_suite_firmware(riscv_esp32c6_test ${rv32}/esp32c6.c rv32imac_zicsr
     0x40800000 0x40880000)
+  # One firmware for an ESP32-C6, for a generic hart without atomics, and for one with a sample
+  # vendor extension. It checks that what the hart lacks traps.
+  file(READ ${PROJECT_SOURCE_DIR}/boards/riscv32.toml board)
+  string(REPLACE "\"zifencei\"]" "\"zifencei\", \"xfluffy\"]" board "${board}")
+  file(CONFIGURE OUTPUT riscv32_xfluffy.toml CONTENT "${board}" @ONLY)
+  add_riscv_suite_firmware(portable_esp32c6 ${rv32}/portable.c rv32imac_zicsr
+    0x40800000 0x40880000 -DXFLUFFY=0)
+  add_riscv_suite_firmware(portable_riscv32 ${rv32}/portable.c rv32imc_zicsr
+    0x80000000 0x80100000 -DXFLUFFY=0)
+  add_riscv_suite_firmware(portable_xfluffy ${rv32}/portable.c rv32imc_zicsr
+    0x80000000 0x80100000 -DXFLUFFY=1)
+  add_test(NAME riscv_portable_esp32c6 COMMAND fluffy run
+    --board ${PROJECT_SOURCE_DIR}/boards/esp32c6.toml ${CMAKE_CURRENT_BINARY_DIR}/portable_esp32c6.elf)
+  add_test(NAME riscv_portable_riscv32 COMMAND fluffy run
+    --board ${PROJECT_SOURCE_DIR}/boards/riscv32.toml ${CMAKE_CURRENT_BINARY_DIR}/portable_riscv32.elf)
+  add_test(NAME riscv_portable_xfluffy COMMAND fluffy run
+    --board riscv32_xfluffy.toml ${CMAKE_CURRENT_BINARY_DIR}/portable_xfluffy.elf)
   # Also a benchmark: bench/measure.py --rv32.
   add_riscv_suite_firmware(mixed_rv32 ${rv32}/mixed.c rv32imc_zicsr 0x80000000 0x80100000
     -O2 -fno-tree-loop-distribute-patterns -I${rv32}/include)

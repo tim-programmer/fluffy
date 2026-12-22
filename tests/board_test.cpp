@@ -692,6 +692,11 @@ TEST(RiscvBoard, ReadsRv32Cores) {
   EXPECT_EQ(plain.riscv->config.extensions, riscv::kM | riscv::kC);
   EXPECT_EQ(parse_board("[core]\ntype = \"riscv32\"\nextensions = []\n").riscv->config.extensions,
             0U);
+  EXPECT_EQ(plain.riscv->config.vendor[0], nullptr);
+  const BoardSpec vendor =
+      parse_board("[core]\ntype = \"riscv32\"\nextensions = [\"c\", \"xfluffy\"]\n");
+  EXPECT_EQ(vendor.riscv->config.extensions, riscv::kC);
+  EXPECT_EQ(vendor.riscv->config.vendor[0], &riscv::kXfluffy);
 }
 
 TEST(RiscvBoard, RejectsWhatAnRv32CoreCannotHave) {

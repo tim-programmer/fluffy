@@ -249,6 +249,8 @@ class Hart final : public Master {
   BusRequest next_request() const;
   void finish_memory();
   bool jump(Addr target, unsigned rd);
+  // Runs the instruction if it is one of the vendors'.
+  bool vendor_instruction();
   bool csr_instruction(std::uint32_t insn, Cycle now);
   [[nodiscard]] std::optional<std::uint32_t> read_csr(unsigned number, Cycle now) const;
   bool write_csr(unsigned number, std::uint32_t value, Cycle now);

@@ -608,6 +608,62 @@ TEST(RiscvHart, RejectsBadConfigurations) {
   EXPECT_NO_THROW(Hart({.extensions = kC, .reset_pc = 2}));
 }
 
+constexpr std::uint32_t rot(unsigned rd, unsigned a, unsigned b) { return r(0, b, a, 0, rd, 0x0B); }
+
+TEST(RiscvVendor, AddsAnInstruction) {
+  const auto code = {lui(1, 0x12345), addi(1, 1, 0x678), addi(2, 0, 36),
+                     rot(3, 1, 2),    rot(0, 1, 2),      kWfi};
+  Machine with({.reset_pc = kRam, .vendor = {&kXfluffy}});
+  with.run(code);
+  EXPECT_FALSE(with.hart.last_trap().has_value());
+  EXPECT_EQ(with.hart.reg(3), 0x8123'4567U);
+  EXPECT_EQ(with.hart.reg(0), 0U);
+  EXPECT_EQ(with.hart.instructions(), 6U);
+  EXPECT_EQ(*with.hart.csr(0x301), 0x4080'1104U);
+
+  // Each takes a cycle more than an ADD in its place.
+  Machine adds;
+  adds.run({lui(1, 0x12345), addi(1, 1, 0x678), addi(2, 0, 36), add(3, 1, 2), add(0, 1, 2),
+            csrr(4, 0xB00), kWfi});
+  Machine timed({.reset_pc = kRam, .vendor = {&kXfluffy}});
+  timed.run({lui(1, 0x12345), addi(1, 1, 0x678), addi(2, 0, 36), rot(3, 1, 2), rot(0, 1, 2),
+             csrr(4, 0xB00), kWfi});
+  EXPECT_EQ(timed.hart.reg(4), adds.hart.reg(4) + 2);
+
+  // Without the extension, the first traps, as does an encoding beside it that it leaves alone.
+  for (const bool enabled : {false, true}) {
+    Config config{.reset_pc = kRam};
+    if (enabled) config.vendor[0] = &kXfluffy;
+    Machine m(config);
+    m.load(kVector, {kWfi});
+    m.load(kRam, {lui(1, kVector >> 12), csrw(0x305, 1), addi(3, 0, 7),
+                  rot(3, 1, 2) | (enabled ? 1U << 12 : 0U)});
+    m.system.run(1000);
+    ASSERT_TRUE(m.hart.last_trap().has_value());
+    EXPECT_EQ(m.hart.last_trap()->cause, 2U);
+    EXPECT_EQ(m.hart.last_trap()->pc, kRam + 12);
+    EXPECT_EQ(m.hart.reg(3), 7U);
+  }
+}
+
+TEST(RiscvVendor, RejectsWhatCannotWork) {
+  VendorInstruction instruction = kXfluffy.instructions[0];
+  const VendorExtension other{.name = "xother", .instructions = {&instruction, 1}};
+  EXPECT_THROW(Hart({.vendor = {&kXfluffy, &other}}), std::invalid_argument);  // The same encoding.
+  EXPECT_THROW(Hart({.vendor = {&other, nullptr, &kXfluffy}}), std::invalid_argument);
+  EXPECT_NO_THROW(Hart({.vendor = {&other}}));
+  instruction.match |= 1U << 12;
+  EXPECT_NO_THROW(Hart({.vendor = {&kXfluffy, &other}}));
+  instruction.match = 0x33;  // A standard opcode.
+  EXPECT_THROW(Hart({.vendor = {&other}}), std::invalid_argument);
+  instruction = kXfluffy.instructions[0];
+  instruction.mask = 0x7000;
+  EXPECT_THROW(Hart({.vendor = {&other}}), std::invalid_argument);
+  instruction = kXfluffy.instructions[0];
+  instruction.execute = nullptr;
+  EXPECT_THROW(Hart({.vendor = {&other}}), std::invalid_argument);
+}
+
 std::vector<std::uint8_t> read_file(const std::string& path) {
   std::ifstream stream(path, std::ios::binary);
   return {std::istreambuf_iterator<char>(stream), {}};

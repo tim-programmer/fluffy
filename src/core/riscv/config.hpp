@@ -2,6 +2,7 @@
 // Options for an RV32 hart. See docs/DESIGN-RISCV.md.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include "core/bus.hpp"
+#include "core/riscv/vendor.hpp"
 
 namespace fluffy::riscv {
 
@@ -35,6 +37,8 @@ struct Config {
   Profile profile = Profile::Generic;
   std::uint32_t extensions = kM | kC;
   Addr reset_pc = 0;
+  // Vendors' extensions, in any order, each of which must outlive the hart. Null for none.
+  std::array<const VendorExtension*, 4> vendor{};
 };
 
 // The ESP32-C6 HP CPU's configuration.
