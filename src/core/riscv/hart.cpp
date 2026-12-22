@@ -6,6 +6,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace fluffy::riscv {
 namespace {
@@ -182,6 +183,36 @@ std::uint32_t amo(std::uint32_t funct5, std::uint32_t old, std::uint32_t operand
 
 }  // namespace
 
+std::optional<Config> profile_named(std::string_view name) {
+  if (name == "generic") return Config{};
+  if (name == "esp32-c6-hp") return esp32c6_hp();
+  return std::nullopt;
+}
+
+std::string set_extensions(Config& config, const std::vector<std::string>& names) {
+  if (config.profile != Profile::Generic) {
+    return "only the generic profile takes a list of extensions";
+  }
+  std::uint32_t extensions = 0;
+  for (auto name = names.begin(); name != names.end(); ++name) {
+    if (std::find(names.begin(), name, *name) != name) {
+      return "extension " + *name + " is listed twice";
+    }
+    if (*name == "m") {
+      extensions |= kM;
+    } else if (*name == "a") {
+      extensions |= kA;
+    } else if (*name == "c") {
+      extensions |= kC;
+    } else if (*name != "zicsr" && *name != "zifencei") {
+      // Zicsr and Zifencei are always there: firmware needs them to set up its traps.
+      return "unknown extension '" + *name + "'";
+    }
+  }
+  config.extensions = extensions;
+  return {};
+}
+
 std::string_view validate(const Config& config) noexcept {
   if ((config.extensions & ~kKnownExtensions) != 0) return "unknown extension";
   if (config.profile == Profile::Esp32C6Hp && config.extensions != (kM | kA | kC)) {
@@ -205,10 +236,15 @@ void Hart::reset(Cycle at) {
   pc_ = instruction_pc_ = config_.reset_pc;
   privilege_ = Privilege::Machine;
   phase_ = Phase::Boundary;
+  instruction_ = 0;  // Reset may come part-way through an instruction.
+  length_ = 0;
   at_ = reset_at_ = now_ = at;
-  resuming_ = false;
   reservation_.reset();
   retired_ = 0;
+  hooks_ran_ = stop_next_ = stepping_ = discard_fetch_ = false;
+  resume_at_.reset();
+  halt_reason_ = HaltReason::None;
+  stop_reason_ = HaltReason::Requested;
   last_trap_.reset();
   mstatus_ = esp32c6() ? kEspMstatusReset : kMpp;
   mie_ = 0;  // mip follows the interrupt inputs, which keep their levels.
@@ -241,6 +277,137 @@ void Hart::add_breakpoint(Addr addr) {
 
 void Hart::remove_breakpoint(Addr addr) { std::erase(breakpoints_, addr); }
 
+void Hart::add_watchpoint(Addr addr, std::uint32_t size, Watch kind) {
+  watchpoints_.push_back({addr, size, kind});
+}
+
+void Hart::remove_watchpoint(Addr addr, std::uint32_t size, Watch kind) {
+  const auto found =
+      std::find(watchpoints_.begin(), watchpoints_.end(), Watchpoint{addr, size, kind});
+  if (found != watchpoints_.end()) watchpoints_.erase(found);
+}
+
+void Hart::watch(Addr addr, std::uint32_t size, bool write) {
+  const Watch kind = write ? Watch::Write : Watch::Read;
+  for (const Watchpoint& w : watchpoints_) {
+    const bool overlaps =
+        addr < std::uint64_t{w.addr} + w.size && w.addr < std::uint64_t{addr} + size;
+    if (!overlaps || (static_cast<unsigned>(w.kind) & static_cast<unsigned>(kind)) == 0) continue;
+    stop_next_ = true;
+    stop_reason_ = HaltReason::Watchpoint;
+    watched_address_ = std::max(addr, w.addr);
+    watched_kind_ = w.kind;
+    return;
+  }
+}
+
+void Hart::resume(bool only_after_breakpoint) {
+  resume_at_.reset();
+  if (!only_after_breakpoint || halt_reason_ == HaltReason::Breakpoint) resume_at_ = pc_;
+  halt_reason_ = HaltReason::None;
+  stop_reason_ = HaltReason::Requested;
+  stop_next_ = stepping_ = false;
+}
+
+void Hart::set_instruction_limit(std::uint64_t total) {
+  limit_left_ = total == kNever ? kNever : total > retired_ ? total - retired_ : 0;
+  if (limit_left_ == 0) {
+    limit_left_ = kNever;
+    stop_next_ = true;
+    stop_reason_ = HaltReason::InstructionLimit;
+  }
+}
+
+void Hart::set_pc(Addr pc) {
+  pc_ = pc;
+  resume_at_.reset();
+  hooks_ran_ = false;
+  switch (phase_) {
+    case Phase::Asleep:  // It wakes to run from there.
+      phase_ = Phase::Boundary;
+      hooks_.wake();
+      break;
+    case Phase::Waiting:
+      discard_fetch_ = length_ == 0;
+      break;
+    case Phase::FetchHigh:
+    case Phase::Execute:
+      phase_ = Phase::Boundary;
+      instruction_ = 0;
+      length_ = 0;
+      break;
+    case Phase::Boundary:
+    case Phase::Data:
+      break;
+  }
+}
+
+std::uint64_t Hart::add_code_hook(Addr begin, std::uint64_t end, CodeHook hook) {
+  code_hooks_.push_back({next_code_hook_, begin, end, std::move(hook)});
+  return next_code_hook_++;
+}
+
+void Hart::remove_code_hook(std::uint64_t id) {
+  const auto found = std::find_if(code_hooks_.begin(), code_hooks_.end(),
+                                  [&](const HookRange& h) { return h.id == id; });
+  if (found == code_hooks_.end()) return;
+  if (calling_code_hooks_ == 0) {
+    code_hooks_.erase(found);
+  } else {
+    found->end = found->begin;
+  }
+}
+
+bool Hart::run_code_hooks() {
+  const Addr at = pc_;
+  hooks_ran_ = true;
+  struct Guard {
+    Hart& self;
+    ~Guard() {
+      if (--self.calling_code_hooks_ == 0) {
+        std::erase_if(self.code_hooks_, [](const HookRange& h) { return h.end <= h.begin; });
+      }
+    }
+  };
+  ++calling_code_hooks_;
+  const Guard guard{*this};
+  // Hooks added by a hook wait for the next instruction.
+  const std::size_t count = code_hooks_.size();
+  for (std::size_t i = 0; i < count && pc_ == at; ++i) {
+    const HookRange& hook = code_hooks_[i];
+    if (at >= hook.begin && at < hook.end) hook.call(at);
+  }
+  return pc_ == at;
+}
+
+void Hart::end_instruction(bool counts) {
+  hooks_ran_ = false;
+  resume_at_.reset();
+  if (stepping_) stop_next_ = true;
+  if (counts && limit_left_ != kNever && --limit_left_ == 0) {
+    limit_left_ = kNever;
+    stop_next_ = true;
+    stop_reason_ = HaltReason::InstructionLimit;
+  }
+}
+
+bool Hart::at_breakpoint() const {
+  return !breakpoints_.empty() && resume_at_ != pc_ &&
+         std::find(breakpoints_.begin(), breakpoints_.end(), pc_) != breakpoints_.end();
+}
+
+Action Hart::stop_at_breakpoint(Cycle now) {
+  stepping_ = false;
+  halt_reason_ = HaltReason::Breakpoint;
+  return Action::halt(now);
+}
+
+Action Hart::stop(Cycle now) {
+  stop_next_ = stepping_ = false;
+  halt_reason_ = std::exchange(stop_reason_, HaltReason::Requested);
+  return Action::halt(now);
+}
+
 Action Hart::advance(Cycle now, Cycle horizon) {
   now_ = now;
   if (at_ < now) at_ = now;
@@ -249,17 +416,15 @@ Action Hart::advance(Cycle now, Cycle horizon) {
     if (at_ > now) return Action::yield(at_);
     switch (phase_) {
       case Phase::Asleep:
+        if (stop_next_) return stop(now);
         if (pending() == 0) return Action::sleep(now);
         phase_ = Phase::Boundary;
         break;
       case Phase::Boundary: {
+        if (stop_next_) return stop(now);
         if (take_interrupt()) break;
-        if (!resuming_ &&
-            std::find(breakpoints_.begin(), breakpoints_.end(), pc_) != breakpoints_.end()) {
-          resuming_ = true;
-          return Action::halt(now);
-        }
-        resuming_ = false;
+        if (!code_hooks_.empty() && !hooks_ran_ && !run_code_hooks()) break;
+        if (at_breakpoint()) return stop_at_breakpoint(now);
         instruction_pc_ = pc_;
         phase_ = Phase::Waiting;
         const bool compressed = has(kC);
@@ -275,8 +440,10 @@ Action Hart::advance(Cycle now, Cycle horizon) {
                                     .instruction = true,
                                     .privileged = privilege_ == Privilege::Machine});
       case Phase::Execute:
+        // One may have been added since the fetch, if a run ended during it.
+        if (at_breakpoint()) return stop_at_breakpoint(now);
         if (!execute(now)) {
-          if (phase_ == Phase::Asleep) return Action::sleep(now);
+          if (phase_ == Phase::Asleep) break;
           phase_ = Phase::Waiting;
           return Action::access(now, next_request());
         }
@@ -293,6 +460,12 @@ Action Hart::advance(Cycle now, Cycle horizon) {
 
 void Hart::complete(const BusResult& result) {
   at_ = result.done;
+  if (discard_fetch_) {  // The PC has changed since.
+    discard_fetch_ = false;
+    instruction_ = 0;
+    phase_ = Phase::Boundary;
+    return;
+  }
   if (length_ == 0) {  // Fetching: the low half is in instruction_ once it has arrived.
     if (result.fault) {
       trap(kFetchFault, pc_ + (instruction_ != 0 ? 2U : 0U));
@@ -418,6 +591,16 @@ bool Hart::take_interrupt() {
 
 void Hart::trap(std::uint32_t cause, std::uint32_t value) {
   const Addr epc = instruction_pc_;
+  if (trap_hook_) {
+    struct Guard {
+      bool& flag;
+      ~Guard() { flag = false; }
+    };
+    in_trap_hook_ = true;
+    const Guard guard{in_trap_hook_};
+    trap_hook_(Trap{cause, epc, value}, at_);
+  }
+  end_instruction((cause & kInterruptBit) == 0);
   last_trap_ = Trap{cause, epc, value};
   mepc_ = epc & (has(kC) ? ~1U : ~3U);
   mcause_ = cause;
@@ -436,6 +619,7 @@ void Hart::trap(std::uint32_t cause, std::uint32_t value) {
 
 void Hart::retire(Addr next) {
   ++retired_;
+  end_instruction(true);
   pc_ = next;
   phase_ = Phase::Boundary;
   instruction_ = 0;
@@ -476,6 +660,11 @@ bool Hart::start_memory(const MemoryOp& op) {
       trap(load ? kLoadMisaligned : kStoreMisaligned, op.addr);
       return true;
     }
+  }
+  if (!watchpoints_.empty()) {
+    if (op.kind != Kind::Store && op.kind != Kind::StoreConditional)
+      watch(op.addr, op.bytes, false);
+    if (!load) watch(op.addr, op.bytes, true);
   }
   memory_ = op;
   phase_ = Phase::Data;
@@ -762,11 +951,21 @@ bool Hart::csr_instruction(std::uint32_t insn, Cycle now) {
   return true;
 }
 
-std::optional<std::uint32_t> Hart::csr(unsigned number) const { return read_csr(number, now_); }
+std::optional<std::uint32_t> Hart::csr(unsigned number) const { return csr(number, now_); }
 
-bool Hart::set_csr(unsigned number, std::uint32_t value) {
-  if ((number >> 10) == 3 || !read_csr(number, now_)) return false;
-  return write_csr(number, value, now_);
+std::optional<std::uint32_t> Hart::csr(unsigned number, Cycle now) const {
+  if (number > 0xFFF) return std::nullopt;
+  return read_csr(number, now);
+}
+
+bool Hart::set_csr(unsigned number, std::uint32_t value) { return set_csr(number, value, now_); }
+
+bool Hart::set_csr(unsigned number, std::uint32_t value, Cycle now) {
+  if ((number >> 10) >= 3 || !read_csr(number, now)) return false;
+  if (!write_csr(number, value, now)) return false;
+  // write_csr() allows for the writing instruction, which has yet to retire. There is none.
+  if (!esp32c6() && (number == 0xB02 || number == 0xB82)) ++instret_offset_;
+  return true;
 }
 
 std::uint32_t Hart::esp_counter(Cycle now) const {

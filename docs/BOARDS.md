@@ -121,8 +121,9 @@ reset-pc = 0x8000_0000 # Only with boot = "reset-pc".
 mode only, and traps on misaligned accesses. [boards/riscv32.toml](../boards/riscv32.toml) is
 a generic hart with RAM and a UART, and [boards/esp32c6.toml](../boards/esp32c6.toml) the
 ESP32-C6's CPU, SRAM, interrupt controller, CLINT, system timer and UART0. `fluffy run --board` loads a RISC-V ELF on either. Firmware can print
-and exit through RISC-V semihosting. Suites, GDB and the C interface do not support RV32 harts
-yet.
+and exit through RISC-V semihosting. `--gdb` works with a RISC-V GDB. The C interface opens
+either file, but loads no ELF, so with `boot = "elf-entry"` the caller gives the entry address to
+`fluffy_set_reset_pc`. Suites do not support RV32 harts yet.
 
 ### Peripheral types
 

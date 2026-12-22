@@ -12,6 +12,7 @@
 #include "core/bus.hpp"
 #include "core/config.hpp"
 #include "core/coprocessor.hpp"
+#include "core/debug.hpp"
 #include "core/mpu.hpp"
 #include "core/nvic.hpp"
 #include "core/systick.hpp"
@@ -115,14 +116,8 @@ class Cpu final : public Master {
 
   // --- For a debugger ---
 
-  enum class HaltReason : std::uint8_t {
-    None,
-    Requested,
-    Breakpoint,
-    Watchpoint,
-    InstructionLimit,
-  };
-  enum class Watch : std::uint8_t { Write = 1, Read = 2, Access = 3 };
+  using HaltReason = fluffy::HaltReason;
+  using Watch = fluffy::Watch;
 
   // These do not change the timing.
   void add_breakpoint(Addr addr);

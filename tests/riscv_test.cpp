@@ -403,8 +403,180 @@ TEST(RiscvHart, HaltsAtBreakpointsAndGoesOn) {
   EXPECT_EQ(m.run({addi(1, 0, 1), addi(1, 1, 1), kWfi}), StopReason::Stopped);
   EXPECT_EQ(m.hart.pc(), kRam + 4);
   EXPECT_EQ(m.hart.reg(1), 1U);
+  EXPECT_EQ(m.hart.halt_reason(), HaltReason::Breakpoint);
+  m.hart.resume();
   EXPECT_EQ(m.system.run(m.system.now() + 100), StopReason::Asleep);
   EXPECT_EQ(m.hart.reg(1), 2U);
+}
+
+TEST(RiscvHart, StepsAndHaltsOnRequest) {
+  Machine m;
+  install_handler(m);
+  m.load(kRam, {addi(1, 0, 1), kEcall, addi(1, 1, 1), kWfi, addi(1, 1, 1), kWfi});
+  EXPECT_TRUE(m.hart.set_csr(0x305, kVector));
+  const auto run = [&] { return m.system.run(m.system.now() + 1000); };
+  const auto step = [&] {
+    m.hart.resume();
+    m.hart.step();
+    return run();
+  };
+  m.hart.halt();
+  EXPECT_EQ(run(), StopReason::Stopped);
+  EXPECT_EQ(m.hart.halt_reason(), HaltReason::Requested);
+  EXPECT_EQ(m.hart.pc(), kRam);
+  EXPECT_EQ(step(), StopReason::Stopped);
+  EXPECT_EQ(m.hart.pc(), kRam + 4);
+  EXPECT_EQ(m.hart.reg(1), 1U);
+  EXPECT_EQ(step(), StopReason::Stopped);  // The ECALL: into the handler.
+  EXPECT_EQ(m.hart.pc(), kVector);
+  EXPECT_EQ(m.hart.instructions(), 1U);
+  m.hart.set_pc(kRam + 12);
+  EXPECT_EQ(step(), StopReason::Stopped);  // WFI: asleep after it.
+  EXPECT_EQ(m.hart.pc(), kRam + 16);
+  EXPECT_TRUE(m.hart.between_instructions());
+  EXPECT_EQ(step(), StopReason::Asleep);
+  m.hart.set_pc(kRam + 16);  // Wakes it.
+  m.hart.resume();
+  EXPECT_EQ(run(), StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(1), 2U);
+}
+
+TEST(RiscvHart, LimitsInstructions) {
+  Machine m;
+  m.load(kRam, {addi(1, 1, 1), addi(1, 1, 1), addi(1, 1, 1), kEcall});
+  const auto run = [&](std::uint64_t more) {
+    m.hart.resume(true);
+    m.hart.set_instruction_limit(m.hart.instructions() + more);
+    return m.system.run(m.system.now() + 100'000);
+  };
+  EXPECT_EQ(run(2), StopReason::Stopped);
+  EXPECT_EQ(m.hart.halt_reason(), HaltReason::InstructionLimit);
+  EXPECT_EQ(m.hart.reg(1), 2U);
+  // The trap vector, 0, is not mapped, so the hart traps for ever. That ends too.
+  EXPECT_EQ(run(50), StopReason::Stopped);
+  EXPECT_EQ(m.hart.halt_reason(), HaltReason::InstructionLimit);
+  EXPECT_EQ(m.hart.instructions(), 3U);
+  EXPECT_EQ(m.hart.last_trap()->cause, kFetchFault);
+}
+
+TEST(RiscvHart, WatchesData) {
+  Machine m(esp32c6_hp(kRam));
+  m.load(kRam, {lui(1, kData >> 12), addi(2, 0, 5), sw(2, 1, 4), lw(3, 1, 0), lw(4, 1, 2),
+                amo(0x00, 5, 1, 2), kWfi});
+  const auto run = [&] {
+    m.hart.resume();
+    return m.system.run(m.system.now() + 1000);
+  };
+  m.hart.add_watchpoint(kData, 4, Watch::Read);
+  EXPECT_EQ(run(), StopReason::Stopped);  // Not at the store, which is beside it.
+  EXPECT_EQ(m.hart.halt_reason(), HaltReason::Watchpoint);
+  EXPECT_EQ(m.hart.pc(), kRam + 16);
+  EXPECT_EQ(run(), StopReason::Stopped);  // A misaligned load of its last two bytes.
+  EXPECT_EQ(m.hart.pc(), kRam + 20);
+  EXPECT_EQ(m.hart.watched_address(), kData + 2);
+  m.hart.remove_watchpoint(kData, 4, Watch::Read);
+  m.hart.add_watchpoint(kData + 3, 1, Watch::Write);
+  EXPECT_EQ(run(), StopReason::Stopped);  // The atomic operation writes too.
+  EXPECT_EQ(m.hart.pc(), kRam + 24);
+  EXPECT_EQ(m.hart.watched_address(), kData + 3);
+  EXPECT_EQ(m.hart.watched_kind(), Watch::Write);
+  EXPECT_EQ(run(), StopReason::Asleep);
+}
+
+TEST(RiscvHart, CallsCodeAndTrapHooks) {
+  Machine m;
+  install_handler(m);
+  m.load(kRam, {addi(1, 1, 1), addi(1, 1, 16), addi(2, 0, 7), kEcall, kWfi});
+  EXPECT_TRUE(m.hart.set_csr(0x305, kVector));
+  std::vector<Addr> seen;
+  std::uint64_t first = 0;
+  first = m.hart.add_code_hook(kRam, kRam + 8, [&](Addr at) {
+    seen.push_back(at);
+    if (at == kRam + 4) {
+      m.hart.set_pc(at + 4);  // Skips it.
+      m.hart.remove_code_hook(first);
+    }
+  });
+  m.hart.add_code_hook(kRam + 8, kRam + 12, [&](Addr at) {
+    seen.push_back(at);
+    m.hart.halt();
+  });
+  std::vector<Trap> traps;
+  m.hart.on_trap([&](const Trap& trap, Cycle) {
+    traps.push_back(trap);
+    EXPECT_FALSE(m.hart.between_instructions());
+    EXPECT_EQ(m.hart.running_or_next(), trap.pc);
+    EXPECT_EQ(m.hart.csr(0x342), 0U);  // mcause, not yet changed
+  });
+  EXPECT_EQ(m.system.run(1000), StopReason::Stopped);  // After the instruction hooked.
+  EXPECT_EQ(m.hart.pc(), kRam + 12);
+  EXPECT_EQ(m.hart.reg(1), 1U);
+  EXPECT_EQ(m.hart.reg(2), 7U);
+  m.hart.resume();
+  EXPECT_EQ(m.system.run(2000), StopReason::Asleep);
+  EXPECT_EQ(seen, (std::vector<Addr>{kRam, kRam + 4, kRam + 8}));
+  ASSERT_EQ(traps.size(), 1U);
+  EXPECT_EQ(traps[0].cause, kMachineCall);
+  EXPECT_EQ(traps[0].pc, kRam + 12);
+}
+
+// Whatever cycle a run ends at, the PC can be moved, and a breakpoint set there stops the next run.
+TEST(RiscvHart, ChangesCourseDuringAFetch) {
+  for (Cycle cycle = 0; cycle < 8; ++cycle) {
+    for (const bool compressed : {false, true}) {
+      Machine m({.extensions = kM | (compressed ? kC : 0U), .reset_pc = kRam});
+      m.load(kRam, {addi(1, 1, 1), addi(1, 1, 1), addi(1, 1, 1), addi(1, 1, 1), addi(1, 1, 1),
+                    addi(1, 1, 1), addi(1, 1, 1), addi(1, 1, 1), kWfi});
+      m.load(kRam + 0x100, {addi(2, 0, 7), kWfi});
+      EXPECT_EQ(m.system.run(cycle), StopReason::Limit);
+      ASSERT_TRUE(m.hart.between_instructions());
+      const Addr at = m.hart.pc();
+      const std::uint32_t before = m.hart.reg(1);
+      EXPECT_EQ(at, kRam + 4 * before);
+      m.hart.resume(true);
+      m.hart.add_breakpoint(at);
+      EXPECT_EQ(m.system.run(1000), StopReason::Stopped) << cycle;
+      EXPECT_EQ(m.hart.pc(), at);
+      EXPECT_EQ(m.hart.reg(1), before);
+      m.hart.resume(true);
+      EXPECT_EQ(m.system.run(m.system.now() + cycle % 3), StopReason::Limit);
+      const std::uint32_t kept = m.hart.reg(1);
+      m.hart.set_pc(kRam + 0x100);
+      EXPECT_EQ(m.system.run(2000), StopReason::Asleep);
+      EXPECT_EQ(m.hart.reg(1), kept);
+      EXPECT_EQ(m.hart.reg(2), 7U);
+    }
+  }
+}
+
+TEST(RiscvHart, ResetsPartWayThroughAnInstruction) {
+  for (Cycle cycle = 0; cycle < 20; ++cycle) {
+    Machine m;
+    m.load(kRam,
+           {lui(1, kData >> 12), addi(2, 2, 1), sw(2, 1, 0), lw(3, 1, 0), addi(4, 4, 1), kWfi});
+    m.system.run(cycle);
+    m.system.hold(m.port);
+    m.system.release(m.port);
+    EXPECT_EQ(m.system.run(1000), StopReason::Asleep) << cycle;
+    EXPECT_EQ(m.hart.reg(2), 1U) << cycle;
+    EXPECT_EQ(m.hart.reg(3), 1U) << cycle;
+    EXPECT_EQ(m.hart.reg(4), 1U) << cycle;
+    EXPECT_EQ(m.hart.instructions(), 6U) << cycle;
+  }
+}
+
+TEST(RiscvHart, DebuggerWritesCounters) {
+  Machine m;
+  EXPECT_TRUE(m.hart.set_csr(0xB02, 100));
+  EXPECT_EQ(m.hart.csr(0xB02), 100U);
+  EXPECT_TRUE(m.hart.set_csr(0xB82, 7));
+  EXPECT_EQ(m.hart.csr(0xB82), 7U);
+  EXPECT_EQ(m.hart.csr(0xB02), 100U);
+  EXPECT_TRUE(m.hart.set_csr(0xB00, 5, 1000));
+  EXPECT_EQ(m.hart.csr(0xB00, 1010), 15U);
+  EXPECT_FALSE(m.hart.set_csr(0xF11, 1));
+  EXPECT_FALSE(m.hart.set_csr(0x1300, 1));
+  EXPECT_FALSE(m.hart.csr(0x1300).has_value());
 }
 
 TEST(RiscvHart, RejectsBadConfigurations) {

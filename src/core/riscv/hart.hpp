@@ -5,11 +5,13 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <vector>
 
 #include "core/bus.hpp"
+#include "core/debug.hpp"
 #include "core/riscv/config.hpp"
 
 namespace fluffy::riscv {
@@ -71,17 +73,24 @@ class Hart final : public Master {
   }
   // The address of the next instruction. Setting it between instructions starts there.
   [[nodiscard]] Addr pc() const { return pc_; }
-  void set_pc(Addr pc) { pc_ = pc; }
+  void set_pc(Addr pc);
   // The address of the instruction executing, or last executed.
   [[nodiscard]] Addr current_instruction() const { return instruction_pc_; }
+  // The instruction executing if there is one, or else the next.
+  [[nodiscard]] Addr running_or_next() const {
+    return between_instructions() ? pc_ : instruction_pc_;
+  }
   [[nodiscard]] Privilege privilege() const { return privilege_; }
   // Instructions retired since reset.
   [[nodiscard]] std::uint64_t instructions() const { return retired_; }
   // The CSR's value as an instruction would read it, without side effects, or nothing if
   // the hart has no such CSR.
+  // Counters are as of the hart's last action, or of cycle `now` if that is given.
   [[nodiscard]] std::optional<std::uint32_t> csr(unsigned number) const;
+  [[nodiscard]] std::optional<std::uint32_t> csr(unsigned number, Cycle now) const;
   // Writes a CSR as an instruction would. False if there is no such CSR or it is read-only.
   bool set_csr(unsigned number, std::uint32_t value);
+  bool set_csr(unsigned number, std::uint32_t value, Cycle now);
   // The last trap taken, if any since reset.
   [[nodiscard]] const std::optional<Trap>& last_trap() const { return last_trap_; }
 
@@ -89,10 +98,44 @@ class Hart final : public Master {
   // software, timer and external interrupts; others depend on the profile.
   void set_interrupt(unsigned line, bool level);
 
-  // The hart halts for a debugger before fetching from any of these addresses. Running again
-  // executes the instruction there.
+  // --- For a debugger. As for Cpu, and none of these changes the timing. ---
+
+  // The hart halts before fetching from any of these addresses.
   void add_breakpoint(Addr addr);
   void remove_breakpoint(Addr addr);
+  // Halts after an instruction that accesses any of these bytes, whether or not it traps.
+  void add_watchpoint(Addr addr, std::uint32_t size, Watch kind);
+  void remove_watchpoint(Addr addr, std::uint32_t size, Watch kind);
+  // Ends the run before the next instruction.
+  void halt() { stop_next_ = true; }
+  // Ends the run after one more instruction, or on entering a trap handler.
+  void step() { stepping_ = true; }
+  // Call before running on after a halt. A breakpoint on the next instruction does not stop the
+  // hart, unless `only_after_breakpoint` is set and the last run did not end at one.
+  void resume(bool only_after_breakpoint = false);
+  // Ends the run with HaltReason::InstructionLimit once instructions() reaches `total`.
+  // Instructions that trap count too, so that a handler that traps for ever ends. kNever
+  // removes the limit.
+  void set_instruction_limit(std::uint64_t total);
+  // Calls `hook` with the address of each instruction in [begin, end) just before it executes.
+  // The hook may read and write registers and memory, change the PC to skip the instruction, or
+  // halt the hart, which then stops after it.
+  using CodeHook = std::function<void(Addr)>;
+  std::uint64_t add_code_hook(Addr begin, std::uint64_t end, CodeHook hook);
+  void remove_code_hook(std::uint64_t id);
+  // Calls `hook` as each trap is taken, before any state changes. Null removes it.
+  using TrapHook = std::function<void(const Trap& trap, Cycle at)>;
+  void on_trap(TrapHook hook) { trap_hook_ = std::move(hook); }
+
+  // Why the hart ended the run, or None if it did not.
+  [[nodiscard]] HaltReason halt_reason() const { return halt_reason_; }
+  [[nodiscard]] Addr watched_address() const { return watched_address_; }
+  [[nodiscard]] Watch watched_kind() const { return watched_kind_; }
+  // Whether registers can be changed: not once an instruction has begun to execute. One being
+  // fetched has not, and changing the PC then discards it.
+  [[nodiscard]] bool between_instructions() const {
+    return !in_trap_hook_ && phase_ != Phase::Data && (phase_ != Phase::Waiting || length_ == 0);
+  }
 
  private:
   enum class Phase : std::uint8_t { Boundary, FetchHigh, Execute, Data, Asleep, Waiting };
@@ -122,7 +165,15 @@ class Hart final : public Master {
   [[nodiscard]] std::uint32_t pending() const { return mip_ & mie_ & ~mideleg_; }
   [[nodiscard]] Cycle cycles(Cycle now) const { return now - reset_at_; }
 
+  Action stop(Cycle now);
+  [[nodiscard]] bool at_breakpoint() const;
+  Action stop_at_breakpoint(Cycle now);
   bool take_interrupt();
+  // Runs the hooks on the next instruction. False if they moved the PC.
+  bool run_code_hooks();
+  void watch(Addr addr, std::uint32_t size, bool write);
+  // An instruction has retired or trapped, or an interrupt has been taken.
+  void end_instruction(bool counts);
   void trap(std::uint32_t cause, std::uint32_t value);
   void retire(Addr next);
   // Executes the fetched instruction. Returns false if it waits for the bus or sleeps.
@@ -153,8 +204,39 @@ class Hart final : public Master {
   Cycle reset_at_ = 0;
   Cycle now_ = 0;  // Of the last advance(), for CSR reads from the host.
   MemoryOp memory_{};
-  bool resuming_ = false;  // Halted at a breakpoint, and now going on past it.
+
+  // Debugging.
+  struct Watchpoint {
+    Addr addr;
+    std::uint32_t size;
+    Watch kind;
+    bool operator==(const Watchpoint&) const = default;
+  };
+  struct HookRange {
+    std::uint64_t id;
+    Addr begin;
+    std::uint64_t end;
+    CodeHook call;
+  };
   std::vector<Addr> breakpoints_;
+  std::vector<Watchpoint> watchpoints_;
+  // A deque, so that a hook can add hooks without moving the one being called. Any with an
+  // empty range are waiting to be removed.
+  std::deque<HookRange> code_hooks_;
+  int calling_code_hooks_ = 0;
+  std::uint64_t next_code_hook_ = 1;
+  TrapHook trap_hook_;
+  bool in_trap_hook_ = false;
+  bool discard_fetch_ = false;     // The PC changed while this fetch was on the bus.
+  bool hooks_ran_ = false;         // For the instruction at pc_.
+  std::optional<Addr> resume_at_;  // A breakpoint to pass over once.
+  bool stop_next_ = false;
+  bool stepping_ = false;
+  HaltReason halt_reason_ = HaltReason::None;
+  HaltReason stop_reason_ = HaltReason::Requested;  // For `stop_next_`.
+  std::uint64_t limit_left_ = kNever;               // Instructions until the limit.
+  Addr watched_address_ = 0;
+  Watch watched_kind_ = Watch::Access;
 
   std::optional<Addr> reservation_;
   std::uint64_t retired_ = 0;

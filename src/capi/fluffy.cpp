@@ -24,7 +24,7 @@
 
 namespace {
 
-enum class HookKind : std::uint8_t { Code, Access, Problem, Exception, ResetRequest, Fault };
+enum class HookKind : std::uint8_t { Code, Access, Problem, Exception, ResetRequest, Fault, Trap };
 
 struct Hook {
   fluffy_hook id;
@@ -40,6 +40,7 @@ struct Hook {
   fluffy_exception_fn exception = nullptr;
   fluffy_reset_request_fn reset_request = nullptr;
   fluffy_fault_fn fault_fn = nullptr;
+  fluffy_trap_fn trap_fn = nullptr;
   void* user = nullptr;
   bool removed = false;
 };
@@ -122,7 +123,7 @@ struct fluffy_system {
         .value = p.write ? p.data : 0,
         .faults = p.fault ? 1U : 0U,
         .cycle = system().now(),
-        .pc = core < board->cores() ? board->cpu(core).current_instruction() : 0U,
+        .pc = core < board->core_count() ? board->core(core).current_instruction() : 0U,
     };
     int result = FLUFFY_RESOLVE_DEFAULT;
     struct Guard {
@@ -225,6 +226,32 @@ struct fluffy_system {
     }
   }
 
+  void trapped(const fluffy::riscv::Trap& trap, fluffy::Cycle at) {
+    const fluffy_trap out{
+        .size = sizeof(fluffy_trap),
+        .core = 0,
+        .cause = trap.cause & ~fluffy::riscv::kInterruptBit,
+        .interrupt = (trap.cause & fluffy::riscv::kInterruptBit) != 0 ? 1U : 0U,
+        .pc = trap.pc,
+        .value = trap.value,
+        .cycle = at,
+    };
+    struct Guard {
+      fluffy_system& self;
+      ~Guard() {
+        --self.dispatching;
+        self.forget_removed();
+      }
+    };
+    ++dispatching;
+    const Guard guard{*this};
+    const std::size_t count = hooks.size();
+    for (std::size_t i = 0; i < count; ++i) {
+      const Hook& hook = hooks[i];
+      if (hook.kind == HookKind::Trap && !hook.removed) hook.trap_fn(this, &out, hook.user);
+    }
+  }
+
   void system_accessed(unsigned core, fluffy::Addr addr, std::uint32_t size, bool write,
                        std::uint32_t value, bool fault, fluffy::Addr pc, fluffy::Cycle at) {
     const std::uint32_t kind = write ? FLUFFY_ACCESS_WRITE : FLUFFY_ACCESS_READ;
@@ -271,6 +298,13 @@ struct fluffy_system {
     } else {
       board->on_reset_request = nullptr;
     }
+  }
+
+  // For functions that only Arm cores have.
+  int arm_only() {
+    return board->hart() == nullptr
+               ? FLUFFY_OK
+               : fail(FLUFFY_ERROR_UNSUPPORTED, "this is for Arm cores, not RV32 harts");
   }
 
   void update_fault_hooks() {
@@ -332,6 +366,42 @@ int guarded(fluffy_system* f, Body&& body) noexcept {
   } catch (...) {
     return f->fail(FLUFFY_ERROR_INTERNAL, "unknown error");
   }
+}
+
+// The hart that `given` describes instead of an Arm core.
+int build_hart(fluffy_system* f, const fluffy_options& given, fluffy::BoardSpec& spec) {
+  fluffy_riscv_options r{};
+  if (given.riscv == nullptr) {
+    return f->fail(FLUFFY_ERROR_ARGUMENT, "FLUFFY_RISCV32 needs fluffy_options.riscv");
+  }
+  if (!copy_in(given.riscv, r)) return f->fail(FLUFFY_ERROR_ARGUMENT, "bad riscv size");
+  if (given.cores > 1) return f->fail(FLUFFY_ERROR_UNSUPPORTED, "there can be one RV32 hart");
+  if (given.features != 0 || given.irqs != 0 || given.vector_table != 0 ||
+      given.coprocessors != 0 || given.custom_instructions != 0 || given.idau_count != 0 ||
+      given.priority_bits != 0 || given.cpuid != 0 || given.systick_calib != 0 ||
+      given.io_port_base != 0 || given.io_port_size != 0) {
+    return f->fail(FLUFFY_ERROR_ARGUMENT, "an RV32 hart takes no options for Arm cores");
+  }
+  const auto config = fluffy::riscv::profile_named(r.profile == nullptr ? "generic" : r.profile);
+  if (!config) return f->fail(FLUFFY_ERROR_ARGUMENT, "profile must be generic or esp32-c6-hp");
+  fluffy::RiscvCoreSpec core{.config = *config, .elf_entry = false};
+  core.config.reset_pc = r.reset_pc;
+  if (r.extensions != nullptr) {
+    if (r.extension_count > 32) return f->fail(FLUFFY_ERROR_ARGUMENT, "too many extensions");
+    std::vector<std::string> names;
+    for (std::uint32_t i = 0; i < r.extension_count; ++i) {
+      if (r.extensions[i] == nullptr) return f->fail(FLUFFY_ERROR_ARGUMENT, "extension is null");
+      names.emplace_back(r.extensions[i]);
+    }
+    const std::string wrong = fluffy::riscv::set_extensions(core.config, names);
+    if (!wrong.empty()) return f->fail(FLUFFY_ERROR_ARGUMENT, wrong.c_str());
+  } else if (r.extension_count != 0) {
+    return f->fail(FLUFFY_ERROR_ARGUMENT, "extensions is null");
+  }
+  const std::string_view wrong = fluffy::riscv::validate(core.config);
+  if (!wrong.empty()) return f->fail(FLUFFY_ERROR_ARGUMENT, std::string(wrong).c_str());
+  spec.riscv = core;
+  return FLUFFY_OK;
 }
 
 bool range_ok(std::uint32_t address, std::uint64_t size) {
@@ -412,6 +482,8 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
       case FLUFFY_CORTEX_M33:
         out_core.type = fluffy::CoreType::CortexM33;
         break;
+      case FLUFFY_RISCV32:
+        return f->fail(FLUFFY_ERROR_UNSUPPORTED, "an RV32 hart cannot be one of several cores");
       default:
         return f->fail(FLUFFY_ERROR_ARGUMENT, "unknown core type");
     }
@@ -472,6 +544,11 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
   };
   const int result = guarded(f.get(), [&]() -> int {
     fluffy::BoardSpec spec;
+    if (given.riscv != nullptr && (given.board_file != nullptr || given.core_options_count != 0 ||
+                                   given.core_type != FLUFFY_RISCV32)) {
+      return f->fail(FLUFFY_ERROR_ARGUMENT,
+                     "riscv needs core_type FLUFFY_RISCV32, with no board file or core_options");
+    }
     if (given.board_file != nullptr) {
       if (given.coprocessors != 0 || given.custom_instructions != 0 || given.idau_count != 0 ||
           given.core_options_count != 0 || given.core_options != nullptr ||
@@ -481,9 +558,6 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
                        "a board file describes its own cores, coprocessors and IDAU");
       }
       spec = fluffy::load_board(given.board_file);
-      if (spec.riscv) {
-        return f->fail(FLUFFY_ERROR_UNSUPPORTED, "the C interface does not support RV32 harts yet");
-      }
     } else if (given.core_options_count != 0) {
       if (given.core_options == nullptr) {
         return f->fail(FLUFFY_ERROR_ARGUMENT, "core_options is null");
@@ -507,6 +581,9 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
           spec.other_cores.push_back(std::move(cfg));
         }
       }
+    } else if (given.core_type == FLUFFY_RISCV32) {
+      const int err = build_hart(f.get(), given, spec);
+      if (err != FLUFFY_OK) return err;
     } else {
       spec.cores = given.cores == 0 ? 1 : given.cores;
       if (spec.cores > 8) return f->fail(FLUFFY_ERROR_ARGUMENT, "there can be 1 to 8 cores");
@@ -542,6 +619,10 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
       f->board->cpu(core).on_exception(
           [self, core](unsigned number, fluffy::Cycle) { self->exception(core, number); });
     }
+    if (fluffy::riscv::Hart* hart = f->board->hart()) {
+      hart->on_trap(
+          [self](const fluffy::riscv::Trap& trap, fluffy::Cycle at) { self->trapped(trap, at); });
+    }
     return FLUFFY_OK;
   });
   if (result != FLUFFY_OK) {
@@ -557,6 +638,7 @@ void fluffy_close(fluffy_system* f) { delete f; }
 int fluffy_coprocessor_attach(fluffy_system* f, uint32_t core, uint32_t number,
                               fluffy_coprocessor_fn handler, void* user) {
   return guarded(f, [&]() -> int {
+    if (const int error = f->arm_only(); error != FLUFFY_OK) return error;
     if (core >= f->board->cores() || number > 7) {
       return f->fail(FLUFFY_ERROR_ARGUMENT, "no such core or coprocessor number");
     }
@@ -579,9 +661,25 @@ int fluffy_reset(fluffy_system* f) {
   });
 }
 
+int fluffy_set_reset_pc(fluffy_system* f, uint32_t core, uint32_t address) {
+  return guarded(f, [&]() -> int {
+    if (core >= f->board->core_count()) return f->fail(FLUFFY_ERROR_ARGUMENT, "no such core");
+    fluffy::riscv::Hart* hart = f->board->hart();
+    if (hart == nullptr) {
+      return f->fail(FLUFFY_ERROR_UNSUPPORTED, "Arm cores start where their vector table says");
+    }
+    fluffy::riscv::Config config = hart->config();
+    config.reset_pc = address;
+    const std::string_view wrong = fluffy::riscv::validate(config);
+    if (!wrong.empty()) return f->fail(FLUFFY_ERROR_ARGUMENT, std::string(wrong).c_str());
+    hart->set_reset_pc(address);
+    return FLUFFY_OK;
+  });
+}
+
 int fluffy_core_set_reset(fluffy_system* f, uint32_t core, int held) {
   return guarded(f, [&]() -> int {
-    if (core >= f->board->cores()) return f->fail(FLUFFY_ERROR_ARGUMENT, "no such core");
+    if (core >= f->board->core_count()) return f->fail(FLUFFY_ERROR_ARGUMENT, "no such core");
     const fluffy::PortId port = f->board->port(core);
     if (held != 0) {
       f->system().hold(port);
@@ -730,6 +828,7 @@ int fluffy_mem_write(fluffy_system* f, uint32_t address, const void* in, size_t 
 
 int fluffy_sysreg_read(fluffy_system* f, uint32_t core, uint32_t address, uint32_t* value) {
   return guarded(f, [&]() -> int {
+    if (const int error = f->arm_only(); error != FLUFFY_OK) return error;
     if (value == nullptr || core >= f->board->cores()) {
       return f->fail(FLUFFY_ERROR_ARGUMENT, "bad core or pointer");
     }
@@ -742,6 +841,7 @@ int fluffy_sysreg_read(fluffy_system* f, uint32_t core, uint32_t address, uint32
 
 int fluffy_sysreg_write(fluffy_system* f, uint32_t core, uint32_t address, uint32_t value) {
   return guarded(f, [&]() -> int {
+    if (const int error = f->arm_only(); error != FLUFFY_OK) return error;
     if (f->running && f->active_mmio_fault == nullptr && !f->in_timer) {
       return f->fail(FLUFFY_ERROR_STATE,
                      "in a run, fluffy_sysreg_write is allowed only in an MMIO or timer callback");
@@ -756,6 +856,7 @@ int fluffy_sysreg_write(fluffy_system* f, uint32_t core, uint32_t address, uint3
 int fluffy_on_unmodelled_system_register(fluffy_system* f, fluffy_system_register_fn handler,
                                          void* user) {
   return guarded(f, [&]() -> int {
+    if (const int error = f->arm_only(); error != FLUFFY_OK) return error;
     for (unsigned core = 0; core < f->board->cores(); ++core) {
       if (handler == nullptr) {
         f->board->cpu(core).on_unmodelled_system_register(nullptr);
@@ -804,8 +905,22 @@ int special_number(std::uint32_t reg) {
 
 int fluffy_reg_read(fluffy_system* f, uint32_t core, uint32_t reg, uint32_t* value) {
   return guarded(f, [&]() -> int {
-    if (value == nullptr || core >= f->board->cores()) {
+    if (value == nullptr || core >= f->board->core_count()) {
       return f->fail(FLUFFY_ERROR_ARGUMENT, "bad core or pointer");
+    }
+    if (const fluffy::riscv::Hart* hart = f->board->hart()) {
+      if (reg == FLUFFY_REG_PC) {
+        *value = hart->running_or_next();
+      } else if (reg >= FLUFFY_REG_X0 && reg < FLUFFY_REG_X0 + 32) {
+        *value = hart->reg(reg - FLUFFY_REG_X0);
+      } else if (const auto csr = reg >= FLUFFY_REG_CSR(0)
+                                      ? hart->csr(reg - FLUFFY_REG_CSR(0), f->system().now())
+                                      : std::nullopt) {
+        *value = *csr;
+      } else {
+        return f->fail(FLUFFY_ERROR_ARGUMENT, "no such register");
+      }
+      return FLUFFY_OK;
     }
     const fluffy::Cpu& cpu = f->board->cpu(core);
     if (reg == FLUFFY_REG_PC) {
@@ -827,7 +942,24 @@ int fluffy_reg_read(fluffy_system* f, uint32_t core, uint32_t reg, uint32_t* val
 
 int fluffy_reg_write(fluffy_system* f, uint32_t core, uint32_t reg, uint32_t value) {
   return guarded(f, [&]() -> int {
-    if (core >= f->board->cores()) return f->fail(FLUFFY_ERROR_ARGUMENT, "bad core");
+    if (core >= f->board->core_count()) return f->fail(FLUFFY_ERROR_ARGUMENT, "bad core");
+    if (fluffy::riscv::Hart* hart = f->board->hart()) {
+      if (!hart->between_instructions()) {
+        return f->fail(FLUFFY_ERROR_STATE, "the core is part-way through an instruction");
+      }
+      if (reg == FLUFFY_REG_PC) {
+        if ((value & ((hart->config().extensions & fluffy::riscv::kC) != 0 ? 1U : 3U)) != 0) {
+          return f->fail(FLUFFY_ERROR_ARGUMENT, "the address is not aligned");
+        }
+        hart->set_pc(value);
+      } else if (reg >= FLUFFY_REG_X0 && reg < FLUFFY_REG_X0 + 32) {
+        hart->set_reg(reg - FLUFFY_REG_X0, value);
+      } else if (reg < FLUFFY_REG_CSR(0) ||
+                 !hart->set_csr(reg - FLUFFY_REG_CSR(0), value, f->system().now())) {
+        return f->fail(FLUFFY_ERROR_ARGUMENT, "no such register, or it is read-only");
+      }
+      return FLUFFY_OK;
+    }
     fluffy::Cpu& cpu = f->board->cpu(core);
     // Setting the PC of a core that has just been reset means starting there, instead of
     // where its vector table says.
@@ -860,9 +992,9 @@ int fluffy_hook_code(fluffy_system* f, uint32_t begin, uint64_t end, fluffy_code
     }
     Hook added{.id = f->next_hook, .kind = HookKind::Code};
     try {
-      for (unsigned core = 0; core < f->board->cores(); ++core) {
-        added.core_ids.push_back(f->board->cpu(core).add_code_hook(
-            begin, end, [f, core, hook, user](fluffy::Addr at) {
+      for (unsigned core = 0; core < f->board->core_count(); ++core) {
+        added.core_ids.push_back(
+            f->board->core(core).add_code_hook(begin, end, [f, core, hook, user](fluffy::Addr at) {
               struct Guard {
                 int& depth;
                 ~Guard() { --depth; }
@@ -875,7 +1007,7 @@ int fluffy_hook_code(fluffy_system* f, uint32_t begin, uint64_t end, fluffy_code
       f->hooks.push_back(std::move(added));
     } catch (...) {
       for (std::size_t core = 0; core < added.core_ids.size(); ++core) {
-        f->board->cpu(static_cast<unsigned>(core)).remove_code_hook(added.core_ids[core]);
+        f->board->core(static_cast<unsigned>(core)).remove_code_hook(added.core_ids[core]);
       }
       throw;
     }
@@ -893,6 +1025,9 @@ int fluffy_hook_access(fluffy_system* f, uint32_t kinds, uint32_t begin, uint64_
         base_kinds == 0 || (kinds & ~15U) != 0) {
       return f->fail(FLUFFY_ERROR_ARGUMENT, "bad hook, kinds or range");
     }
+    if (system_space) {
+      if (const int error = f->arm_only(); error != FLUFFY_OK) return error;
+    }
     Hook added{.id = f->next_hook, .kind = HookKind::Access, .user = user};
     if (!system_space || begin < 0xE000'0000ULL) {
       // The access kinds have the same bits as the permissions.
@@ -909,7 +1044,8 @@ int fluffy_hook_access(fluffy_system* f, uint32_t kinds, uint32_t begin, uint64_
                 .value = a.data,
                 .fault = a.fault ? 1U : 0U,
                 .cycle = a.at,
-                .pc = core < f->board->cores() ? f->board->cpu(core).current_instruction() : 0U,
+                .pc =
+                    core < f->board->core_count() ? f->board->core(core).current_instruction() : 0U,
             };
             hook(f, &access, user);
           });
@@ -938,9 +1074,22 @@ int fluffy_hook_problem(fluffy_system* f, fluffy_problem_fn hook, void* user, fl
   });
 }
 
+int fluffy_hook_trap(fluffy_system* f, fluffy_trap_fn hook, void* user, fluffy_hook* out) {
+  return guarded(f, [&]() -> int {
+    if (hook == nullptr || out == nullptr) return f->fail(FLUFFY_ERROR_ARGUMENT, "bad hook");
+    if (f->board->hart() == nullptr) {
+      return f->fail(FLUFFY_ERROR_UNSUPPORTED, "this is for RV32 harts, not Arm cores");
+    }
+    f->hooks.push_back({.id = f->next_hook, .kind = HookKind::Trap, .trap_fn = hook, .user = user});
+    *out = f->next_hook++;
+    return FLUFFY_OK;
+  });
+}
+
 int fluffy_hook_exception(fluffy_system* f, fluffy_exception_fn hook, void* user,
                           fluffy_hook* out) {
   return guarded(f, [&]() -> int {
+    if (const int error = f->arm_only(); error != FLUFFY_OK) return error;
     if (hook == nullptr || out == nullptr) return f->fail(FLUFFY_ERROR_ARGUMENT, "bad hook");
     f->hooks.push_back(
         {.id = f->next_hook, .kind = HookKind::Exception, .exception = hook, .user = user});
@@ -952,6 +1101,7 @@ int fluffy_hook_exception(fluffy_system* f, fluffy_exception_fn hook, void* user
 int fluffy_hook_reset_request(fluffy_system* f, fluffy_reset_request_fn hook, void* user,
                               fluffy_hook* out) {
   return guarded(f, [&]() -> int {
+    if (const int error = f->arm_only(); error != FLUFFY_OK) return error;
     if (hook == nullptr || out == nullptr) return f->fail(FLUFFY_ERROR_ARGUMENT, "bad hook");
     f->hooks.push_back({.id = f->next_hook,
                         .kind = HookKind::ResetRequest,
@@ -965,6 +1115,7 @@ int fluffy_hook_reset_request(fluffy_system* f, fluffy_reset_request_fn hook, vo
 
 int fluffy_hook_fault(fluffy_system* f, fluffy_fault_fn hook, void* user, fluffy_hook* out) {
   return guarded(f, [&]() -> int {
+    if (const int error = f->arm_only(); error != FLUFFY_OK) return error;
     if (hook == nullptr || out == nullptr) return f->fail(FLUFFY_ERROR_ARGUMENT, "bad hook");
     f->hooks.push_back(
         {.id = f->next_hook, .kind = HookKind::Fault, .fault_fn = hook, .user = user});
@@ -982,8 +1133,8 @@ int fluffy_hook_remove(fluffy_system* f, fluffy_hook id) {
     const HookKind kind = found->kind;
     const bool had_system_hook = found->access_fn != nullptr;
     if (kind == HookKind::Code) {
-      for (unsigned core = 0; core < f->board->cores(); ++core) {
-        f->board->cpu(core).remove_code_hook(found->core_ids[core]);
+      for (unsigned core = 0; core < f->board->core_count(); ++core) {
+        f->board->core(core).remove_code_hook(found->core_ids[core]);
       }
     } else if (kind == HookKind::Access && found->has_bus_hook) {
       f->system().remove_access_hook(found->system_id);
@@ -1016,29 +1167,29 @@ int fluffy_run(fluffy_system* f, const fluffy_run_options* options, uint32_t* re
       bool until;
       std::uint32_t until_addr;
       ~RunGuard() {
-        for (unsigned core = 0; core < board.cores(); ++core) {
-          fluffy::Cpu& cpu = board.cpu(core);
-          cpu.set_instruction_limit(fluffy::kNever);
-          if (until) cpu.remove_breakpoint(until_addr);
+        for (unsigned core = 0; core < board.core_count(); ++core) {
+          const fluffy::CoreView view = board.core(core);
+          view.set_instruction_limit(fluffy::kNever);
+          if (until) view.remove_breakpoint(until_addr);
         }
         self.running = false;
       }
     };
     f->running = true;
     const RunGuard guard{*f, board, until, limits.until};
-    for (unsigned core = 0; core < board.cores(); ++core) {
-      fluffy::Cpu& cpu = board.cpu(core);
+    for (unsigned core = 0; core < board.core_count(); ++core) {
+      const fluffy::CoreView view = board.core(core);
       // A run that ended at a breakpoint goes on past it. One that ended anywhere else stops
       // at once if it is at one, so that where runs end does not change what happens.
-      cpu.resume(true);
+      view.resume(true);
       if (limits.max_instructions != 0) {
-        const std::uint64_t done = cpu.instructions();
+        const std::uint64_t done = view.instructions();
         const std::uint64_t target =
             limits.max_instructions >= fluffy::kNever - done ? fluffy::kNever
                                                              : done + limits.max_instructions;
-        cpu.set_instruction_limit(target);
+        view.set_instruction_limit(target);
       }
-      if (until) cpu.add_breakpoint(limits.until);
+      if (until) view.add_breakpoint(limits.until);
     }
     const fluffy::Cycle start = system.now();
     const fluffy::Cycle deadline =
@@ -1063,8 +1214,8 @@ int fluffy_run(fluffy_system* f, const fluffy_run_options* options, uint32_t* re
       }
       if (result == fluffy::StopReason::Stopped) {
         stop = FLUFFY_STOP_REQUESTED;
-        for (unsigned core = 0; core < board.cores(); ++core) {
-          const auto why = board.cpu(core).halt_reason();
+        for (unsigned core = 0; core < board.core_count(); ++core) {
+          const auto why = board.core(core).halt_reason();
           if (why == fluffy::Cpu::HaltReason::InstructionLimit) stop = FLUFFY_STOP_INSTRUCTIONS;
           if (until && why == fluffy::Cpu::HaltReason::Breakpoint) stop = FLUFFY_STOP_UNTIL;
         }
@@ -1091,7 +1242,7 @@ int fluffy_run(fluffy_system* f, const fluffy_run_options* options, uint32_t* re
 
 int fluffy_stop(fluffy_system* f) {
   return guarded(f, [&]() -> int {
-    for (unsigned core = 0; core < f->board->cores(); ++core) f->board->cpu(core).halt();
+    for (unsigned core = 0; core < f->board->core_count(); ++core) f->board->core(core).halt();
     if (f->in_code_hook == 0) f->system().stop();
     return FLUFFY_OK;
   });
@@ -1130,10 +1281,11 @@ int fluffy_get_stats(const fluffy_system* f, fluffy_stats* stats) {
                    .instructions = 0,
                    .bus_accesses = f->board->system().bus_accesses(),
                    .translated_instructions = 0};
-  for (unsigned core = 0; core < f->board->cores(); ++core) {
-    out.instructions += f->board->cpu(core).instructions();
+  for (unsigned core = 0; core < f->board->core_count(); ++core) {
+    const fluffy::CoreView view = f->board->core(core);
+    out.instructions += view.instructions();
 #ifdef FLUFFY_DBT
-    out.translated_instructions += f->board->cpu(core).translated_instructions();
+    if (view.arm() != nullptr) out.translated_instructions += view.arm()->translated_instructions();
 #endif
   }
   return copy_out(out, stats) ? FLUFFY_OK : FLUFFY_ERROR_ARGUMENT;
@@ -1151,8 +1303,10 @@ void fluffy_dbt_profile_print(void) {
 
 int fluffy_irq_set(fluffy_system* f, uint32_t core, uint32_t irq, int level) {
   return guarded(f, [&]() -> int {
-    if (core >= f->board->cores()) return f->fail(FLUFFY_ERROR_ARGUMENT, "bad core");
-    f->board->cpu(core).set_irq(irq, level != 0, f->system().now());
+    if (core >= f->board->core_count()) return f->fail(FLUFFY_ERROR_ARGUMENT, "bad core");
+    if (!f->board->set_irq(core, irq, level != 0)) {
+      return f->fail(FLUFFY_ERROR_ARGUMENT, "no such interrupt");
+    }
     return FLUFFY_OK;
   });
 }

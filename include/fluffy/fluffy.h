@@ -39,8 +39,8 @@ extern "C" {
  * custom instructions and the IDAU. Version 3 adds reset-request and fault hooks, system-space
  * access hooks and reads, instruction PC on access/problem reports, MMIO bus faults, per-core
  * options and sliced multi-core execution. Version 4 adds
- * the experimental Cortex-M7 core type. Version 5 adds the host's timer
- * and private registers that Fluffy has no model of. */
+ * the experimental Cortex-M7 core type. Version 5 adds the host's timer,
+ * private registers that Fluffy has no model of, and RV32 harts. */
 #define FLUFFY_API_VERSION 5u
 
 typedef struct fluffy_system fluffy_system;
@@ -72,6 +72,7 @@ typedef enum fluffy_core_type {
   FLUFFY_CORTEX_M4 = 1,
   FLUFFY_CORTEX_M33 = 2,
   FLUFFY_CORTEX_M7 = 3,
+  FLUFFY_RISCV32 = 4, /* Version 5: one RV32 hart, described by fluffy_options.riscv. */
 } fluffy_core_type;
 
 #define FLUFFY_FEATURE_MPU 1u
@@ -119,6 +120,21 @@ typedef struct fluffy_core_options {
   uint32_t idau_count;
 } fluffy_core_options;
 
+/* Version 5: an RV32 hart without a board file. Set `size` to sizeof(fluffy_riscv_options).
+ * Everything here is copied. */
+typedef struct fluffy_riscv_options {
+  uint32_t size;
+  /* "generic", for machine mode with the standard CSRs, or "esp32-c6-hp". Null means generic. */
+  const char* profile;
+  /* What the hart has beyond RV32I: `extension_count` names from "m", "a", "c", "zicsr" and
+   * "zifencei", for the generic profile only. The last two are always there. Null means the
+   * profile's own: M and C for generic. For RV32I alone, point to any array and give a count
+   * of 0. */
+  const char* const* extensions;
+  uint32_t extension_count;
+  uint32_t reset_pc; /* Where the hart starts. */
+} fluffy_riscv_options;
+
 typedef struct fluffy_options {
   uint32_t size;
   /* A board file. Null for cores alone with nothing mapped, described by the rest. */
@@ -161,7 +177,15 @@ typedef struct fluffy_options {
    * for memory less than they would: instruction fetches not at all. 1,000 runs two busy
    * cores about five times faster than 0. See docs/AS-BUILT.md, Performance. */
   uint32_t core_slice_cycles;
+  /* Version 5: needed with a core_type of FLUFFY_RISCV32, and not allowed otherwise. The fields
+   * for Arm cores above must then be 0, and `cores` 0 or 1. Null with a board file, which
+   * describes its own hart. */
+  const fluffy_riscv_options* riscv;
 } fluffy_options;
+
+/* Some functions are for Arm cores only, and return FLUFFY_ERROR_UNSUPPORTED on a system with
+ * an RV32 hart: those for coprocessors, private registers, exceptions, faults and reset
+ * requests. fluffy_hook_trap is for RV32 harts only. */
 
 /* Builds a system. On failure *out is null. */
 FLUFFY_API int fluffy_open(const fluffy_options* options, fluffy_system** out);
@@ -169,6 +193,10 @@ FLUFFY_API int fluffy_open(const fluffy_options* options, fluffy_system** out);
 FLUFFY_API void fluffy_close(fluffy_system* f);
 /* Resets the cores and peripherals, as a core can through AIRCR. Memory is left alone. */
 FLUFFY_API int fluffy_reset(fluffy_system* f);
+/* Version 5: where an RV32 hart starts from the next reset on, such as the entry address of an
+ * ELF that the caller has loaded. Follow it with fluffy_reset. A board file whose hart boots at
+ * "elf-entry" needs it. FLUFFY_ERROR_UNSUPPORTED for Arm cores, which read a vector table. */
+FLUFFY_API int fluffy_set_reset_pc(fluffy_system* f, uint32_t core, uint32_t address);
 /* Version 3: holds a core in reset (held != 0) or releases it to start from its reset vector
  * (held == 0). Secondary cores start held in reset. */
 FLUFFY_API int fluffy_core_set_reset(fluffy_system* f, uint32_t core, int held);
@@ -252,7 +280,15 @@ typedef enum fluffy_reg {
   FLUFFY_REG_CONTROL = 20,
   FLUFFY_REG_S0 = 32, /* S0 to S31 are 32 to 63, as raw bits. Only with an FPU. */
   FLUFFY_REG_FPSCR = 64,
+  /* Version 5: x0 to x31 of an RV32 hart are 256 to 287. It has these, FLUFFY_REG_PC and its CSRs,
+   * and none of the registers above. Writes to x0 are ignored. */
+  FLUFFY_REG_X0 = 256,
 } fluffy_reg;
+
+/* Version 5: a CSR of an RV32 hart, by its number, 0 to 0xFFF. Reads have no side effects, and
+ * writes change the bits that an instruction could. A CSR that the hart does not have, or a write
+ * to a read-only one, is FLUFFY_ERROR_ARGUMENT. */
+#define FLUFFY_REG_CSR(number) (0x1000u + (uint32_t)(number))
 
 /* Reading FLUFFY_REG_PC inside a callback (MMIO, access, problem, fault or reset-request)
  * returns the PC of the instruction making the access or causing the event, and
@@ -409,6 +445,22 @@ typedef void (*fluffy_fault_fn)(fluffy_system* f, const fluffy_fault* fault, voi
 FLUFFY_API int fluffy_hook_fault(fluffy_system* f, fluffy_fault_fn hook, void* user,
                                  fluffy_hook* out);
 
+/* Version 5: called as an RV32 hart takes each trap, an exception or an interrupt, before its
+ * registers change. They cannot be written in the hook. */
+typedef struct fluffy_trap {
+  uint32_t size;
+  uint32_t core;
+  uint32_t cause;     /* As in mcause, without the interrupt bit. */
+  uint32_t interrupt; /* Nonzero for an interrupt, and `cause` is then its line. */
+  uint32_t pc;        /* The instruction that trapped, or that the interrupt came before. */
+  uint32_t value;     /* As in mtval. */
+  uint64_t cycle;
+} fluffy_trap;
+
+typedef void (*fluffy_trap_fn)(fluffy_system* f, const fluffy_trap* trap, void* user);
+FLUFFY_API int fluffy_hook_trap(fluffy_system* f, fluffy_trap_fn hook, void* user,
+                                fluffy_hook* out);
+
 /* Allowed inside the hook being removed. */
 FLUFFY_API int fluffy_hook_remove(fluffy_system* f, fluffy_hook hook);
 
@@ -418,7 +470,8 @@ typedef struct fluffy_run_options {
   uint32_t size;
   uint32_t flags;            /* FLUFFY_RUN_* */
   uint64_t max_cycles;       /* 0 for no limit. */
-  uint64_t max_instructions; /* On any one core. 0 for no limit. */
+  uint64_t max_instructions; /* On any one core. 0 for no limit. On an RV32 hart, instructions
+                              * that trap count too, though not in fluffy_stats. */
   uint64_t max_host_ns;      /* Wall-clock time, checked about every million cycles. */
   /* With FLUFFY_RUN_UNTIL: stop before running this address. A run that starts there stops
    * at once, unless the last run ended there because of it. */
@@ -475,7 +528,9 @@ FLUFFY_API void fluffy_dbt_profile_print(void);
 
 /* --- Peripherals --- */
 
-/* Drives an external interrupt line of a core. */
+/* Drives an external interrupt line of a core. Version 5: for an RV32 hart, `irq` is a bit of
+ * mip, 0 to 31, such as 11 for the external interrupt. On a board with an ESP32-C6's interrupt
+ * matrix it is one of the matrix's sources, 0 to 76, instead. */
 FLUFFY_API int fluffy_irq_set(fluffy_system* f, uint32_t core, uint32_t irq, int level);
 
 #ifdef __cplusplus

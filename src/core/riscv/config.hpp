@@ -3,7 +3,10 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/bus.hpp"
 
@@ -38,6 +41,14 @@ struct Config {
 [[nodiscard]] constexpr Config esp32c6_hp(Addr reset_pc = 0x4000'0000) {
   return {.profile = Profile::Esp32C6Hp, .extensions = kM | kA | kC, .reset_pc = reset_pc};
 }
+
+// A profile's configuration, by the name that board files and the C interface use, or nothing if
+// there is no such profile.
+[[nodiscard]] std::optional<Config> profile_named(std::string_view name);
+
+// Makes the list of extensions all that the hart has beyond RV32I. Returns an empty string, or
+// what is wrong with the list.
+[[nodiscard]] std::string set_extensions(Config& config, const std::vector<std::string>& names);
 
 // Returns an empty string if the hart can be built with these options, otherwise
 // a description of the first problem found.

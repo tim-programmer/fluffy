@@ -14,6 +14,7 @@
 #include "board/esp32c6_interrupts.hpp"
 #include "board/svd.hpp"
 #include "board/uart.hpp"
+#include "core/core_view.hpp"
 #include "core/cpu.hpp"
 #include "core/riscv/hart.hpp"
 #include "system/peripheral.hpp"
@@ -80,6 +81,16 @@ class Board {
   [[nodiscard]] unsigned cores() const { return static_cast<unsigned>(cpus_.size()); }
   // The RV32 hart on port 0, or null on a board of Arm cores.
   [[nodiscard]] riscv::Hart* hart() { return hart_.get(); }
+  // The cores of either kind, numbered as their ports. core() throws std::out_of_range.
+  [[nodiscard]] unsigned core_count() const { return hart_ ? 1 : cores(); }
+  [[nodiscard]] CoreView core(unsigned core = 0) {
+    if (hart_ && core == 0) return hart_.get();
+    return &cpu(core);
+  }
+  // Drives an external interrupt of a core: on a board with an ESP32-C6's interrupt matrix, one
+  // of its sources, and on another RV32 board, a bit of mip. False if there is no such interrupt
+  // on an RV32 board. Arm cores ignore it.
+  bool set_irq(unsigned core, unsigned irq, bool level);
   static constexpr PortId port(unsigned core = 0) { return PortId{core}; }
   [[nodiscard]] const BoardSpec& spec() const { return spec_; }
   // A peripheral or memory by name, or null.

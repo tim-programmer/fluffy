@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -239,6 +240,119 @@ TEST_F(Gdb, ReadsSystemControlSpaceRegisters) {
   // Cortex-M0+ CPUID at 0xE000ED00 and VTOR at 0xE000ED08.
   EXPECT_EQ(send("me000ed00,4"), hex_word(0x410CC601));
   EXPECT_EQ(send("me000ed08,4"), hex_word(0x00000000));
+}
+
+// An RV32 hart: x0 to x31 and pc in g and G, and CSRs one at a time, from 65.
+class GdbRiscv : public testing::Test {
+ protected:
+  static constexpr Addr kRam = 0x8000'0000;
+
+  GdbRiscv()
+      : board_(load_board(FLUFFY_SOURCE_DIR "/boards/riscv32.toml"), {}),
+        session_({.system = board_.system(),
+                  .cores = {{board_.core(), board_.port()}},
+                  .reset = [this] { board_.reset(); },
+                  .exit_code = [] { return std::optional<std::uint32_t>(); }}) {
+    const std::array<std::uint32_t, 9> code{
+        0x8000'0137,  // 00: lui sp, 0x80000
+        0x0201'0293,  // 04: addi t0, sp, 0x20
+        0x3052'9073,  // 08: csrw mtvec, t0
+        0x0015'0513,  // 0c: addi a0, a0, 1
+        0x10A1'2023,  // 10: sw a0, 0x100(sp)
+        0x0000'0073,  // 14: ecall
+        0x1050'0073,  // 18: wfi
+        0xFF1F'F06F,  // 1c: j 0c
+        0x0000'006F,  // 20: j 20, the trap handler
+    };
+    std::vector<std::uint8_t> bytes;
+    for (const std::uint32_t word : code) {
+      for (int i = 0; i < 32; i += 8) bytes.push_back(static_cast<std::uint8_t>(word >> i));
+    }
+    EXPECT_TRUE(board_.system().debug_write(board_.port(), kRam, bytes));
+    board_.hart()->set_reset_pc(kRam);
+    session_.reset();
+  }
+
+  std::string send(std::string_view packet, bool interrupt = false) {
+    return session_.handle(packet, [=] { return interrupt; });
+  }
+
+  Board board_;
+  GdbSession session_;
+};
+
+TEST_F(GdbRiscv, DescribesTheTarget) {
+  std::string description;
+  for (std::size_t at = 0;; at += 0x400) {
+    std::array<char, 8> digits{};
+    const auto end = std::to_chars(digits.begin(), digits.end(), at, 16).ptr;
+    const std::string part =
+        send("qXfer:features:read:target.xml:" + std::string(digits.begin(), end) + ",400");
+    description += part.substr(1);
+    if (part[0] == 'l') break;
+  }
+  EXPECT_NE(description.find("<architecture>riscv:rv32</architecture>"), std::string::npos);
+  EXPECT_NE(description.find("<reg name=\"pc\" bitsize=\"32\" regnum=\"32\""), std::string::npos);
+  EXPECT_NE(description.find("<reg name=\"mstatus\" bitsize=\"32\" regnum=\"833\""),
+            std::string::npos);
+  EXPECT_EQ(description.find("mpcer"), std::string::npos);  // Only on the ESP32-C6.
+  EXPECT_EQ(description.substr(description.size() - 9), "</target>");
+}
+
+TEST_F(GdbRiscv, ReadsAndWritesRegisters) {
+  EXPECT_EQ(send("?"), "T05thread:1;");
+  EXPECT_EQ(send("p20"), hex_word(kRam));
+  EXPECT_EQ(send("Pa=" + hex_word(0x1234)), "OK");
+  EXPECT_EQ(send("P0=" + hex_word(0x1234)), "OK");  // Ignored.
+  std::string all = send("g");
+  EXPECT_EQ(all.size(), 33U * 8);
+  EXPECT_EQ(all.substr(0, 8), hex_word(0));
+  EXPECT_EQ(all.substr(10 * 8, 8), hex_word(0x1234));
+  all.replace(11 * 8, 8, hex_word(0x5678));
+  EXPECT_EQ(send("G" + all), "OK");
+  EXPECT_EQ(send("pb"), hex_word(0x5678));
+  EXPECT_EQ(send("G" + all.substr(8)), "E01");
+  EXPECT_EQ(send("P20=" + hex_word(kRam + 1)), "E01");  // No instruction is there.
+  // CSRs: mscratch, then a read-only one, one there is not, and numbers past them all.
+  EXPECT_EQ(send("P381=" + hex_word(0xCAFE)), "OK");
+  EXPECT_EQ(send("p381"), hex_word(0xCAFE));
+  EXPECT_EQ(board_.hart()->csr(0x340), 0xCAFEU);
+  EXPECT_EQ(send("pf55"), hex_word(0));
+  EXPECT_EQ(send("Pf55=" + hex_word(1)), "E01");
+  EXPECT_EQ(send("p42"), "E01");
+  EXPECT_EQ(send("p21"), "E01");
+  EXPECT_EQ(send("P21=" + hex_word(1)), "E01");
+  EXPECT_EQ(send("p1041"), "E01");
+  EXPECT_EQ(send("pffffffff"), "E01");
+}
+
+TEST_F(GdbRiscv, StopsStepsAndWatches) {
+  EXPECT_EQ(send("Z0,80000001,2"), "E01");
+  EXPECT_EQ(send("Z0,8000000c,4"), "OK");
+  EXPECT_EQ(send("c"), "T05thread:1;swbreak:;");
+  EXPECT_EQ(send("p20"), hex_word(kRam + 0xC));
+  EXPECT_EQ(send("s"), "T05thread:1;");
+  EXPECT_EQ(send("pa"), hex_word(1));
+  EXPECT_EQ(send("Z2,80000100,4"), "OK");
+  EXPECT_EQ(send("c"), "T05thread:1;watch:80000100;");
+  EXPECT_EQ(send("m80000100,4"), hex_word(1));
+  EXPECT_EQ(send("p20"), hex_word(kRam + 0x14));
+  // Across a trap, into its handler. mepc and mcause say where from and why.
+  EXPECT_EQ(send("s"), "T05thread:1;");
+  EXPECT_EQ(send("p20"), hex_word(kRam + 0x20));
+  EXPECT_EQ(send("p382"), hex_word(kRam + 0x14));
+  EXPECT_EQ(send("p383"), hex_word(11));
+  // Asleep in WFI: a step ends after it, and registers can still be changed.
+  EXPECT_EQ(send("P20=" + hex_word(kRam + 0x18)), "OK");
+  EXPECT_EQ(send("s"), "T05thread:1;");
+  EXPECT_EQ(send("p20"), hex_word(kRam + 0x1C));
+  EXPECT_EQ(send("c", true), "T02thread:1;");
+  EXPECT_EQ(send("Pa=" + hex_word(9)), "OK");
+  EXPECT_EQ(send("P20=" + hex_word(kRam + 0x1C)), "OK");  // On from the WFI.
+  EXPECT_EQ(send("c"), "T05thread:1;swbreak:;");
+  EXPECT_EQ(send("p20"), hex_word(kRam + 0xC));
+  EXPECT_EQ(send("qRcmd,7265736574"), "OK");  // reset
+  EXPECT_EQ(send("p20"), hex_word(kRam));
 }
 
 }  // namespace

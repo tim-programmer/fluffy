@@ -166,13 +166,42 @@ int exit_status(std::uint32_t code) {
   return code != 0 && (code & 0xFF) == 0 ? 1 : static_cast<int>(code & 0xFF);
 }
 
-// Runs an ELF on a board's RV32 hart. There is no GDB server for it yet.
-int run_riscv(const Options& options, Board& board, riscv::Hart& hart, const ElfImage& image,
-              Semihosting& semihosting, Bench& bench) {
-  if (options.gdb_port) {
-    std::fprintf(stderr, "fluffy: --gdb does not support RV32 harts yet\n");
+// Lets GDB control the board's cores until it goes. Returns the exit status, or nothing if GDB
+// has detached and the firmware is to run on.
+std::optional<int> debug(std::uint16_t gdb_port, Board& board, Semihosting& semihosting) {
+  GdbSession::Target target{.system = board.system(),
+                            .cores = {},
+                            .reset =
+                                [&] {
+                                  semihosting.reset();
+                                  board.reset();
+                                },
+                            .exit_code = [&] { return semihosting.exit_code(); }};
+  for (unsigned i = 0; i < board.core_count(); ++i)
+    target.cores.push_back({board.core(i), board.port(i)});
+  GdbSession session(std::move(target));
+  session.reset();
+  std::string failure;
+  const bool served = serve_gdb(
+      session, gdb_port,
+      [](std::uint16_t port) {
+        std::fprintf(stderr, "fluffy: waiting for GDB on localhost:%u\n", unsigned{port});
+      },
+      failure);
+  std::fflush(stdout);
+  if (!served) {
+    std::fprintf(stderr, "fluffy: %s\n", failure.c_str());
     return kCannotRun;
   }
+  const auto code = semihosting.exit_code();
+  if (code || !session.detached()) return code ? exit_status(*code) : 0;
+  std::fprintf(stderr, "fluffy: GDB has detached, so the firmware runs on\n");
+  return std::nullopt;
+}
+
+// Runs an ELF on a board's RV32 hart.
+int run_riscv(const Options& options, Board& board, riscv::Hart& hart, const ElfImage& image,
+              Semihosting& semihosting, Bench& bench) {
   if ((image.flags & kElfRiscvCompressed) != 0 && (hart.config().extensions & riscv::kC) == 0) {
     std::fprintf(stderr, "fluffy: %s: needs the C extension, which the hart does not have\n",
                  options.path.c_str());
@@ -186,6 +215,9 @@ int run_riscv(const Options& options, Board& board, riscv::Hart& hart, const Elf
   if (board.spec().riscv->elf_entry) hart.set_reset_pc(image.entry);
   board.on_ebreak = [&] { return semihosting.handle(hart, board.port()); };
   board.reset();
+  if (options.gdb_port) {
+    if (const auto status = debug(*options.gdb_port, board, semihosting)) return *status;
+  }
 
   const Cycle start = board.system().now();
   const Cycle until = !options.max_cycles || *options.max_cycles >= kNever - start
@@ -293,33 +325,7 @@ int run(const Options& options) {
   }
 
   if (options.gdb_port) {
-    GdbSession::Target target{.system = board.system(),
-                              .cores = {},
-                              .reset =
-                                  [&] {
-                                    semihosting.reset();
-                                    board.reset();
-                                  },
-                              .exit_code = [&] { return semihosting.exit_code(); }};
-    for (unsigned i = 0; i < board.cores(); ++i)
-      target.cores.push_back({&board.cpu(i), board.port(i)});
-    GdbSession session(std::move(target));
-    session.reset();
-    std::string failure;
-    const bool served = serve_gdb(
-        session, *options.gdb_port,
-        [](std::uint16_t port) {
-          std::fprintf(stderr, "fluffy: waiting for GDB on localhost:%u\n", unsigned{port});
-        },
-        failure);
-    std::fflush(stdout);
-    if (!served) {
-      std::fprintf(stderr, "fluffy: %s\n", failure.c_str());
-      return kCannotRun;
-    }
-    const auto code = semihosting.exit_code();
-    if (code || !session.detached()) return code ? exit_status(*code) : 0;
-    std::fprintf(stderr, "fluffy: GDB has detached, so the firmware runs on\n");
+    if (const auto status = debug(*options.gdb_port, board, semihosting)) return *status;
   }
 
   const Cycle start = board.system().now();

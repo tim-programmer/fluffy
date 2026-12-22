@@ -200,38 +200,22 @@ void read_riscv_core(Reader& reader, BoardSpec& spec) {
   RiscvCoreSpec core;
   std::string profile = "generic";
   reader.string("profile", profile);
-  if (profile == "esp32-c6-hp") {
-    core.config = riscv::esp32c6_hp();
-  } else if (profile != "generic") {
+  const auto config = riscv::profile_named(profile);
+  if (!config) {
     throw BoardFileError(reader.line(), "[core]: profile must be generic or esp32-c6-hp");
   }
+  core.config = *config;
   if (const toml::Value* given = reader.get("extensions")) {
-    if (profile != "generic") {
+    if (config->profile != riscv::Profile::Generic) {
       throw BoardFileError(given->line, "[core]: the extensions of " + profile +
                                             " are fixed, so it takes no extensions key");
     }
+    // Without the key, a generic hart is RV32IMC.
     std::vector<std::string> names;
     reader.strings("extensions", names);
-    // Without the key, a generic hart is RV32IMC. With it, the list is all there is.
-    std::uint32_t extensions = 0;
-    for (std::size_t i = 0; i < names.size(); ++i) {
-      const std::string& name = names[i];
-      if (std::find(names.begin(), names.begin() + static_cast<std::ptrdiff_t>(i), name) !=
-          names.begin() + static_cast<std::ptrdiff_t>(i)) {
-        throw BoardFileError(given->line, "[core]: extension " + name + " is listed twice");
-      }
-      if (name == "m") {
-        extensions |= riscv::kM;
-      } else if (name == "a") {
-        extensions |= riscv::kA;
-      } else if (name == "c") {
-        extensions |= riscv::kC;
-      } else if (name != "zicsr" && name != "zifencei") {
-        // Zicsr and Zifencei are always there: firmware needs them to set up its traps.
-        throw BoardFileError(given->line, "[core]: unknown extension '" + name + "'");
-      }
+    if (const std::string wrong = riscv::set_extensions(core.config, names); !wrong.empty()) {
+      throw BoardFileError(given->line, "[core]: " + wrong);
     }
-    core.config.extensions = extensions;
   }
   std::string boot = "elf-entry";
   reader.string("boot", boot);

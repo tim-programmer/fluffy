@@ -64,7 +64,7 @@ build/gcc/fluffy run --gdb 3333 firmware.elf
 arm-none-eabi-gdb firmware.elf -ex 'target remote localhost:3333'
 ```
 
-GDB shows each core as a thread. [AS-BUILT.md](docs/AS-BUILT.md) lists what it can do.
+GDB shows each core as a thread. A board with an RV32 hart needs a RISC-V GDB. [AS-BUILT.md](docs/AS-BUILT.md) lists what it can do.
 
 ## Firmware suites
 
@@ -100,7 +100,9 @@ and reads for the system registers, the PC of the instruction behind each access
 from device callbacks, cores that differ from one another and their options without a board
 file, memory wait states, and multi-core runs in slices of cycles (`core_slice_cycles`).
 Its shape follows Unicorn's, so device models written for it move over easily.
-[tests/c_api_test.c](tests/c_api_test.c) uses all of it.
+[tests/c_api_test.c](tests/c_api_test.c) uses all of it for Arm cores, and
+[tests/c_api_riscv_test.c](tests/c_api_riscv_test.c) what there is for an RV32 hart, with its
+registers, CSRs and a hook for its traps.
 
 The C interface is also a static library, `fluffy::c_static`. Brought in as a subproject,
 Fluffy builds only its libraries: its tests and the `fluffy` program are built only when it is

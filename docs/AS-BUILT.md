@@ -24,7 +24,7 @@ Last updated: 2026-12-22
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
 | M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. Mixed benchmark now reproducible on silicon and in Fluffy. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
-| M15 RISC-V and the ESP32-C6 | Started. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) and [UART0](../hw/esp32c6/README.md#uart0). Board files and `fluffy run` support it, with semihosting. Suites, GDB and the C interface do not yet. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
+| M15 RISC-V and the ESP32-C6 | Started. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) and [UART0](../hw/esp32c6/README.md#uart0). Board files, `fluffy run`, semihosting, GDB and the C interface support it. Suites do not yet. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | In progress. The experimental x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4 and M33 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation). |
 
 ## Cortex-M4 dynamic translation
@@ -284,6 +284,26 @@ board says `boot = "elf-entry"`. Semihosting takes RISC-V's sequence of `slli x0
 `EBREAK` and `srai x0, x0, 7` in machine mode, through `Hart::Hooks::ebreak`. The RV32
 firmware tests build `tests/firmware/riscv` with any RISC-V GCC that CMake finds; CI uses
 Ubuntu's `gcc-riscv64-unknown-elf`.
+
+`CoreView` (`src/core/core_view.hpp`) is a pointer to a core of either architecture, with the
+operations that hosts and debuggers share: halting, stepping, breakpoints, watchpoints, limits
+and code hooks. `Board::core()` gives one. The hart has these operations under the same names
+as `Cpu`, and they do not change its timing. A hart is often stopped while it fetches, when
+nothing of the instruction has happened. Registers can still be written then, and a new PC
+discards the fetch.
+
+`GdbSession` controls cores through that view, and `GdbRegisters` holds what GDB sees of each
+architecture: the target description and the registers' numbers, sizes and order. For RV32 they
+are `x0` to `x31` and `pc`, which travel in `g` packets, and the CSRs the hart has, read and
+written one at a time. Reading a CSR changes nothing.
+
+In the C interface, version 5 adds `FLUFFY_RISCV32`, whose profile, extensions and reset address
+are in `fluffy_options.riscv`. `x0` to `x31` and the CSRs have numbers of their own,
+`FLUFFY_REG_X0` and `FLUFFY_REG_CSR`, so an Arm register number never names one of them.
+`fluffy_hook_trap` reports exceptions and interrupts, and `fluffy_set_reset_pc` starts the hart
+at an ELF's entry. `fluffy_irq_set` drives a `mip` line, or a source of the C6's matrix. What
+only Arm cores have returns `FLUFFY_ERROR_UNSUPPORTED`. An instruction limit counts instructions
+that trap, so a trap handler that cannot be fetched does not run for ever.
 
 ## Cortex-M7 bring-up
 
@@ -621,6 +641,8 @@ limits.
   - `fluffy_mem_map_ex` and `fluffy_mem_map_ptr_ex`, with wait states, and
     `fluffy_core_set_reset`, which holds or releases a core.
   - `core_slice_cycles`, which runs several cores in slices of cycles. See Performance.
+
+  Version 5 adds RV32 harts. See [RV32 hart](#rv32-hart-and-the-esp32-c6).
 - `libfluffy_static.a` (`fluffy::c_static`): the same C interface as a static library. The
   tests, the benchmark and the `fluffy` program are built only when Fluffy is the top-level
   project (`FLUFFY_BUILD_TESTS`, `FLUFFY_BUILD_CLI`), and `FLUFFY_BUILD_MODELS=OFF` leaves
@@ -672,9 +694,11 @@ the same area of code:
 
 For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 
-- The hart came before the common core view (step 1). A board has either Arm cores or one
-  hart, and the CLI has a separate path for the hart. Suites, GDB and the C interface still
-  know only the Arm `Cpu`, and refuse RV32 boards.
+- A board has either Arm cores or one hart, and the CLI has a separate path for the hart.
+  Suites still know only the Arm `Cpu`, and refuse RV32 boards.
+- The C interface's code hook does not give the instruction's width.
+- A C client starts a hart at an ELF's entry with the function `fluffy_set_reset_pc`, not with an
+  option of `fluffy_open`, as it has to open the system before it can load the ELF.
 - Instructions are decoded by a switch, not by tables built from extension descriptors, so
   there is no vendor extension yet.
 - Atomic instructions are made by the hart as a read and a write, with its own reservation,
@@ -736,6 +760,7 @@ For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 | 2026-12-22 | An RV32 hart fetches 16 bits at a time when C is enabled | Exact for instructions that straddle a page or the end of memory. Speed comes later, from direct memory |
 | 2026-12-22 | Misaligned accesses on the C6 go to the bus as single bytes | As unaligned Arm accesses do. The chip completes them, and their timing is not measured |
 | 2026-12-22 | The C6's interrupt controller is a board device, and the hart asks it which line to take through one hook | Priorities belong to the chip, not to RISC-V, and other harts keep the standard order |
+| 2026-12-22 | RV32 is part of C interface version 5, not a version of its own | Version 5 has not been released: 1.0.0 has version 4 |
 | 2026-12-22 | The C6's matrix, INTPRI and PLIC block are three peripheral types that a board must combine | Each has its own address and policy for unmodelled registers, but none works alone |
 
 ## Timing status
@@ -1230,6 +1255,10 @@ With an FPU, GDB sees the floating-point registers too: `p $s0`, `p $d1` and `p 
 Word reads of the system registers, from `0xE0000000` to `0xE00FFFFF`, work too, such as
 `x/x 0xE000ED08` for `VTOR`, and change nothing.
 
+For a board with an RV32 hart, use a RISC-V GDB, such as Espressif's `riscv32-esp-elf-gdb`.
+CSRs are registers there: `p/x $mcause`, `info registers mstatus` and `set $mscratch = 1`.
+`stepi` at an instruction that traps stops at the first instruction of the handler.
+
 Stopping does not change timing. All cores stop in the same cycle, so a core stopped by
 another core's breakpoint may be part way through an instruction. Its registers can be read
 but not written until it is stepped with `stepi`. After `monitor reset`, run
@@ -1358,7 +1387,7 @@ either would wipe the bootloader.
 - Bit-band aliases are reached by single loads and stores, not `LDM` and `STM`.
 - The DWT has only the cycle counter. Its comparators, and the ITM, are not modelled.
 - The licence of any third-party test suite must be checked before use.
-- Suites, GDB and the C interface do not support RV32 harts yet. `fluffy run` does.
+- Suites do not support RV32 harts yet.
 - RV32 timing is one cycle for each instruction plus its bus accesses, not measured.
 - On the ESP32-C6, the clock registers and other devices are not modelled, nor are UART0's
   parity errors, breaks, flow control and RS-485, or user-mode interrupts, the PMP, triggers

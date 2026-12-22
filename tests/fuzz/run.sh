@@ -23,7 +23,10 @@ for name do
       printf '$?#3f$g#67' >"$dir/corpus/frames"
       printf 'qXfer:features:read:target.xml:0,fff' >"$dir/corpus/features"
       printf 'm20000000,4' >"$dir/corpus/ram"
-      printf 'vCont;s:1' >"$dir/corpus/step";;
+      printf 'vCont;s:1' >"$dir/corpus/step"
+      printf 'P20=02000000' >"$dir/corpus/riscv-pc"
+      printf 'p341' >"$dir/corpus/riscv-csr"
+      printf '$Z0,4,2#b2$P20=04000000#51$c#63' >"$dir/corpus/riscv-break";;
     *) echo "unknown target: $name" >&2; exit 2;;
   esac
   "$build/tests/fuzz/fuzz_$name" -max_total_time="$seconds" -max_len="$max" \

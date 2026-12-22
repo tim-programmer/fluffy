@@ -556,6 +556,16 @@ if(TARGET fluffy_c)
   endif()
   add_test(NAME c_api COMMAND c_api_test ${PROJECT_SOURCE_DIR}/boards/generic.toml)
 
+  add_executable(c_api_riscv_test c_api_riscv_test.c)
+  set_target_properties(c_api_riscv_test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+  target_compile_options(c_api_riscv_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion
+    $<$<BOOL:${FLUFFY_WERROR}>:-Werror>)
+  target_link_libraries(c_api_riscv_test PRIVATE fluffy::c)
+  if(FLUFFY_SANITIZE)
+    target_link_options(c_api_riscv_test PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME c_api_riscv COMMAND c_api_riscv_test ${PROJECT_SOURCE_DIR}/boards/esp32c6.toml)
+
   # A host that ends each run at its next event and stops it at each register access.
   # Prints its speed: use an optimised build (bench/host-slices.c says how it is called).
   add_executable(fluffy_host_slices ${PROJECT_SOURCE_DIR}/bench/host-slices.c)
@@ -590,7 +600,7 @@ if(TARGET fluffy_c)
   endif()
   add_test(NAME c_api_instances COMMAND c_api_instances_test)
   if(WIN32)
-    set_tests_properties(c_api c_api_instances host_slices host_slices_keep_running
+    set_tests_properties(c_api c_api_riscv c_api_instances host_slices host_slices_keep_running
       host_slices_timer PROPERTIES
       ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:fluffy_c>")
   endif()

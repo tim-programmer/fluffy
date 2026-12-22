@@ -22,7 +22,7 @@ Board::Board(const BoardSpec& spec, Options options)
     hart_ = std::make_unique<riscv::Hart>(spec_.riscv->config);
     system_.add_master(*hart_);
   }
-  for (unsigned i = 0; i < (hart_ ? 0 : core_count(spec_)); ++i) {
+  for (unsigned i = 0; i < (hart_ ? 0 : fluffy::core_count(spec_)); ++i) {
     try {
       cpus_.push_back(std::make_unique<Cpu>(core_config(spec_, i)));
     } catch (const std::invalid_argument& error) {
@@ -139,6 +139,22 @@ Board::Board(const BoardSpec& spec, Options options)
 }
 
 Board::~Board() = default;
+
+bool Board::set_irq(unsigned core, unsigned irq, bool level) {
+  if (!hart_) {
+    cpu(core).set_irq(irq, level, system_.now());
+    return true;
+  }
+  if (core != 0 || irq >= (matrix_ != nullptr ? esp32c6::InterruptMatrix::kSources : 32)) {
+    return false;
+  }
+  if (matrix_ != nullptr) {
+    matrix_->set_source(irq, level);
+  } else {
+    hart_->set_interrupt(irq, level);
+  }
+  return true;
+}
 
 void Board::make_esp32c6_interrupts() {
   const auto find = [&](std::string_view type) -> const PeripheralSpec* {

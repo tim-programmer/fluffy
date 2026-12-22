@@ -3,12 +3,14 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "core/cpu.hpp"
+#include "core/core_view.hpp"
+#include "host/gdb_registers.hpp"
 #include "system/system.hpp"
 
 namespace fluffy {
@@ -19,12 +21,12 @@ namespace fluffy {
 class GdbSession {
  public:
   struct Core {
-    Cpu* cpu;
+    CoreView core;
     PortId port;
   };
   struct Target {
     System& system;
-    std::vector<Core> cores;
+    std::vector<Core> cores;  // At least one, and all of one type.
     std::function<void()> reset;
     // Set once the firmware has exited.
     std::function<std::optional<std::uint32_t>()> exit_code;
@@ -59,17 +61,13 @@ class GdbSession {
   std::string write_registers(std::string_view hex);
   std::string read_register(unsigned number);
   bool write_register(unsigned number, std::uint64_t value);
-  // With an FPU, D0 to D15 and FPSCR follow the core's registers.
-  [[nodiscard]] unsigned register_count() const;
-  [[nodiscard]] static std::size_t register_size(unsigned number);
   std::string read_memory(std::string_view arguments);
   std::string write_memory(std::string_view arguments, bool binary);
   std::string change_point(std::string_view packet);
   bool select(std::string_view thread, std::size_t& core) const;
 
   Target target_;
-  bool fpu_ = false;  // Whether the cores have FPUs. They are all of one type.
-  std::string description_;
+  std::unique_ptr<GdbRegisters> registers_;
   std::size_t selected_ = 0;  // Core for register accesses.
   std::size_t stepped_ = 0;   // Core for old-style single steps.
   std::size_t stopped_ = 0;   // Core that stopped last.
