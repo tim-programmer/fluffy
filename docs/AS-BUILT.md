@@ -139,7 +139,8 @@ that starts with it is given up in the same way. Cold code, code hooks, breakpoi
 translation. The interpreter handles other IT blocks, tracing, stepping,
 instruction limits, timed fetches, execution with both the MPU
 and the Security extension, the other DSP
-instructions, the rest of floating point and exceptions.
+instructions, floating point other than what is described below, and
+exceptions.
 
 A block can hold up to eight loads and stores, anywhere in it.
 They can be bytes, halfwords or words, with sign extension, an immediate
@@ -213,23 +214,42 @@ the page is replaced, and all of them when hooks, breakpoints or the map
 change. On the M4 a link to another page is made only where the cycles
 between do not depend on the code there, which may be replaced, and no
 entry is a 32-bit instruction at an unaligned address, which takes a
-cycle more after a branch. A block with floating point is not entered in
-this way and does not go on.
+cycle more after a branch.
 
-A block can hold single-precision VMUL, VADD and VSUB. Such a block has
-no stores and is never linked, so the CPU can undo it. It runs only
-where the interpreter's checks would do nothing: the FPU is enabled, its
-context belongs to the running code with nothing left to save, FPSCR
-selects round to nearest without flush-to-zero or default NaN, and the
-FPU and every S register are ready. The host computes with SSE under its
-default rounding, with its own control word saved and restored. The CPU
-restores the core and S registers and interprets instead if the host
-reported an invalid operation, a subnormal operand, overflow or
-underflow, or if any result was not zero or a normal number above the
-smallest: those are the cases where the host's result or flags can
-differ from the core's. Otherwise the only flag is inexact, which the
-CPU adds to FPSCR. The block's cycles and the times its results are
-ready follow the FPU timing model from that ready state.
+A Cortex-M4 block can hold single-precision VMUL, VNMUL, VADD, VSUB,
+VMLA, VMLS, VNMLA, VNMLS, the fused VFMA, VFMS, VFNMA and VFNMS if the
+host has FMA3, VMOV of a register, a constant or a core register, VABS,
+VNEG, VLDR and VSTR of one or two words, and VLDM and VSTM of up to
+eight. Double precision, VDIV, VSQRT, VCMP, VCVT and VMRS are the
+interpreter's, and so is all floating point on the other cores. A block
+runs only where the interpreter's checks would do nothing: the FPU is
+enabled, its context belongs to the running code with nothing left to
+save, FPSCR selects round to nearest without flush-to-zero or default
+NaN, and the FPU has finished what it was given.
+
+The block keeps up to 14 S registers in XMM2 to XMM15 and writes back
+those it changes at its end. The host computes with SSE under its
+default rounding. The first block of a chain with arithmetic sets the
+control word, and the CPU restores its own afterwards. Generated code
+looks at each result: a NaN, an infinity, a subnormal or the smallest
+normal number, or a product of zero with neither factor zero, undoes the
+block, because there the host's result or flags can differ from the
+core's. The block restores the core registers and flags that it changed.
+If it followed another, the link's own code takes it off the totals and
+the chain ends with the block before; otherwise the CPU interprets it.
+So that nothing else has to be undone, arithmetic does not follow a
+store in a block. The only flag left is inexact, which the CPU adds to
+FPSCR.
+
+`dbt::FpStep` times these instructions as `m4_fp_issue` and `m4_fp_done`
+do, for an FPU that has finished at entry. A block's `FpState` is when
+the FPU, FPSCR's flags and each S register are ready afterwards. Where a
+block ends before that, a link on the same page runs the steps of the
+next one from that state and adds the cycles that it waits. There is no
+link if that would change how long either of the next block's last two
+instructions takes, which what follows can depend on, or how that block
+leaves the FPU. There is none to another page either, nor through
+`dbt::Dispatch`: the CPU goes on from there once the FPU has finished.
 
 The regular M4 pipeline model applies first-instruction alignment and
 overlap. The CPU enters native code only with enough time before the next

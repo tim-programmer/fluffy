@@ -250,6 +250,7 @@ void Cpu::reset(Cycle at) {
   m4_previous_kind_ = OpKind::It;
   m4_previous_cycles_ = 0;
   m4_s_ready_at_.fill(0);
+  m4_fp_latest_ = 0;
   m33_pendsv_at_ = kNever;
   m33_short_entry_ = false;
   m33_before_ = 0;
@@ -2259,25 +2260,18 @@ template <dbt::Core C, bool Guarded>
   }
   const Cycle deadline = std::min(horizon_, next_interrupt_);
   // An interrupt within BL's three cycles is taken before it, however fast its branch.
-  // One as a load of several words ends undoes it.
+  // They count from before it overlaps a store, when it adds no cycle to the block. One as a
+  // load of several words ends undoes it.
   const Cycle needed = block.cycles + block.taken_extra +
-                       (block.last == OpKind::Bl || block.restartable ? 1U : 0U);
+                       (block.last == OpKind::Bl ? (M4 && block.last_cycles == 0 ? 2U : 1U)
+                        : block.restartable      ? 1U
+                                                 : 0U);
   if (t_ >= deadline || deadline - t_ < needed) {
     FLUFFY_DBT_COUNT(rejected_deadline);
     return false;
   }
-  // Floating point runs natively only where fp_check and m4_fp_issue would
-  // do nothing: the FPU is enabled, its context is this one's with nothing
-  // left to save, and it and every S register are ready. The host must
-  // round as FPSCR says: to nearest, with subnormals and NaNs kept.
-  if (block.fp) {
-    const std::uint32_t access = cpacr_ >> 20 & 3;
-    bool ok = !security_ && (access == 3 || (access == 1 && privileged())) &&
-              (lazy_fpccr() & kFpccrLspact) == 0 && ((fpccr_ & kFpccrAspen) == 0 || fpca_) &&
-              (fpscr_ & 0x03c0'0000U) == 0 && m4_fpu_free_at_ <= t_;
-    for (const Cycle ready : m4_s_ready_at_) ok = ok && ready <= t_;
-    if (!ok) return false;
-  }
+  const bool floating = M4 && fp_native();
+  if (block.fp && !floating) return false;
   std::array<std::uint32_t, dbt::Block::kAccesses> offsets;
   // Whether the page's literals can be read, by this block or one linked to it, with nothing
   // pending for access_v7 to pipeline. No link leads to one on the Cortex-M33.
@@ -2418,34 +2412,25 @@ template <dbt::Core C, bool Guarded>
     w->arbiter(offsets[i]).last_granted = w->port;
     if (block.accesses[i].store) ++w->versions[offsets[i] / DirectWindow::kPageSize];
   }
-  flags.fp = s_.data();
-  decltype(regs_) core;
-  decltype(s_) fpu;
-  if (block.fp) {
-    core = regs_;
-    fpu = s_;
+  flags.last = &block;
+  if (floating) {
+    flags.fp_ready = 1;
+    flags.fp_on = 0;
+    flags.inexact = (fpscr_ & 0x10) != 0;
+    flags.mxcsr = 0x1f80;
+    flags.fp = s_.data();
+    flags.undo = nullptr;
   }
-  const bool taken = block.run(regs_.data(), flags, host.data());
+  const unsigned left = block.run(regs_.data(), flags, host.data());
   if (block.literals || flags.literals_ran) code->last_granted = code_port;
-  if (block.fp) {
-    // Where the host's result or flags could differ from the core's, undo
-    // the block and interpret it: an invalid operation, a subnormal
-    // operand, overflow, underflow, or a result noted as doubtful.
-    if ((flags.mxcsr & 0x1f) != 0 || flags.fp_bad != 0) {
-      regs_ = core;
-      s_ = fpu;
-      return false;
-    }
-    if ((flags.mxcsr & 0x20) != 0) fpscr_ |= 0x10;  // Inexact.
-    // As m4_fp_done leaves them: the last result is ready a cycle after
-    // the FPU is free.
-    m4_fpu_free_at_ = t_ + block.fp_free;
-    m4_fpscr_ready_at_ = m4_fpu_free_at_ + 1;
-    for (std::uint32_t left = block.fp_written; left != 0; left &= left - 1) {
-      const auto s = static_cast<unsigned>(std::countr_zero(left));
-      m4_s_ready_at_[s] = t_ + block.fp_ready[s];
-    }
+  if (floating && flags.fp_on != 0) {
+    __builtin_ia32_ldmxcsr(flags.host_mxcsr);
+    if (flags.inexact != 0) fpscr_ |= 0x10;
   }
+  // The first block's floating point had a result for the interpreter to give. A linked
+  // block's leaves it as if that had not been followed.
+  if (left == dbt::Block::kUndone) return false;
+  const bool taken = left != 0;
   const dbt::Block* last = &block;
   if (flags.count != 0) {
     // Linked blocks ran. `block` and any between finished before `last`,
@@ -2462,6 +2447,16 @@ template <dbt::Core C, bool Guarded>
     // Those of `block` itself may be in another window, and this one not be there.
     if (flags.limit != 0 && flags.words + last->words != 0)
       sram.arbiters[0].last_granted = sram.port;
+  }
+  if (M4 && last->fp) {
+    // As m4_fp_done leaves them. What earlier blocks did was finished before this one.
+    m4_fpu_free_at_ = t_ + last->fp_state.free;
+    m4_fpscr_ready_at_ = t_ + last->fp_state.status;
+    m4_fp_latest_ = t_ + last->fp_state.last();
+    for (std::uint32_t written = last->fp_written; written != 0; written &= written - 1) {
+      const auto s = static_cast<unsigned>(std::countr_zero(written));
+      m4_s_ready_at_[s] = t_ + last->fp_state.ready[s];
+    }
   }
   native_last_ = last;
   native_taken_ = taken;
@@ -2504,7 +2499,8 @@ template <dbt::Core C, bool Guarded>
   if ((M4 || M33) && last->last_accesses) {
     // The address only tells the buses apart, and none of these is the private one.
     const bool store = last->last_loaded == dbt::kNone;
-    m4_accessed(store, 0x2000'0000, store ? kNoRegister : last->last_loaded);
+    m4_accessed(store, 0x2000'0000,
+                store || last->last_loaded == dbt::kLoadsFloat ? kNoRegister : last->last_loaded);
   }
   m4_previous_cycles_ = last->last_cycles;
   m4_previous_end_ = t_;

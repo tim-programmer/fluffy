@@ -1778,6 +1778,38 @@ takes 1.8% more cycles than before (1,492 against 1,464 million) and the
 M4 as many. The table is from the first build; the M4 MPU image is 2%
 slower in the second.
 
+### Floating point on the Cortex-M4
+
+A block with floating point returned to the CPU after each pass, and most
+instructions around the arithmetic were interpreted. Loads, stores, moves
+and the accumulating and fused products are now in blocks too, results
+are checked in generated code, and these blocks are linked like others. See
+[AS-BUILT.md](AS-BUILT.md#cortex-m4-dynamic-translation).
+
+`bench/firmware/m4_float.c` has three loops as firmware does: a 16-tap FIR
+filter, a biquad and a 4x4 matrix product, with `VLDMIA` and `VSTMIA` of
+one register, as GCC writes them, and `VFMA`. Medians of three runs,
+pinned, in MIPS as `--stats` gives them:
+
+| Workload | Interpreter | DBT before | DBT after | Translated |
+|---|---:|---:|---:|---:|
+| FIR filter | 29.4 | 29.2 | 711.0 | 99.9% |
+| Biquad | 26.6 | 23.9 | 895.0 | 99.7% |
+| Matrix product | 39.5 | 40.8 | 777.8 | 99.3% |
+
+Instructions and cycles were the same in all three. The `m4_kernels.elf`
+image went from 1,286 to 1,746. The integer workloads stayed within 1.5%,
+in medians of five. The host has FMA3; without it `VFMA` and the like are
+interpreted. To repeat this, with the images in `build/gcc/tests`:
+
+```sh
+taskset -c 3 python3 bench/measure.py --fpu /tmp/fluffy-before build/gcc/fluffy
+```
+
+What still leaves generated code is `VDIV`, `VSQRT`, `VCMP`, `VCVT` and
+`VMRS`, double precision, and any loop whose results are NaNs,
+infinities or subnormals.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661
@@ -1787,10 +1819,9 @@ stores inside blocks, multiplies, IT blocks and shifts, and linked
 blocks. Mixed measures 591 MIPS on an idle host. Use the following
 order until a profile suggests a better one.
 
-1. **Link blocks with floating point.** Check the host flags and results
-   in generated code, so an FP loop need not return to the CPU on every
-   pass. Then the instructions around the arithmetic: VLDR, VSTR, VMOV,
-   and VMLA and VFMA with their longer timing.
+1. **The rest of single precision on the M4.** Loops of the common
+   instructions are done: see "Floating point on the Cortex-M4". VCMP with
+   VMRS, VCVT and VDIV are left, and floating point on the M33.
 2. **Remaining coverage, by the profile.** `PUSH`, `POP`, `STM`, `BX`
    and `POP {pc}` are done on the M0+ and M4. Candidates are blocks of one
    instruction on the M4, whose timing needs the instruction before; the

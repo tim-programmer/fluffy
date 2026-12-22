@@ -58,7 +58,8 @@ static_assert(offsetof(Results, nz) == 0 && offsetof(Results, carry) == 8 &&
               offsetof(Results, delta) == 29 && offsetof(Results, base) == 32 &&
               offsetof(Results, limit) == 36 && offsetof(Results, data) == 40 &&
               offsetof(Results, versions) == 48 && offsetof(Results, code_version) == 56 &&
-              offsetof(Results, fp) == 64 && offsetof(Results, fp_bad) == 72 &&
+              offsetof(Results, fp) == 64 && offsetof(Results, fp_ready) == 72 &&
+              offsetof(Results, fp_on) == 73 && offsetof(Results, inexact) == 74 &&
               offsetof(Results, host_mxcsr) == 76 && offsetof(Results, mxcsr) == 80 &&
               offsetof(Results, target) == 84 && offsetof(Results, literals) == 88 &&
               offsetof(Results, literals_ran) == 89 && offsetof(Results, code_base) == 92 &&
@@ -84,6 +85,149 @@ class Writer {
   std::array<Slot, 4> live{};
   std::uint8_t cached = kNone;
   int pointed_ = -1;  // The access whose pointer RCX holds.
+
+  // Each S register that the block uses has one of XMM2 to XMM15 throughout. XMM0 has the
+  // result being computed, and XMM1 is free.
+  std::array<std::uint8_t, 32> xmm{};  // 0 for none.
+  std::uint32_t changed = 0;           // S registers to write back.
+  // A result to look at again, out of the way of those that are plainly right.
+  struct Doubt {
+    std::size_t from, back;
+    bool product;  // Zero is right only if one of the factors, in XMM registers, is.
+    std::uint8_t n, m;
+  };
+  std::vector<Doubt> doubts;
+
+  // `reg` and `rm` are XMM registers, or one of them a core register below R8.
+  void sse(std::uint8_t prefix, std::uint8_t opcode, unsigned reg, unsigned rm) {
+    if (prefix != 0) put({prefix});
+    const auto rex = static_cast<std::uint8_t>(0x40 | (reg >> 3) << 2 | rm >> 3);
+    if (rex != 0x40) put({rex});
+    put({0x0f, opcode, static_cast<std::uint8_t>(0xc0 | (reg & 7) << 3 | (rm & 7))});
+  }
+  // MOVSS between an XMM register and [RCX+disp8].
+  void move_float(bool store, unsigned reg, std::uint8_t at) {
+    put({0xf3});
+    if (reg > 7) put({0x44});
+    put({0x0f, static_cast<std::uint8_t>(store ? 0x11 : 0x10),
+         static_cast<std::uint8_t>(0x41 | (reg & 7) << 3), at});
+  }
+  // Gives each S register its host register, and loads those read before they are written.
+  void floats(std::span<const Operation> ops) {
+    unsigned next = 2;
+    std::uint32_t loads = 0;
+    const auto use = [&](unsigned s, bool read) {
+      if (xmm[s] != 0) return;
+      xmm[s] = static_cast<std::uint8_t>(next++);
+      if (read) loads |= 1U << s;
+    };
+    for (const auto& op : ops) {
+      switch (op.kind) {
+        case Kind::Float: {
+          const std::uint32_t what = op.imm & 255;
+          if (what < kFloatCopy) use(op.imm >> 16 & 31, true);
+          use(op.imm >> 24, true);
+          use(op.imm >> 8 & 31, what >= kFloatMultiplyAdd && what < kFloatCopy);
+          changed |= 1U << (op.imm >> 8 & 31);
+          break;
+        }
+        case Kind::FloatConstant:
+        case Kind::FloatFromCore:
+        case Kind::FloatLoad:
+          use(op.s, false);
+          changed |= 1U << op.s;
+          break;
+        case Kind::FloatToCore:
+        case Kind::FloatStore:
+          use(op.s, true);
+          break;
+        default:
+          break;
+      }
+    }
+    move_floats(false, loads);
+  }
+  void move_floats(bool store, std::uint32_t which) {
+    if (which != 0) put({0x48, 0x8b, 0x4e, 0x40});  // mov rcx,[rsi+64]
+    for (; which != 0; which &= which - 1) {
+      const auto s = static_cast<unsigned>(std::countr_zero(which));
+      move_float(store, xmm[s], static_cast<std::uint8_t>(s * 4));
+    }
+  }
+  // Leaves for later a result in XMM0 that is not a normal number above the smallest.
+  void check(bool product, std::uint8_t n = 0, std::uint8_t m = 0) {
+    put({0x66, 0x0f, 0x7e, 0xc1});  // movd ecx,xmm0
+    put({0x8d, 0x8c, 0x09});        // lea ecx,[rcx+rcx-0x01000001]
+    immediate(0U - 0x0100'0001U);
+    put({0x81, 0xf9});  // cmp ecx,0xfdffffff
+    immediate(0xfdff'ffff);
+    put({0x0f, 0x83, 0, 0, 0, 0});  // jae
+    doubts.push_back({bytes.size(), bytes.size(), product, n, m});
+  }
+  void arithmetic(std::uint32_t imm) {
+    const std::uint32_t what = imm & 255;
+    const std::uint8_t d = xmm[imm >> 8 & 31], n = xmm[imm >> 16 & 31], m = xmm[imm >> 24];
+    constexpr std::uint8_t kMove = 0x28, kMul = 0x59, kAdd = 0x58, kSub = 0x5c;
+    // The sign bit alone, or all the others, in XMM1.
+    const auto mask = [&](bool sign) {
+      put({0x66, 0x0f, 0x76, 0xc9, 0x66, 0x0f, 0x72});  // pcmpeqd xmm1,xmm1; pslld or psrld
+      put({static_cast<std::uint8_t>(sign ? 0xf1 : 0xd1),
+           static_cast<std::uint8_t>(sign ? 31 : 1)});
+    };
+    const auto negate = [&] {
+      mask(true);
+      put({0x0f, 0x57, 0xc1});  // xorps xmm0,xmm1
+    };
+    if (what >= kFloatCopy) {
+      sse(0, kMove, 0, m);
+      if (what == kFloatNegate) negate();
+      if (what == kFloatAbsolute) {
+        mask(false);
+        put({0x0f, 0x54, 0xc1});  // andps xmm0,xmm1
+      }
+    } else if (what >= kFloatFused) {
+      // As VFMA, VFMS, VFNMA and VFNMS: the product's sign, then the accumulator's.
+      constexpr std::uint8_t opcodes[]{0xb9, 0xbd, 0xbf, 0xbb};
+      sse(0, kMove, 0, d);
+      // vfmadd231ss, vfnmadd231ss, vfnmsub231ss or vfmsub231ss xmm0,n,m
+      put({0xc4, static_cast<std::uint8_t>(0xc2 | (m > 7 ? 0 : 0x20)),
+           static_cast<std::uint8_t>((~n & 15) << 3 | 1), opcodes[what & 3],
+           static_cast<std::uint8_t>(0xc0 | (m & 7))});
+      check(true, n, m);
+    } else if (what == kFloatAdd || what == kFloatSubtract) {
+      sse(0, kMove, 0, n);
+      sse(0xf3, what == kFloatAdd ? kAdd : kSub, 0, m);
+      check(false);
+    } else {
+      sse(0, kMove, 0, n);
+      sse(0xf3, kMul, 0, m);
+      check(true, n, m);
+      switch (what) {
+        case kFloatMultiplyAdd:
+          sse(0xf3, kAdd, 0, d);
+          break;
+        case kFloatMultiplySubtract:
+          sse(0, kMove, 1, d);
+          sse(0xf3, kSub, 1, 0);
+          sse(0, kMove, 0, 1);
+          break;
+        case kFloatNegatedMultiplyAdd:  // The negated product, less Sd.
+          negate();
+          sse(0xf3, kSub, 0, d);
+          break;
+        case kFloatNegatedMultiplySubtract:
+          sse(0xf3, kSub, 0, d);
+          break;
+        case kFloatNegatedMultiply:
+          negate();
+          break;
+        default:
+          break;
+      }
+      if (what >= kFloatMultiplyAdd) check(false);
+    }
+    sse(0, kMove, d, 0);
+  }
 
   // Repeated reads before the first definition share an input register.
   void inputs(std::span<const Operation> ops) {
@@ -404,18 +548,33 @@ class Writer {
              static_cast<std::uint8_t>(32 - width)});
         break;
       }
-      case Kind::Float: {
-        const auto s = [&](unsigned shift) { return static_cast<std::uint8_t>((op.imm >> shift & 31) * 4); };
-        constexpr std::uint8_t opcodes[]{0x59, 0x58, 0x5c};  // mulss, addss, subss
-        put({0x48, 0x8b, 0x4e, 0x40});                       // mov rcx,[rsi+64]
-        put({0xf3, 0x0f, 0x10, 0x41, s(16)});                // movss xmm0,[rcx+Sn]
-        put({0xf3, 0x0f, opcodes[op.imm & 3], 0x41, s(24)});  // op xmm0,[rcx+Sm]
-        put({0xf3, 0x0f, 0x11, 0x41, s(8)});                 // movss [rcx+Sd],xmm0
-        // Note a result that is not zero or a normal number above the smallest.
-        put({0x66, 0x0f, 0x7e, 0xc1, 0x81, 0xe1, 0xff, 0xff, 0xff, 0x7f});  // movd ecx,xmm0; and ecx,0x7fffffff
-        put({0x74, 0x12, 0x81, 0xe9, 0x01, 0x00, 0x80, 0x00});  // jz over; sub ecx,0x00800001
-        put({0x81, 0xf9, 0xfe, 0xff, 0xff, 0x7e});              // cmp ecx,0x7efffffe
-        put({0x0f, 0x97, 0xc1, 0x08, 0x4e, 0x48});              // seta cl; or [rsi+72],cl
+      case Kind::Float:
+        arithmetic(op.imm);
+        return;
+      case Kind::FloatConstant:
+        if (op.imm == 0) {
+          sse(0, 0x57, xmm[op.s], xmm[op.s]);  // xorps
+        } else {
+          put({0xb9});  // mov ecx,imm32
+          immediate(op.imm);
+          sse(0x66, 0x6e, xmm[op.s], 1);  // movd xmm,ecx
+        }
+        return;
+      case Kind::FloatFromCore:
+        load(op.lhs);
+        cached = op.lhs;
+        for (auto& slot : live) {
+          if (slot.last_use == &op) slot = {};
+        }
+        sse(0x66, 0x6e, xmm[op.s], 0);  // movd xmm,eax
+        return;
+      case Kind::FloatToCore:
+        sse(0x66, 0x7e, xmm[op.s], 0);  // movd eax,xmm
+        break;
+      case Kind::FloatLoad:
+      case Kind::FloatStore: {
+        const std::uint8_t at = pointer(op.imm);
+        move_float(op.kind == Kind::FloatStore, xmm[op.s], at);
         return;
       }
       case Kind::Branch:
@@ -544,13 +703,137 @@ class Writer {
 
 namespace {
 void dispatch(Writer& w, const Block& from, bool taken, int delta);
+
+// Host offsets of those in Results beyond the reach of a disp8.
+constexpr std::uint32_t kUndo = offsetof(Results, undo),
+                        kLastBefore = offsetof(Results, last_before),
+                        kEdgeBefore = offsetof(Results, edge_before),
+                        kFlagsBefore = offsetof(Results, flags_before),
+                        kNzBefore = offsetof(Results, nz_before),
+                        kRegsBefore = offsetof(Results, regs_before);
+
+// What a block with floating point has besides its operations: the S registers in host ones,
+// what it takes to undo the block, and the results to look at again.
+struct FloatBlock {
+  Writer& w;
+  std::span<const Operation> operations;
+  bool rounds = false;      // It has arithmetic, whose results can be inexact or doubtful.
+  std::uint32_t saved = 0;  // Core registers that it changes before its last such result.
+  bool flags = false;       // It changes those too.
+  std::size_t set = 0, set_back = 0, inexact = 0, inexact_back = 0;
+
+  // An instruction with [rsi+disp32], and EAX, RAX or RCX.
+  void far(std::initializer_list<std::uint8_t> opcode, std::uint32_t at) const {
+    w.put(opcode);
+    w.immediate(at);
+  }
+  // Points the 32-bit displacement that ends at `from` to here, or to `to`.
+  void aim(std::size_t from) const { aim(from, w.bytes.size()); }
+  void aim(std::size_t from, std::size_t to) const {
+    const auto offset = static_cast<std::uint32_t>(to - from);
+    std::memcpy(w.bytes.data() + from - 4, &offset, 4);
+  }
+  void back(std::size_t to) const {
+    w.put({0xe9, 0, 0, 0, 0});  // jmp
+    aim(w.bytes.size(), to);
+  }
+
+  void begin() {
+    std::size_t last = 0;
+    for (std::size_t i = 0; i < operations.size(); ++i) {
+      if (operations[i].kind == Kind::Float && (operations[i].imm & 255) < kFloatCopy) last = i + 1;
+    }
+    rounds = last != 0;
+    for (const auto& op : operations.first(last)) {
+      if (op.dst != kNone) saved |= 1U << op.dst;
+      flags = flags || op.flags != Flags::Keep || op.kind == Kind::Multiply;
+    }
+    if (rounds) {
+      w.put({0x80, 0x7e, 0x49, 0x00, 0x0f, 0x84, 0, 0, 0, 0});  // cmp byte [rsi+73],0; je
+      set = set_back = w.bytes.size();
+    }
+    keep(true);
+    w.floats(operations);
+  }
+  // Core registers and flags, to Results or back.
+  void keep(bool save) const {
+    for (std::uint32_t left = saved; left != 0; left &= left - 1) {
+      const auto r = static_cast<unsigned>(std::countr_zero(left));
+      const auto at = static_cast<std::uint8_t>(r * 4);
+      if (save) w.put({0x8b, 0x47, at});  // mov eax,[rdi+r*4]
+      far({static_cast<std::uint8_t>(save ? 0x89 : 0x8b), 0x86}, kRegsBefore + r * 4);
+      if (!save) w.put({0x89, 0x47, at});  // mov [rdi+r*4],eax
+    }
+    if (!flags) return;
+    if (save) {
+      w.put({0x48, 0x8b, 0x06});           // mov rax,[rsi]
+      far({0x48, 0x89, 0x86}, kNzBefore);  // mov [rsi+disp32],rax
+      w.put({0x8b, 0x46, 0x08});           // mov eax,[rsi+8]
+      far({0x89, 0x86}, kFlagsBefore);     // mov [rsi+disp32],eax
+    } else {
+      far({0x48, 0x8b, 0x86}, kNzBefore);
+      w.put({0x48, 0x89, 0x06});
+      far({0x8b, 0x86}, kFlagsBefore);
+      w.put({0x89, 0x46, 0x08});
+    }
+  }
+  // Every result is right. EAX has whether it branches.
+  void finish() {
+    w.move_floats(true, w.changed);
+    if (!rounds) return;
+    w.put({0x80, 0x7e, 0x4a, 0x00, 0x0f, 0x84, 0, 0, 0, 0});  // cmp byte [rsi+74],0; je
+    inexact = inexact_back = w.bytes.size();
+  }
+  // What is seldom run, after the block's returns.
+  void rest() const {
+    if (!rounds) return;
+    aim(set);
+    w.put({0x0f, 0xae, 0x5e, 0x4c, 0x0f, 0xae, 0x56, 0x50});  // stmxcsr [rsi+76]; ldmxcsr [rsi+80]
+    w.put({0xc6, 0x46, 0x49, 0x01});                          // mov byte [rsi+73],1
+    back(set_back);
+    aim(inexact);
+    w.put({0x0f, 0xae, 0x5e, 0x50, 0xf6, 0x46, 0x50,
+           0x20});                                // stmxcsr [rsi+80]; test byte [rsi+80],32
+    w.put({0x74, 0x04, 0xc6, 0x46, 0x4a, 0x01});  // jz over; mov byte [rsi+74],1
+    back(inexact_back);
+
+    std::vector<std::size_t> undone;
+    for (const auto& doubt : w.doubts) {
+      aim(doubt.from);
+      w.put({0x66, 0x0f, 0x7e, 0xc1, 0x01, 0xc9, 0x0f, 0x85, 0, 0, 0,
+             0});  // movd ecx,xmm0; add ecx,ecx; jnz
+      undone.push_back(w.bytes.size());
+      if (!doubt.product) {
+        back(doubt.back);  // A sum of zero is exact.
+        continue;
+      }
+      for (const std::uint8_t factor : {doubt.n, doubt.m}) {
+        w.sse(0x66, 0x7e, factor, 1);                 // movd ecx,xmm
+        w.put({0x01, 0xc9, 0x0f, 0x84, 0, 0, 0, 0});  // add ecx,ecx; jz
+        aim(w.bytes.size(), doubt.back);
+      }
+      w.put({0xe9, 0, 0, 0, 0});  // jmp
+      undone.push_back(w.bytes.size());
+    }
+    for (const std::size_t from : undone) aim(from);
+    keep(false);
+    far({0x48, 0x8b, 0x8e}, kUndo);                     // mov rcx,[rsi+disp32]
+    w.put({0x48, 0x85, 0xc9, 0x74, 0x02, 0xff, 0xe1});  // test rcx,rcx; jz over; jmp rcx
+    w.put({0xb8, Block::kUndone, 0, 0, 0, 0xc3});       // mov eax,kUndone; ret
+  }
+};
 }  // namespace
+
+bool host_fuses() {
+  static const bool fuses = __builtin_cpu_supports("fma") != 0;
+  return fuses;
+}
 
 bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memory) {
   Writer writer;
   writer.put({0xf3, 0x0f, 0x1e, 0xfa});  // endbr64
-  for (const auto& op : operations) block.fp = block.fp || op.kind == Kind::Float;
-  if (block.fp) writer.put({0x0f, 0xae, 0x5e, 0x4c, 0x0f, 0xae, 0x56, 0x50});  // stmxcsr [rsi+76]; ldmxcsr [rsi+80]
+  FloatBlock floating{writer, operations};
+  if (block.fp) floating.begin();
   writer.inputs(operations);
   // Conditional operations and a terminal conditional branch read the flags
   // from Results, as does the caller afterwards. An operation stores a flag
@@ -574,8 +857,9 @@ bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memor
                      op.flags >= Flags::NZCV && needed(i, Flags::NZCV),
                      operations.subspan(i + 1));
   }
-  if (block.fp) writer.put({0x0f, 0xae, 0x5e, 0x50, 0x0f, 0xae, 0x56, 0x4c});  // stmxcsr [rsi+80]; ldmxcsr [rsi+76]
-  if (block.indirect && !block.fp) {
+  if (block.fp) floating.finish();
+  // The next block finds the FPU ready, or the CPU sees to it.
+  if (block.indirect && block.fp_state.last() <= block.cycles + block.taken_extra) {
     // The block has left the address in Results. dispatch() is below.
     writer.put({0x8b, 0x46, 0x54});  // mov eax,[rsi+84]
     dispatch(writer, block, true, 0);
@@ -590,10 +874,10 @@ bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memor
   writer.put({0xe9, 0, 0, 0, 0});  // jmp return
   block.exits[last == Kind::Jump] = static_cast<std::uint16_t>(writer.bytes.size() - 4);
   writer.put({0xc3});
+  if (block.fp) floating.rest();
   if (writer.bytes.size() > kCapacity) return false;
   block.used = static_cast<std::uint16_t>(writer.bytes.size());
-  // The CPU must see how a block with floating point ended before more run.
-  if (block.fp || block.indirect) block.exits = {};
+  if (block.indirect) block.exits = {};
   std::uint8_t* mapping = memory.allocate(writer.bytes.size());
   if (mapping != nullptr) std::memcpy(mapping, writer.bytes.data(), writer.bytes.size());
   // If the host will not make it executable again, the caller finds `memory` not sealed.
@@ -696,6 +980,22 @@ void check_memory(Writer& w, const Block& to, Fails& fail) {
   }
 }
 
+// Where a block with floating point goes if it has to be undone. The code for that is to begin
+// where here() is given what this returns. It leaves `delta`, which matters only if the block
+// before is one of two instructions and this one starts with a wide one that is not word
+// aligned, and there is no link between those.
+std::size_t set_undo(Writer& w) {
+  w.put({0x48, 0x8d, 0x05, 0, 0, 0, 0});  // lea rax,[rip+disp32]
+  const std::size_t from = w.bytes.size();
+  w.put({0x48, 0x89, 0x86});  // mov [rsi+disp32],rax
+  w.immediate(kUndo);
+  return from;
+}
+void here(Writer& w, std::size_t from) {
+  const auto offset = static_cast<std::uint32_t>(w.bytes.size() - from);
+  std::memcpy(w.bytes.data() + from - 4, &offset, 4);
+}
+
 // What follows them, and the jump to the block, on this page or from another: its stores
 // change their pages' versions.
 void start(Writer& w, const Block& to) {
@@ -772,7 +1072,15 @@ void link(Block& from, unsigned exit, bool taken, const Block& to, int delta, Co
     w.put({0x80, 0x7e, 0x58, 0x00});  // cmp byte [rsi+88],0
     fail(0x84);                       // je
   }
+  if (to.fp) {
+    w.put({0x80, 0x7e, 0x48, 0x00});  // cmp byte [rsi+72],0
+    fail(0x84);                       // je
+  }
   check_memory(w, to, fail);
+  std::size_t undo = 0;
+  if (to.fp) {
+    undo = set_undo(w);
+  }
   w.put({0x81, 0x46, 0x10});  // add dword [rsi+16],imm32
   w.immediate(edge);
   w.put({0x81, 0x46, 0x14});  // add dword [rsi+20],imm32
@@ -783,6 +1091,18 @@ void link(Block& from, unsigned exit, bool taken, const Block& to, int delta, Co
   }
   w.put({0xc6, 0x46, 0x1d, static_cast<std::uint8_t>(delta)});  // mov byte [rsi+29],delta
   start(w, to);
+  if (to.fp) {
+    here(w, undo);
+    w.put({0xf3, 0x0f, 0x1e, 0xfa, 0x81, 0x6e, 0x10});  // endbr64; sub dword [rsi+16],imm32
+    w.immediate(edge);
+    w.put({0x81, 0x6e, 0x14});  // sub dword [rsi+20],imm32
+    w.immediate(from.count);
+    w.put({0x81, 0x6e, 0x18});  // sub dword [rsi+24],imm32
+    w.immediate(from.words);
+    w.put({0x48, 0xb8});  // mov rax,imm64
+    pointer_immediate(w, static_cast<const Block*>(&from));
+    w.put({0x48, 0x89, 0x46, 0x68});  // mov [rsi+104],rax
+  }
   fail.here();
   w.put({0xb8, static_cast<std::uint8_t>(taken ? 1 : 0), 0, 0, 0, 0xc3});  // mov eax,taken; ret
   add(from, exit, w, memory);
@@ -833,12 +1153,39 @@ void enter(Block& block, const Origin& origin, CodeMemory& memory) {
     w.put({0x80, 0x7e, 0x58, 0x00});  // cmp byte [rsi+88],0
     fail(0x84);                       // je
   }
+  std::size_t undo = 0;
+  if (block.fp) {
+    w.put({0x80, 0x7e, 0x48, 0x00});  // cmp byte [rsi+72],0
+    fail(0x84);                       // je
+  }
   check_memory(w, block, fail);
+  if (block.fp) {
+    w.put({0x48, 0x8b, 0x46, 0x68, 0x48, 0x89, 0x86});  // mov rax,[rsi+104]; mov [rsi+disp32],rax
+    w.immediate(kLastBefore);
+    for (unsigned i = 0; i < 3; ++i) {
+      w.put({0x44, 0x89, static_cast<std::uint8_t>(0x8e + 8 * i)});  // mov [rsi+disp32],r9d+i
+      w.immediate(kEdgeBefore + 4 * i);
+    }
+    undo = set_undo(w);
+  }
   w.put({0x44, 0x01, 0x4e, 0x10});              // add [rsi+16],r9d
   w.put({0x44, 0x01, 0x56, 0x14});              // add [rsi+20],r10d
   w.put({0x41, 0x0f, 0xb6, 0xc3, 0x01, 0x46, 0x18});  // movzx eax,r11b; add [rsi+24],eax
   w.put({0x44, 0x89, 0xd8, 0xc1, 0xe8, 0x08, 0x88, 0x46, 0x1d});  // mov eax,r11d; shr eax,8; mov [rsi+29],al
   start(w, block);
+  if (block.fp) {
+    here(w, undo);
+    w.put({0xf3, 0x0f, 0x1e, 0xfa});  // endbr64
+    for (unsigned i = 0; i < 3; ++i) {
+      w.put({0x44, 0x8b, static_cast<std::uint8_t>(0x8e + 8 * i)});  // mov r9d+i,[rsi+disp32]
+      w.immediate(kEdgeBefore + 4 * i);
+    }
+    w.put({0x44, 0x29, 0x4e, 0x10, 0x44, 0x29, 0x56, 0x14});  // sub [rsi+16],r9d; sub [rsi+20],r10d
+    w.put({0x41, 0x0f, 0xb6, 0xc3, 0x29, 0x46, 0x18});        // movzx eax,r11b; sub [rsi+24],eax
+    w.put({0x48, 0x8b, 0x86});                                // mov rax,[rsi+disp32]
+    w.immediate(kLastBefore);
+    w.put({0x48, 0x89, 0x46, 0x68});  // mov [rsi+104],rax
+  }
   fail.here();
   w.put({0x44, 0x89, 0xd8, 0xc1, 0xe8, 0x10, 0xc3});  // mov eax,r11d; shr eax,16; ret
   std::uint8_t* const code = memory.allocate(w.bytes.size());

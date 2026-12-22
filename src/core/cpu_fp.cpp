@@ -514,6 +514,8 @@ void Cpu::execute_fp(const Op& decoded) {
                                     (cvt == CvtKind::ToFixed && !(op.imm & kCvtPair)));
     if (!single_dest) m4_s_ready_at_[op.a + 1U] = m4_s_ready_at_[op.a];
   }
+  m4_fp_latest_ = std::max({m4_fp_latest_, m4_fpu_free_at_, m4_fpscr_ready_at_,
+                            m4_s_ready_at_[(op.kind == OpKind::VMovPair ? op.c : op.a) & 31]});
 }
 
 // VLSTM and VLLDM, around a call from Secure to Non-secure code, if the floating-point state is

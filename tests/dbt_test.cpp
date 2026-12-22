@@ -882,7 +882,12 @@ class RandomProgram {
 
   // With `mpu`, it sets regions now and then and may drop to user mode. What they forbid goes to
   // HardFault, which turns the MPU off and goes back to privileged mode, to try again.
-  RandomProgram(unsigned seed, Addr ram, bool mpu = false) : random_(seed), ram_(ram) {
+  //
+  // With `fpu`, much of it is single-precision arithmetic, some on values that generated code
+  // leaves to the interpreter, in the handler too. With `loops` as well, main is short loops of
+  // it, some with a call.
+  RandomProgram(unsigned seed, Addr ram, bool mpu = false, bool fpu = false, bool loops = false)
+      : random_(seed), ram_(ram), fpu_(fpu), loops_(loops) {
     const std::array<std::uint32_t, 2> start{ram + 0x2000, kCode | 1};
     std::memcpy(image.data(), start.data(), sizeof start);
     at_ = kCode;
@@ -927,6 +932,19 @@ class RandomProgram {
     at_ = main;
     literal(7, ram + 0x7b0);  // Near a page's end.
     if (mpu) region(0, 0, 32, 3, false);  // User mode may use everything else.
+    if (fpu) {
+      literal(5, 0xe000'ed88);
+      literal(4, 0x00f0'0000);
+      put(0x602c);          // STR r4,[r5]: CPACR
+      if (seed % 4 == 3) {  // No lazy stacking, or no stacking.
+        literal(5, 0xe000'ef34);
+        literal(4, seed % 8 == 3 ? 0x8000'0000 : 0);
+        put(0x602c);  // FPCCR
+      }
+      put(0xf3bf);  // ISB
+      put(0x8f6f);
+      for (unsigned s = 0; s < 32; ++s) float_constant(s);
+    }
     literal(5, 0xe000'e100);
     put(0x2001);                 // MOVS r0,#1
     put(0x6028);                 // STR r0,[r5]: interrupt 0 enabled
@@ -936,6 +954,7 @@ class RandomProgram {
     put(0x2007);
     put(0x6028);                 // STR r0,[r5]: SysTick on, with its interrupt
     const unsigned loop = at_;
+    while (loops && at_ - loop < 1500) short_loop(functions);
     while (at_ - loop < 1500) {
       piece(&functions);
       if (mpu && pick(12) == 0) protect();
@@ -1052,7 +1071,186 @@ class RandomProgram {
       put(0x8814);
     }
   }
+  // Most of them low, so that they depend on each other.
+  unsigned single() { return pick(6) ? pick(loops_ ? 3 : 8) : pick(32); }
+  void float_constant(unsigned s) {
+    constexpr std::array<std::uint32_t, 20> kValues{
+        0x3f80'0000, 0x3f00'0000, 0x3dcc'cccd, 0xc02c'cccd, 0x4049'0fdb, 0x3f7f'be77, 0xbf40'0000,
+        0x42f6'e979, 0x0000'0000, 0x8000'0000, 0x0da2'4260, 0x9e3c'e508, 0x0080'0000, 0x0080'0001,
+        0x0000'0001, 0x7f61'b1e6, 0xff7f'ffff, 0x7f80'0000, 0x7fc0'1234, 0x7fa0'0000};
+    const std::uint32_t value = kValues[pick(30) ? pick(10) : pick(20)];
+    if (at_ % 4) put(0xbf00);
+    put(0xed9f | (s & 1) << 6);  // VLDR s,[pc,#4]; B over the word; NOP
+    put(0x0a01 | s >> 1 << 12);
+    put(0xe002);
+    put(0xbf00);
+    put(value & 0xffff);
+    put(value >> 16);
+  }
+  void floating() {
+    const unsigned d = single(), n = single(), m = single();
+    const auto three = [&](unsigned first, unsigned second) {
+      put(first | (d & 1) << 6 | n >> 1);
+      put(0x0a00 | second | d >> 1 << 12 | (n & 1) << 7 | (m & 1) << 5 | m >> 1);
+    };
+    const auto two = [&](unsigned first, unsigned second) {
+      put(first | (d & 1) << 6);
+      put(0x0a40 | second | d >> 1 << 12 | (m & 1) << 5 | m >> 1);
+    };
+    const unsigned r = low(), subtract = pick(2) << 6;
+    switch (pick(30)) {
+      case 0:
+      case 1:
+      case 2:
+      case 3:
+        three(0xee20, pick(4) ? 0 : 0x40);
+        break;  // VMUL, VNMUL
+      case 4:
+      case 5:
+      case 6:
+      case 7:
+        three(0xee30, subtract);
+        break;  // VADD, VSUB
+      case 8:
+        three(0xee00, subtract);
+        break;  // VMLA, VMLS
+      case 9:
+        three(0xee10, subtract);
+        break;  // VNMLS, VNMLA
+      case 10:
+        three(0xeea0, subtract);
+        break;  // VFMA, VFMS
+      case 11:
+        three(0xee90, subtract);
+        break;  // VFNMS, VFNMA
+      case 12:
+        two(0xeeb0, 0);
+        break;  // VMOV
+      case 13:
+        two(0xeeb0, 0x80);
+        break;  // VABS
+      case 14:
+        two(0xeeb1, 0);
+        break;  // VNEG
+      case 15:  // VMOV of a constant
+        put(0xeeb0 | (d & 1) << 6 | pick(16));
+        put(0x0a00 | d >> 1 << 12 | pick(16));
+        break;
+      case 16:
+      case 17:  // VMOV with a core register
+        put(0xee00 | pick(2) << 4 | n >> 1);
+        put(0x0a10 | r << 12 | (n & 1) << 7);
+        break;
+      case 18:
+      case 19:
+      case 20:  // VLDR or VSTR, of an S or D register: where the integer code stores nothing.
+        put(0xed87 | pick(2) << 4 | (d & 1) << 6);
+        put(0x0a00 | d >> 1 << 12 | (128 + pick(16)));
+        break;
+      case 21:
+        put(0xed87 | pick(2) << 4);
+        put(0x0b00 | pick(8) << 12 | (128 + pick(16)));
+        break;
+      case 24: {  // MOV r6,r7; ADDS r6,#n; VLDM or VSTM of a few, S or D, up or down.
+        const unsigned count = 1 + pick(4), doubles = pick(3) == 0 ? 1 : 0;
+        put(0x463e);
+        put(0x3600 | (192 + 4 * pick(16)));  // Over the end of a page, some of them.
+        constexpr std::array<unsigned, 3> kModes{0xec80, 0xeca0, 0xed20};
+        put(kModes[pick(3)] | pick(2) << 4 | 6);
+        put(0x0a00 | doubles << 8 | pick(8) << 12 | count * (1 + doubles));
+        break;
+      }
+      case 25:
+        if (pick(2)) {  // VPUSH, then VPOP of others.
+          const unsigned count = 1 + pick(4);
+          put(0xed2d);
+          put(0x0a00 | pick(8) << 12 | count);
+          put(0xecbd);
+          put(0x0a00 | pick(8) << 12 | count);
+        }
+        break;
+      case 22:
+        if (pick(4) == 0) {
+          three(0xee80, 0);  // VDIV
+        } else if (pick(2)) {
+          two(0xeeb4, 0);  // VCMP; VMRS APSR_nzcv,FPSCR
+          put(0xeef1);
+          put(0xfa10);
+        } else {
+          put(0xeef1);  // VMRS r,FPSCR
+          put(0x0a10 | r << 12);
+        }
+        break;
+      case 23:
+        if (pick(4) == 0) {  // FPSCR: cleared, or for a while with other modes.
+          put(0x2400 | (pick(3) ? 0 : pick(16) << 2));  // MOVS r4,#n; LSLS r4,r4,#20
+          put(0x0524);
+          put(0xeee1);  // VMSR
+          put(0x4a10);
+          // Then cleared, now and then not until this comes again.
+          if (pick(4) != 0) {
+            for (unsigned i = 0; i < pick(3); ++i) three(0xee20, 0);
+            put(0x2400);
+            put(0xeee1);
+            put(0x4a10);
+          }
+        }
+        break;
+      default:
+        float_constant(d);
+        break;
+    }
+  }
+  // Of short loops and what they call, which leave r12 alone.
+  void loop_piece() {
+    switch (pick(6)) {
+      case 0:
+        put(0x4000 | pick(16) << 6 | low() << 3 | low());
+        break;
+      case 1:  // B<cond> over one, which makes short blocks.
+        put(0xd001 | pick(14) << 8);
+        product();
+        break;
+      case 2: {  // A result that a store waits for, though it overlaps the LDR or STR before.
+        product();
+        put(0x6000 | pick(2) << 11 | pick(32) << 6 | 7 << 3 | low());
+        const unsigned d = single();
+        put(0xed87 | (d & 1) << 6);
+        put(0x0a00 | d >> 1 << 12 | (128 + pick(16)));
+        break;
+      }
+      default:
+        floating();
+        break;
+    }
+  }
+  void product() {  // VMLA or VMUL
+    const unsigned d = single(), n = single(), m = single();
+    put((pick(2) ? 0xee00 : 0xee20) | (d & 1) << 6 | n >> 1);
+    put(0x0a00 | d >> 1 << 12 | (n & 1) << 7 | (m & 1) << 5 | m >> 1);
+  }
+  void short_loop(const std::array<unsigned, 5>& functions) {
+    float_constant(pick(8));
+    float_constant(pick(8));
+    put(0x2000 | (2 + pick(16)));  // MOVS r0,#n; MOV r12,r0
+    put(0x4684);
+    const unsigned loop = at_;
+    for (unsigned i = 0; i < 1 + pick(4); ++i) loop_piece();
+    if (pick(4) == 0) branch_link(functions[pick(5)]);
+    put(0xf1bc);  // SUBS.W r12,r12,#1
+    put(0x0c01);
+    for (unsigned i = 0; i < pick(3); ++i) product();
+    put(0xd100 | (((loop - (at_ + 4)) / 2) & 0xff));  // BNE
+  }
   void piece(const std::array<unsigned, 5>* functions) {
+    if (loops_) {
+      loop_piece();
+      return;
+    }
+    if (fpu_ && pick(2) == 0) {
+      for (unsigned i = 0; i < 1 + pick(6); ++i) floating();
+      return;
+    }
     const unsigned kind = pick(20);
     if (kind < 9) {
       simple();
@@ -1091,6 +1289,7 @@ class RandomProgram {
 
   std::mt19937 random_;
   Addr ram_;
+  bool fpu_, loops_;
   std::array<unsigned, 5> patched_{};
   unsigned at_ = 0;
 };
@@ -1145,16 +1344,22 @@ TEST(Mpu, SpansAreAsLongAsTheirAnswerHolds) {
   }
 }
 
-class DbtRandomPrograms : public testing::TestWithParam<std::tuple<CoreType, bool>> {};
-INSTANTIATE_TEST_SUITE_P(
-    Cores, DbtRandomPrograms,
-    testing::Combine(testing::Values(CoreType::CortexM0Plus, CoreType::CortexM4), testing::Bool()));
+// The core, whether its MPU is used, whether it has an FPU and whether main is short loops.
+class DbtRandomPrograms : public testing::TestWithParam<std::tuple<CoreType, bool, bool, bool>> {};
+INSTANTIATE_TEST_SUITE_P(Cores, DbtRandomPrograms,
+                         testing::Values(std::tuple{CoreType::CortexM0Plus, false, false, false},
+                                         std::tuple{CoreType::CortexM0Plus, true, false, false},
+                                         std::tuple{CoreType::CortexM4, false, false, false},
+                                         std::tuple{CoreType::CortexM4, true, false, false},
+                                         std::tuple{CoreType::CortexM4, false, true, false},
+                                         std::tuple{CoreType::CortexM4, true, true, false},
+                                         std::tuple{CoreType::CortexM4, false, true, true}));
 
 TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
-  const auto [type, mpu] = GetParam();
+  const auto [type, mpu, fpu, loops] = GetParam();
   struct Machine {
-    Machine(CoreType core, const RandomProgram& program, Addr memory, bool trace)
-        : ram(memory), cpu(config(core)) {
+    Machine(CoreType core, bool floats, const RandomProgram& program, Addr memory, bool trace)
+        : ram(memory), cpu(config(core, floats)) {
       port = system.add_master(cpu);
       system.map(port, 0, 0x1000, system.add_device<Memory>(0x1000));
       system.map(port, ram, 0x3000, system.add_device<Memory>(0x3000));
@@ -1172,8 +1377,9 @@ TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
       cpu.use_direct_memory(system.direct_memory(port));
       if (trace) cpu.trace_instructions([](Cycle, Addr) {});
     }
-    static CoreConfig config(CoreType core) {
+    static CoreConfig config(CoreType core, bool floats) {
       CoreConfig config;
+      config.fpu = floats;
       config.type = core;
       config.dsp = core == CoreType::CortexM4;
       config.irq_count = 1;
@@ -1183,6 +1389,9 @@ TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
     bool agrees(Machine& other) {
       for (unsigned r = 0; r < 16; ++r)
         if (cpu.reg(r) != other.cpu.reg(r)) return false;
+      for (unsigned s = 0; s < 32; ++s)
+        if (cpu.fp_reg(s) != other.cpu.fp_reg(s)) return false;
+      if (cpu.fpscr() != other.cpu.fpscr()) return false;
       std::vector<std::uint8_t> mine(0x3000), theirs(0x3000);
       EXPECT_TRUE(system.debug_read(port, ram, mine));
       EXPECT_TRUE(other.system.debug_read(port, ram, theirs));
@@ -1197,11 +1406,11 @@ TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
     std::uint64_t accesses = 0, written = 0;
   };
   std::uint64_t translated = 0, instructions = 0, accesses = 0;
-  for (unsigned seed = 0; seed < 24; ++seed) {
+  for (unsigned seed = 0; seed < (loops ? 96 : 24); ++seed) {
     // Where a Kinetis has it, and in the one region that the Cortex-M4's blocks may use.
     const Addr ram = type == CoreType::CortexM4 ? 0x2000'0000 : 0x1fff'f000;
-    const RandomProgram program(seed, ram, mpu);
-    Machine traced(type, program, ram, true), native(type, program, ram, false);
+    const RandomProgram program(seed, ram, mpu, fpu, loops);
+    Machine traced(type, fpu, program, ram, true), native(type, fpu, program, ram, false);
     std::mt19937 random(seed + 1000);
     const auto pick = [&](unsigned n) {
       return std::uniform_int_distribution<unsigned>(0, n - 1)(random);
@@ -1239,7 +1448,9 @@ TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
     instructions += native.cpu.instructions();
     accesses += native.accesses;
   }
-  EXPECT_GT(accesses, 24u * 100);  // None stopped in a fault.
+  if (!loops) {
+    EXPECT_GT(accesses, 24u * 100);  // None stopped in a fault.
+  }
   RecordProperty("instructions", static_cast<int>(instructions));
   RecordProperty("accesses", static_cast<int>(accesses));
   RecordProperty("translated_percent", static_cast<int>(100 * translated / instructions));
@@ -1277,6 +1488,94 @@ TEST(Dbt, InterruptInPopMatchesTracedInterpreter) {
       return std::tuple{cpu.cycle(), cpu.instructions(), cpu.reg(1), cpu.reg(7), cpu.reg(13), cpu.reg(15)};
     };
     ASSERT_TRUE(run(false) == run(true)) << period;
+  }
+}
+
+// The same for a BL that runs in the data phase of a store: one within its three cycles, as
+// they would be without the store, is taken before it. And for a VLDR and a VLDM that end
+// their blocks, which one in their last cycle does not undo.
+TEST(Dbt, InterruptAtBranchLinkOrFloatLoadMatchesTracedInterpreter) {
+  constexpr Addr base = 0x2000'0000;
+  const std::array<std::uint32_t, 2> start{base + 4096, base + 257};
+  // LDR r5,=CPACR; MOV.W r0,#0xf00000; STR r0,[r5]; ISB; LDR r5,=SysTick; LDR r0,=period;
+  // STR r0,[r5,#4]; MOVS r0,#7; STR r0,[r5]; LDR r4,=data
+  // loop: ADDS r1,#1; STR r1,[r4]; BL function; ADDS r1,#1; VLDR s0,[r4]; MRS r2,PRIMASK;
+  // ADDS r1,#1; VLDM r4,{s1,s2}; MRS r2,PRIMASK; VMOV r6,s2; B loop. function: BX lr;
+  // handler: ADDS r7,#1; BX lr. No block holds MRS.
+  constexpr std::array<std::uint16_t, 38> code{
+      0x4d0f, 0xf44f, 0x0070, 0x6028, 0xf3bf, 0x8f6f, 0x4d0d, 0x480f, 0x6068, 0x2007,
+      0x6028, 0x4c0c, 0x3101, 0x6021, 0xf000, 0xf80d, 0x3101, 0xed94, 0x0a00, 0xf3ef,
+      0x8210, 0x3101, 0xecd4, 0x0a02, 0xf3ef, 0x8210, 0xee11, 0x6a10, 0xe7ee, 0x4770,
+      0x3701, 0x4770, 0xed88, 0xe000, 0xe010, 0xe000, 0x0800, 0x2000};
+  for (std::uint32_t period = 60; period < 130; ++period) {
+    std::vector<std::uint8_t> image(4096);
+    std::memcpy(image.data(), start.data(), sizeof start);
+    const std::uint32_t handler = base + 256 + 60 + 1;
+    std::memcpy(image.data() + 60, &handler, 4);
+    std::memcpy(image.data() + 256, code.data(), sizeof code);
+    std::memcpy(image.data() + 256 + sizeof code, &period, 4);
+    const auto run = [&](bool trace) {
+      Cpu cpu({.type = CoreType::CortexM4, .fpu = true, .dsp = true, .vector_table = base});
+      System system;
+      const auto port = system.add_master(cpu);
+      system.map(port, base, 4096, system.add_device<Memory>(4096));
+      EXPECT_TRUE(system.debug_write(port, base, image));
+      cpu.use_direct_memory(system.direct_memory(port));
+      if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+      system.run(9000);
+      EXPECT_GT(cpu.reg(7), 50u);
+      EXPECT_TRUE(trace || cpu.translated_instructions() > cpu.instructions() / 4);
+      return std::tuple{cpu.cycle(), cpu.instructions(), cpu.reg(1),
+                        cpu.reg(7),  cpu.reg(13),        cpu.reg(15)};
+    };
+    ASSERT_TRUE(run(false) == run(true)) << period;
+  }
+}
+
+// Loops in which what one block leaves the FPU doing shows two blocks later, or in how the next
+// branch goes, and one with a block that is always undone.
+TEST(Dbt, FloatLinksKeepWhatTheNextBlockSees) {
+  constexpr Addr base = 0x2000'0000;
+  const std::array<std::uint32_t, 2> start{base + 4096, base + 257};
+  // Enables the FPU, sets s0 to s2, s5 to a subnormal, r0 to 0 and r1 to 200, and goes to a loop.
+  // First: 15 of ADDS r0,#1; VMLA s0,s1,s2, at a block's limit; ADDS r0,#1; BEQ end;
+  // VMUL s3,s0,s1, for which s0 is still not ready; SUBS r1,#1; BNE first.
+  // Second, at an odd halfword: VADD s4,s1,s2; SUBS r1,#1; VMLA s0,s1,s2; BMI end;
+  // MOV r2,r0; VMUL s3,s0,s1, which waits, so that the target is fetched meanwhile; BNE second.
+  // Third: SUBS r1,#1; B over one; ADD.W r0,r0,#1, a cycle late; B over one; VMUL s3,s5,s1,
+  // which generated code undoes; CMP r1,#0; BNE third.
+  constexpr std::array<std::uint16_t, 76> code{
+      0x4d08, 0xf44f, 0x0070, 0x6028, 0xf3bf, 0x8f6f, 0xeef6, 0x0a00, 0xeeb0, 0x1a60, 0xeeb7,
+      0x0a00, 0xeddf, 0x2a03, 0x2000, 0x21c8, 0x4e02, 0x4730, 0xed88, 0xe000, 0x0001, 0x0000,
+      0x3344, 0x1122, 0x3001, 0x3001, 0x3001, 0x3001, 0x3001, 0x3001, 0x3001, 0x3001, 0x3001,
+      0x3001, 0x3001, 0x3001, 0x3001, 0x3001, 0x3001, 0xee00, 0x0a81, 0x3001, 0xd003, 0xee60,
+      0x1a20, 0x3901, 0xd1e8, 0xbf30, 0xbf00, 0xbf00, 0xbf00, 0xee30, 0x2a81, 0x3901, 0xee00,
+      0x0a81, 0xd403, 0x4602, 0xee60, 0x1a20, 0xd1f5, 0xbf30, 0xbf00, 0xbf00, 0x3901, 0xe000,
+      0xbf00, 0xf100, 0x0001, 0xe000, 0xbf00, 0xee62, 0x1aa0, 0x2900, 0xd1f4, 0xbf30};
+  constexpr unsigned kEntry = 0x2c;
+  for (const std::uint32_t loop : {0x30u, 0x66u, 0x80u}) {
+    std::vector<std::uint8_t> image(4096);
+    std::memcpy(image.data(), start.data(), sizeof start);
+    std::memcpy(image.data() + 256, code.data(), sizeof code);
+    const std::uint32_t entry = base + 256 + loop + 1;
+    std::memcpy(image.data() + 256 + kEntry, &entry, 4);
+    const auto run = [&](bool trace, Cycle limit) {
+      Cpu cpu({.type = CoreType::CortexM4, .fpu = true, .dsp = true, .vector_table = base});
+      System system;
+      const auto port = system.add_master(cpu);
+      system.map(port, base, 4096, system.add_device<Memory>(4096));
+      EXPECT_TRUE(system.debug_write(port, base, image));
+      cpu.use_direct_memory(system.direct_memory(port));
+      if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+      system.run(limit);
+      EXPECT_TRUE(trace || limit < 2000 || cpu.translated_instructions() > cpu.instructions() / 3);
+      return std::tuple{cpu.cycle(), cpu.instructions(), cpu.reg(0),   cpu.reg(1),
+                        cpu.reg(15), cpu.fp_reg(0),      cpu.fp_reg(3)};
+    };
+    for (Cycle limit = 1000; limit < 1060; ++limit) {
+      ASSERT_TRUE(run(false, limit) == run(true, limit)) << loop << ' ' << limit;
+    }
+    ASSERT_TRUE(run(false, 100000) == run(true, 100000)) << loop;
   }
 }
 
@@ -1657,34 +1956,47 @@ TEST(Dbt, FloatBlockReportsInexactAndDoubtfulResults) {
   ASSERT_NE(block, nullptr);
   EXPECT_TRUE(block->fp);
   EXPECT_EQ(block->cycles, 3u);
-  EXPECT_EQ(block->fp_free, 3u);
-  EXPECT_EQ(block->fp_ready[2], 2u);
-  EXPECT_EQ(block->fp_ready[3], 4u);
+  EXPECT_EQ(block->fp_state.free, 3u);
+  EXPECT_EQ(block->fp_state.ready[2], 2u);
+  EXPECT_EQ(block->fp_state.ready[3], 4u);
   EXPECT_EQ(block->fp_written, 0xcu);
-  EXPECT_EQ(block->exits[0], 0u);
+  EXPECT_EQ(block->fp_state.status, 4u);
+  EXPECT_NE(block->exits[0], 0u);
   struct Case {
     std::uint32_t a, b;
-    std::uint32_t flags;  // Of the host: 0x20 is inexact.
+    bool inexact;
     bool bad;
   };
-  for (const auto& c : {Case{0x3fc00000, 0x40100000, 0, false},     // 1.5 * 2.25, exact
-                        Case{0x3dcccccd, 0x3e4ccccd, 0x20, false},  // 0.1 * 0.2
-                        Case{0x00000000, 0x40a00000, 0, false},     // Zero
-                        Case{0x7fc00000, 0x3f800000, 0, true},      // Quiet NaN
-                        Case{0x7fa00000, 0x3f800000, 0x01, true},   // Signalling NaN
-                        Case{0x7f800000, 0x3f800000, 0, true},      // Infinity
-                        Case{0x00000001, 0x3f800000, 0x02, true},   // Subnormal operand
-                        Case{0x7f61b1e6, 0x41200000, 0x28, true},   // 3e38 * 10 overflows
-                        Case{0x0da24260, 0x1e3ce508, 0x30, false},  // 1e-30 * 1e-20 underflows to zero
-                        Case{0x01000000, 0xbf000000, 0, true}}) {   // Twice the smallest normal, less half
+  for (const auto& c :
+       {Case{0x3fc00000, 0x40100000, false, false},    // 1.5 * 2.25, exact
+        Case{0x3dcccccd, 0x3e4ccccd, true, false},     // 0.1 * 0.2
+        Case{0x00000000, 0x40a00000, false, false},    // Zero
+        Case{0x7fc00000, 0x3f800000, false, true},     // Quiet NaN
+        Case{0x7fa00000, 0x3f800000, false, true},     // Signalling NaN
+        Case{0x7f800000, 0x3f800000, false, true},     // Infinity
+        Case{0x00000001, 0x3f800000, false, true},     // Subnormal
+        Case{0x7f61b1e6, 0x41200000, false, true},     // 3e38 * 10 overflows
+        Case{0x0da24260, 0x1e3ce508, false, true},     // 1e-30 * 1e-20 underflows to zero
+        Case{0x01000000, 0xbf000000, false, true}}) {  // Twice the smallest normal, less half
     std::array<std::uint32_t, 15> regs{};
-    std::array<std::uint32_t, 32> s{c.a, c.b};
+    const std::array<std::uint32_t, 32> before{c.a, c.b, 7, 8};
+    auto s = before;
     dbt::Results flags{};
     flags.fp = s.data();
-    EXPECT_FALSE(block->run(regs.data(), flags, nullptr));
-    EXPECT_EQ(flags.mxcsr & 0x3f, c.flags) << std::hex << c.a;
-    EXPECT_EQ(flags.fp_bad != 0, c.bad) << std::hex << c.a;
-    if (c.flags == 0 && !c.bad) {
+    flags.fp_on = 0;
+    flags.inexact = 0;
+    flags.mxcsr = 0x1f80;
+    flags.undo = nullptr;
+    const unsigned mxcsr = __builtin_ia32_stmxcsr();
+    EXPECT_EQ(block->run(regs.data(), flags, nullptr), c.bad ? dbt::Block::kUndone : 0u)
+        << std::hex << c.a;
+    __builtin_ia32_ldmxcsr(flags.host_mxcsr);
+    EXPECT_EQ(flags.host_mxcsr, mxcsr);
+    EXPECT_EQ(flags.fp_on, 1u);
+    EXPECT_EQ(flags.inexact != 0, c.inexact) << std::hex << c.a;
+    if (c.bad) {
+      EXPECT_EQ(s, before);
+    } else {
       float x, y, product, sum;
       std::memcpy(&x, &c.a, 4);
       std::memcpy(&y, &c.b, 4);
@@ -1757,6 +2069,15 @@ TEST(Dbt, FloatLoopMatchesTracedInterpreterAtEveryLimit) {
   const State native = run(false, 100000);
   EXPECT_TRUE(native == whole);
   EXPECT_GT(native.translated, 150u);
+  // Whatever modes the host is in, which are its own again afterwards: here it rounds up, and
+  // takes subnormals for zero.
+  const unsigned mxcsr = __builtin_ia32_stmxcsr();
+  __builtin_ia32_ldmxcsr(0xdfc0);
+  const State other = run(false, 100000);
+  const unsigned after = __builtin_ia32_stmxcsr();
+  __builtin_ia32_ldmxcsr(mxcsr);
+  EXPECT_EQ(after & 0xffc0, 0xdfc0u);
+  EXPECT_EQ(other.translated, native.translated);
   for (Cycle limit = 1; limit < whole.cycle; limit += 3) {
     const State expected = run(true, limit);
     const State actual = run(false, limit);

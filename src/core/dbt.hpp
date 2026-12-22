@@ -32,13 +32,18 @@ enum class Kind {
   AndNot,    // `lhs` and the complement of `rhs`.
   XorShift,  // `rhs` shifted by `imm` (type, and amount << 8), then combined with `lhs`.
   AddShift,
-  Shift,       // `rhs` shifted alone.
-  Multiply,    // `lhs` times `rhs` plus `acc`, with the kMultiply* options in `imm`.
-  Float,       // Single precision, on the S registers named in `imm`.
-  Branch,      // On condition `imm`, from the flags in Results.
-  BranchZero,  // If `lhs` is zero, or with `imm` 1 if it is not.
-  Target,      // `lhs` is where the Jump that follows goes.
-  LoadTarget,  // As Load, of the same.
+  Shift,          // `rhs` shifted alone.
+  Multiply,       // `lhs` times `rhs` plus `acc`, with the kMultiply* options in `imm`.
+  Float,          // Single precision, on the S registers named in `imm`.
+  FloatConstant,  // `s` becomes `imm`.
+  FloatFromCore,  // `s` becomes `lhs`.
+  FloatToCore,    // `dst` becomes `s`.
+  FloatLoad,      // As Load, to `s`.
+  FloatStore,     // As Store, of `s`.
+  Branch,         // On condition `imm`, from the flags in Results.
+  BranchZero,     // If `lhs` is zero, or with `imm` 1 if it is not.
+  Target,         // `lhs` is where the Jump that follows goes.
+  LoadTarget,     // As Load, of the same.
   Jump,
   // For RV32, which has no flags. A right operand of kNone is `imm`, where that is not taken.
   SetLess,       // 1 if `lhs` is less than the right operand, signed, or 0.
@@ -61,6 +66,7 @@ inline constexpr std::uint8_t kM33Flags = 2;
 
 enum class Flags { Keep, NZ, NZC, NZCV };
 constexpr std::uint8_t kNone = 0xff;
+constexpr std::uint8_t kLoadsFloat = 0xfd;  // As Block::last_loaded.
 constexpr std::uint32_t kSignedLoad = 1U << 16;
 constexpr unsigned kWordShift = 20;  // Above it in a Load's or Store's `imm`, which word.
 constexpr std::uint32_t kMultiplyTopLhs = 1;  // With kMultiplyHalves: the top half, not the low.
@@ -74,7 +80,16 @@ constexpr std::uint32_t kMultiplyDual = 16;
 constexpr std::uint32_t kMultiplySubtracts = 32;
 constexpr std::uint32_t kMultiplyExchange = 64;
 // For Kind::Float, in `imm`: one of these, then Sd << 8, Sn << 16 and Sm << 24.
-constexpr std::uint32_t kFloatMultiply = 0, kFloatAdd = 1, kFloatSubtract = 2;
+constexpr std::uint32_t kFloatMultiply = 0, kFloatAdd = 1, kFloatSubtract = 2,
+                        kFloatNegatedMultiply = 3,
+                        // With Sd: first the product, rounded, then the sum. As FpOp has them.
+    kFloatMultiplyAdd = 4, kFloatMultiplySubtract = 5, kFloatNegatedMultiplyAdd = 6,
+                        kFloatNegatedMultiplySubtract = 7,
+                        // The same, rounded once: these need host_fuses().
+    kFloatFused = 8, kFloatCopy = 12, kFloatAbsolute = 13, kFloatNegate = 14;
+bool host_fuses();
+// The most S registers of a block, each of which has a host register while it runs.
+constexpr unsigned kFloatRegisters = 14;
 constexpr std::uint32_t kDivideUnsigned = 1, kDivideRemainder = 2;
 // The host's condition codes.
 constexpr std::uint32_t kCompareEqual = 4, kCompareNotEqual = 5, kCompareLess = 12,
@@ -88,6 +103,7 @@ struct Operation {
   // Inside an IT block: the condition for `dst` to change. `acc` is then
   // `dst`, whose old value is kept otherwise.
   std::uint8_t cond = kNone;
+  std::uint8_t s = 0;  // An S register.
 };
 
 #ifdef FLUFFY_DBT_PROFILE
@@ -151,14 +167,19 @@ struct Results {
   std::uint32_t* versions = nullptr;             // One per page of the window.
   const std::uint32_t* code_version = nullptr;   // Of the page being run: never stored to.
 
-  // For a block with floating point. It runs with the host's default
-  // rounding and no exception flags, and leaves the flags it raised in
-  // `mxcsr`. `fp_bad` is set if a result was a NaN, an infinity, subnormal
-  // or the smallest normal number, where the host and the core can differ.
-  std::uint32_t* fp;  // S0 to S31.
-  std::uint8_t fp_bad = 0;
-  std::uint32_t host_mxcsr;  // Kept there while the block runs.
-  std::uint32_t mxcsr = 0x1f80;
+  // For blocks with floating point, which run with the host's default rounding. The first of
+  // them to run sets that and `fp_on`, and the caller then puts `host_mxcsr` back.
+  //
+  // A result that is a NaN, an infinity, subnormal, the smallest normal number or a product
+  // that underflowed to zero is where the host and the core can differ. The block with one
+  // undoes all it did and goes to `undo`, code that leaves these totals as they were and
+  // returns as the block before it did, or if that is null returns kUndone.
+  std::uint32_t* fp;          // S0 to S31.
+  std::uint8_t fp_ready = 0;  // Blocks with floating point may run, from their first cycle.
+  std::uint8_t fp_on;         // These four are only read if so.
+  std::uint8_t inexact;       // A result was, or FPSCR said so before.
+  std::uint32_t host_mxcsr;
+  std::uint32_t mxcsr;   // 0x1f80 to begin with.
   std::uint32_t target;  // Where a block that is `indirect` goes, once it has run.
   std::uint8_t literals = 0;      // The page's literals could be read: blocks with some may run.
   std::uint8_t literals_ran = 0;  // One was linked to, and did.
@@ -166,6 +187,13 @@ struct Results {
   const Dispatch* dispatch;       // Where blocks look for one on another page.
   const Block* last;              // The block that ran last, if `count` is not 0.
   std::array<std::uint32_t, 4> remembered;  // For RV32: the jumps whose targets are.
+  const std::uint8_t* undo;
+  // What a block with floating point has to put back.
+  const Block* last_before;
+  std::array<std::uint32_t, 3> edge_before;
+  std::uint32_t flags_before;  // C, V and Q.
+  std::uint64_t nz_before;
+  std::array<std::uint32_t, 16> regs_before;
 
   // Not an aggregate, which would clear the members above that need not be: with them GCC
   // clears the whole with REP STOS, some 30 cycles at each entry to a block.
@@ -204,9 +232,35 @@ struct Access {
   std::uint8_t at = 0;   // Its instruction's first halfword, from the block's.
 };
 
+// When the Cortex-M4's FPU has finished what it was given: 0 for already, or a number of cycles.
+struct FpState {
+  std::uint8_t free = 0;                 // When it can start another instruction.
+  std::uint8_t status = 0;               // When FPSCR has its flags.
+  std::array<std::uint8_t, 32> ready{};  // When each S register has its new value.
+  [[nodiscard]] std::uint8_t last() const;
+  // The same, that many cycles on.
+  [[nodiscard]] FpState after(int cycles) const;
+  bool operator==(const FpState&) const = default;
+};
+// A floating-point instruction's part in that, as m4_fp_issue and m4_fp_done have it.
+struct FpStep {
+  std::uint32_t reads = 0, late = 0, writes = 0;  // S registers. Of those read, a cycle late.
+  std::uint8_t busy = 0, latency = 1;             // With no `busy`, the FPU does not take part.
+  std::uint8_t words = 0;                         // That it loads or stores.
+  std::uint8_t stored = kNone;                    // The first S register of a VSTM.
+  bool overlaps = false;                          // Its address phase, the load or store before it.
+  // Cycles from the end of the one before it in the block, or the block's start, to where it
+  // would begin, and its place in the block.
+  std::int8_t gap = 0;
+  std::uint8_t place = 0;
+  // Runs it from `cycles`, and returns when it ends.
+  [[nodiscard]] unsigned run(unsigned cycles, FpState& state) const;
+};
+
 struct Block {
   static constexpr unsigned kAccesses = 8;
-  // Returns 1 for a taken branch. The last argument has a host pointer
+  static constexpr unsigned kUndone = 2;
+  // Returns 1 for a taken branch, or kUndone. The last argument has a host pointer
   // for each access, checked for this call only.
   // A linked block writes its own pointers there.
   // Generated code takes its arguments as the System V convention passes them, on
@@ -220,8 +274,8 @@ struct Block {
 #ifdef __clang__
   __attribute__((no_sanitize("function")))
 #endif
-  bool run(std::uint32_t* regs, Results& results, std::uint8_t** host) const {
-    return code(regs, &results, host) != 0;
+  unsigned run(std::uint32_t* regs, Results& results, std::uint8_t** host) const {
+    return code(regs, &results, host);
   }
 
   Code code = nullptr;
@@ -256,18 +310,17 @@ struct Block {
   std::uint8_t last_words = 0;      // Not in that: the words of a PUSH, POP, STM or LDM.
   std::uint8_t earlier_cycles = 0;  // For the instruction before that.
   bool last_accesses = false;       // The last instruction is a load or store.
-  std::uint8_t last_loaded = kNone;  // The register it loads, if a load.
+  std::uint8_t last_loaded = kNone;  // The register it loads, if a load, or kLoadsFloat.
   // It loads literals, as constants. The CPU checks that the code's memory could be read.
   bool literals = false;
   std::uint8_t words = 0;
   bool loads = false;  // Among its accesses.
   bool stores = false;
-  // Floating point, timed as m4_fp_issue does when the FPU and every S
-  // register are ready at entry. Cycles from entry, for those it writes.
+  // Floating point, timed for an FPU that has finished at entry.
   bool fp = false;
-  std::uint8_t fp_free = 0;                 // When the FPU can start another.
-  std::uint32_t fp_written = 0;             // A bit for each S register.
-  std::array<std::uint8_t, 32> fp_ready{};  // When each new value is ready.
+  FpState fp_state;              // Afterwards, in cycles from entry.
+  std::uint32_t fp_written = 0;  // A bit for each S register.
+  std::vector<FpStep> fp_steps;
   std::array<Access, kAccesses> accesses;
   // Times running that the CPU has refused the block because one of its accesses was not to
   // memory a block may use: a device's register, mostly. At kRefusals the block is split.

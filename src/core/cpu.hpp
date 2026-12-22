@@ -496,6 +496,17 @@ class Cpu final : public Master {
   void m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pending);
   // Waits until the FPU can start `op`, as execute_fp's first step. Returns when it starts.
   Cycle m4_fp_issue(const Op& op);
+#ifdef FLUFFY_DBT
+  // Whether fp_check and m4_fp_issue would do nothing at `t_`: the FPU is enabled, its context
+  // is this one's with nothing left to save, and it and every S register are ready. The host
+  // must round as FPSCR says too: to nearest, with subnormals and NaNs kept.
+  [[nodiscard]] bool fp_native() const {
+    const std::uint32_t access = cpacr_ >> 20 & 3;
+    return config_.fpu && m4_fp_latest_ <= t_ && !security_ &&
+           (access == 3 || (access == 1 && privileged())) && (fpccr_ & kFpccrLspact) == 0 &&
+           ((fpccr_ & kFpccrAspen) == 0 || fpca_) && (fpscr_ & 0x03c0'0000U) == 0;
+  }
+#endif
   void m4_fp_done(const Op& op, Cycle issue);
   // Armv8-M: whether moving the current stack pointer to `sp` takes it below its limit, in
   // which case the instruction raises a UsageFault (STKOF) instead.
@@ -879,6 +890,7 @@ class Cpu final : public Master {
   Cycle m4_fpu_free_at_ = 0;               // When it can start another instruction.
   Cycle m4_fpscr_ready_at_ = 0;            // When the last one's flags are in FPSCR.
   std::array<Cycle, 32> m4_s_ready_at_{};  // When each S register's new value is ready.
+  Cycle m4_fp_latest_ = 0;                 // The last of all these.
 
   // Rarely used, so last: members added before the caches above move them, which has cost
   // the M0+ and M33 several percent.
