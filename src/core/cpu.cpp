@@ -1665,11 +1665,11 @@ void Cpu::exception_return(std::uint32_t value) {
     // where the frame is and what it holds, which restore() follows.
     es = (value & 1) != 0;
     if ((value >> 7) == 0x1FF'FFFF && (value & 2) == 0 && es && !secure_) {
-      raise(Fault::InvalidReturn);
+      raise(Fault::InvalidReturn, value);
       return;
     }
     if (es != targets_secure(ipsr_)) {
-      raise(Fault::InvalidPc);
+      raise(Fault::InvalidPc, value);
       return;
     }
     returning = exception::instance(exception::visible(ipsr_), es);
@@ -1681,14 +1681,14 @@ void Cpu::exception_return(std::uint32_t value) {
       (kind == kReturnHandler || kind == kReturnThreadMain || kind == kReturnThreadProcess) &&
       ((value & kReturnBasicFrame) != 0 || config_.fpu);
   if (!known) {
-    raise(Fault::InvalidPc);
+    raise(Fault::InvalidPc, value);
     return;
   }
   if (v7_) {
     // Returning to Thread mode from a nested handler needs CCR.NONBASETHRDENA.
     if (!nvic_.active(returning) ||
         (kind != kReturnHandler && nvic_.active_count() != 1 && (ccr_ & 1) == 0)) {
-      raise(Fault::InvalidPc);
+      raise(Fault::InvalidPc, value);
       return;
     }
     if (returning != exception::kNmi) {
@@ -3548,6 +3548,11 @@ void Cpu::execute_it(const Op& op) {
 
 bool Cpu::peek_system(Addr addr, std::uint32_t& value) const {
   if ((addr & 3) != 0 || !is_private(addr)) return false;
+  struct Peeking {
+    bool& on;
+    explicit Peeking(bool& flag) : on(flag) { on = true; }
+    ~Peeking() { on = false; }
+  } const peeking{const_cast<Cpu*>(this)->peeking_};
   if (addr == kSystControl) {
     value = (security_ && !secure_ ? systick_ns_ : systick_).peek_control(t_);
     return true;
@@ -3607,6 +3612,28 @@ bool Cpu::system_access(Addr addr, bool write, std::uint32_t& data) {
 }
 
 // Registers that are not implemented read as zero.
+std::uint32_t Cpu::unmodelled_read(Addr addr) {
+  std::uint32_t value = 0;
+  if (register_hook_ && !peeking_) register_hook_(addr, 4, false, value, instruction_, t_);
+  return value;
+}
+
+void Cpu::unmodelled_write(Addr addr, std::uint32_t data, std::uint32_t lanes) {
+  if (!register_hook_) return;
+  const auto shift = static_cast<std::uint32_t>(std::countr_zero(lanes));
+  std::uint32_t value = (data & lanes) >> shift;
+  register_hook_(addr + shift / 8, static_cast<std::uint32_t>(std::popcount(lanes)) / 8, true, value,
+                 instruction_, t_);
+}
+
+bool Cpu::poke_system(Addr addr, std::uint32_t value) {
+  if ((addr & 3) != 0 || !is_private(addr)) return false;
+  if (v7_) return system_access_v7(addr, 4, true, true, value);
+  sync_systick();
+  system_write(addr, value);
+  return true;
+}
+
 std::uint32_t Cpu::system_read(Addr addr) {
   if (config_.mpu && addr - kMpu < kMpuSize) return mpu_.read(addr - kMpu);
   if (addr >= kIpr && addr < kIpr + 32) {
@@ -3657,7 +3684,7 @@ std::uint32_t Cpu::system_read(Addr addr) {
     case kShcsr:
       return nvic_.pending(exception::kSvCall) ? 1U << 15 : 0;
     default:
-      return 0;
+      return unmodelled_read(addr);
   }
 }
 
@@ -3727,7 +3754,13 @@ void Cpu::system_write(Addr addr, std::uint32_t data) {
       nvic_.set_priority(exception::kPendSv, data >> 16, ready);
       nvic_.set_priority(exception::kSysTick, data >> 24, ready);
       break;
+    case kSystCalib:
+    case kCpuid:
+    case kCcr:
+    case kShcsr:
+      break;  // Read-only, or no more of it than reads.
     default:
+      unmodelled_write(addr, data, ~0U);
       break;
   }
 }

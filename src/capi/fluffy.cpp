@@ -737,6 +737,48 @@ int fluffy_sysreg_read(fluffy_system* f, uint32_t core, uint32_t address, uint32
   });
 }
 
+int fluffy_sysreg_write(fluffy_system* f, uint32_t core, uint32_t address, uint32_t value) {
+  return guarded(f, [&]() -> int {
+    if (f->running && f->active_mmio_fault == nullptr && !f->in_timer) {
+      return f->fail(FLUFFY_ERROR_STATE,
+                     "in a run, fluffy_sysreg_write is allowed only in an MMIO or timer callback");
+    }
+    if (core >= f->board->cores() || !f->board->cpu(core).poke_system(address, value)) {
+      return f->fail(FLUFFY_ERROR_ARGUMENT, "bad core or system register address");
+    }
+    return FLUFFY_OK;
+  });
+}
+
+int fluffy_on_unmodelled_system_register(fluffy_system* f, fluffy_system_register_fn handler,
+                                         void* user) {
+  return guarded(f, [&]() -> int {
+    for (unsigned core = 0; core < f->board->cores(); ++core) {
+      if (handler == nullptr) {
+        f->board->cpu(core).on_unmodelled_system_register(nullptr);
+        continue;
+      }
+      f->board->cpu(core).on_unmodelled_system_register(
+          [f, core, handler, user](fluffy::Addr addr, std::uint32_t size, bool write,
+                                   std::uint32_t& value, fluffy::Addr pc, fluffy::Cycle at) {
+            fluffy_access access{.size = sizeof(fluffy_access),
+                                 .core = core,
+                                 .kind = write ? std::uint32_t{FLUFFY_ACCESS_WRITE}
+                                               : std::uint32_t{FLUFFY_ACCESS_READ},
+                                 .address = addr,
+                                 .bytes = size,
+                                 .value = value,
+                                 .fault = 0,
+                                 .cycle = at,
+                                 .pc = pc};
+            handler(f, &access, user);
+            value = access.value;
+          });
+    }
+    return FLUFFY_OK;
+  });
+}
+
 namespace {
 
 // The number MRS and MSR use, for registers that have one.

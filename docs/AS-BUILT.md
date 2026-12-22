@@ -58,6 +58,14 @@ there and another begun. It may be set from an MMIO callback because
 those run between two of a core's `advance` calls. It does not keep a
 run going once every core is asleep.
 
+A core's own registers that Fluffy has no model of, in the private space,
+read as zero and ignore writes, as before, unless a host takes them with
+`fluffy_on_unmodelled_system_register`: the trace blocks' and any others
+that firmware writes and reads back. `fluffy_sysreg_write` writes one of
+those that it has, from outside, as a privileged store of a word would.
+An exception's return with an invalid EXC_RETURN gives that value as its
+fault's address.
+
 `fluffy_get_stats` gives the instructions that ran as translated blocks,
 on all cores, in `translated_instructions`: 0 in a build without
 `FLUFFY_DBT`. A caller built with the shorter `fluffy_stats` gets the

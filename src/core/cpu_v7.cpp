@@ -1424,7 +1424,7 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
         break;
     }
   }
-  return 0;
+  return unmodelled_read(addr);
 }
 
 void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
@@ -1491,6 +1491,7 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
   const auto merge = [&](std::uint32_t old, std::uint32_t writable) {
     return (old & ~(lanes & writable)) | (data & lanes & writable);
   };
+  bool modelled = true;
   switch (addr) {
     case kSystControl:
       sync_systick(written);
@@ -1603,7 +1604,16 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
         nvic_.pend(exception::kFirstIrq + (data & 0x1FF), ready);
       }
       break;
+    case kIctr:
+    case kSystCalib:
+    case kCpuid:
+    case kMvfr0:
+    case kMvfr1:
+    case kMvfr2:
+      break;  // Read-only.
     default:
+      modelled = (addr >= kIabr && addr < kIabr + 0x40) ||
+                 (v8_ && addr >= kIdRegisters && addr < kIdRegistersEnd);
       break;
   }
   if (addr == kCpacr && (config_.fpu || config_.coprocessors != 0)) {
@@ -1613,8 +1623,10 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
       if ((config_.coprocessors >> n & 1) != 0) writable |= 3U << (2 * n);
     }
     cpacr_ = merge(cpacr_, writable);
+    modelled = true;
   }
-  if (config_.fpu) {
+  if (config_.fpu && (addr == kFpccr || addr == kFpcar || addr == kFpdscr)) {
+    modelled = true;
     switch (addr) {
       case kFpccr:
         // Armv8-M adds SPLIMVIOL, UFRDY and CLRONRET, and in Secure state S, SFRDY, LSPENS, TS
@@ -1641,6 +1653,7 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
         break;
     }
   }
+  if (!modelled) unmodelled_write(addr, data, lanes);
 }
 
 }  // namespace fluffy

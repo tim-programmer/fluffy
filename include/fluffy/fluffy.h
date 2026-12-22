@@ -39,7 +39,8 @@ extern "C" {
  * custom instructions and the IDAU. Version 3 adds reset-request and fault hooks, system-space
  * access hooks and reads, instruction PC on access/problem reports, MMIO bus faults, per-core
  * options and sliced multi-core execution. Version 4 adds
- * the experimental Cortex-M7 core type. Version 5 adds the host's timer. */
+ * the experimental Cortex-M7 core type. Version 5 adds the host's timer
+ * and private registers that Fluffy has no model of. */
 #define FLUFFY_API_VERSION 5u
 
 typedef struct fluffy_system fluffy_system;
@@ -232,6 +233,10 @@ FLUFFY_API int fluffy_mem_write(fluffy_system* f, uint32_t address, const void* 
  * (0xE0000000 to 0xE00FFFFF: SCB, NVIC, SysTick, MPU, SAU, FPU). */
 FLUFFY_API int fluffy_sysreg_read(fluffy_system* f, uint32_t core, uint32_t address,
                                   uint32_t* value);
+/* Version 5: writes one as a privileged store of a word would. Between runs, in an MMIO callback
+ * or in the timer's. */
+FLUFFY_API int fluffy_sysreg_write(fluffy_system* f, uint32_t core, uint32_t address,
+                                   uint32_t value);
 
 /* --- Registers --- */
 
@@ -285,6 +290,14 @@ typedef struct fluffy_access {
   uint64_t cycle; /* In which it was granted. */
   uint32_t pc;    /* Version 3: instruction that made the access. */
 } fluffy_access;
+
+/* Version 5: software reads or writes a register in the private space that Fluffy has no model of,
+ * which otherwise reads as zero and ignores what is written. A read is of the whole word, whatever
+ * its size, and the handler sets `access->value`; a write has its own size and address. There is
+ * one handler: null takes it away. fluffy_sysreg_read does not call it. */
+typedef void (*fluffy_system_register_fn)(fluffy_system* f, fluffy_access* access, void* user);
+FLUFFY_API int fluffy_on_unmodelled_system_register(fluffy_system* f,
+                                                    fluffy_system_register_fn handler, void* user);
 
 /* After each access over the bus to [begin, end) of the given kinds, by any core. Add
  * FLUFFY_ACCESS_SYSTEM to `kinds` to also see accesses to private space (0xE0000000+). */
@@ -386,7 +399,8 @@ typedef struct fluffy_fault {
   uint32_t size;
   uint32_t core;
   uint32_t cause;   /* fluffy_fault_cause */
-  uint32_t address; /* Bus/MPU/SAU fault address, or 0. */
+  uint32_t address; /* Bus/MPU/SAU fault address; what a handler returned to, if that is not
+                     * a valid EXC_RETURN; or 0. */
   uint32_t pc;      /* Faulting instruction. */
   uint64_t cycle;
 } fluffy_fault;

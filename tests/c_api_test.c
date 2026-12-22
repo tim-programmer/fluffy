@@ -319,6 +319,104 @@ static void check_timer(void) {
   fluffy_close(f);
 }
 
+/* Registers in the private space that Fluffy has no model of are the host's, and one that it
+ * has can be written from outside. */
+typedef struct private_log {
+  uint32_t kept, reads, writes, last_address, last_bytes, last_value;
+} private_log;
+
+static void on_private(fluffy_system* f, fluffy_access* access, void* user) {
+  private_log* log = user;
+  (void)f;
+  CHECK(access->core == 0 && access->fault == 0 && access->pc != 0);
+  if (access->kind == FLUFFY_ACCESS_READ) {
+    ++log->reads;
+    CHECK(access->bytes == 4 && access->value == 0);
+    access->value = log->kept;
+  } else {
+    ++log->writes;
+    log->last_address = access->address;
+    log->last_bytes = access->bytes;
+    log->last_value = access->value;
+    if (access->bytes == 4) log->kept = access->value;
+  }
+}
+
+/* Secure state's view of the Non-secure registers, from outside. */
+static void check_non_secure_alias(void) {
+  fluffy_options options = {0};
+  options.size = sizeof options;
+  options.core_type = FLUFFY_CORTEX_M33;
+  options.features = FLUFFY_FEATURE_TRUSTZONE;
+  fluffy_system* f = NULL;
+  OK(fluffy_open(&options, &f));
+  if (!f) exit(1);
+  private_log log = {0};
+  OK(fluffy_on_unmodelled_system_register(f, on_private, &log));
+  uint32_t value = 1;
+  OK(fluffy_sysreg_write(f, 0, 0xE002E014u, 1234)); /* SysTick's reload value */
+  OK(fluffy_sysreg_read(f, 0, 0xE002E014u, &value));
+  CHECK(value == 1234);
+  OK(fluffy_sysreg_read(f, 0, 0xE000E014u, &value));
+  CHECK(value == 0);
+  OK(fluffy_sysreg_read(f, 0, 0xE002E0F0u, &value)); /* Nothing's. */
+  CHECK(value == 0 && log.reads == 0 && log.writes == 0);
+  fluffy_close(f);
+}
+
+static void check_private_registers(uint32_t core) {
+  fluffy_options options = {0};
+  options.size = sizeof options;
+  options.core_type = core;
+  if (core == FLUFFY_CORTEX_M4) options.features = FLUFFY_FEATURE_DSP;
+  fluffy_system* f = NULL;
+  OK(fluffy_open(&options, &f));
+  if (!f) exit(1);
+  OK(fluffy_mem_map(f, kFlash, 0x1000, FLUFFY_PERM_READ | FLUFFY_PERM_EXEC));
+  OK(fluffy_mem_map(f, kRam, 0x1000, FLUFFY_PERM_ALL));
+  const uint32_t vectors[2] = {kRam + 0x1000, 0x101};
+  /* str r1,[r0]; ldr r2,[r0]; ldr r3,[r0,#4]; strb r1,[r0,#1] or nop; ldr r4,[r5]; str r1,[r5];
+   * b . : r0 the TPIU's ACPR, r5 CPUID, which is Fluffy's. */
+  const uint16_t program[] = {0x6001, 0x6802, 0x6843, core == FLUFFY_CORTEX_M4 ? 0x7041 : 0xBF00,
+                              0x682C, 0x6029, 0xE7FE};
+  OK(fluffy_mem_write(f, kFlash, vectors, sizeof vectors));
+  OK(fluffy_mem_write(f, 0x100, program, sizeof program));
+  for (int with = 0; with < 2; ++with) {
+    private_log log = {0};
+    OK(fluffy_on_unmodelled_system_register(f, with ? on_private : NULL, &log));
+    OK(fluffy_reset(f));
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_R0, 0xE0040010u));
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_R0 + 1, 0x12345678u));
+    OK(fluffy_reg_write(f, 0, FLUFFY_REG_R0 + 5, 0xE000ED00u));
+    CHECK(run(f, 200, 0, 0) == FLUFFY_STOP_CYCLES);
+    CHECK(reg(f, FLUFFY_REG_R0 + 2) == (with ? 0x12345678u : 0));
+    CHECK(reg(f, FLUFFY_REG_R0 + 3) == (with ? 0x12345678u : 0));
+    CHECK(reg(f, FLUFFY_REG_R0 + 4) != 0);
+    CHECK(log.reads == (with ? 2u : 0u));
+    CHECK(log.writes == (with ? (core == FLUFFY_CORTEX_M4 ? 2u : 1u) : 0u));
+    if (with && core == FLUFFY_CORTEX_M4)
+      CHECK(log.last_address == 0xE0040011u && log.last_bytes == 1 && log.last_value == 0x78);
+    uint32_t value = 1;
+    OK(fluffy_sysreg_read(f, 0, 0xE0040010u, &value));
+    CHECK(value == 0 && log.reads == (with ? 2u : 0u));
+  }
+  /* SysTick, from outside: it counts to zero, which its flag tells. */
+  uint32_t value = 0;
+  OK(fluffy_sysreg_write(f, 0, 0xE000E014u, 999));
+  OK(fluffy_sysreg_write(f, 0, 0xE000E018u, 0));
+  OK(fluffy_sysreg_write(f, 0, 0xE000E010u, 5));
+  run(f, 900, 0, 0);
+  OK(fluffy_sysreg_read(f, 0, 0xE000E010u, &value));
+  CHECK(value == 5);
+  run(f, 200, 0, 0);
+  OK(fluffy_sysreg_read(f, 0, 0xE000E010u, &value));
+  CHECK(value == 0x10005u);
+  CHECK(fluffy_sysreg_write(f, 0, 0xE000E011u, 0) == FLUFFY_ERROR_ARGUMENT);
+  CHECK(fluffy_sysreg_write(f, 0, 0x20000000u, 0) == FLUFFY_ERROR_ARGUMENT);
+  CHECK(fluffy_sysreg_write(f, 1, 0xE000E010u, 0) == FLUFFY_ERROR_ARGUMENT);
+  fluffy_close(f);
+}
+
 /* --- Hooks --- */
 
 typedef struct counts {
@@ -505,6 +603,9 @@ int main(int argc, char** argv) {
   CHECK(fluffy_version() >= FLUFFY_API_VERSION);
   check_sleep_clock();
   check_timer();
+  check_private_registers(FLUFFY_CORTEX_M0PLUS);
+  check_private_registers(FLUFFY_CORTEX_M4);
+  check_non_secure_alias();
 
   /* A caller built with a shorter options record cannot set later fields. */
   {
@@ -1058,7 +1159,8 @@ int main(int argc, char** argv) {
     memset(&flog, 0, sizeof flog);
     OK(fluffy_reset(f));
     CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_ASLEEP);
-    CHECK(flog.count == 2 && flog.cause == FLUFFY_FAULT_INVALID_PC && flog.pc == 0x84u);
+    CHECK(flog.count == 2 && flog.cause == FLUFFY_FAULT_INVALID_PC && flog.pc == 0x84u &&
+          flog.address == 0xFFFFFF00u);
 
     /* 6. Vector table bus fault (VTOR points to unmapped 0x50000000, then svc #0). */
     OK(fluffy_mem_write(f, kFlash + 0x80, handlers, sizeof handlers));

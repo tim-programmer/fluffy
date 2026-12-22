@@ -189,6 +189,15 @@ class Cpu final : public Master {
   using SystemAccessHook = std::function<void(Addr addr, std::uint32_t size, bool write,
                                               std::uint32_t value, bool fault, Addr pc, Cycle at)>;
   void on_system_access(SystemAccessHook hook) { system_hook_ = std::move(hook); }
+  // Calls `hook` for a register in the private space that has no model here, which otherwise
+  // reads as zero and ignores writes. A read asks for the whole word, in `value`; a write gives
+  // its `size` bytes at `addr`.
+  using SystemRegisterHook = std::function<void(Addr addr, std::uint32_t size, bool write,
+                                                std::uint32_t& value, Addr pc, Cycle at)>;
+  void on_unmodelled_system_register(SystemRegisterHook hook) { register_hook_ = std::move(hook); }
+  // As a privileged store of a word would write it, between instructions. False if `addr` is not
+  // a word in the private space.
+  bool poke_system(Addr addr, std::uint32_t value);
   // Side-effect-free read of a word-aligned register in the core's private space (0xE0000000+).
   [[nodiscard]] bool peek_system(Addr addr, std::uint32_t& value) const;
   std::uint64_t add_code_hook(Addr begin, std::uint64_t end, CodeHook hook);
@@ -507,6 +516,8 @@ class Cpu final : public Master {
 
   // Private peripherals.
   bool system_access(Addr addr, bool write, std::uint32_t& data);
+  std::uint32_t unmodelled_read(Addr addr);
+  void unmodelled_write(Addr addr, std::uint32_t data, std::uint32_t lanes);
   std::uint32_t system_read(Addr addr);
   void system_write(Addr addr, std::uint32_t data);
   bool system_access_v7(Addr addr, std::uint32_t size, bool write, bool privileged,
@@ -873,6 +884,8 @@ class Cpu final : public Master {
   // the M0+ and M33 several percent.
   FaultHook fault_hook_;
   SystemAccessHook system_hook_;
+  SystemRegisterHook register_hook_;
+  bool peeking_ = false;  // In peek_system(), which asks no hook.
   bool in_callback_ = false;  // In a fault, system access or lockup hook.
   Cycle m33_pendsv_at_ = kNever;  // Recognition of a fresh ICSR write.
   bool m33_short_entry_ = false;
