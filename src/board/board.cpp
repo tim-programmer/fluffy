@@ -127,6 +127,9 @@ Board::Board(const BoardSpec& spec, Options options)
                         }});
   }
   if (hart_) {
+    if (options_.direct_memory != Cpu::Direct::None) {
+      hart_->use_direct_memory(&system_.direct_memory(port(0)));
+    }
     riscv::Hart::Hooks hooks{.wake = [this] { system_.wake(port(0)); },
                              .ebreak = [this] { return on_ebreak && on_ebreak(); }};
     if (intpri_ != nullptr) {

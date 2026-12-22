@@ -7,12 +7,14 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
 #include "core/bus.hpp"
 #include "core/debug.hpp"
 #include "core/riscv/config.hpp"
+#include "core/riscv/decode.hpp"
 
 namespace fluffy::riscv {
 
@@ -76,6 +78,12 @@ class Hart final : public Master {
   void set_pc(Addr pc);
   // The address of the instruction executing, or last executed.
   [[nodiscard]] Addr current_instruction() const { return instruction_pc_; }
+  // Lets the hart run instructions from plain memory, and access data there, without the bus.
+  // This gives the same results at the same times, only sooner. Null, as at first, uses the bus
+  // for everything.
+  void use_direct_memory(DirectMemory* memory);
+  void map_changed() override;
+
   // The instruction executing if there is one, or else the next.
   [[nodiscard]] Addr running_or_next() const {
     return between_instructions() ? pc_ : instruction_pc_;
@@ -169,6 +177,30 @@ class Hart final : public Master {
   [[nodiscard]] std::uint32_t pending() const { return mip_ & mie_ & ~mideleg_; }
   [[nodiscard]] Cycle cycles(Cycle now) const { return now - reset_at_; }
 
+  // Whether an interrupt would be taken before the next instruction.
+  [[nodiscard]] bool interrupted() const;
+
+  // A page of code in a window, decoded as it is reached.
+  struct CodePage {
+    Addr base = 1;            // 1 for none.
+    std::uint32_t bytes = 0;  // In the window.
+    const std::uint8_t* data = nullptr;
+    const std::uint32_t* current = nullptr;  // The version of the memory,
+    std::uint32_t version = 0;               // and the one that `ops` are from.
+    Cycle cost = 1;                          // Of a fetch.
+    DirectWindow window{};
+    std::array<Op, DirectWindow::kPageSize / 2> ops{};
+  };
+  // Runs what it can without the bus. True if `action` is what comes next, or false, having done
+  // nothing, if the next instruction has to be run over the bus.
+  bool run_direct(Cycle now, Cycle horizon, Action& action);
+  template <bool Checked>
+  bool run_decoded(Cycle now, Cycle horizon, Action& action);
+  CodePage* turn_page(Addr pc);
+  const DirectWindow* window(Addr addr);
+  // Whether a breakpoint or a code hook wants the instruction at `pc`.
+  [[nodiscard]] bool wanted(Addr pc) const;
+
   Action stop(Cycle now);
   [[nodiscard]] bool at_breakpoint() const;
   Action stop_at_breakpoint(Cycle now);
@@ -208,6 +240,17 @@ class Hart final : public Master {
   Cycle reset_at_ = 0;
   Cycle now_ = 0;  // Of the last advance(), for CSR reads from the host.
   MemoryOp memory_{};
+
+  // Direct memory.
+  DirectMemory* direct_ = nullptr;
+  // Whether a callback may have run in this advance(). It can stop the system or bring the
+  // horizon closer, so the next fetch goes over the bus, to return to the system first.
+  bool called_host_ = false;
+  std::array<DirectWindow, 4> windows_{};  // Used lately, for data.
+  unsigned next_window_ = 0;
+  static constexpr std::size_t kPages = 256;
+  std::vector<std::unique_ptr<CodePage>> pages_;  // By the low bits of the page's number.
+  CodePage* page_ = nullptr;                      // The one run last, if still good.
 
   // Debugging.
   struct Watchpoint {

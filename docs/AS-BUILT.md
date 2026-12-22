@@ -237,14 +237,24 @@ native blocks and other host architectures remain open.
 ## RV32 hart and the ESP32-C6
 
 `riscv::Hart` (`src/core/riscv`) is a `Master`, like the Arm `Cpu`, built from a
-`riscv::Config`: a profile, the extensions beyond RV32I and a reset address. It runs one
-instruction at a time over the bus, with no direct memory or decoded instruction cache. It
+`riscv::Config`: a profile, the extensions beyond RV32I and a reset address. It
 fetches 16 bits at a time when C is enabled, so a 32-bit instruction can straddle any
 boundary, and 32 bits otherwise. Compressed instructions are expanded to their 32-bit forms,
 keeping the original bits for `mtval`. It has M, A and C, the CSR instructions, machine-mode
 traps, `MRET`, `WFI`, vectored and direct `mtvec`, interrupts on `mip` lines and, on the C6,
 user mode. Every instruction takes one cycle, plus its bus accesses. None of that timing is
 measured yet.
+
+`Hart::advance` can run every instruction over the bus, and is the reference. From plain memory
+`Hart::run_direct` (`direct.cpp`) does the same work without the bus, with the same results in
+the same cycles, under the rules of `DirectWindow`. It keeps pages of decoded instructions
+(`decode.hpp`), one `Op` for each halfword, and drops a page's when the memory's version
+changes. A store by the hart to the page it is running drops only the instructions it touches.
+`SYSTEM` instructions, atomics, whatever may trap, and instructions that go on past a page are
+left to the bus path, as is everything while tracing, stepping or watching data. A callback can stop the
+system or bring its next event closer, so the fetch after one always goes over the bus.
+`tests/riscv_direct_test.cpp` runs random programs both ways, on one hart and on two, and
+compares registers, traps, memory and the cycles of device accesses.
 
 The `Generic` profile is machine mode only, with `mcycle`, `minstret` and their high halves,
 read-only zeros for the other counters, and traps for misaligned accesses. The
@@ -765,7 +775,7 @@ For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 | 2026-12-19 | Where the unit tests are built, GoogleTest is required | Found missing, they had been left out without a word |
 | 2026-12-22 | The ESP32-C6 is probed from RAM over its own USB-Serial/JTAG, with Espressif's OpenOCD, after a reset halt at the ROM's first instruction | No debug probe is needed, the flash is left alone, and the CPU starts with nothing set up by the ROM |
 | 2026-12-22 | The ESP32-C6 probe's ELF is kept in `hw/captures` | Its signature holds code addresses, which depend on the compiler |
-| 2026-12-22 | An RV32 hart fetches 16 bits at a time when C is enabled | Exact for instructions that straddle a page or the end of memory. Speed comes later, from direct memory |
+| 2026-12-22 | An RV32 hart fetches 16 bits at a time when C is enabled | Exact for instructions that straddle a page or the end of memory. Speed comes from direct memory |
 | 2026-12-22 | Misaligned accesses on the C6 go to the bus as single bytes | As unaligned Arm accesses do. The chip completes them, and their timing is not measured |
 | 2026-12-22 | The C6's interrupt controller is a board device, and the hart asks it which line to take through one hook | Priorities belong to the chip, not to RISC-V, and other harts keep the standard order |
 | 2026-12-22 | A suite may not drive an interrupt that the board gives to a peripheral on an RV32 board | Two drivers of one level would undo each other |

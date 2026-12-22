@@ -1803,3 +1803,21 @@ workload and other regressions are understood. Require identical guest
 instruction and cycle totals, return values and RAM digests. Run the
 boundary harness, full suite and focused sanitizers before combining
 experiments. Leave DBT opt-in while the M16 exit criteria remain open.
+
+## RV32 hart: direct memory and decoded pages
+
+The RV32 hart first ran every instruction over the bus, with a request for
+each 16 bits of code, and decoded it each time. It now runs instructions
+from decoded pages and reaches plain memory directly, as the Arm cores do.
+See [RV32 hart](AS-BUILT.md#rv32-hart-and-the-esp32-c6).
+
+`mixed_rv32.elf` is the `mixed` benchmark built for RV32IMC with `-O2`, on
+`boards/riscv32.toml`. The median of three alternating runs on the Ryzen 5
+5600X, pinned, went from 14.4 to 149.5 million instructions per second,
+10.4 times as many. Both ran 150,943,227 instructions in 242,788,046 cycles.
+The Arm images' instruction and cycle counts did not change. To compare two
+builds, with `mixed_rv32.elf` in the images' directory:
+
+```sh
+taskset -c 3 python3 bench/measure.py --rv32 /tmp/fluffy-before build/gcc/fluffy
+```

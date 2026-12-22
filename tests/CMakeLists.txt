@@ -7,7 +7,7 @@ include(GoogleTest)
 
 add_executable(fluffy_tests
   board_test.cpp config_test.cpp cpu_test.cpp elf_test.cpp fpu_test.cpp gdb_test.cpp hooks_test.cpp
-  peripheral_test.cpp riscv_test.cpp system_test.cpp)
+  peripheral_test.cpp riscv_direct_test.cpp riscv_test.cpp system_test.cpp)
 if(FLUFFY_DBT)
   target_sources(fluffy_tests PRIVATE dbt_test.cpp)
 endif()
@@ -539,13 +539,14 @@ if(RISCV_GCC)
 
   # Suites, on the example's generic board and on the ESP32-C6's.
   set(rv32_example ${PROJECT_SOURCE_DIR}/examples/firmware-tests-riscv)
+  # Any further arguments are compiler options.
   function(add_riscv_suite_firmware name source march text stack)
     set(elf ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf)
     add_custom_command(OUTPUT ${elf}
       COMMAND ${RISCV_GCC} -march=${march} -mabi=ilp32 -Os -g -Wall -Wextra -Werror
               -ffreestanding -nostdlib -nostartfiles -Wl,-N -Wl,--no-warn-rwx-segments
               -Wl,-Ttext=${text} -Wl,--defsym,stack_top=${stack}
-              ${rv32_example}/start.S ${source} -o ${elf}
+              ${ARGN} ${rv32_example}/start.S ${source} -o ${elf} -lgcc
       DEPENDS ${rv32_example}/start.S ${source} VERBATIM)
     add_custom_target(firmware_${name} ALL DEPENDS ${elf})
   endfunction()
@@ -553,6 +554,11 @@ if(RISCV_GCC)
     0x80000000 0x80100000)
   add_riscv_suite_firmware(riscv_esp32c6_test ${rv32}/esp32c6.c rv32imac_zicsr
     0x40800000 0x40880000)
+  # Also a benchmark: bench/measure.py --rv32.
+  add_riscv_suite_firmware(mixed_rv32 ${rv32}/mixed.c rv32imc_zicsr 0x80000000 0x80100000
+    -O2 -fno-tree-loop-distribute-patterns -I${rv32}/include)
+  add_test(NAME firmware_mixed_rv32 COMMAND fluffy run
+    --board ${PROJECT_SOURCE_DIR}/boards/riscv32.toml ${CMAKE_CURRENT_BINARY_DIR}/mixed_rv32.elf)
   configure_file(${rv32_example}/board.toml riscv_board.toml COPYONLY)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${rv32_example}/suite.toml)
   file(READ ${rv32_example}/suite.toml suite)
