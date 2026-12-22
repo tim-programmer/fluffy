@@ -1747,6 +1747,37 @@ a return from an exception by `BX` leaves for a branch straight after it
 on the M4, and the rule for links to other pages on the M4. Both concern
 one cycle.
 
+### Code with the MPU on
+
+Until now one check sent every instruction to the interpreter while the
+MPU was on. Blocks now run then too, within what the MPU allows, as
+[AS-BUILT.md](AS-BUILT.md#cortex-m4-dynamic-translation) describes. Five
+alternating runs, pinned to one CPU of an otherwise quiet host, gave
+these medians in MIPS of wall time:
+
+| Workload | Interpreter | DBT before | DBT after |
+|---|---:|---:|---:|
+| M0+ MPU | 79.6 | 71.0 | 1,443.7 |
+| M4 MPU | 63.5 | 60.2 | 504.9 |
+| M0+ | 142.0 | 1,437.2 | 1,441.9 |
+| M4 | 92.2 | 607.2 | 605.8 |
+
+The M4 MPU image ran 130,458,203 of its 131,882,676 instructions
+translated, against 1,025 before, and as many as with the MPU off. The
+instructions and cycles of every image were the same in all three.
+
+Those images have two regions. With a third of 32 bytes between the data
+and the stack, as an RTOS guards a stack, linked blocks reach only one
+side of it at a time. That image ran at 378 MIPS against 60, the medians
+of three runs.
+
+The first build checked for the MPU at each entry to a block, which cost
+the M33 6% of its host cycles with the MPU off. The checks are now in a
+separate copy of the entry code. Over ten runs of `perf stat` the M33
+takes 1.8% more cycles than before (1,492 against 1,464 million) and the
+M4 as many. The table is from the first build; the M4 MPU image is 2%
+slower in the second.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661
@@ -1768,9 +1799,9 @@ order until a profile suggests a better one.
    and a conditional branch alone in a block. Byte and halfword transfers and the halfword DSP multiplies are
    done. Other saturating DSP forms need Q and GE tests against the
    interpreter.
-3. **MPU and Security extension use on the M33.** With the MPU on,
-   everything is interpreted. Profile firmware that uses either before
-   choosing what to translate.
+3. **MPU and Security extension use on the M33.** With both, everything
+   is interpreted. Profile firmware that uses them before choosing what
+   to translate. The MPU alone is done: see "Code with the MPU on".
 4. **Allocator only on evidence.** The last allocator trial was within
    noise. A page's blocks now share mappings: see "The budget of
    translations" above.

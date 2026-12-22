@@ -59,6 +59,25 @@ class Mpu {
     return true;
   }
 
+  // Addresses next to each other that have the same answer.
+  struct Span {
+    Addr first = 1;  // Holds nothing, as it is.
+    Addr last = 0;
+    bool allowed = false;
+
+    [[nodiscard]] bool holds(Addr addr) const { return addr >= first && addr <= last; }
+  };
+  // As permits(), for all of the addresses around `addr` with its answer. The last few are kept.
+  [[nodiscard]] const Span& span(Addr addr, Access access, bool privileged) {
+    auto& kept = spans_[(static_cast<std::size_t>(access) * 2) + (privileged ? 1 : 0)];
+    for (Span& span : kept.spans) {
+      if (span.holds(addr)) return span;
+    }
+    Span& span = kept.spans[kept.next];
+    kept.next = (kept.next + 1) % kept.spans.size();
+    return span = find_span(addr, access, privileged);
+  }
+
   // For Armv8-M's TT: the one enabled region that holds `addr`, or -1 if there is none, or
   // -2 if there is more than one.
   [[nodiscard]] int region_of(Addr addr) const {
@@ -125,6 +144,7 @@ class Mpu {
 
   void invalidate_allowed() {
     for (auto& entries : allowed_) entries.fill(kNothing);
+    spans_ = {};
   }
 
   // For PMSAv8, `base` is RBAR and `attributes` is RLAR.
@@ -213,8 +233,7 @@ class Mpu {
     for (auto region = regions_.rbegin(); region != regions_.rend(); ++region) {
       const std::uint32_t bits = region->attributes;
       if ((bits & 1) == 0) continue;
-      // Smaller sizes than allowed are treated as the smallest.
-      const std::uint32_t log2 = std::max((bits >> 1 & 0x1F) + 1, pmsa_ == Pmsa::V7 ? 5U : 8U);
+      const std::uint32_t log2 = region_log2(*region);
       if (((std::uint64_t{addr} ^ region->base) >> log2) != 0) continue;
       const std::uint32_t subregion = addr >> (log2 - 3) & 7;
       if (log2 >= 8 && (bits >> (8 + subregion) & 1) != 0) continue;
@@ -230,12 +249,53 @@ class Mpu {
     return privileged && (control_ & 4) != 0;
   }
 
+  // Permissions change only where a region or one of its subregions starts or ends.
+  [[nodiscard]] Span find_span(Addr addr, Access access, bool privileged) const {
+    std::array<std::uint64_t, 8 * 9 + 2> edges;
+    std::size_t count = 0;
+    edges[count++] = 0;
+    edges[count++] = std::uint64_t{1} << 32;
+    for (const Region& region : regions_) {
+      if ((region.attributes & 1) == 0) continue;
+      if (pmsa_ == Pmsa::V8) {
+        edges[count++] = region.base & ~0x1FU;
+        edges[count++] = std::uint64_t{region.attributes | 0x1F} + 1;
+        continue;
+      }
+      const std::uint32_t log2 = region_log2(region);
+      const std::uint64_t base = std::uint64_t{region.base} >> log2 << log2;
+      const unsigned parts = log2 >= 8 ? 8 : 1;
+      for (unsigned i = 0; i <= parts; ++i)
+        edges[count++] = base + ((std::uint64_t{1} << log2) / parts * i);
+    }
+    const auto end = edges.begin() + static_cast<std::ptrdiff_t>(count);
+    std::sort(edges.begin(), end);
+    auto above = std::upper_bound(edges.begin(), end, std::uint64_t{addr});
+    auto below = above - 1;
+    const bool allowed = check(addr, access, privileged);
+    while (*above >> 32 == 0 && check(static_cast<Addr>(*above), access, privileged) == allowed)
+      ++above;
+    while (*below != 0 && check(static_cast<Addr>(*below - 1), access, privileged) == allowed)
+      --below;
+    return {static_cast<Addr>(*below), static_cast<Addr>(*above - 1), allowed};
+  }
+
+  // Smaller sizes than allowed are treated as the smallest.
+  [[nodiscard]] std::uint32_t region_log2(const Region& region) const {
+    return std::max((region.attributes >> 1 & 0x1F) + 1, pmsa_ == Pmsa::V7 ? 5U : 8U);
+  }
+
   Pmsa pmsa_ = Pmsa::V6;
   std::uint32_t control_ = 0;
   std::uint32_t number_ = 0;
   std::array<Region, 8> regions_{};
   std::array<std::uint32_t, 2> mair_{};
   std::array<std::array<Addr, kCacheEntries>, 6> allowed_{};
+  struct Spans {
+    std::array<Span, 4> spans{};
+    std::size_t next = 0;
+  };
+  std::array<Spans, 6> spans_{};  // As allowed_.
 };
 
 }  // namespace fluffy

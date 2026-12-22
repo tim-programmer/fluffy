@@ -880,7 +880,9 @@ class RandomProgram {
  public:
   static constexpr Addr kCode = 0x100, kDevice = 0x4000'0000;
 
-  RandomProgram(unsigned seed, Addr ram) : random_(seed) {
+  // With `mpu`, it sets regions now and then and may drop to user mode. What they forbid goes to
+  // HardFault, which turns the MPU off and goes back to privileged mode, to try again.
+  RandomProgram(unsigned seed, Addr ram, bool mpu = false) : random_(seed), ram_(ram) {
     const std::array<std::uint32_t, 2> start{ram + 0x2000, kCode | 1};
     std::memcpy(image.data(), start.data(), sizeof start);
     at_ = kCode;
@@ -907,12 +909,24 @@ class RandomProgram {
     const std::uint32_t vector = handler | 1;
     std::memcpy(image.data() + 60, &vector, 4);  // SysTick's.
     std::memcpy(image.data() + 64, &vector, 4);
+    if (mpu) {
+      while (at_ % 4) put(0xbf00);
+      const std::uint32_t fault = at_ | 1;
+      std::memcpy(image.data() + 12, &fault, 4);
+      literal(0, 0xe000'ed94);
+      put(0x2100);  // MOVS r1,#0
+      put(0x6001);  // STR r1,[r0]
+      put(0xf381);  // MSR CONTROL,r1
+      put(0x8814);
+      put(0x4770);
+    }
     while (at_ % 4) put(0xbf00);
     const unsigned main = at_;
     at_ = entry;
     branch_link(main);
     at_ = main;
     literal(7, ram + 0x7b0);  // Near a page's end.
+    if (mpu) region(0, 0, 32, 3, false);  // User mode may use everything else.
     literal(5, 0xe000'e100);
     put(0x2001);                 // MOVS r0,#1
     put(0x6028);                 // STR r0,[r5]: interrupt 0 enabled
@@ -924,6 +938,7 @@ class RandomProgram {
     const unsigned loop = at_;
     while (at_ - loop < 1500) {
       piece(&functions);
+      if (mpu && pick(12) == 0) protect();
       if (seed % 3 == 0 && pick(300) == 0) {  // Another MOVS in place of a function's.
         literal(4, 0x2000 | low() << 8 | pick(256));
         literal(5, patched_[pick(5)]);
@@ -1010,6 +1025,33 @@ class RandomProgram {
         break;
     }
   }
+  // Sets a region of 1 << log2 bytes and turns the MPU on.
+  void region(unsigned number, Addr at, unsigned log2, unsigned permission, bool never_execute,
+              unsigned without = 0) {
+    literal(5, 0xe000'ed9c);
+    literal(4, at | 0x10 | number);
+    put(0x602c);  // STR r4,[r5]
+    literal(
+        4, (never_execute ? 1U << 28 : 0U) | permission << 24 | without << 8 | (log2 - 1) << 1 | 1);
+    put(0x606c);  // STR r4,[r5,#4]
+    put(0x3d08);  // SUBS r5,#8
+    put(0x2405);  // MOVS r4,#5
+    put(0x602c);
+  }
+  // Not where the stack is, since a fault's frame goes there.
+  void protect() {
+    const bool code = pick(2) == 0;
+    const unsigned log2 = 8 + pick(5), size = 1U << log2;
+    const Addr at = (code ? 0 : ram_) + pick(0x1000 / size) * size;
+    constexpr std::array<unsigned, 8> kPermissions{3, 3, 3, 6, 6, 2, 1, 0};
+    region(1 + pick(6), at, log2, kPermissions[pick(8)], pick(6) == 0,
+           pick(3) == 0 ? pick(256) : 0);
+    if (pick(4) == 0) {
+      put(0x2401);
+      put(0xf384);  // MSR CONTROL,r4
+      put(0x8814);
+    }
+  }
   void piece(const std::array<unsigned, 5>* functions) {
     const unsigned kind = pick(20);
     if (kind < 9) {
@@ -1048,15 +1090,68 @@ class RandomProgram {
   }
 
   std::mt19937 random_;
+  Addr ram_;
   std::array<unsigned, 5> patched_{};
   unsigned at_ = 0;
 };
 
-class DbtRandomPrograms : public testing::TestWithParam<CoreType> {};
-INSTANTIATE_TEST_SUITE_P(Cores, DbtRandomPrograms,
-                         testing::Values(CoreType::CortexM0Plus, CoreType::CortexM4));
+// Each address of a span has the answer that it gives, and those beside it another.
+TEST(Mpu, SpansAreAsLongAsTheirAnswerHolds) {
+  std::mt19937 random(5);
+  const auto pick = [&](unsigned n) {
+    return std::uniform_int_distribution<unsigned>(0, n - 1)(random);
+  };
+  for (const auto pmsa : {Mpu::Pmsa::V6, Mpu::Pmsa::V7, Mpu::Pmsa::V8}) {
+    const bool v8 = pmsa == Mpu::Pmsa::V8;
+    for (unsigned round = 0; round < 60; ++round) {
+      Mpu mpu(pmsa);
+      const Addr base = pick(3) == 0 ? 0xffff'c000 : pick(2) != 0 ? 0 : 0x2000'0000;
+      for (unsigned n = 0; n < 1 + pick(8); ++n) {
+        mpu.write(8, n);
+        if (v8) {
+          const Addr first = base + pick(0x200) * 32;
+          mpu.write(0xc, first | pick(4) << 1 | pick(2));
+          mpu.write(0x10, std::min(base + 0x3fff, first + pick(0x80) * 32) | (pick(8) != 0));
+        } else {
+          const unsigned log2 = pick(12) == 0 ? 32 : 5 + pick(9);
+          const Addr at = log2 == 32 ? 0 : base + (pick(0x4000) >> log2 << log2);
+          mpu.write(0xc, at);
+          mpu.write(0x10, pick(2) << 28 | pick(8) << 24 | (pick(2) ? pick(256) << 8 : 0) |
+                              (log2 - 1) << 1 | (pick(8) != 0));
+        }
+      }
+      mpu.write(4, 1 | pick(2) << 2);
+      for (const auto access : {Mpu::Access::Read, Mpu::Access::Write, Mpu::Access::Execute}) {
+        for (const bool privileged : {false, true}) {
+          for (Addr offset = 0; offset < 0x4000; offset += 32) {
+            const Addr addr = base + offset + pick(32);
+            const Mpu::Span span = mpu.span(addr, access, privileged);
+            ASSERT_TRUE(span.holds(addr));
+            ASSERT_EQ(span.allowed, mpu.allows(addr, access, privileged));
+            if (span.first != 0) {
+              ASSERT_NE(span.allowed, mpu.allows(span.first - 1, access, privileged));
+            }
+            if (span.last != ~Addr{0}) {
+              ASSERT_NE(span.allowed, mpu.allows(span.last + 1, access, privileged));
+            }
+            for (std::uint64_t a = std::max(span.first, base);
+                 a <= std::min<std::uint64_t>(span.last, std::uint64_t{base} + 0x3fff); a += 32) {
+              ASSERT_EQ(span.allowed, mpu.allows(static_cast<Addr>(a), access, privileged));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+class DbtRandomPrograms : public testing::TestWithParam<std::tuple<CoreType, bool>> {};
+INSTANTIATE_TEST_SUITE_P(
+    Cores, DbtRandomPrograms,
+    testing::Combine(testing::Values(CoreType::CortexM0Plus, CoreType::CortexM4), testing::Bool()));
 
 TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
+  const auto [type, mpu] = GetParam();
   struct Machine {
     Machine(CoreType core, const RandomProgram& program, Addr memory, bool trace)
         : ram(memory), cpu(config(core)) {
@@ -1082,6 +1177,7 @@ TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
       config.type = core;
       config.dsp = core == CoreType::CortexM4;
       config.irq_count = 1;
+      config.mpu = true;
       return config;
     }
     bool agrees(Machine& other) {
@@ -1103,9 +1199,9 @@ TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
   std::uint64_t translated = 0, instructions = 0, accesses = 0;
   for (unsigned seed = 0; seed < 24; ++seed) {
     // Where a Kinetis has it, and in the one region that the Cortex-M4's blocks may use.
-    const Addr ram = GetParam() == CoreType::CortexM4 ? 0x2000'0000 : 0x1fff'f000;
-    const RandomProgram program(seed, ram);
-    Machine traced(GetParam(), program, ram, true), native(GetParam(), program, ram, false);
+    const Addr ram = type == CoreType::CortexM4 ? 0x2000'0000 : 0x1fff'f000;
+    const RandomProgram program(seed, ram, mpu);
+    Machine traced(type, program, ram, true), native(type, program, ram, false);
     std::mt19937 random(seed + 1000);
     const auto pick = [&](unsigned n) {
       return std::uniform_int_distribution<unsigned>(0, n - 1)(random);
@@ -1130,8 +1226,7 @@ TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
         // A hooked Cortex-M4 instruction that overlaps the one before does not start in the
         // cycle that a run ends in, as it would without, so there it goes at once: what was
         // decoded is still forgotten.
-        if (GetParam() == CoreType::CortexM4)
-          native.cpu.remove_code_hook(std::exchange(hook, 0));
+        if (type == CoreType::CortexM4) native.cpu.remove_code_hook(std::exchange(hook, 0));
       }
       const StopReason expected = traced.system.run(until);
       ASSERT_EQ(native.system.run(until), expected);
@@ -1280,6 +1375,58 @@ TEST_P(DbtDispatch, MatchesTracedInterpreterAtEveryLimit) {
     // Where a run ends on a hooked Cortex-M4 instruction is not the same: so only whole ones.
     for (Cycle limit = 2 * whole.cycle - 1500; limit < 2 * whole.cycle - 1400; limit += 3)
       ASSERT_TRUE(run(false, limit, between) == run(true, limit, between)) << between << ' ' << limit;
+  }
+}
+
+// A loop calls a function on another page until it forbids running that page.
+TEST(Dbt, PageThatMayNoLongerBeRunMatchesTracedInterpreterAtEveryLimit) {
+  std::vector<std::uint8_t> image(4096);
+  const std::array<std::uint32_t, 4> vectors{0x1000, 0x101, 0, 0x301};
+  // LDR r5,=MPU_TYPE; LDR r4,=RBAR; LDR r6,=RASR; LDR r3,=RASR with XN; STR r4,[r5,#12];
+  // STR r6,[r5,#16]; MOVS r7,#5; STR r7,[r5,#4]; MOVS r0,#0
+  // loop: ADDS r0,#1; CMP r0,#200; BNE skip; STR r3,[r5,#16]; skip: BL function; B loop
+  constexpr std::array<std::uint16_t, 16> code{0x4d0f, 0x4c10, 0x4e10, 0x4b11, 0x60ec, 0x612e,
+                                               0x2705, 0x606f, 0x2000, 0x3001, 0x28c8, 0xd100,
+                                               0x612b, 0xf000, 0xf971, 0xe7f8};
+  constexpr std::uint32_t kAllowed = 3U << 24 | 9 << 1 | 1;
+  constexpr std::array<std::uint32_t, 4> literals{0xe000'ed90, 0x411, kAllowed,
+                                                  kAllowed | 1U << 28};
+  constexpr std::array<std::uint16_t, 2> handler{0xbf30, 0xe7fd};   // WFI, for ever
+  constexpr std::array<std::uint16_t, 2> function{0x3201, 0x4770};  // ADDS r2,#1; BX lr
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 0x100, code.data(), sizeof code);
+  std::memcpy(image.data() + 0x140, literals.data(), sizeof literals);
+  std::memcpy(image.data() + 0x300, handler.data(), sizeof handler);
+  std::memcpy(image.data() + 0x400, function.data(), sizeof function);
+  using State = std::tuple<StopReason, Cycle, std::uint64_t, std::array<std::uint32_t, 16>>;
+  std::uint64_t translated = 0;
+  for (const auto core : {CoreType::CortexM0Plus, CoreType::CortexM4}) {
+    const auto run = [&](bool trace, Cycle limit) {
+      CoreConfig config;
+      config.type = core;
+      config.mpu = true;
+      config.dsp = core == CoreType::CortexM4;
+      Cpu cpu(config);
+      System system;
+      const auto port = system.add_master(cpu);
+      system.map(port, 0, 4096, system.add_device<Memory>(4096));
+      EXPECT_TRUE(system.debug_write(port, 0, image));
+      cpu.use_direct_memory(system.direct_memory(port));
+      if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+      const StopReason reason = system.run(limit);
+      std::array<std::uint32_t, 16> regs{};
+      for (unsigned r = 0; r < 16; ++r) regs[r] = cpu.reg(r);
+      translated = cpu.translated_instructions();
+      return State{reason, cpu.cycle(), cpu.instructions(), regs};
+    };
+    const State whole = run(true, 100000);
+    ASSERT_EQ(std::get<0>(whole), StopReason::Asleep);
+    EXPECT_EQ(std::get<3>(whole)[0], 200u);
+    EXPECT_EQ(std::get<3>(whole)[2], 199u);
+    EXPECT_TRUE(run(false, 100000) == whole);
+    EXPECT_GT(translated, 900u);
+    for (Cycle limit = 1; limit < std::get<1>(whole); ++limit)
+      ASSERT_TRUE(run(false, limit) == run(true, limit)) << limit;
   }
 }
 

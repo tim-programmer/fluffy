@@ -179,12 +179,18 @@ struct Cpu::CodePage {
   Arbiter* literals = nullptr;
   std::size_t port = 0;
   Addr window = 0;
+  Addr window_last = 0;
 #endif
   using Timing = std::array<m7::Issue, DirectWindow::kPageSize / 2>;
   std::unique_ptr<Timing> timing;  // M7 only. Refreshed together with each decoded op.
 };
 
 constexpr std::size_t kCachedPages = 1024;
+
+#ifdef FLUFFY_DBT
+// Leads to no blocks.
+static const dbt::Dispatch kNoBlocks;
+#endif
 
 Cpu::Cpu(const CoreConfig& config)
     : config_(config),
@@ -2195,7 +2201,7 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
 // The first instruction has already paid any alignment or overlap
 // adjustment. Validate the entire block before changing any guest state.
 // `C` selects the pipeline state to keep: the Cortex-M4's, the Cortex-M33's or none.
-template <dbt::Core C>
+template <dbt::Core C, bool Guarded>
 [[gnu::always_inline]] inline bool Cpu::run_native(const dbt::Block& block, Cycle start) {
   constexpr bool M4 = C == dbt::Core::M4;
   constexpr bool M33 = C == dbt::Core::M33;
@@ -2236,6 +2242,20 @@ template <dbt::Core C>
     if ((next_interrupt_ == m33_pendsv_at_ && next_interrupt_ != kNever) ||
         (block.count == 2 && (m33_before_ & kM33OddTarget) != 0))
       return false;
+  }
+  // With the MPU on, native code runs only on a page that may all be executed, and goes to
+  // others only if their whole window may be. What may be executed may also be read, so its
+  // literals need nothing more. Its loads and stores are checked below.
+  const bool guarded = Guarded && protection_on();
+  const bool privileged_now = guarded && privileged();
+  bool anywhere = true;
+  if (guarded) {
+    const Addr first = pc_ / DirectWindow::kPageSize * DirectWindow::kPageSize;
+    const Mpu::Span& run = mpu_.span(pc_, Mpu::Access::Execute, privileged_now);
+    if (!run.allowed || !run.holds(first) || !run.holds(first + (page_->bytes - 1))) {
+      return false;
+    }
+    anywhere = run.holds(page_->window) && run.holds(page_->window_last);
   }
   const Cycle deadline = std::min(horizon_, next_interrupt_);
   // An interrupt within BL's three cycles is taken before it, however fast its branch.
@@ -2309,6 +2329,11 @@ template <dbt::Core C>
            (access.count == 1 ||
             (w->bank_mask == 0 && offset % DirectWindow::kPageSize + bytes <= DirectWindow::kPageSize));
       elsewhere = !inside;
+      if (guarded && ok) {
+        const Mpu::Span& span =
+            mpu_.span(addr, access.store ? Mpu::Access::Write : Mpu::Access::Read, privileged_now);
+        ok = span.allowed && span.holds(addr + bytes - 1);
+      }
       at_fault = i;
       // After a store to the code being run, nothing more of it may run.
       linkable = linkable && !running;
@@ -2360,11 +2385,33 @@ template <dbt::Core C>
     flags.limit = static_cast<std::uint32_t>(sram.size) - 3;
     flags.data = sram.data;
     flags.versions = sram.versions;
+    if (guarded) {
+      // Only the part around the block's first access, or the stack if it has none, that may
+      // be both read and written: from the start of a page, for its versions.
+      const Addr near = w == &sram ? sram.base + offsets[0] : regs_[13];
+      const Mpu::Span& read = mpu_.span(near, Mpu::Access::Read, privileged_now);
+      const Mpu::Span& write = mpu_.span(near, Mpu::Access::Write, privileged_now);
+      const std::uint32_t before = std::max({read.first, write.first, sram.base}) - sram.base;
+      const std::uint32_t skipped =
+          (before + (DirectWindow::kPageSize - 1)) / DirectWindow::kPageSize;
+      const std::uint32_t from = skipped * DirectWindow::kPageSize;
+      const std::uint64_t end =
+          std::min({std::uint64_t{read.last} + 1, std::uint64_t{write.last} + 1,
+                    std::uint64_t{sram.base} + sram.size});
+      if (read.allowed && write.allowed && sram.base + std::uint64_t{from} + 4 <= end) {
+        flags.base = sram.base + from;
+        flags.limit = static_cast<std::uint32_t>(end - flags.base) - 3;
+        flags.data = sram.data + from;
+        flags.versions = sram.versions + skipped;
+      } else {
+        flags.limit = 0;
+      }
+    }
   }
   flags.code_version = page_->current_version;
   flags.literals = literals;
   flags.code_base = page_->window;
-  flags.dispatch = dispatch_.get();
+  flags.dispatch = !Guarded || anywhere ? dispatch_.get() : &kNoBlocks;
   // What the block stores changes its pages' versions first, for blocks linked to it that
   // are on them.
   for (unsigned i = 0; i < block.words; ++i) {
@@ -2505,12 +2552,13 @@ template <dbt::Core C>
 
 // Runs the translated block at `pc_`, if there is one and it may run, then those that follow
 // it on the page. False if the interpreter must run `op`, the instruction there.
-template <dbt::Core C>
-[[gnu::always_inline]] inline bool Cpu::run_translated(const Op& op, bool hooked, Cycle start) {
-  if (page_ && page_->native && !hooked && !itstate_ && !mpu_.enabled() && &op != &uncached_op_) {
+template <dbt::Core C, bool Guarded>
+[[gnu::always_inline]] inline bool Cpu::run_blocks(const Op& op, bool hooked, Cycle start) {
+  if (page_ && page_->native && !hooked && !itstate_ && !(Guarded && security_) &&
+      &op != &uncached_op_) {
     const unsigned index = (pc_ % DirectWindow::kPageSize) / 2;
     const auto* block = page_->native->lookup(page_->ops, index);
-    if (block && run_native<C>(*block, start)) {
+    if (block && run_native<C, Guarded>(*block, start)) {
       // Run the blocks that follow on this page without going round the
       // loop. These are its checks for a decoded instruction with the
       // MPU off: nothing native code runs can change the others.
@@ -2538,7 +2586,7 @@ template <dbt::Core C>
         } else if constexpr (C == dbt::Core::M33) {
           m33_before(next);
         }
-        if (!run_native<C>(*block, before)) {
+        if (!run_native<C, Guarded>(*block, before)) {
           // The loop will reach this instruction again, so undo what came before it.
           t_ = before;
           m4_pending_ = waiting;
@@ -2566,6 +2614,18 @@ template <dbt::Core C>
   dbt::profile.last_native = false;
 #endif
   return false;
+}
+// On its own, so that what the MPU needs costs nothing with it off. Nothing native code does
+// can turn it on or off.
+template <dbt::Core C>
+[[gnu::noinline]] bool Cpu::run_guarded(const Op& op, bool hooked, Cycle start) {
+  return run_blocks<C, true>(op, hooked, start);
+}
+template <dbt::Core C>
+[[gnu::always_inline]] inline bool Cpu::run_translated(const Op& op, bool hooked, Cycle start) {
+  if (mpu_.enabled()) [[unlikely]]
+    return run_guarded<C>(op, hooked, start);
+  return run_blocks<C, false>(op, hooked, start);
 }
 #endif
 
@@ -2892,6 +2952,7 @@ template <bool Secure>
         slot->literals = w->readable && w->wait_states == 0 && w->bank_mask == 0 ? w->arbiters : nullptr;
         slot->port = w->port;
         slot->window = w->base;
+        slot->window_last = static_cast<Addr>(w->base + (w->size - 1));
         const dbt::Origin origin{dispatch_.get(), version, *version, w->base};
         // A block gives a multiply one cycle, so not with the 32-cycle multiplier.
         if (config_.type == CoreType::CortexM4) {

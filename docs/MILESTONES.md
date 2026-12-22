@@ -179,8 +179,8 @@ identical instruction counts, cycle totals, return value and RAM digest.
 Report the results for MPU-enabled, memory, DSP and floating-point workloads
 separately before considering wider deployment.
 
-Also translate the RV32 hart's instructions, with the timing measured on the ESP32-C6, and M4
-code that runs with the MPU enabled, which the interpreter runs today.
+Also translate the RV32 hart's instructions, with the timing measured on the ESP32-C6. Code that
+runs with the MPU on is translated, except on a Cortex-M33 with the Security extension.
 
 See the [M16 experiment plan and speed targets](PERFORMANCE.md#m16-future-experiments-and-speed-targets) for the next profiling and optimisation steps.
 

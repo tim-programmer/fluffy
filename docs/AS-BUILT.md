@@ -96,6 +96,17 @@ final branch or the CPU after the block. They can come from different
 instructions. A conditional branch tests the final flags, whether the
 block set them or they arrived from earlier code.
 
+With the MPU on, a block runs only if the MPU lets the CPU execute the
+whole of its page. It goes to other pages only if that holds for the
+whole memory that they are in; otherwise the CPU looks for the next
+block, and asks again. `Mpu::span` finds the addresses around one that
+have the same permission, and keeps the last few. The CPU checks a first
+block's loads and stores with it, and gives linked blocks only the part
+of SRAM that may be both read and written, so generated code is the
+same as with the MPU off. Whatever this refuses, the interpreter runs,
+and takes the fault. A core with the Security extension interprets
+everything while its MPU is on.
+
 An IT instruction joins a block with every instruction it governs, or
 not at all, and never as one of the block's first two instructions,
 because whether IT takes a cycle depends on the cycles of the instruction
@@ -126,7 +137,8 @@ is not in memory that a block may use, a device's register mostly, is
 split: blocks made from then on end before that instruction, and one
 that starts with it is given up in the same way. Cold code, code hooks, breakpoints and undecoded slots terminate
 translation. The interpreter handles other IT blocks, tracing, stepping,
-instruction limits, timed fetches, MPU-enabled execution, the other DSP
+instruction limits, timed fetches, execution with both the MPU
+and the Security extension, the other DSP
 instructions, the rest of floating point and exceptions.
 
 A block can hold up to eight loads and stores, anywhere in it.

@@ -345,8 +345,13 @@ class Cpu final : public Master {
 
   struct CodePage;
 #ifdef FLUFFY_DBT
-  template <dbt::Core C>
+  // `Guarded` with the MPU on.
+  template <dbt::Core C, bool Guarded>
   bool run_native(const dbt::Block& block, Cycle start);
+  template <dbt::Core C, bool Guarded>
+  bool run_blocks(const Op& op, bool hooked, Cycle start);
+  template <dbt::Core C>
+  bool run_guarded(const Op& op, bool hooked, Cycle start);
   template <dbt::Core C>
   bool run_translated(const Op& op, bool hooked, Cycle start);
   bool turn_page();
