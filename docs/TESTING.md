@@ -15,6 +15,28 @@ uses one ELF for seven cases. It checks a serial handshake, a switch, an interru
 waking a sleeping core, a RAM bit flip, a bus fault, RAM retention across reset and
 a nonzero exit. The input pins select the scenario at boot.
 
+## RV32 suites
+
+Suites run on boards with an RV32 hart too. The [RV32 example](../examples/firmware-tests-riscv)
+has the same seven kinds of case for a generic hart, with its startup code in `start.S`. The
+firmware tests build it with any RISC-V GCC that CMake finds, and CTest runs it as
+`riscv_suite`. By hand, from the example's directory:
+
+```sh
+riscv64-unknown-elf-gcc -march=rv32imc_zicsr -mabi=ilp32 -Os -g -ffreestanding -nostdlib \
+  -nostartfiles -Wl,-N -Wl,-Ttext=0x80000000 -Wl,--defsym,stack_top=0x80100000 \
+  start.S firmware.c -o riscv_bench_test.elf
+fluffy test suite.toml
+```
+
+`riscv_esp32c6_suite` runs [another suite](../tests/firmware/riscv/esp32c6_suite.toml) on
+[boards/esp32c6.toml](../boards/esp32c6.toml), with interrupts from its UART0 and through its
+interrupt matrix.
+
+A failure on an RV32 hart says where the hart was and what its last trap was, such as
+`guest cycle limit (generic at pc 0x80000172, last trap cause 2 at 0x80000166 value
+0x00000000)`. A trap that the firmware handles is not a failure.
+
 ## Cortex-M7 reference tests
 
 With Arm GCC and QEMU installed, build the complete preset and run
@@ -85,10 +107,17 @@ that cycle, in file order for ties. The cycle limit is exclusive.
 |---|---|
 | `uart` | Queue `text` on `device` (default `uart0`). Reception takes ten bit times per byte once enabled. |
 | `gpio` | Drive the input register of `device` (default `gpio0`) with `value`. Optional `mask` selects the bits to change. |
-| `irq` | Pend external interrupt `irq` on `core` (default 0). NVIC enables, priorities and masks still apply. |
+| `irq` | Pend external interrupt `irq` on `core` (default 0). NVIC enables, priorities and masks still apply. For RV32, see below. |
 | `flip` | XOR the byte at memory `address` with `mask` (1 through 255). Uses the first core's memory map. |
 | `bus-error` | Deny reads, writes and fetches for all cores at the mapped `address` for `size` bytes (default 4). Both must be word aligned. This changes the map for the rest of the test, including across resets. Other aliases keep their permissions. |
 | `reset` | Reset cores and peripherals, retaining memory and future events. Firmware startup may clear RAM. |
+
+On an RV32 board `irq` is a bit of `mip`, 0 to 31, such as 11 for the external interrupt. With an
+ESP32-C6's interrupt matrix it is one of the matrix's sources, 0 to 76, instead. `level = true`
+raises it, and it stays high, also across resets, until an event with `level = false`. On a board
+with the matrix, `level` can be left out for a pulse of one cycle, which an edge-triggered line
+latches and a level-triggered line can miss. An interrupt that the board file gives to a
+peripheral is an error, as the peripheral drives it.
 
 ## Reports
 
@@ -103,7 +132,7 @@ printable ASCII is shown as hex escapes, except tabs and newlines.
 
 CSV files identify the test and core. The trace records the PC and core cycle at
 instruction dispatch before pipeline overlap. A restarted instruction can appear
-again. Coverage counts visits to each executed PC. The profile groups instruction
+again. On an RV32 hart each instruction appears once, also if it traps. Coverage counts visits to each executed PC. The profile groups instruction
 counts by sized ELF function, with `<unknown>` for unattributed addresses. Stripped
 images still support trace and address coverage. These reports require no changes
 to firmware. A long trace can consume substantial disk space.

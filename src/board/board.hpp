@@ -91,6 +91,11 @@ class Board {
   // of its sources, and on another RV32 board, a bit of mip. False if there is no such interrupt
   // on an RV32 board. Arm cores ignore it.
   bool set_irq(unsigned core, unsigned irq, bool level);
+  // How many of those an RV32 board has.
+  [[nodiscard]] unsigned interrupts() const {
+    return has_interrupt_matrix() ? esp32c6::InterruptMatrix::kSources : 32;
+  }
+  [[nodiscard]] bool has_interrupt_matrix() const { return matrix_ != nullptr; }
   static constexpr PortId port(unsigned core = 0) { return PortId{core}; }
   [[nodiscard]] const BoardSpec& spec() const { return spec_; }
   // A peripheral or memory by name, or null.

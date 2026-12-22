@@ -54,6 +54,10 @@ class CoreView {
   void remove_code_hook(std::uint64_t id) const {
     visit([&](auto& core) { core.remove_code_hook(id); });
   }
+  // See each core's own for which instructions it reports, and when.
+  void trace_instructions(std::function<void(Cycle, Addr)> trace) const {
+    visit([&](auto& core) { core.trace_instructions(std::move(trace)); });
+  }
   [[nodiscard]] HaltReason halt_reason() const {
     return visit([](const auto& core) { return core.halt_reason(); });
   }

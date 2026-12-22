@@ -7,6 +7,7 @@
 #include <functional>
 #include <string_view>
 
+#include "board/serial_port.hpp"
 #include "system/event_queue.hpp"
 #include "system/peripheral.hpp"
 #include "system/signal.hpp"
@@ -23,14 +24,13 @@ namespace fluffy::esp32c6 {
 //
 // The clock is 40 MHz, two CPU cycles, as a reset halt leaves it: the registers that change it
 // are not modelled.
-class Uart final : public Peripheral {
+class Uart final : public Peripheral, public SerialPort {
  public:
   static constexpr std::size_t kFifoSize = 132;
 
   explicit Uart(std::function<void(char)> output, std::uint32_t wait_states = 0);
 
-  // Queues characters to arrive one after another. Call it between runs or from events.
-  void receive(std::string_view text);
+  void receive(std::string_view text) override;
 
   Signal interrupt;
 
@@ -53,7 +53,6 @@ class Uart final : public Peripheral {
   [[nodiscard]] Cycle half_bits(std::uint32_t count) const;
   [[nodiscard]] Cycle frame_time() const;
 
-  std::function<void(char)> output_;
   std::deque<std::uint8_t> transmit_;  // Waiting, without the byte being sent.
   // The receive FIFO: a ring of 128 bytes, and four more that have left it, next to be read. A
   // byte that finds the ring full still goes in and moves `write_` on, so it replaces the oldest,

@@ -68,7 +68,8 @@ GDB shows each core as a thread. A board with an RV32 hart needs a RISC-V GDB. [
 
 ## Firmware suites
 
-Run the [example suite](examples/firmware-tests) after building with the Arm GNU toolchain.
+Run the [example suite](examples/firmware-tests) after building with the Arm GNU toolchain. There is
+[one for RV32](examples/firmware-tests-riscv) too.
 
 ```sh
 build/gcc/fluffy test build/gcc/tests/suite.toml --junit results.xml

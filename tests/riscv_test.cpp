@@ -520,6 +520,27 @@ TEST(RiscvHart, CallsCodeAndTrapHooks) {
   EXPECT_EQ(traps[0].pc, kRam + 12);
 }
 
+TEST(RiscvHart, TracesInstructionsOnce) {
+  Machine m;
+  install_handler(m);
+  std::vector<std::pair<Cycle, Addr>> trace;
+  m.hart.trace_instructions([&](Cycle at, Addr pc) {
+    if (pc < kVector) trace.emplace_back(at, pc);
+  });
+  m.load(kRam, {lui(1, kData >> 12), sw(1, 1, 0), kEcall, kWfi});
+  EXPECT_TRUE(m.hart.set_csr(0x305, kVector));
+  // Ending runs part-way through instructions changes nothing.
+  while (m.system.run(m.system.now() + 1) == StopReason::Limit) {
+  }
+  ASSERT_EQ(trace.size(), 4U);
+  for (std::size_t n = 0; n < trace.size(); ++n) {
+    EXPECT_EQ(trace[n].second, kRam + 4 * n);  // The ECALL too, though it does not retire.
+    if (n > 0) {
+      EXPECT_GT(trace[n].first, trace[n - 1].first);
+    }
+  }
+}
+
 // Whatever cycle a run ends at, the PC can be moved, and a breakpoint set there stops the next run.
 TEST(RiscvHart, ChangesCourseDuringAFetch) {
   for (Cycle cycle = 0; cycle < 8; ++cycle) {

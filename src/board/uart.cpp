@@ -26,7 +26,7 @@ constexpr std::uint32_t kMinimumDivider = 16;
 
 Uart::Uart(std::function<void(char)> output, std::uint32_t wait_states)
     : Peripheral(wait_states),
-      output_(std::move(output)),
+      SerialPort(std::move(output)),
       data_(add_register({.name = "DATA", .offset = 0x00, .fields = {{0, 8}}})),
       state_(add_register(
           {.name = "STATE",
@@ -48,7 +48,7 @@ Uart::Uart(std::function<void(char)> output, std::uint32_t wait_states)
       set_interrupt(1U << 2);
       return;
     }
-    if (output_) output_(static_cast<char>(written & 0xFF));
+    emit(static_cast<char>(written & 0xFF));
     state_.set(state_.value() | kTxFull);
     system().schedule(transmit_done_, character_time());
   });

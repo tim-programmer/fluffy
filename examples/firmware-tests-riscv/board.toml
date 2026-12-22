@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+name = "bench"
+
+[core]
+type = "riscv32"
+extensions = ["m", "c"]
+
+[[memory]]
+name = "ram"
+base = 0x80000000
+size = 0x400000
+
+[[peripheral]]
+name = "uart0"
+type = "uart"
+base = 0x40004000
+irqs = [16, 17]
+
+[[peripheral]]
+name = "gpio0"
+type = "gpio"
+base = 0x40005000

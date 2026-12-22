@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+name = "ESP32-C6"
+board = "esp32c6.toml"
+firmware = "riscv_esp32c6_test.elf"
+max-cycles = 1000000
+
+[[test]]
+name = "UART0 interrupts for each byte"
+pass-uart = "OK\n"
+fail-uart = "FAIL"
+events = [
+  { at = 0, action = "flip", address = 0x50000000, mask = 1 },
+  { at = 100000, action = "uart", text = "ok" },
+]
+
+[[test]]
+name = "pulses latch on an edge line"
+events = [
+  { at = 0, action = "flip", address = 0x50000000, mask = 2 },
+  { at = 20000, action = "irq", irq = 30 },
+  { at = 40000, action = "irq", irq = 30 },
+]
+
+[[test]]
+name = "level line"
+events = [
+  { at = 0, action = "flip", address = 0x50000000, mask = 3 },
+  { at = 20000, action = "irq", irq = 30, level = true },
+]

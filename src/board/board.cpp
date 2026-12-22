@@ -145,9 +145,7 @@ bool Board::set_irq(unsigned core, unsigned irq, bool level) {
     cpu(core).set_irq(irq, level, system_.now());
     return true;
   }
-  if (core != 0 || irq >= (matrix_ != nullptr ? esp32c6::InterruptMatrix::kSources : 32)) {
-    return false;
-  }
+  if (core != 0 || irq >= interrupts()) return false;
   if (matrix_ != nullptr) {
     matrix_->set_source(irq, level);
   } else {

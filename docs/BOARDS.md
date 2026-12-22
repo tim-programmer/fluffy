@@ -123,7 +123,7 @@ a generic hart with RAM and a UART, and [boards/esp32c6.toml](../boards/esp32c6.
 ESP32-C6's CPU, SRAM, interrupt controller, CLINT, system timer and UART0. `fluffy run --board` loads a RISC-V ELF on either. Firmware can print
 and exit through RISC-V semihosting. `--gdb` works with a RISC-V GDB. The C interface opens
 either file, but loads no ELF, so with `boot = "elf-entry"` the caller gives the entry address to
-`fluffy_set_reset_pc`. Suites do not support RV32 harts yet.
+`fluffy_set_reset_pc`. [Suites](TESTING.md#rv32-suites) and `--terminal` work on either too.
 
 ### Peripheral types
 

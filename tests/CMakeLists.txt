@@ -536,6 +536,37 @@ if(RISCV_GCC)
            ${CMAKE_CURRENT_BINARY_DIR}/riscv_hello0.elf)
   set_tests_properties(riscv_semihosting PROPERTIES
     PASS_REGULAR_EXPRESSION "hello from rv32\necall returned\n")
+
+  # Suites, on the example's generic board and on the ESP32-C6's.
+  set(rv32_example ${PROJECT_SOURCE_DIR}/examples/firmware-tests-riscv)
+  function(add_riscv_suite_firmware name source march text stack)
+    set(elf ${CMAKE_CURRENT_BINARY_DIR}/${name}.elf)
+    add_custom_command(OUTPUT ${elf}
+      COMMAND ${RISCV_GCC} -march=${march} -mabi=ilp32 -Os -g -Wall -Wextra -Werror
+              -ffreestanding -nostdlib -nostartfiles -Wl,-N -Wl,--no-warn-rwx-segments
+              -Wl,-Ttext=${text} -Wl,--defsym,stack_top=${stack}
+              ${rv32_example}/start.S ${source} -o ${elf}
+      DEPENDS ${rv32_example}/start.S ${source} VERBATIM)
+    add_custom_target(firmware_${name} ALL DEPENDS ${elf})
+  endfunction()
+  add_riscv_suite_firmware(riscv_bench_test ${rv32_example}/firmware.c rv32imc_zicsr
+    0x80000000 0x80100000)
+  add_riscv_suite_firmware(riscv_esp32c6_test ${rv32}/esp32c6.c rv32imac_zicsr
+    0x40800000 0x40880000)
+  configure_file(${rv32_example}/board.toml riscv_board.toml COPYONLY)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${rv32_example}/suite.toml)
+  file(READ ${rv32_example}/suite.toml suite)
+  string(REPLACE "\"board.toml\"" "\"riscv_board.toml\"" suite "${suite}")
+  file(CONFIGURE OUTPUT riscv_suite.toml CONTENT "${suite}" @ONLY)
+  configure_file(${rv32}/esp32c6_suite.toml esp32c6_suite.toml COPYONLY)
+  configure_file(${PROJECT_SOURCE_DIR}/boards/esp32c6.toml esp32c6.toml COPYONLY)
+  add_test(NAME riscv_suite COMMAND fluffy test riscv_suite.toml)
+  add_test(NAME riscv_esp32c6_suite COMMAND fluffy test esp32c6_suite.toml)
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME riscv_suite_cli COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/riscv_suite.py $<TARGET_FILE:fluffy>)
+  endif()
 else()
   message(STATUS "RISC-V GCC not found: RV32 firmware tests are disabled")
 endif()

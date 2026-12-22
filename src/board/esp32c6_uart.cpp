@@ -28,7 +28,7 @@ constexpr std::uint32_t kIdlePins = 0xE000'8000;
 
 Uart::Uart(std::function<void(char)> output, std::uint32_t wait_states)
     : Peripheral(wait_states),
-      output_(std::move(output)),
+      SerialPort(std::move(output)),
       sent_([this] { frame_sent(); }),
       arrived_([this] { frame_arrived(); }),
       idle_([this] {
@@ -151,7 +151,7 @@ void Uart::frame_sent() {
   if ((conf0_now_ & kLoopback) != 0) {
     store(sending_);
   } else {
-    output_(static_cast<char>(sending_));
+    emit(static_cast<char>(sending_));
   }
   start_frame();
   if (!sent_.pending()) raw_->set(raw_->value() | kTransmitDone);

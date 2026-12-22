@@ -24,7 +24,7 @@ Last updated: 2026-12-22
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
 | M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. Mixed benchmark now reproducible on silicon and in Fluffy. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
-| M15 RISC-V and the ESP32-C6 | Started. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) and [UART0](../hw/esp32c6/README.md#uart0). Board files, `fluffy run`, semihosting, GDB and the C interface support it. Suites do not yet. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
+| M15 RISC-V and the ESP32-C6 | Started. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) and [UART0](../hw/esp32c6/README.md#uart0). Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | In progress. The experimental x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4 and M33 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation). |
 
 ## Cortex-M4 dynamic translation
@@ -296,6 +296,12 @@ discards the fetch.
 architecture: the target description and the registers' numbers, sizes and order. For RV32 they
 are `x0` to `x31` and `pc`, which travel in `g` packets, and the CSRs the hart has, read and
 written one at a time. Reading a CSR changes nothing.
+
+Suites run on RV32 boards. `install_firmware` (`src/host/firmware.cpp`) loads an ELF and connects
+semihosting for either architecture, for both `fluffy run` and `fluffy test`. Both UART models
+are a `SerialPort` (`src/board/serial_port.hpp`), through which suites and `--terminal` send and
+receive bytes, so both work with the C6's UART0. The hart reports each instruction as it begins to
+execute, for traces, coverage and profiles.
 
 In the C interface, version 5 adds `FLUFFY_RISCV32`, whose profile, extensions and reset address
 are in `fluffy_options.riscv`. `x0` to `x31` and the CSRs have numbers of their own,
@@ -694,8 +700,10 @@ the same area of code:
 
 For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 
-- A board has either Arm cores or one hart, and the CLI has a separate path for the hart.
-  Suites still know only the Arm `Cpu`, and refuse RV32 boards.
+- A board has either Arm cores or one hart, and `fluffy run` reports the hart's end by a
+  separate path.
+- A suite's `irq` action needs an explicit level on a generic hart. Its `mip` lines have no latch,
+  so a pulse of one cycle would often be missed.
 - The C interface's code hook does not give the instruction's width.
 - A C client starts a hart at an ELF's entry with the function `fluffy_set_reset_pc`, not with an
   option of `fluffy_open`, as it has to open the system before it can load the ELF.
@@ -760,6 +768,7 @@ For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 | 2026-12-22 | An RV32 hart fetches 16 bits at a time when C is enabled | Exact for instructions that straddle a page or the end of memory. Speed comes later, from direct memory |
 | 2026-12-22 | Misaligned accesses on the C6 go to the bus as single bytes | As unaligned Arm accesses do. The chip completes them, and their timing is not measured |
 | 2026-12-22 | The C6's interrupt controller is a board device, and the hart asks it which line to take through one hook | Priorities belong to the chip, not to RISC-V, and other harts keep the standard order |
+| 2026-12-22 | A suite may not drive an interrupt that the board gives to a peripheral on an RV32 board | Two drivers of one level would undo each other |
 | 2026-12-22 | RV32 is part of C interface version 5, not a version of its own | Version 5 has not been released: 1.0.0 has version 4 |
 | 2026-12-22 | The C6's matrix, INTPRI and PLIC block are three peripheral types that a board must combine | Each has its own address and policy for unmodelled registers, but none works alone |
 
@@ -1387,7 +1396,6 @@ either would wipe the bootloader.
 - Bit-band aliases are reached by single loads and stores, not `LDM` and `STM`.
 - The DWT has only the cycle counter. Its comparators, and the ITM, are not modelled.
 - The licence of any third-party test suite must be checked before use.
-- Suites do not support RV32 harts yet.
 - RV32 timing is one cycle for each instruction plus its bus accesses, not measured.
 - On the ESP32-C6, the clock registers and other devices are not modelled, nor are UART0's
   parity errors, breaks, flow control and RS-485, or user-mode interrupts, the PMP, triggers

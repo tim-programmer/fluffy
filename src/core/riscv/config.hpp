@@ -45,6 +45,7 @@ struct Config {
 // A profile's configuration, by the name that board files and the C interface use, or nothing if
 // there is no such profile.
 [[nodiscard]] std::optional<Config> profile_named(std::string_view name);
+[[nodiscard]] std::string_view profile_name(Profile profile);
 
 // Makes the list of extensions all that the hart has beyond RV32I. Returns an empty string, or
 // what is wrong with the list.

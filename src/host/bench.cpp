@@ -31,8 +31,10 @@ Bench::~Bench() {
   if (master_ >= 0) close(master_);
 }
 
-void Bench::connect(Board::Options& options) {
+void Bench::connect(Board& board) {
   if (options_.terminal.empty()) return;
+  auto* uart = dynamic_cast<SerialPort*>(board.device(options_.terminal));
+  if (uart == nullptr) throw std::runtime_error("unknown UART " + options_.terminal);
   master_ = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
   check(master_ >= 0 && grantpt(master_) == 0 && unlockpt(master_) == 0);
   const char* path = ptsname(master_);
@@ -43,26 +45,17 @@ void Bench::connect(Board::Options& options) {
   cfmakeraw(&mode);
   check(tcsetattr(slave_, TCSANOW, &mode) == 0);
   std::fprintf(stderr, "fluffy: %s terminal %s\n", options_.terminal.c_str(), path);
-  options.types["uart"] = [this](Board& board, const PeripheralSpec& spec) {
-    const bool selected = spec.name == options_.terminal;
-    auto output = board.options().uart_output;
-    if (selected) {
-      output = [this, send = output](char c) {
-        check(write(master_, &c, 1) == 1);
-        if (send) send(c);
-      };
-    }
-    auto& uart = board.system().add_device<Uart>(std::move(output), spec.wait_states);
-    if (selected) uart_ = &uart;
-    return MadePeripheral{&uart, &uart, {&uart.receive_irq, &uart.transmit_irq}};
-  };
+  uart->set_output([this, next = uart->output()](char c) {
+    check(write(master_, &c, 1) == 1);
+    if (next) next(c);
+  });
+  uart_ = uart;
 }
 
 RunEnd Bench::run(Board& board, Cycle until) {
   using namespace std::chrono;
   using Clock = steady_clock;
   System& system = board.system();
-  if (master_ >= 0 && !uart_) throw std::runtime_error("unknown UART " + options_.terminal);
   const Cycle start = system.now();
   const auto origin = Clock::now();
   const auto deadline =

@@ -123,6 +123,10 @@ class Hart final : public Master {
   using CodeHook = std::function<void(Addr)>;
   std::uint64_t add_code_hook(Addr begin, std::uint64_t end, CodeHook hook);
   void remove_code_hook(std::uint64_t id);
+  // Calls `trace` with the cycle and address of each instruction as it begins to execute,
+  // including those that trap. Null removes it.
+  using InstructionTrace = std::function<void(Cycle, Addr)>;
+  void trace_instructions(InstructionTrace trace) { trace_ = std::move(trace); }
   // Calls `hook` as each trap is taken, before any state changes. Null removes it.
   using TrapHook = std::function<void(const Trap& trap, Cycle at)>;
   void on_trap(TrapHook hook) { trap_hook_ = std::move(hook); }
@@ -226,6 +230,7 @@ class Hart final : public Master {
   int calling_code_hooks_ = 0;
   std::uint64_t next_code_hook_ = 1;
   TrapHook trap_hook_;
+  InstructionTrace trace_;
   bool in_trap_hook_ = false;
   bool discard_fetch_ = false;     // The PC changed while this fetch was on the bus.
   bool hooks_ran_ = false;         // For the instruction at pc_.

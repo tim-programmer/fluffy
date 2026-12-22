@@ -85,8 +85,8 @@ endif()
 
 if(FLUFFY_BUILD_CLI OR FLUFFY_BUILD_FUZZERS OR (FLUFFY_BUILD_TESTS AND NOT WIN32))
   add_library(fluffy_host STATIC
-    src/host/elf.cpp src/host/gdb_registers.cpp src/host/gdb_server.cpp src/host/gdb_session.cpp
-    src/host/semihosting.cpp src/host/bench.cpp src/host/suite.cpp)
+    src/host/elf.cpp src/host/firmware.cpp src/host/gdb_registers.cpp src/host/gdb_server.cpp
+    src/host/gdb_session.cpp src/host/semihosting.cpp src/host/bench.cpp src/host/suite.cpp)
   set_target_properties(fluffy_host PROPERTIES INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo})
   target_link_libraries(fluffy_host PUBLIC fluffy_board PRIVATE fluffy_options)
 endif()

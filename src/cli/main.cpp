@@ -16,6 +16,7 @@
 #include "board/svd.hpp"
 #include "host/bench.hpp"
 #include "host/elf.hpp"
+#include "host/firmware.hpp"
 #include "host/gdb_session.hpp"
 #include "host/semihosting.hpp"
 #include "host/suite.hpp"
@@ -199,22 +200,9 @@ std::optional<int> debug(std::uint16_t gdb_port, Board& board, Semihosting& semi
   return std::nullopt;
 }
 
-// Runs an ELF on a board's RV32 hart.
-int run_riscv(const Options& options, Board& board, riscv::Hart& hart, const ElfImage& image,
-              Semihosting& semihosting, Bench& bench) {
-  if ((image.flags & kElfRiscvCompressed) != 0 && (hart.config().extensions & riscv::kC) == 0) {
-    std::fprintf(stderr, "fluffy: %s: needs the C extension, which the hart does not have\n",
-                 options.path.c_str());
-    return kCannotRun;
-  }
-  const std::string problem = load_elf(image, board.system(), board.port());
-  if (!problem.empty()) {
-    std::fprintf(stderr, "fluffy: %s: %s\n", options.path.c_str(), problem.c_str());
-    return kCannotRun;
-  }
-  if (board.spec().riscv->elf_entry) hart.set_reset_pc(image.entry);
-  board.on_ebreak = [&] { return semihosting.handle(hart, board.port()); };
-  board.reset();
+// Runs the firmware loaded on a board's RV32 hart.
+int run_riscv(const Options& options, Board& board, riscv::Hart& hart, Semihosting& semihosting,
+              Bench& bench) {
   if (options.gdb_port) {
     if (const auto status = debug(*options.gdb_port, board, semihosting)) return *status;
   }
@@ -274,7 +262,6 @@ int run(const Options& options) {
                          described == nullptr ? "?" : described->describe(p.addr).c_str());
           }};
   Bench bench(options.bench);
-  bench.connect(board_options);
   std::unique_ptr<Board> created;
   try {
     if (!options.board) {
@@ -303,7 +290,8 @@ int run(const Options& options) {
   }
   Board& board = *created;
   described = &board;
-  const auto parsed = parse_elf(file, board.hart() ? ElfMachine::RiscV : ElfMachine::Arm);
+  bench.connect(board);
+  const auto parsed = parse_firmware(file, board.spec());
   if (const auto* error = std::get_if<ElfError>(&parsed)) {
     std::fprintf(stderr, "fluffy: %s: %s\n", options.path.c_str(), error->message.c_str());
     return kCannotRun;
@@ -312,16 +300,13 @@ int run(const Options& options) {
   Semihosting semihosting(board.system(), [](std::string_view text) {
     std::fwrite(text.data(), 1, text.size(), stdout);
   });
-  if (riscv::Hart* hart = board.hart()) {
-    return run_riscv(options, board, *hart, std::get<ElfImage>(parsed), semihosting, bench);
-  }
-  board.on_breakpoint = [&](unsigned core, std::uint32_t comment) {
-    return semihosting.handle(board.cpu(core), board.port(core), comment);
-  };
-  const std::string problem = load_elf(std::get<ElfImage>(parsed), board.system(), board.port());
+  const std::string problem = install_firmware(board, std::get<ElfImage>(parsed), semihosting);
   if (!problem.empty()) {
     std::fprintf(stderr, "fluffy: %s: %s\n", options.path.c_str(), problem.c_str());
     return kCannotRun;
+  }
+  if (riscv::Hart* hart = board.hart()) {
+    return run_riscv(options, board, *hart, semihosting, bench);
   }
 
   if (options.gdb_port) {

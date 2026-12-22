@@ -183,9 +183,14 @@ std::uint32_t amo(std::uint32_t funct5, std::uint32_t old, std::uint32_t operand
 
 }  // namespace
 
+std::string_view profile_name(Profile profile) {
+  return profile == Profile::Esp32C6Hp ? "esp32-c6-hp" : "generic";
+}
+
 std::optional<Config> profile_named(std::string_view name) {
-  if (name == "generic") return Config{};
-  if (name == "esp32-c6-hp") return esp32c6_hp();
+  for (const Config& config : {Config{}, esp32c6_hp()}) {
+    if (name == profile_name(config.profile)) return config;
+  }
   return std::nullopt;
 }
 
@@ -442,6 +447,7 @@ Action Hart::advance(Cycle now, Cycle horizon) {
       case Phase::Execute:
         // One may have been added since the fetch, if a run ended during it.
         if (at_breakpoint()) return stop_at_breakpoint(now);
+        if (trace_) trace_(now, pc_);
         if (!execute(now)) {
           if (phase_ == Phase::Asleep) break;
           phase_ = Phase::Waiting;

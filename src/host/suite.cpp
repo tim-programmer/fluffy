@@ -13,15 +13,18 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string_view>
 
 #include "board/gpio.hpp"
+#include "board/serial_port.hpp"
 #include "board/toml.hpp"
 #include "host/bench.hpp"
 #include "host/elf.hpp"
+#include "host/firmware.hpp"
 #include "host/semihosting.hpp"
 
 namespace fluffy {
@@ -112,11 +115,34 @@ T& peripheral(Board& board, const string& name) {
   return *device;
 }
 
+// An interrupt for an RV32 hart: a level, or on a board with an interrupt matrix, which can latch
+// it, a pulse of one cycle.
+std::function<void()> hart_interrupt(Board& board, const Value& event) {
+  keys(event, {"at", "action", "core", "irq", "level"});
+  const unsigned core = event.find("core") ? number(event, "core") : 0;
+  const unsigned irq = number(event, "irq");
+  if (core != 0 || irq >= board.interrupts()) throw runtime_error("invalid interrupt or core");
+  for (const PeripheralSpec& p : board.spec().peripherals) {
+    if (std::find(p.irqs.begin(), p.irqs.end(), irq) != p.irqs.end())
+      throw runtime_error("interrupt " + std::to_string(irq) + " belongs to " + p.name);
+  }
+  if (event.find("level")) {
+    return [&board, irq, level = get<bool>(event, "level")] { board.set_irq(0, irq, level); };
+  }
+  if (!board.has_interrupt_matrix())
+    throw runtime_error("irq needs level on a board without an interrupt matrix");
+  auto end = std::make_shared<Event>([&board, irq] { board.set_irq(0, irq, false); });
+  return [&board, irq, end] {
+    board.set_irq(0, irq, true);
+    if (!end->pending()) board.system().schedule(*end, 1);
+  };
+}
+
 std::function<void()> action(Board& board, Semihosting& host, const Value& event) {
   const string kind = text(event, "action");
   if (kind == "uart") {
     keys(event, {"at", "action", "device", "text"});
-    auto& uart = peripheral<Uart>(board, text(event, "device", "uart0"));
+    auto& uart = peripheral<SerialPort>(board, text(event, "device", "uart0"));
     return [&uart, bytes = get<string>(event, "text")] { uart.receive(bytes); };
   }
   if (kind == "gpio") {
@@ -126,6 +152,7 @@ std::function<void()> action(Board& board, Semihosting& host, const Value& event
     return [&gpio, mask, value = number(event, "value")] { gpio.drive(value, mask); };
   }
   auto& system = board.system();
+  if (kind == "irq" && board.hart() != nullptr) return hart_interrupt(board, event);
   if (kind == "irq") {
     keys(event, {"at", "action", "core", "irq"});
     const unsigned core = event.find("core") ? number(event, "core") : 0;
@@ -206,11 +233,11 @@ struct Reports {
 class Analysis {
  public:
   Analysis(Reports& reports, Board& board, const string& name)
-      : reports_(reports), name_(csv(name)), hits_(board.cores()) {
+      : reports_(reports), name_(csv(name)), hits_(board.core_count()) {
     if (!reports.trace.is_open() && !reports.coverage.is_open() && !reports.profile.is_open())
       return;
-    for (unsigned core = 0; core < board.cores(); ++core) {
-      board.cpu(core).trace_instructions([this, core](Cycle dispatch, Addr pc) {
+    for (unsigned core = 0; core < board.core_count(); ++core) {
+      board.core(core).trace_instructions([this, core](Cycle dispatch, Addr pc) {
         if (reports_.trace.is_open()) {
           // Two decimal integers (20 + 10 digits), a 32-bit hex PC and separators.
           char row[48];
@@ -271,12 +298,52 @@ Addr resolve(const std::vector<CodeSymbol>& symbols, const string& name) {
   return *address;
 }
 
+// Where an RV32 hart is, and its last trap, which often says why it got there.
+string state(const riscv::Hart& hart) {
+  const auto hex = [](std::uint32_t value) {
+    std::array<char, 16> out{};
+    std::snprintf(out.data(), out.size(), "0x%08X", value);
+    return string(out.data());
+  };
+  string text = " (" + string(riscv::profile_name(hart.config().profile)) + " at pc " +
+                hex(hart.running_or_next());
+  if (const auto& trap = hart.last_trap()) {
+    const bool interrupt = (trap->cause & riscv::kInterruptBit) != 0;
+    text += string(", last trap ") + (interrupt ? "interrupt " : "cause ") +
+            std::to_string(trap->cause & ~riscv::kInterruptBit) + " at " + hex(trap->pc);
+    if (!interrupt) text += " value " + hex(trap->value);
+  }
+  return text + ")";
+}
+
+// Why a run that ended without a match on the UART failed, or nothing if it passed.
+string outcome(const Test& test, Board& board, const Semihosting& host, RunEnd end,
+               std::optional<Addr> pass, std::optional<Addr> fail) {
+  bool locked_up = false;
+  for (unsigned i = 0; i < board.core_count(); ++i) {
+    const CoreView core = board.core(i);
+    if (core.halt_reason() == HaltReason::Breakpoint) {
+      const Addr at = core.current_instruction();
+      if (fail == at) return "reached " + test.fail_symbol;
+      return pass == at ? "" : "unexpected breakpoint";
+    }
+    locked_up |= core.locked_up();
+  }
+  if (locked_up) return "core locked up";
+  if (const auto code = host.exit_code()) {
+    if (pass || !test.pass_uart.empty()) return "exited before pass condition";
+    if (*code == test.exit_code) return {};
+    return "exit " + std::to_string(*code) + ", expected " + std::to_string(test.exit_code);
+  }
+  return end == RunEnd::Limit ? "guest cycle limit" : "stopped without a result";
+}
+
 void execute(const Test& test, const std::filesystem::path& directory, const BoardSpec& spec,
              unsigned hz, Reports& reports, Result& result) {
   std::ifstream input(directory / test.firmware, std::ios::binary);
   if (!input) throw runtime_error("cannot open " + test.firmware);
   const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(input), {}};
-  const auto parsed = parse_elf(bytes);
+  const auto parsed = parse_firmware(bytes, spec);
   if (const auto* error = std::get_if<ElfError>(&parsed)) throw runtime_error(error->message);
   std::vector<CodeSymbol> symbols;
   if (reports.profile.is_open() || !test.pass_symbol.empty() || !test.fail_symbol.empty())
@@ -287,9 +354,12 @@ void execute(const Test& test, const std::filesystem::path& directory, const Boa
   const bool match_uart = !test.pass_uart.empty() || !test.fail_uart.empty();
   bool matched = false;
   string recent;
-  Board::Options options;
-  options.types["uart"] = [&](Board& owner, const PeripheralSpec& peripheral_spec) {
-    auto send = [&, selected = peripheral_spec.name == test.uart](char c) {
+  Board board(spec, {});
+  auto& system = board.system();
+  for (const PeripheralSpec& p : spec.peripherals) {
+    auto* uart = dynamic_cast<SerialPort*>(board.device(p.name));
+    if (uart == nullptr) continue;
+    uart->set_output([&, selected = p.name == test.uart](char c) {
       result.log({&c, 1});
       if (!selected || !match_uart) return;
       recent += c;
@@ -297,66 +367,42 @@ void execute(const Test& test, const std::filesystem::path& directory, const Boa
         recent.erase(0, 1);
       if (!test.fail_uart.empty() && recent.ends_with(test.fail_uart)) {
         result.failure = "matched fail-uart";
-        owner.system().stop();
+        system.stop();
       } else if (!test.pass_uart.empty() && recent.ends_with(test.pass_uart)) {
         matched = true;
-        owner.system().stop();
+        system.stop();
       }
-    };
-    auto& uart = owner.system().add_device<Uart>(send, peripheral_spec.wait_states);
-    return MadePeripheral{&uart, &uart, {&uart.receive_irq, &uart.transmit_irq}};
-  };
-  Board board(spec, std::move(options));
-  if (match_uart) peripheral<Uart>(board, test.uart);
-  auto& system = board.system();
-  const string problem = load_elf(std::get<ElfImage>(parsed), system, board.port());
-  if (!problem.empty()) throw runtime_error(problem);
+    });
+  }
+  if (match_uart) peripheral<SerialPort>(board, test.uart);
   Semihosting host(system, [&](string_view data) { result.log(data); });
-  board.on_breakpoint = [&](unsigned core, std::uint32_t comment) {
-    return host.handle(board.cpu(core), board.port(core), comment);
-  };
-  for (unsigned i = 0; i < board.cores(); ++i) {
-    if (pass) board.cpu(i).add_breakpoint(*pass);
-    if (fail) board.cpu(i).add_breakpoint(*fail);
+  const string problem = install_firmware(board, std::get<ElfImage>(parsed), host);
+  if (!problem.empty()) throw runtime_error(problem);
+  for (unsigned i = 0; i < board.core_count(); ++i) {
+    if (pass) board.core(i).add_breakpoint(*pass);
+    if (fail) board.core(i).add_breakpoint(*fail);
   }
   Analysis analysis(reports, board, test.name);
+  std::deque<std::function<void()>> callbacks;
   std::deque<Event> events;
   for (const auto& event : test.events) {
     const Cycle at = number<Cycle>(event, "at");
     if (at >= test.limit) throw runtime_error("event outside cycle limit");
-    auto callback = action(board, host, event);
+    // Kept even if it runs now, as what it schedules may belong to it.
+    auto& callback = callbacks.emplace_back(action(board, host, event));
     if (at == 0)
       callback();
     else
-      system.schedule(events.emplace_back(std::move(callback)), at);
+      system.schedule(events.emplace_back(callback), at);
   }
   Bench bench({.hz = hz, .timeout_ms = test.timeout, .terminal = {}});
   const RunEnd end = bench.run(board, test.limit);
   result.cycles = system.now();
   analysis.finish(symbols);
   if (end == RunEnd::Timeout) result.failure = "host timeout";
-  if (!result.failure.empty() || matched) return;
-  for (unsigned i = 0; i < board.cores(); ++i) {
-    const auto& cpu = board.cpu(i);
-    if (cpu.halt_reason() == Cpu::HaltReason::Breakpoint) {
-      if (fail == cpu.reg(15))
-        result.failure = "reached " + test.fail_symbol;
-      else if (pass != cpu.reg(15))
-        result.failure = "unexpected breakpoint";
-      return;
-    }
-    if (cpu.locked_up()) result.failure = "core locked up";
-  }
-  if (!result.failure.empty()) return;
-  if (const auto code = host.exit_code()) {
-    if (pass || !test.pass_uart.empty())
-      result.failure = "exited before pass condition";
-    else if (*code != test.exit_code)
-      result.failure =
-          "exit " + std::to_string(*code) + ", expected " + std::to_string(test.exit_code);
-  } else {
-    result.failure = end == RunEnd::Limit ? "guest cycle limit" : "stopped without a result";
-  }
+  if (result.failure.empty() && !matched)
+    result.failure = outcome(test, board, host, end, pass, fail);
+  if (!result.failure.empty() && board.hart() != nullptr) result.failure += state(*board.hart());
 }
 
 // UART and semihosting output may be arbitrary bytes, including XML control
@@ -422,7 +468,6 @@ int run_suite(const SuiteOptions& options) {
   const auto name = text(root, "name", path.stem().string());
   const auto spec = root.find("board") ? load_board(path.parent_path() / text(root, "board"))
                                        : GenericBoard::describe({});
-  if (spec.riscv) throw runtime_error("suites do not support RV32 harts yet");
   const auto& cases = get<toml::Array>(root, "test");
   if (cases.empty()) throw runtime_error("empty test suite");
   std::set<string> names;
