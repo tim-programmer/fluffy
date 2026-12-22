@@ -29,6 +29,8 @@ class InterruptMatrix final : public Peripheral {
   std::function<void(std::uint32_t lines)> on_lines = [](std::uint32_t) {};
 
   void set_source(unsigned source, bool level);
+  // Routes every source to line 0, as a reset by the clock registers does.
+  void clear();
 
  private:
   void on_reset() override { update(); }

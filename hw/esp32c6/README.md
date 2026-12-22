@@ -1,9 +1,9 @@
 # ESP32-C6 HP CPU probes
 
-Seven RAM images for the ESP32-C6's high-performance RISC-V CPU: a CPU probe, described
+Eight RAM images for the ESP32-C6's high-performance RISC-V CPU: a CPU probe, described
 first, and probes of [atomic instructions](#atomics), [user mode, the PMP and triggers](#privilege),
-the [interrupt controller](#interrupts), the [CLINT](#clint), the [system timer](#system-timer)
-and [UART0](#uart0). Each runs on the chip over its built-in
+the [interrupt controller](#interrupts), the [CLINT](#clint), the [system timer](#system-timer),
+[UART0](#uart0) and the [clocks](#clocks). Each runs on the chip over its built-in
 USB-Serial/JTAG, and on Fluffy's RV32 hart in a test that compares the two. The CPU probe's
 is `Esp32C6.ProbeMatchesTheChip`. Both sides run the same ELF, kept as
 [esp32c6-probe.elf](../captures/esp32c6-probe.elf) with its signature in
@@ -297,3 +297,37 @@ The UART is at `0x60000000`, source 43.
 
 Not measured: parity, stop bits and shorter characters, breaks, flow control, RS-485, wake-up,
 input from the pins, and whether loopback also drives the transmit pin.
+
+## Clocks
+
+`clock.c`, built with `clock`, is compared by `Esp32C6.ClockProbeMatchesTheChip`: 139 pairs, the same
+in three captures. It measures the clock and reset registers, PCR at `0x60096000`, timing the
+CPU with `mpccr` and UART0 with loopback, both against the system timer. Fluffy matches all but two
+pairs, which read a device whose bus clock is off.
+
+**The CPU.** SYSCLK_CONF (`0x110`) bits 16 and 17 choose its source.
+
+| Source | CPU clock |
+|---|---|
+| 1, the PLL, as at a reset halt | CPU_FREQ_CONF (`0x118`) bits 8 to 15: 0 gives 160 MHz, 1 80 MHz, 3 40 MHz. 2 gives 160 MHz too. Bit 16 makes it 120 MHz whatever they say |
+| 0, the 40 MHz crystal | Divided by bits 0 to 7 plus one: 1, 2 or 4. A divider above the bus's, in AHB_FREQ_CONF (`0x11C`) bits 0 to 7, has no effect |
+
+- The system timer counts at 16 MHz, and UART0 keeps its rate, whatever the CPU does.
+
+**UART0's clock.** UART0_SCLK_CONF (`0x04`) bits 20 and 21 choose its source: 3 for the crystal, 1
+for 80 MHz, 0 for none. It is divided by bits 12 to 19 plus one, plus a fraction: bits 0 to 5
+over bits 6 to 11. A fraction of more than 1 counts as 1, and a denominator of 0 as 64. With no
+source, or with bit 22 clear, nothing is sent and REG_UPDATE stays set.
+
+**Bus clocks and resets.** Bit 0 of a device's CONF register is its bus clock and bit 1 its reset:
+UART0 at `0x00`, the system timer at `0x54` and the interrupt matrix at `0x90`.
+
+- With its bus clock off, a device ignores writes. A read gives whatever the bus last carried.
+  Fluffy gives 0.
+- In reset, registers read 0 and ignore writes.
+- After it the matrix routes every source to line 0, and the timer has its reset values. UART0 has
+  the values in Espressif's headers, not those the ROM leaves at a reset halt.
+- Clearing bit 22 of `0x58` stops the system timer's counters, but not its registers.
+
+Not measured: source 2, the internal oscillator, which Fluffy takes to be 20 MHz, source 3 for the
+CPU, the speed of the buses, and the registers of other devices, which are not modelled.

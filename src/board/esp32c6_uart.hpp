@@ -7,6 +7,7 @@
 #include <functional>
 #include <string_view>
 
+#include "board/esp32c6_clocks.hpp"
 #include "board/serial_port.hpp"
 #include "system/event_queue.hpp"
 #include "system/peripheral.hpp"
@@ -22,13 +23,18 @@ namespace fluffy::esp32c6 {
 // and the end of transmission. The other registers hold what is written. The registers that the
 // chip copies to the UART's own clock take effect when REG_UPDATE is written.
 //
-// The clock is 40 MHz, two CPU cycles, as a reset halt leaves it: the registers that change it
-// are not modelled.
 class Uart final : public Peripheral, public SerialPort {
  public:
   static constexpr std::size_t kFifoSize = 132;
 
-  explicit Uart(std::function<void(char)> output, std::uint32_t wait_states = 0);
+  Uart(Clock& clock, std::function<void(char)> output, std::uint32_t wait_states = 0);
+
+  // Its clock has changed. While there is none, nothing is sent or received, and what
+  // REG_UPDATE should apply waits.
+  void clock_changed();
+  // A reset by the clock registers. It gives other values than a reset of the chip, after which
+  // the ROM sets the UART up.
+  void reset_module();
 
   void receive(std::string_view text) override;
 
@@ -49,9 +55,14 @@ class Uart final : public Peripheral, public SerialPort {
   std::uint32_t take();
   void start_timeout();
   void update_interrupts();
-  // CPU cycles for a number of half bits.
-  [[nodiscard]] Cycle half_bits(std::uint32_t count) const;
-  [[nodiscard]] Cycle frame_time() const;
+  void start_arrival();
+  [[nodiscard]] bool stopped() const { return clock_.uart0.numerator == 0; }
+  // How long a number of half bits take, on `clock_`.
+  [[nodiscard]] std::uint64_t half_bits(std::uint32_t count) const;
+  [[nodiscard]] std::uint64_t frame_time() const;
+
+  Clock& clock_;
+  bool update_waits_ = false;
 
   std::deque<std::uint8_t> transmit_;  // Waiting, without the byte being sent.
   // The receive FIFO: a ring of 128 bytes, and four more that have left it, next to be read. A

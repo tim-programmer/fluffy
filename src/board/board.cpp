@@ -7,8 +7,6 @@
 #include <stdexcept>
 #include <utility>
 
-#include "board/esp32c6_systimer.hpp"
-#include "board/esp32c6_uart.hpp"
 #include "board/gpio.hpp"
 #include "board/mcxn_cpu_control.hpp"
 #include "board/svd.hpp"
@@ -101,6 +99,8 @@ Board::Board(const BoardSpec& spec, Options options)
     }
     named_.push_back({p.name, p.base, p.size, made.device});
   }
+
+  connect_esp32c6_clocks();
 
   for (unsigned i = 0; i < cores.size(); ++i) {
     cpu(i).use_direct_memory(system_.direct_memory(port(i)), options_.direct_memory);
@@ -203,6 +203,17 @@ void Board::make_esp32c6_interrupts() {
   }
 }
 
+void Board::connect_esp32c6_clocks() {
+  if (pcr_ == nullptr) return;
+  if (uart0_ != nullptr) {
+    pcr_->uart0 = {uart0_, [this] { uart0_->reset_module(); }, [this] { uart0_->clock_changed(); }};
+  }
+  if (timer_ != nullptr) {
+    pcr_->timer = {timer_, [this] { timer_->reset(); }, [this] { timer_->clock_changed(); }};
+  }
+  if (matrix_ != nullptr) pcr_->matrix = {matrix_, [this] { matrix_->clear(); }, {}};
+}
+
 MadePeripheral Board::make(const PeripheralSpec& spec) {
   if (const auto found = options_.types.find(spec.type); found != options_.types.end()) {
     MadePeripheral made = found->second(*this, spec);
@@ -225,14 +236,21 @@ MadePeripheral Board::make(const PeripheralSpec& spec) {
   }
   if (spec.type == "esp32c6-plic") return {plic_, plic_, {}};
   if (spec.type == "esp32c6-clint") return {clint_, clint_, {}};
+  if (spec.type == "esp32c6-pcr") {
+    if (pcr_ != nullptr) throw BoardFileError(spec.table.line, "only one esp32c6-pcr is allowed");
+    pcr_ = &system_.add_device<esp32c6::Pcr>(clock_, spec.wait_states);
+    return {pcr_, pcr_, {}};
+  }
   if (spec.type == "esp32c6-systimer") {
-    auto& timer = system_.add_device<esp32c6::SystemTimer>(spec.wait_states);
+    auto& timer = system_.add_device<esp32c6::SystemTimer>(clock_, spec.wait_states);
+    timer_ = &timer;
     MadePeripheral made{&timer, &timer, {}};
     for (Signal& signal : timer.interrupts) made.interrupts.push_back(&signal);
     return made;
   }
   if (spec.type == "esp32c6-uart") {
-    auto& uart = system_.add_device<esp32c6::Uart>(options_.uart_output, spec.wait_states);
+    auto& uart = system_.add_device<esp32c6::Uart>(clock_, options_.uart_output, spec.wait_states);
+    uart0_ = &uart;
     return {&uart, &uart, {&uart.interrupt}};
   }
   if (spec.type == "model") return make_model(*this, spec);

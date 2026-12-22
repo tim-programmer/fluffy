@@ -120,7 +120,7 @@ reset-pc = 0x8000_0000 # Only with boot = "reset-pc".
 `zicsr` and `zifencei` may be listed, but are always there. A generic hart runs in machine
 mode only, and traps on misaligned accesses. [boards/riscv32.toml](../boards/riscv32.toml) is
 a generic hart with RAM and a UART, and [boards/esp32c6.toml](../boards/esp32c6.toml) the
-ESP32-C6's CPU, SRAM, interrupt controller, CLINT, system timer and UART0. `fluffy run --board` loads a RISC-V ELF on either. Firmware can print
+ESP32-C6's CPU, SRAM, interrupt controller, CLINT, system timer, UART0 and clock registers. `fluffy run --board` loads a RISC-V ELF on either. Firmware can print
 and exit through RISC-V semihosting. `--gdb` works with a RISC-V GDB. The C interface opens
 either file, but loads no ELF, so with `boot = "elf-entry"` the caller gives the entry address to
 `fluffy_set_reset_pc`. [Suites](TESTING.md#rv32-suites) and `--terminal` work on either too.
@@ -139,6 +139,7 @@ either file, but loads no ELF, so with `boot = "elf-entry"` the caller gives the
 | `esp32c6-clint` | The ESP32-C6 CPU's own software and timer interrupts. They reach the hart directly, so it takes no `irqs`. See `src/board/esp32c6_clint.hpp` | Needs an `esp32c6-intmtx` and an `esp32c6-intpri` |
 | `esp32c6-systimer` | The ESP32-C6's system timer. Outputs: its three alarms, sources 57 to 59. See `src/board/esp32c6_systimer.hpp` | |
 | `esp32c6-uart` | The ESP32-C6's UART0. Output: its interrupt, source 43. See `src/board/esp32c6_uart.hpp` | |
+| `esp32c6-pcr` | The ESP32-C6's clock and reset registers, PCR. They act on the board's `esp32c6-systimer`, `esp32c6-uart` and `esp32c6-intmtx`, if it has them, and on the CPU's speed. See `src/board/esp32c6_clocks.hpp` | |
 | `registers` | Plain storage, for a block nothing reads back specially | |
 | `svd` | The registers of one SVD peripheral, with no behaviour | `svd`, `peripheral` |
 | `model` | A model library, see below | `library`, `options`, and optionally `svd`, `peripheral` |

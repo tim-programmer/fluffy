@@ -273,7 +273,7 @@ PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type
       type == "uart" || type == "gpio" || type == "core-control" || type == "registers" ||
       type == "svd" || type == "model" || type == "mcxn-cpu-control" || type == "esp32c6-intmtx" ||
       type == "esp32c6-intpri" || type == "esp32c6-plic" || type == "esp32c6-clint" ||
-      type == "esp32c6-systimer" || type == "esp32c6-uart";
+      type == "esp32c6-systimer" || type == "esp32c6-uart" || type == "esp32c6-pcr";
   PeripheralSpec peripheral;
   peripheral.table = table;
   toml::Value checked{toml::Table{}, table.line};

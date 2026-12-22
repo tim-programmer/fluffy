@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # The ESP32-C6's high-performance CPU and its HP and LP SRAM, for firmware loaded into RAM as
-# hw/esp32c6 loads it on the chip, with its interrupt matrix and controller, CLINT, system timer
-# and UART0. The ROM, flash and other devices are not modelled yet. See docs/BOARDS.md for the format.
+# hw/esp32c6 loads it on the chip, with its interrupt matrix and controller, CLINT, system timer,
+# UART0 and clock registers. The ROM, flash and other devices are not modelled yet. See docs/BOARDS.md for the format.
 name = "esp32-c6"
 # The chip reads zero at unmapped addresses and ignores writes, with no fault.
 unmapped = "warn"
@@ -70,4 +70,12 @@ type = "esp32c6-uart"
 base = 0x6000_0000
 privileged-only = true
 irqs = [43]
+unmodelled = "warn"
+
+# Clocks and resets. Of the devices here, UART0, the system timer and the matrix follow it.
+[[peripheral]]
+name = "pcr"
+type = "esp32c6-pcr"
+base = 0x6009_6000
+privileged-only = true
 unmodelled = "warn"

@@ -703,6 +703,11 @@ TEST(Esp32C6, AtomicsProbeMatchesTheChip) {
   compare_with_chip("esp32c6-atomic", 10);  // Address 0, and the CPU's PLIC block.
 }
 
+TEST(Esp32C6, ClockProbeMatchesTheChip) {
+  // Without its bus clock, a device on the chip gives whatever the bus last carried.
+  compare_with_chip("esp32c6-clock", 0, {0x4000'0000, 0x4007'0000});
+}
+
 TEST(Esp32C6, PrivilegeProbeMatchesTheChip) {
   compare_with_chip(
       "esp32c6-priv", 17,  // Address 0, the ROM, and gaps between registers.
@@ -731,6 +736,40 @@ TEST(Esp32C6, SystemTimerProbeMatchesTheChip) { compare_with_chip("esp32c6-systi
 
 TEST(Esp32C6, UartProbeMatchesTheChip) {
   compare_with_chip("esp32c6-uart", 2);  // It reads two gaps between registers.
+}
+
+// A byte and an alarm on their way keep their time when the CPU's clock doubles half-way.
+TEST(Esp32C6, DevicesKeepTimeWhenTheCpuClockChanges) {
+  std::string output;
+  Board board(load_board(FLUFFY_SOURCE_DIR "/boards/esp32c6.toml"),
+              {.uart_output = [&](char c) { output += c; }});
+  System& system = board.system();
+  const std::array<std::uint8_t, 4> spin{0x6F, 0, 0, 0};
+  ASSERT_TRUE(system.debug_write(board.port(), 0x4080'0000, spin));
+  board.hart()->set_reset_pc(0x4080'0000);
+  board.reset();
+  auto& uart = static_cast<esp32c6::Uart&>(*board.device("uart0"));
+  auto& timer = static_cast<esp32c6::SystemTimer&>(*board.device("systimer"));
+  auto& pcr = static_cast<esp32c6::Pcr&>(*board.device("pcr"));
+  const auto write = [](Peripheral& device, Addr offset, std::uint32_t data) {
+    device.access({.addr = offset, .data = data, .write = true});
+  };
+  // Alarm 0 at tick 1400, which is cycle 7000 of 80 MHz, near the byte's 6943.
+  write(timer, 0x20, 1400);
+  write(timer, 0x50, 1);
+  write(timer, 0x00, 0x4600'0000 | 1U << 24);
+  write(uart, 0, 'x');
+  system.run(3500);
+  write(pcr, 0x118, 0);  // 160 MHz.
+  // The other half takes twice as many cycles: until 10386 and 10500.
+  system.run(10'380);
+  EXPECT_EQ(output, "");
+  system.run(10'395);
+  EXPECT_EQ(output, "x");
+  system.run(10'490);
+  EXPECT_EQ(timer.access({.addr = 0x68}).data & 1, 0U);
+  system.run(10'510);
+  EXPECT_EQ(timer.access({.addr = 0x68}).data & 1, 1U);
 }
 
 // What the probe cannot see from inside the chip: bytes to and from the host, and their timing.

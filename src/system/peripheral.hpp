@@ -91,6 +91,10 @@ class Peripheral : public Device {
   // calls on_reset().
   void reset();
 
+  // While silent, every read gives zero and writes are ignored, as for a device whose bus clock is
+  // off.
+  void set_silent(bool silent) { silent_ = silent; }
+
   // What accesses that miss every register do. The default is a fault. Storage covers the
   // first `span` bytes; beyond that, misses fault.
   void set_unmodelled(Unmodelled policy, std::uint32_t span = 0x1000);
@@ -117,6 +121,7 @@ class Peripheral : public Device {
   std::uint32_t wait_states_;
   Unmodelled unmodelled_ = Unmodelled::Fault;
   std::vector<std::uint8_t> storage_;
+  bool silent_ = false;
   BusRequest request_{};
 };
 

@@ -26,9 +26,10 @@ constexpr std::uint32_t kIdlePins = 0xE000'8000;
 
 }  // namespace
 
-Uart::Uart(std::function<void(char)> output, std::uint32_t wait_states)
+Uart::Uart(Clock& clock, std::function<void(char)> output, std::uint32_t wait_states)
     : Peripheral(wait_states),
       SerialPort(std::move(output)),
+      clock_(clock),
       sent_([this] { frame_sent(); }),
       arrived_([this] { frame_arrived(); }),
       idle_([this] {
@@ -101,17 +102,42 @@ Uart::Uart(std::function<void(char)> output, std::uint32_t wait_states)
   }
   add_register({.name = "CLK_CONF", .offset = 0x88, .reset = 0x0300'0000, .fields = {{24, 4}}});
   add_register({.name = "DATE", .offset = 0x8C, .reset = 0x0220'1260});
-  // The chip clears it once done. Here that is at once.
-  add_register({.name = "REG_UPDATE", .offset = 0x98, .fields = write_only})
+  // The chip clears it once done. Here that is at once, if the UART has a clock.
+  add_register({.name = "REG_UPDATE", .offset = 0x98, .fields = read_only})
+      .on_read([this](std::uint32_t) { return update_waits_ ? 1U : 0U; })
       .on_write([this](std::uint32_t written, std::uint32_t) {
-        if ((written & 1) != 0) apply();
+        if ((written & 1) == 0) return;
+        update_waits_ = stopped();
+        if (!update_waits_) apply();
       });
   add_register({.name = "ID", .offset = 0x9C, .reset = 0x500});
 }
 
 void Uart::receive(std::string_view text) {
   incoming_.insert(incoming_.end(), text.begin(), text.end());
-  if (!incoming_.empty() && !arrived_.pending()) system().schedule(arrived_, frame_time());
+  if (!arrived_.pending()) start_arrival();
+}
+
+void Uart::start_arrival() {
+  if (!incoming_.empty() && !stopped()) clock_.schedule(arrived_, clock_.now() + frame_time());
+}
+
+void Uart::clock_changed() {
+  if (stopped()) return;
+  if (update_waits_) apply();
+  update_waits_ = false;
+  if (!sent_.pending()) start_frame();
+  if (!arrived_.pending()) start_arrival();
+}
+
+void Uart::reset_module() {
+  reset();
+  enable_->set(0);
+  divider_->set(0x2B6);
+  conf0_->set(0x0010'001C);
+  conf1_->set(0x6060);
+  apply();
+  raw_->set(kTransmitEmpty | 1U << 6);
 }
 
 void Uart::on_reset() {
@@ -121,6 +147,7 @@ void Uart::on_reset() {
   for (Event* event : {&sent_, &arrived_, &idle_}) {
     if (event->pending()) system().cancel(*event);
   }
+  update_waits_ = false;
   apply();
 }
 
@@ -141,10 +168,10 @@ void Uart::send(std::uint8_t byte) {
 }
 
 void Uart::start_frame() {
-  if (transmit_.empty()) return;
+  if (transmit_.empty() || stopped()) return;
   sending_ = transmit_.front();
   transmit_.pop_front();
-  system().schedule(sent_, frame_time());
+  clock_.schedule(sent_, clock_.now() + frame_time());
 }
 
 void Uart::frame_sent() {
@@ -161,7 +188,7 @@ void Uart::frame_sent() {
 void Uart::frame_arrived() {
   const std::uint8_t byte = incoming_.front();
   incoming_.pop_front();
-  if (!incoming_.empty()) system().schedule(arrived_, frame_time());
+  start_arrival();
   // In loopback the receiver listens to the transmitter instead of the pin.
   if ((conf0_now_ & kLoopback) == 0) store(byte);
   update_interrupts();
@@ -211,8 +238,8 @@ std::uint32_t Uart::take() {
 void Uart::start_timeout() {
   if (idle_.pending()) system().cancel(idle_);
   if ((timeout_now_ & 1) == 0) timed_out_ = false;
-  if ((timeout_now_ & 1) == 0 || front_.empty() || timed_out_) return;
-  system().schedule(idle_, half_bits(2 * (timeout_now_ >> 2)));
+  if ((timeout_now_ & 1) == 0 || front_.empty() || timed_out_ || stopped()) return;
+  clock_.schedule(idle_, clock_.now() + half_bits(2 * (timeout_now_ >> 2)));
 }
 
 void Uart::update_interrupts() {
@@ -225,15 +252,15 @@ void Uart::update_interrupts() {
   interrupt.set((raw & enable_->value()) != 0);
 }
 
-Cycle Uart::half_bits(std::uint32_t count) const {
-  // The divider counts sixteenths of a 40 MHz clock, two CPU cycles. A half bit is one CPU
-  // cycle for each whole step of the divider.
+std::uint64_t Uart::half_bits(std::uint32_t count) const {
+  // The divider counts sixteenths of the UART's clock.
   const std::uint64_t sixteenths =
       std::uint64_t{divider_now_ & 0xFFF} * 16 + (divider_now_ >> 20 & 0xF);
-  return std::max<Cycle>(1, count * sixteenths / 16);
+  return std::max<std::uint64_t>(
+      1, count * sixteenths * clock_.uart0.numerator / (32 * clock_.uart0.denominator));
 }
 
-Cycle Uart::frame_time() const {
+std::uint64_t Uart::frame_time() const {
   const std::uint32_t data = 5 + (conf0_now_ >> 2 & 3);
   const std::uint32_t parity = (conf0_now_ & kParity) != 0 ? 1 : 0;
   const std::uint32_t stop_halves = std::max(2U, (conf0_now_ >> 4 & 3) + 1);

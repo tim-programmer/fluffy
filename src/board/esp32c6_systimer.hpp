@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 
+#include "board/esp32c6_clocks.hpp"
 #include "system/event_queue.hpp"
 #include "system/peripheral.hpp"
 #include "system/signal.hpp"
@@ -13,8 +14,7 @@ namespace fluffy::esp32c6 {
 // The ESP32-C6's system timer, at 0x6000A000: two 52-bit counters and three alarms, as a
 // revision v0.1 chip behaves. hw/esp32c6/systimer.c measures it.
 //
-// The counters run at 16 MHz. Here that is every fifth CPU cycle, as when the CPU runs at
-// 80 MHz, its clock from reset: the registers that change either clock are not modelled.
+// The counters run at 16 MHz, whatever the CPU's clock.
 //
 // An alarm acts on the ticks of the counter it watches, so it does nothing while that is
 // stopped. It fires at the first tick where it is on and the count is at or past its target. It
@@ -24,19 +24,22 @@ namespace fluffy::esp32c6 {
 // COMP_LOAD.
 class SystemTimer final : public Peripheral {
  public:
-  static constexpr Cycle kCyclesPerTick = 5;
+  explicit SystemTimer(Clock& clock, std::uint32_t wait_states = 0);
 
-  explicit SystemTimer(std::uint32_t wait_states = 0);
+  // Its clock has started or stopped.
+  void clock_changed() { configure(); }
 
   // One for each alarm, high while it has fired, is not cleared and is enabled.
   std::array<Signal, 3> interrupts;
 
  private:
+  static constexpr std::uint64_t kTick = Clock::kMhz / 16;
+
   struct Unit {
     Register* load_high = nullptr;
     Register* load_low = nullptr;
     std::uint64_t base = 0;  // The count at `since`, a number of ticks from cycle 0.
-    Cycle since = 0;
+    std::uint64_t since = 0;
     bool running = false;
     std::uint64_t latched = 0;  // What VALUE_HI and VALUE_LO show.
   };
@@ -55,6 +58,7 @@ class SystemTimer final : public Peripheral {
 
   void on_reset() override;
   void configure();
+  [[nodiscard]] std::uint64_t ticks_now() const { return clock_.now() / kTick; }
   [[nodiscard]] std::uint64_t count(const Unit& unit) const;
   void load(Unit& unit, std::uint64_t value);
   [[nodiscard]] Unit& watched(const Alarm& alarm);
@@ -65,6 +69,7 @@ class SystemTimer final : public Peripheral {
   void tick(unsigned index);
   void update_interrupts();
 
+  Clock& clock_;
   Register* conf_ = nullptr;
   Register* enable_ = nullptr;
   Register* raw_ = nullptr;

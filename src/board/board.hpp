@@ -11,7 +11,10 @@
 #include "board/board_spec.hpp"
 #include "board/core_control.hpp"
 #include "board/esp32c6_clint.hpp"
+#include "board/esp32c6_clocks.hpp"
 #include "board/esp32c6_interrupts.hpp"
+#include "board/esp32c6_systimer.hpp"
+#include "board/esp32c6_uart.hpp"
 #include "board/svd.hpp"
 #include "board/uart.hpp"
 #include "core/core_view.hpp"
@@ -119,6 +122,7 @@ class Board {
   MadePeripheral make(const PeripheralSpec& spec);
   // Makes the ESP32-C6's interrupt devices, which know each other, if the board has them.
   void make_esp32c6_interrupts();
+  void connect_esp32c6_clocks();
   Resolution problem(const AccessProblem& problem);
 
   BoardSpec spec_;
@@ -129,6 +133,10 @@ class Board {
   std::vector<Named> named_;
   std::vector<Peripheral*> peripherals_;
   CoreControl* control_ = nullptr;
+  esp32c6::Clock clock_{system_};
+  esp32c6::Pcr* pcr_ = nullptr;
+  esp32c6::SystemTimer* timer_ = nullptr;
+  esp32c6::Uart* uart0_ = nullptr;
   esp32c6::InterruptMatrix* matrix_ = nullptr;  // Peripherals' irqs are then its sources.
   esp32c6::InterruptController* intpri_ = nullptr;
   esp32c6::Plic* plic_ = nullptr;

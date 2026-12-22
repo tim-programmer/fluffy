@@ -114,6 +114,7 @@ DeviceResponse Peripheral::access(const BusRequest& request) {
   const Restore restore{request_, previous_request};
   request_ = request;
   DeviceResponse response{.wait_states = wait_states_};
+  if (silent_) return response;
   const auto next =
       std::upper_bound(registers_.begin(), registers_.end(), request.addr,
                        [](std::uint32_t addr, const auto& r) { return addr < r->spec().offset; });

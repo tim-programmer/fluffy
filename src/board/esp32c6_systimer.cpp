@@ -21,8 +21,9 @@ std::uint64_t join(const Register& high, const Register& low) {
 
 }  // namespace
 
-SystemTimer::SystemTimer(std::uint32_t wait_states)
+SystemTimer::SystemTimer(Clock& clock, std::uint32_t wait_states)
     : Peripheral(wait_states),
+      clock_(clock),
       alarms_{Alarm([this] { tick(0); }), Alarm([this] { tick(1); }), Alarm([this] { tick(2); })} {
   const std::vector<Field> read_only = {{.width = 32, .access = FieldAccess::ReadOnly}};
   const std::vector<Field> write_only = {{.width = 32, .access = FieldAccess::WriteOnly}};
@@ -107,7 +108,7 @@ void SystemTimer::on_reset() {
 void SystemTimer::configure() {
   for (unsigned n = 0; n < units_.size(); ++n) {
     Unit& unit = units_[n];
-    const bool run = (conf_->value() >> (30 - n) & 1) != 0;
+    const bool run = clock_.timer_runs && (conf_->value() >> (30 - n) & 1) != 0;
     if (run == unit.running) continue;
     load(unit, count(unit));
     unit.running = run;
@@ -120,12 +121,12 @@ void SystemTimer::configure() {
 
 std::uint64_t SystemTimer::count(const Unit& unit) const {
   if (!unit.running) return unit.base;
-  return (unit.base + system().now() / kCyclesPerTick - unit.since) & kCountMask;
+  return (unit.base + ticks_now() - unit.since) & kCountMask;
 }
 
 void SystemTimer::load(Unit& unit, std::uint64_t value) {
   unit.base = value;
-  unit.since = system().now() / kCyclesPerTick;
+  unit.since = ticks_now();
   for (Alarm& alarm : alarms_) {
     if (&watched(alarm) == &unit) look_after(alarm, 1);
   }
@@ -148,8 +149,7 @@ void SystemTimer::look_after(Alarm& alarm, std::uint64_t ticks) {
     if (alarm.event.pending()) system().cancel(alarm.event);
     return;
   }
-  const Cycle now = system().now();
-  system().schedule(alarm.event, (now / kCyclesPerTick + ticks) * kCyclesPerTick - now);
+  clock_.schedule(alarm.event, (ticks_now() + ticks) * kTick);
 }
 
 void SystemTimer::tick(unsigned index) {

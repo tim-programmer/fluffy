@@ -45,6 +45,11 @@ void InterruptMatrix::set_source(unsigned source, bool level) {
   update();
 }
 
+void InterruptMatrix::clear() {
+  for (Register* route : map_) route->set(0);
+  update();
+}
+
 void InterruptMatrix::update() {
   std::uint32_t lines = 0;
   for (unsigned source = 0; source < kSources; ++source) {
