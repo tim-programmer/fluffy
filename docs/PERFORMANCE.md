@@ -1899,7 +1899,18 @@ millions of instructions per second as `--stats` gives them:
 
 Both builds of each took the same instructions and cycles. More than 99.9%
 of the generic hart's instructions ran translated, and 97.4% of the C6's.
-On the C6, 63% of the host's time goes to the hart and not to generated code:
-a chain of blocks ends at a jump whose target the chip would not remember, and
-the hart works out what that costs. Generated code that kept the four
-remembered jumps itself would be the next step. The rates of the Arm cores, with and without translation, stayed within 2%.
+The rates of the Arm cores, with and without translation, stayed within 2%.
+
+On the C6, 63% of the host's time still went to the hart and not to generated
+code, and the plan was to let generated code keep the four remembered jumps
+itself. That alone gave 2%. A count of what ended the chains of blocks
+showed the cause: 2.7 million times in this run a jump or branch led to
+another branch, and a block of one instruction was not allowed on a hart
+with a pipeline, so the hart ran it. With such blocks allowed as well, and the
+same instructions and cycles, medians of five runs were:
+
+| Board | Before | After | Translated |
+| --- | --- | --- | --- |
+| `boards/esp32c6.toml` | 619.4 | 1169.0 | 99.9% |
+
+Generated code now has 88% of the host's time.

@@ -417,8 +417,11 @@ with no result still to come, and `Translated::pending` holds the results that a
 end. A link on the same page adds what those cost the next block, and is not made if they would change what
 is late after that one. A link to another page is made only if nothing is late.
 Whether the chip remembers a jump's target depends on the jumps before it, so such a link compares
-the jump with the four remembered, and leaves the others to the hart. A block has at least two
-instructions there, because what the first costs can depend on how it was reached.
+the jump with the four remembered, which `dbt::Results` has during a chain. For one that is not
+there it replaces the oldest and adds the cycle that this costs. If that cycle would change how long
+the next block waits for a late result, the link leaves the jump to the hart. A jump straight after
+a remembered one costs more, so no remembered jump leads by a link to a block that is only a jump or
+a branch back.
 
 `RiscvLoops` in `tests/riscv_direct_test.cpp` compares random looping programs with the bus path
 at random stops, some of which change their own code, and requires that most instructions ran

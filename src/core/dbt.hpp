@@ -187,6 +187,8 @@ struct Results {
   const Dispatch* dispatch;       // Where blocks look for one on another page.
   const Block* last;              // The block that ran last, if `count` is not 0.
   std::array<std::uint32_t, 4> remembered;  // For RV32: the jumps whose targets are.
+  std::uint32_t replaced;                   // How many have been. The next is the oldest of them.
+  std::uint32_t jumped;  // `count` at the last jump that replaced one, which the cycles have too.
   const std::uint8_t* undo;
   // What a block with floating point has to put back.
   const Block* last_before;
@@ -302,6 +304,9 @@ struct Block {
   bool indirect = false;
   // It ends in a load of several words that an interrupt in its last cycle undoes.
   bool restartable = false;
+  // For RV32: only a jump or a branch back, which costs more straight after a jump whose
+  // target is remembered. So no link that such a jump takes leads to it.
+  bool lone_jump = false;
   // Cycles more to enter it from another page. 0 for the Thumb cores.
   std::uint8_t entry_extra = 0;
   // Cortex-M4 timing with no wait states, fixed when the block is made.
@@ -400,15 +405,20 @@ struct Origin {
 bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memory);
 // Fills in its `entry`.
 void enter(Block& block, const Origin& origin, CodeMemory& memory);
+// For a link that a jump of RV32 takes, which costs `extra` cycles more when the jump, at
+// `address`, is not among the `remembered` in Results. It is then, in place of the oldest. If
+// that would cost what is left to the hart, `extra` is 0, and the link refuses.
+struct Jump {
+  std::uint32_t address = 0;
+  std::uint8_t extra = 0;
+};
 // Makes `from` go to whatever block Dispatch has for `target` when it leaves by `exit`.
-//
-// For both, with `jump`, only while that is among the `remembered` in Results.
 void link_far(Block& from, unsigned exit, bool taken, std::uint32_t target, int delta,
-              CodeMemory& memory, const std::uint32_t* jump = nullptr);
+              CodeMemory& memory, const Jump* jump = nullptr);
 // Makes `from` jump to `to`, on the same page, when it leaves by `exit`. `delta` is what the Cortex-M4 pipeline adds between the two. Both blocks' code
 // is in `memory`, and so is what this adds.
 void link(Block& from, unsigned exit, bool taken, const Block& to, int delta, CodeMemory& memory,
-          const std::uint32_t* jump = nullptr);
+          const Jump* jump = nullptr);
 
 class Page {
  public:

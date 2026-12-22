@@ -102,6 +102,12 @@ class Pipeline {
   [[nodiscard]] Cycle late_until() const { return late_until_; }
   // The addresses of the jumps whose targets are remembered.
   [[nodiscard]] const std::array<Addr, 4>& remembered() const { return targets_; }
+  // How many have been replaced: the next is the oldest of them.
+  [[nodiscard]] unsigned replaced() const { return oldest_; }
+  void remember(const std::array<Addr, 4>& jumps, unsigned replaced) {
+    targets_ = jumps;
+    oldest_ = replaced;
+  }
 
   struct Stall {
     unsigned hazard = 0;  // For a register.
@@ -162,6 +168,8 @@ class Pipeline {
     return timing.new_target;
   }
   void followed(std::uint8_t came) { came_ = came; }
+  // Whether the next instruction follows a jump whose target was remembered.
+  [[nodiscard]] bool after_remembered() const { return (came_ & kRemembered) != 0; }
 
   // Counted for mpccr.
   std::uint32_t mispredictions = 0;

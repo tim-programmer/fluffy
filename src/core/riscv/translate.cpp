@@ -316,9 +316,7 @@ const Translated* NativePage::compile(unsigned index) {
     block.bytes += op.length;
     ++block.count;
   }
-  // What a pipeline does with the first instruction of a block can depend on the one before it,
-  // so with one a block has a second.
-  if (block.count < (code_.timing.pipeline ? 2U : 1U)) return nullptr;
+  if (block.count == 0) return nullptr;
   if (size == 0) emit(Kind::Move, kNone, kNone, kNone, 0);
 
   const Timing& timing = code_.timing;
@@ -332,6 +330,8 @@ const Translated* NativePage::compile(unsigned index) {
        (last.kind != OpKind::Jal && static_cast<std::int32_t>(last.imm) >= 0))) {
     block.taken_extra = timing.redirect;
   }
+  block.lone_jump =
+      timing.pipeline && block.count == 1 && block.ends_in_flow && block.taken_extra == 0;
   if (timing.pipeline && (block.address & 2) != 0 && block.ops.front().length == 4)
     block.entry_extra = timing.split_target;
 
@@ -359,7 +359,8 @@ void NativePage::connect(Translated& from, bool taken, const Translated& to) {
   const Addr pc = from.address + from.last_offset;
   const bool near = to.address / DirectWindow::kPageSize == from.address / DirectWindow::kPageSize;
   int delta = 0;
-  const std::uint32_t* jump = nullptr;
+  dbt::Jump jump;
+  bool jumps = false;
   if (timing.pipeline) {
     // As the hart would be after `from`.
     Pipeline pipeline;
@@ -370,7 +371,9 @@ void NativePage::connect(Translated& from, bool taken, const Translated& to) {
     if (from.ends_in_flow) {
       const bool back = static_cast<std::int32_t>(last.imm) < 0;
       if (last.kind == OpKind::Jal || (taken && back)) {
-        jump = &pc;
+        if (near && to.lone_jump) return;
+        jump.address = pc;
+        jumps = true;
         pipeline.followed(Pipeline::kLanded);
       } else if (taken || back) {
         delta = timing.redirect - (taken ? from.taken_extra : 0);
@@ -379,17 +382,23 @@ void NativePage::connect(Translated& from, bool taken, const Translated& to) {
       }
     }
     if (!near && pipeline.late_until() > now) return;  // The other page may come to hold anything.
+    Pipeline again = pipeline;
     const Cycle cycles = time(to, pipeline, now);
     // A wait can leave a result of `to` closer to its end than it is on its own.
     if (near && pipeline.pending(now + cycles) != to.pending) return;
     if (near) delta += static_cast<int>(cycles) - static_cast<int>(to.cycles);
+    if (jumps) {
+      // Only if the block does not wait for anything late, as it might not a cycle later.
+      if (!near || time(to, again, now + timing.new_target) == cycles)
+        jump.extra = timing.new_target;
+    }
   }
   // Every link must use up some of the budget.
   if (static_cast<int>(from.cycles) + delta < 1) return;
   if (near) {
-    dbt::link(from, exit, taken, to, delta, memory_, jump);
+    dbt::link(from, exit, taken, to, delta, memory_, jumps ? &jump : nullptr);
   } else if (taken) {
-    dbt::link_far(from, exit, taken, to.address, delta, memory_, jump);
+    dbt::link_far(from, exit, taken, to.address, delta, memory_, jumps ? &jump : nullptr);
   }
 }
 

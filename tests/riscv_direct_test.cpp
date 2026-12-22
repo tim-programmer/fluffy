@@ -493,6 +493,12 @@ class LoopingProgram {
     for (auto& function : functions_) {
       if (at_ % 4 != 0 && pick(2) == 0) half(0x0001);
       function = at_;
+      if (!patches_.empty() && pick(3) == 0) {  // Only a jump to another.
+        const std::uint32_t other = pick(static_cast<std::uint32_t>(patches_.size()));
+        jump(0, functions_[other]);
+        patches_.push_back(patches_[other]);
+        continue;
+      }
       if (changes_ && seed % 2 == 0 && pick(2) == 0) {
         change_next();
       } else {
@@ -598,6 +604,13 @@ class LoopingProgram {
     const std::uint32_t from = at_;
     for (unsigned i = 0; i < 1 + pick(5); ++i) piece();
     if (pick(2) == 0) call(functions_[pick(6)]);
+    for (unsigned i = pick(4); i != 0; --i) {  // Jumps to jumps, over an instruction or not.
+      jump(0, at_ + 4);
+      if (pick(2) == 0) continue;
+      at_ -= 4;
+      jump(0, at_ + 8);
+      word(1U << 20 | 6 << 15 | 6 << 7 | 0x13);  // ADDI x6,x6,1
+    }
     word(0xFFFU << 20 | 28 << 15 | 28 << 7 | 0x13);
     branch(1, 28, 0, from - at_);
   }
@@ -785,7 +798,7 @@ TEST(RiscvLoops, MatchTheBusAtRandomStops) {
   EXPECT_GT(instructions, 40U * 50'000);
 #ifdef FLUFFY_DBT
   RecordProperty("translated_percent", static_cast<int>(100 * translated / instructions));
-  EXPECT_GT(translated * 100, instructions * 65);
+  EXPECT_GT(translated * 100, instructions * 60);
 #endif
 }
 

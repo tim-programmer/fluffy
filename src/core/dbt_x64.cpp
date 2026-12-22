@@ -702,7 +702,7 @@ class Writer {
 }  // namespace
 
 namespace {
-void dispatch(Writer& w, const Block& from, bool taken, int delta);
+void dispatch(Writer& w, const Block& from, bool taken, int delta, bool jumped = false);
 
 // Host offsets of those in Results beyond the reach of a disp8.
 constexpr std::uint32_t kUndo = offsetof(Results, undo),
@@ -924,15 +924,35 @@ void pointer_immediate(Writer& w, const void* pointer) {
   w.immediate(static_cast<std::uint32_t>(value >> 32));
 }
 
-// That `jump` is one of the four remembered in Results.
-void check_remembered(Writer& w, std::uint32_t jump, Fails& fail) {
-  // Each comparison is 7 bytes, and each jump over those left 2.
+// See Jump. Whatever follows sees the cycles, and if that refuses, so does the hart.
+void follow(Writer& w, const Jump& jump, Fails& fail) {
+  std::array<std::size_t, 4> found{};
   for (unsigned i = 0; i < 4; ++i) {
+    static_assert(offsetof(Results, remembered) == 0x70);
     w.put({0x81, 0x7e, static_cast<std::uint8_t>(0x70 + 4 * i)});  // cmp dword [rsi+112+i*4],imm32
-    w.immediate(jump);
-    if (i < 3) w.put({0x74, static_cast<std::uint8_t>((2 - i) * 9 + 13)});  // je over the rest
+    w.immediate(jump.address);
+    if (i == 3 && jump.extra == 0) {
+      fail(0x85);  // jne
+    } else {
+      w.put({0x74, 0});  // je
+      found[i] = w.bytes.size();
+    }
   }
-  fail(0x85);  // jne
+  if (jump.extra != 0) {
+    w.put({0x8b, 0x86});  // mov eax,[rsi+disp32]
+    w.immediate(offsetof(Results, replaced));
+    w.put({0x89, 0xc1, 0x83, 0xe1, 0x03, 0xc7, 0x44, 0x8e,
+           0x70});  // mov ecx,eax; and ecx,3; mov dword [rsi+rcx*4+112],imm32
+    w.immediate(jump.address);
+    w.put({0xff, 0xc0, 0x89, 0x86});  // inc eax; mov [rsi+disp32],eax
+    w.immediate(offsetof(Results, replaced));
+    w.put({0x8b, 0x46, 0x14, 0x89, 0x86});  // mov eax,[rsi+20]; mov [rsi+disp32],eax
+    w.immediate(offsetof(Results, jumped));
+    w.put({0x83, 0x46, 0x10, jump.extra});  // add dword [rsi+16],imm8
+  }
+  for (const std::size_t from : found) {
+    if (from != 0) w.bytes[from - 1] = static_cast<std::uint8_t>(w.bytes.size() - from);
+  }
 }
 
 // The checks of a block's loads and stores, as Cpu::run_native makes them for a first block,
@@ -1017,15 +1037,17 @@ void start(Writer& w, const Block& to) {
 
 // Looks for the block at the target in EAX. R9D has the cycles that the block being left adds,
 // R10D its instructions, and R11D its loads and stores, then what the pipeline adds, which is
-// in the cycles, and whether it branched. If there is none, returns as the block would.
-void dispatch(Writer& w, const Block& from, bool taken, int delta) {
+// in the cycles, whether it branched, and kJumped for a jump that may be a remembered one. If
+// there is none, returns as the block would.
+constexpr std::uint32_t kJumped = 1U << 24;
+void dispatch(Writer& w, const Block& from, bool taken, int delta, bool jumped) {
   w.put({0x41, 0xb9});  // mov r9d,imm32
   w.immediate(from.cycles + (taken ? from.taken_extra : 0U) + static_cast<std::uint32_t>(delta));
   w.put({0x41, 0xba});  // mov r10d,imm32
   w.immediate(from.count);
   w.put({0x41, 0xbb});  // mov r11d,imm32
   w.immediate(from.words | std::uint32_t{static_cast<std::uint8_t>(delta)} << 8 |
-              (taken ? 1U : 0U) << 16);
+              (taken ? 1U : 0U) << 16 | (jumped ? kJumped : 0U));
   w.put({0x89, 0xc1, 0xd1, 0xe9, 0x81, 0xe1});  // mov ecx,eax; shr ecx,1; and ecx,imm32
   w.immediate(Dispatch::kSlots - 1);
   w.put({0xc1, 0xe1, 0x04});              // shl ecx,4
@@ -1058,10 +1080,10 @@ void add(Block& from, unsigned exit, const Writer& w, CodeMemory& memory) {
 // does for a first block, before it changes anything. If not, it returns
 // as the unlinked block would.
 void link(Block& from, unsigned exit, bool taken, const Block& to, int delta, CodeMemory& memory,
-          const std::uint32_t* jump) {
+          const Jump* jump) {
   Writer w;
   Fails fail{w, {}};
-  if (jump != nullptr) check_remembered(w, *jump, fail);
+  if (jump != nullptr) follow(w, *jump, fail);
   const std::uint32_t edge =
       from.cycles + (taken ? from.taken_extra : 0U) + static_cast<std::uint32_t>(delta);
   w.put({0x8b, 0x46, 0x10, 0x05});  // mov eax,[rsi+16]; add eax,imm32
@@ -1109,13 +1131,13 @@ void link(Block& from, unsigned exit, bool taken, const Block& to, int delta, Co
 }
 
 void link_far(Block& from, unsigned exit, bool taken, std::uint32_t target, int delta,
-              CodeMemory& memory, const std::uint32_t* jump) {
+              CodeMemory& memory, const Jump* jump) {
   Writer w;
   Fails fail{w, {}};
-  if (jump != nullptr) check_remembered(w, *jump, fail);
+  if (jump != nullptr) follow(w, *jump, fail);
   w.put({0xb8});  // mov eax,imm32
   w.immediate(target);
-  dispatch(w, from, taken, delta);
+  dispatch(w, from, taken, delta, jump != nullptr);
   if (jump != nullptr) {
     fail.here();
     w.put({0xb8, static_cast<std::uint8_t>(taken ? 1 : 0), 0, 0, 0, 0xc3});  // mov eax,taken; ret
@@ -1139,6 +1161,11 @@ void enter(Block& block, const Origin& origin, CodeMemory& memory) {
     w.immediate(origin.version);
   }
   fail(0x85);                                                                // jne
+  if (block.lone_jump) {
+    w.put({0x41, 0xf7, 0xc3});  // test r11d,imm32
+    w.immediate(kJumped);
+    fail(0x85);  // jne
+  }
   if (block.entry_extra != 0) w.put({0x41, 0x83, 0xc1, block.entry_extra});  // add r9d,imm8
   w.put({0x4c, 0x89, 0x46, 0x38});        // mov [rsi+56],r8
   w.put({0x8b, 0x46, 0x10, 0x44, 0x01, 0xc8, 0x05});  // mov eax,[rsi+16]; add eax,r9d; add eax,imm32

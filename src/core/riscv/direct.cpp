@@ -155,6 +155,7 @@ bool Hart::run_native(const Translated& block, Cycle horizon, Cycle& t, Addr& pc
   if constexpr (Pipelined) {
     // An earlier result may still delay it. Only how it was reached can otherwise.
     if (pipeline_.late_until() > t) return false;
+    if (block.lone_jump && pipeline_.after_remembered()) return false;
     start += pipeline_.stall(timing_, block.ops.front(), pc, t).cycles();
   }
   if (start + block.cycles >= horizon) return false;
@@ -204,7 +205,11 @@ bool Hart::run_native(const Translated& block, Cycle horizon, Cycle& t, Addr& pc
   results.code_version = page_->current;
   results.code_base = page_->window.base;
   results.dispatch = dispatch_.get();
-  if constexpr (Pipelined) results.remembered = pipeline_.remembered();
+  if constexpr (Pipelined) {
+    results.remembered = pipeline_.remembered();
+    results.replaced = pipeline_.replaced();
+    results.jumped = ~0U;
+  }
   for (unsigned i = 0; i < block.words; ++i) {
     if (block.accesses[i].store) ++w->versions[offsets[i] / kPage];
   }
@@ -215,9 +220,9 @@ bool Hart::run_native(const Translated& block, Cycle horizon, Cycle& t, Addr& pc
   if (results.count != 0) {
     // Linked blocks ran, and this is the last.
     end = static_cast<const Translated*>(results.last);
-    start += static_cast<Cycle>(results.cycles);
     page_ = pages_[slot_of(end->address)].get();
   }
+  start += static_cast<Cycle>(results.cycles);  // With none, a jump that was followed can count.
   const std::uint32_t words = results.words + end->words;
   if (words != 0) w->arbiters[0].last_granted = w->port;
   count += results.count + end->count;
@@ -236,7 +241,15 @@ bool Hart::run_native(const Translated& block, Cycle horizon, Cycle& t, Addr& pc
     for (const auto& late : end->pending) pipeline_.produce(late.reg, t, late.data, late.address);
     std::uint8_t came = Pipeline::kStraight;
     pipeline_.followed(came);
-    if (end->ends_in_flow) t += pipeline_.flow(timing_, op, last, pc, came);
+    if (results.replaced != pipeline_.replaced())
+      pipeline_.remember(results.remembered, results.replaced);
+    if (results.jumped == results.count) {
+      // Its last jump took the cycle, which is in the sum and delays nothing that is late, and
+      // then the block there refused.
+      came = Pipeline::kLanded;
+    } else if (end->ends_in_flow) {
+      t += pipeline_.flow(timing_, op, last, pc, came);
+    }
     pipeline_.followed(came);
   }
   native_last_ = end;
