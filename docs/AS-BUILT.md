@@ -49,7 +49,11 @@ store of one or several words, and what a 16-bit instruction issued alone
 saves the `NOP`, `IT` or 16-bit branch after it. Where the first two
 instructions' cycles depend on how the block is entered, it is timed for
 one way and `Block::m33_entry` says which: a block that starts with a
-branch, for instance, for a branch that led to it. A block that changes SP
+branch, for instance, for a branch that led to it. When it is entered
+another way, `Page::entered` finds or makes a block for exactly that one,
+of the four that differ. `DSB`, `DMB` and `ISB` take two cycles in a
+block, which then needs two more to spare, since an interrupt comes
+before one that it would find unfinished. A block that changes SP
 runs only if the lowest value it gives SP is not below the stack limit;
 otherwise the interpreter finds the instruction that faults. A link
 between M33 blocks carries the same rules. With the
@@ -88,14 +92,18 @@ On the eighth visit to a halfword address in the fast M4 path, the CPU
 tries to translate a run of two to sixteen already decoded instructions
 within the current 1 KiB code page. The front end in `src/core/dbt.cpp`
 lowers a subset of moves, arithmetic, compares, logical operations,
-bitfield extraction, XOR, ADD and MOV with a shifted register, the
-narrow flag-setting shifts by an immediate, TST and the wide logical
-operations with an immediate that leaves carry alone, MUL, MLA, the
+bitfield extraction, data processing with a register shifted by an
+immediate, the narrow flag-setting shifts by an immediate, TST and the
+wide logical operations with an immediate that leaves carry alone, RSB
+and MVN of an immediate, MOVW, MOVT, CLZ, the extensions of a rotated
+register, MUL, MLA, the
 signed halfword multiplies (`SMULxy`, `SMLAxy`) and the dual ones
 (`SMUAD`, `SMUSD`, `SMLAD`, `SMLSD` and their X forms), which can set Q,
-to register operations. A narrow B
-or a narrow conditional branch on any of the 14 conditions can finish a
-block. The emitter in `src/core/dbt_x64.cpp` produces a native
+to register operations. A shift by a register, `RRX`, `MVN` and `ORN` of a
+shifted one, divides, long multiplies, `BFI` and extensions that add stay
+in the interpreter. A B
+or a conditional branch on any of the 14 conditions, 16-bit or 32-bit, can
+finish a block. The emitter in `src/core/dbt_x64.cpp` produces a native
 function that updates the register file and returns flags and a branch
 decision. All branch targets stay in guest space. The CPU passes in the
 flags at entry and copies them back afterwards. The emitter reuses
@@ -162,11 +170,12 @@ base or index is anything else starts a new block. SP can be the base
 of an immediate offset. PC, privilege overrides and writeback to the
 loaded or stored register are excluded.
 
-`PUSH`, `POP`, `STM` and `LDM` are each one access of several words,
+`PUSH`, `POP`, `STM` and `LDM`, their 32-bit forms with up to nine
+registers, `LDRD` and `STRD` are each one access of several words,
 checked as one, in one page and one bank. An interrupt
 in the last cycle of a `POP` or `LDM` undoes it, so a block that ends in
-one runs only with a cycle more to spare. `BX`, `BLX` and `POP {pc}` end
-a block. It leaves the address in `dbt::Results`, and
+one runs only with a cycle more to spare. `BX`, `BLX` and `POP {pc}`, or
+an `LDM` of PC, end a block. It leaves the address in `dbt::Results`, and
 the CPU goes on through `branch_exchange`, so that an exception's return
 and an even address are the interpreter's. A block on the M0+ and M33
 may be of one instruction.

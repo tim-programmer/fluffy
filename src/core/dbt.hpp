@@ -21,7 +21,7 @@ enum class Kind {
   Store,  // The same, storing `lhs`.
   Move,
   Add,
-  Sub,
+  Sub,  // With no `lhs`, from `imm`.
   And,
   Or,
   Xor,
@@ -32,7 +32,13 @@ enum class Kind {
   AndNot,    // `lhs` and the complement of `rhs`.
   XorShift,  // `rhs` shifted by `imm` (type, and amount << 8), then combined with `lhs`.
   AddShift,
+  AndShift,
+  OrShift,
+  AndNotShift,
+  SubShift,       // `lhs` minus that.
+  SubFromShift,   // That minus `lhs`.
   Shift,          // `rhs` shifted alone.
+  LeadingZeros,   // Of `lhs`.
   Multiply,       // `lhs` times `rhs` plus `acc`, with the kMultiply* options in `imm`.
   Float,          // Single precision, on the S registers named in `imm`.
   FloatConstant,  // `s` becomes `imm`.
@@ -72,7 +78,13 @@ inline constexpr std::uint8_t kM33OddTarget = 4;
 // How a block may be entered, where its first two instructions' cycles depend on that:
 // - EvenTarget: not at an odd halfword that a branch led to.
 // - NotAlone: from a branch, or at an even halfword after an instruction not issued alone.
-enum class M33Entry : std::uint8_t { Any, EvenTarget, NotAlone };
+// - Exactly: as `m33_from` says. Page::entered() finds such a block for an entry that the one
+//   made first is not for.
+enum class M33Entry : std::uint8_t { Any, EvenTarget, NotAlone, Exactly };
+// What of that makes a difference to the next instruction.
+constexpr std::uint8_t m33_entry_state(std::uint8_t before) {
+  return (before & kM33Alone) != 0 ? before : before & kM33OddTarget;
+}
 
 enum class Flags { Keep, NZ, NZC, NZCV };
 constexpr std::uint8_t kNone = 0xff;
@@ -327,6 +339,13 @@ struct Block {
   std::uint8_t m33_state = 0;
   std::uint16_t m33_late = 0;
   M33Entry m33_entry = M33Entry::Any;
+  std::uint8_t m33_from = 0;
+  // Its first instruction issues with the one before, which must have nothing pending.
+  bool m33_joins = false;
+  // It has a DSB, DMB or ISB, before which an interrupt is taken up to 3 cycles early.
+  bool barrier = false;
+  // The blocks for its other entries, by state, each as in Page::entries_.
+  mutable std::array<std::uint8_t, 4> others{};
   // Cortex-M33: it changes SP, and the lowest that it goes, from where it is at entry.
   bool moves_sp = false;
   std::int32_t sp_lowest = 0;
@@ -469,8 +488,19 @@ class Page {
   [[gnu::always_inline]] const Block* lookup(const Ops& ops, unsigned index) {
     const auto state = entries_[index];
     if (state >= kFirstBlock) return blocks_[state - kFirstBlock].get();
-    if (state < kCold && ++entries_[index] == kCold) return compile(ops, index);
+    if (state < kCold && ++entries_[index] == kCold) return compile(ops, index, entries_[index]);
     return nullptr;
+  }
+  // On the Cortex-M33, the block to run in place of one that lookup() found, after an
+  // instruction that left `before`. Null if it is still to be made, or cannot be.
+  [[gnu::always_inline]] const Block* entered(const Ops& ops, const Block& block,
+                                              std::uint8_t before) {
+    if (block.m33_entry == M33Entry::Any) return &block;
+    const std::uint8_t state = m33_entry_state(before);
+    const std::uint8_t fresh = (block.index & 1) != 0 ? kM33OddTarget : std::uint8_t{0};
+    if (block.m33_entry == M33Entry::EvenTarget ? state != kM33OddTarget : state == fresh)
+      return &block;
+    return other(ops, block, state);
   }
 #ifdef FLUFFY_DBT_PROFILE
   bool failed(unsigned index) const { return entries_[index] == kCold; }
@@ -498,7 +528,12 @@ class Page {
   // Count visits, then remember either a failed translation or a block index.
   static constexpr unsigned kCold = 8;
   static constexpr unsigned kFirstBlock = kCold + 1;
-  const Block* compile(const Ops& ops, unsigned index);
+  // Fills in `entry`, one of entries_ or of a block's `others`. `exact` is for a block that is
+  // entered in exactly that state.
+  static constexpr std::uint8_t kAnyState = 0xff;
+  const Block* compile(const Ops& ops, unsigned index, std::uint8_t& entry,
+                       std::uint8_t exact = kAnyState);
+  const Block* other(const Ops& ops, const Block& block, std::uint8_t state);
   std::array<std::uint8_t, DirectWindow::kPageSize / 2> entries_{};
   std::bitset<DirectWindow::kPageSize / 2> splits_;  // Where no block goes on: split().
   bool floats_ = false;

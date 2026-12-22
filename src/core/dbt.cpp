@@ -81,22 +81,62 @@ std::optional<Single> single(const Op& op) {
   return s;
 }
 
-// A load or store of several registers with its base, 16-bit forms only.
+// A load or store of several registers, in the order of their words.
 struct Several {
-  std::uint32_t list;
+  std::array<std::uint8_t, 9> registers;
+  unsigned words;
   std::uint8_t base;
-  bool store, down;
+  bool store;
+  std::uint32_t offset;  // Of the first word, from the base.
+  std::uint32_t change;  // To the base.
 };
 std::optional<Several> several(const Op& op) {
+  const auto listed = [](std::uint32_t list, std::uint8_t base, bool store, bool down,
+                         bool changes) -> std::optional<Several> {
+    Several s{{}, 0, base, store, 0, 0};
+    const std::uint32_t size = 4 * static_cast<std::uint32_t>(std::popcount(list));
+    if (size == 0 || size > 4 * s.registers.size()) return {};
+    for (; list != 0; list &= list - 1)
+      s.registers[s.words++] = static_cast<std::uint8_t>(std::countr_zero(list));
+    if (down) s.offset = 0U - size;
+    if (changes) s.change = down ? 0U - size : size;
+    return s;
+  };
+  const auto general = [](unsigned r) { return r < 13 || r == 14; };
   switch (op.kind) {
     case OpKind::Push:
-      return Several{op.imm, 13, true, true};
+      return listed(op.imm, 13, true, true, true);
     case OpKind::Pop:
     case OpKind::PopPc:
-      return Several{op.imm, 13, false, false};
+      return listed(op.imm, 13, false, false, true);
     case OpKind::Stm:
+      return listed(op.imm, op.b, true, false, true);
     case OpKind::Ldm:
-      return Several{op.imm, op.b, op.kind == OpKind::Stm, false};
+      return listed(op.imm, op.b, false, false, (op.imm >> op.b & 1) == 0);
+    case OpKind::StmW:
+    case OpKind::LdmW: {
+      const bool store = op.kind == OpKind::StmW, changes = (op.c & kWriteback) != 0;
+      if ((op.imm >> 13 & 1) != 0 || (store && (op.imm >> 15) != 0) || op.b == 15 ||
+          (changes && (op.imm >> op.b & 1) != 0))
+        return {};
+      return listed(op.imm, op.b, store, (op.c & kDecrement) != 0, changes);
+    }
+    case OpKind::StoreDual:
+    case OpKind::LoadDual: {
+      const auto second = static_cast<std::uint8_t>(op.imm >> 16);
+      const std::uint32_t distance = op.imm & 0xFFFF;
+      const std::uint32_t offset = (op.c & kAdd) != 0 ? distance : 0U - distance;
+      const bool changes = (op.c & kWriteback) != 0;
+      if (op.b == 15 || !general(op.a) || !general(second) ||
+          (changes && (op.a == op.b || second == op.b)))
+        return {};
+      return Several{{op.a, second},
+                     2,
+                     op.b,
+                     op.kind == OpKind::StoreDual,
+                     (op.c & kIndex) != 0 ? offset : 0,
+                     changes ? offset : 0};
+    }
     default:
       return {};
   }
@@ -305,7 +345,87 @@ std::optional<Floating> floating(const Op& op, bool m33) {
   }
 }
 
-constexpr bool is_several(OpKind kind) { return kind >= OpKind::Push && kind <= OpKind::Ldm; }
+// Data processing with a shifted register, but for MVN and ORN of one that is shifted.
+std::optional<Operation> lower_shifted(const Op& op) {
+  using K = OpKind;
+  const auto a = op.a, b = op.b;
+  const auto m = static_cast<std::uint8_t>(op.imm & 15);
+  const std::uint32_t type = op.imm >> 8 & 255, amount = op.imm >> 16;
+  const bool sets = (op.c & kS) != 0;
+  const Flags logical = sets ? Flags::NZ : Flags::Keep;
+  const Flags sum = sets ? Flags::NZCV : Flags::Keep;
+  if (type == 0 && amount == 0) {
+    switch (op.kind) {
+      case K::AndShift:
+        return Operation{Kind::And, logical, a, b, m, 0};
+      case K::BicShift:
+        return Operation{Kind::AndNot, logical, a, b, m, 0};
+      case K::OrrShift:
+        return Operation{Kind::Or, logical, a, b, m, 0};
+      case K::EorShift:
+        return Operation{Kind::Xor, logical, a, b, m, 0};
+      case K::AddShift:
+        return Operation{Kind::Add, sum, a, b, m, 0};
+      case K::AdcShift:
+        return Operation{Kind::AddCarry, sum, a, b, m, 0};
+      case K::SbcShift:
+        return Operation{Kind::SubCarry, sum, a, b, m, 0};
+      case K::SubShift:
+        return Operation{Kind::Sub, sum, a, b, m, 0};
+      case K::RsbShift:
+        return Operation{Kind::Sub, sum, a, m, b, 0};
+      case K::MovShift:
+        return Operation{Kind::Move, logical, a, kNone, m, 0};
+      case K::MvnShift:
+        return Operation{Kind::Xor, logical, a, m, kNone, ~0U};
+      case K::TstShift:
+        return Operation{Kind::And, Flags::NZ, kNone, b, m, 0};
+      case K::TeqShift:
+        return Operation{Kind::Xor, Flags::NZ, kNone, b, m, 0};
+      case K::CmnShift:
+        return Operation{Kind::Add, Flags::NZCV, kNone, b, m, 0};
+      case K::CmpShift:
+        return Operation{Kind::Sub, Flags::NZCV, kNone, b, m, 0};
+      default:
+        return {};
+    }
+  }
+  if (type > 3 || amount == 0 || amount >= 32) return {};
+  const std::uint32_t shift = type | amount << 8;
+  switch (op.kind) {
+    case K::MovShift:
+      return Operation{Kind::Shift, sets ? Flags::NZC : Flags::Keep, a, kNone, m, shift};
+    case K::AddShift:
+      return Operation{Kind::AddShift, sum, a, b, m, shift};
+    case K::SubShift:
+      return Operation{Kind::SubShift, sum, a, b, m, shift};
+    case K::RsbShift:
+      return Operation{Kind::SubFromShift, sum, a, b, m, shift};
+    case K::CmnShift:
+      return Operation{Kind::AddShift, Flags::NZCV, kNone, b, m, shift};
+    case K::CmpShift:
+      return Operation{Kind::SubShift, Flags::NZCV, kNone, b, m, shift};
+    case K::AndShift:
+    case K::BicShift:
+    case K::OrrShift:
+    case K::EorShift:
+      return Operation{op.kind == K::AndShift   ? Kind::AndShift
+                       : op.kind == K::BicShift ? Kind::AndNotShift
+                       : op.kind == K::OrrShift ? Kind::OrShift
+                                                : Kind::XorShift,
+                       sets ? Flags::NZC : Flags::Keep,
+                       a,
+                       b,
+                       m,
+                       shift};
+    case K::TstShift:
+      return Operation{Kind::AndShift, Flags::NZC, kNone, b, m, shift};
+    case K::TeqShift:
+      return Operation{Kind::XorShift, Flags::NZC, kNone, b, m, shift};
+    default:
+      return {};
+  }
+}
 
 // Only register operations with a fixed one-cycle cost. SP and PC have
 // special read/write semantics and never become native register offsets.
@@ -369,10 +489,43 @@ std::optional<Operation> lower(const Op& op) {
       return Operation{sign ? Kind::ExtractSigned : Kind::Extract, Flags::Keep, a, c, kNone,
                        width << 8};
     }
+    case K::AndShift:
+    case K::BicShift:
+    case K::OrrShift:
     case K::EorShift:
-      if ((c & kS) || (imm >> 8 & 255) > 3 || (imm >> 16) >= 32) return {};
-      return Operation{Kind::XorShift, Flags::Keep, a, b, static_cast<std::uint8_t>(imm & 15),
-                       imm >> 8};
+    case K::AddShift:
+    case K::AdcShift:
+    case K::SbcShift:
+    case K::SubShift:
+    case K::RsbShift:
+    case K::MovShift:
+    case K::MvnShift:
+    case K::TstShift:
+    case K::TeqShift:
+    case K::CmnShift:
+    case K::CmpShift:
+      return lower_shifted(op);
+    case K::Movw:
+      return Operation{Kind::Move, Flags::Keep, a, kNone, kNone, imm};
+    case K::RsbImm:
+      return Operation{Kind::Sub, (c & kS) ? Flags::NZCV : Flags::Keep, a, kNone, b, imm};
+    case K::AddWide:
+    case K::SubWide:
+      if (b == 15) return {};
+      return Operation{
+          op.kind == K::AddWide ? Kind::Add : Kind::Sub, Flags::Keep, a, b, kNone, imm};
+    case K::Clz:
+      return Operation{Kind::LeadingZeros, Flags::Keep, a, c, kNone, 0};
+    case K::Extend: {
+      const auto kind = static_cast<ExtendKind>(imm & 255);
+      const bool sign = kind == ExtendKind::Sxth || kind == ExtendKind::Sxtb;
+      const bool half = kind == ExtendKind::Sxth || kind == ExtendKind::Uxth;
+      const std::uint32_t width = half ? 16 : 8, from = (imm >> 8) * 8;
+      if (b != 15 || kind == ExtendKind::Sxtb16 || kind == ExtendKind::Uxtb16 || from + width > 32)
+        return {};
+      return Operation{
+          sign ? Kind::ExtractSigned : Kind::Extract, Flags::Keep, a, c, kNone, from | width << 8};
+    }
     case K::LslImm:
     case K::LsrImm:
     case K::AsrImm:
@@ -388,20 +541,16 @@ std::optional<Operation> lower(const Op& op) {
     case K::BicImm:
     case K::OrrImm:
     case K::EorImm:
+    case K::MvnImm:
     case K::MovImmW: {
       // A modified immediate can set C, which stays in the interpreter.
       if ((c & kS) && (c & kCarry)) return {};
       const auto flags = (c & kS) ? Flags::NZ : Flags::Keep;
-      if (op.kind == K::MovImmW) return Operation{Kind::Move, flags, a, kNone, kNone, imm};
+      if (op.kind == K::MovImmW || op.kind == K::MvnImm)
+        return Operation{Kind::Move, flags, a, kNone, kNone, op.kind == K::MvnImm ? ~imm : imm};
       return Operation{op.kind == K::OrrImm ? Kind::Or : op.kind == K::EorImm ? Kind::Xor : Kind::And,
                        flags, a, b, kNone, op.kind == K::BicImm ? ~imm : imm};
     }
-    case K::AddShift:
-    case K::MovShift:
-      if ((c & kS) || (imm >> 8 & 255) > 3 || (imm >> 16) >= 32) return {};
-      return Operation{op.kind == K::AddShift ? Kind::AddShift : Kind::Shift, Flags::Keep, a,
-                       op.kind == K::AddShift ? b : kNone, static_cast<std::uint8_t>(imm & 15),
-                       imm >> 8};
     case K::MulW:
       return Operation{Kind::Multiply, Flags::Keep, a, b, c, 0};
     case K::Mla:
@@ -426,9 +575,11 @@ std::optional<Operation> lower(const Op& op) {
       return Operation{
           op.kind == K::Sbfx ? Kind::ExtractSigned : Kind::Extract, Flags::Keep, a, b, kNone, imm};
     case K::BCond:
+    case K::BCondW:
       if (a >= 14) return {};
       return Operation{Kind::Branch, Flags::Keep, kNone, kNone, kNone, a};
     case K::B:
+    case K::BW:
       return Operation{Kind::Jump, Flags::Keep, kNone, kNone, kNone, 0};
     default:
       return {};
@@ -447,6 +598,10 @@ bool conditional(Kind kind) {
     case Kind::Xor:
     case Kind::XorShift:
     case Kind::AddShift:
+    case Kind::AndShift:
+    case Kind::OrShift:
+    case Kind::AndNotShift:
+    case Kind::SubFromShift:
     case Kind::Shift:
     case Kind::Extract:
     case Kind::ExtractSigned:
@@ -511,7 +666,15 @@ void Page::clear() {
   floats_ = false;
 }
 
-const Block* Page::compile(const Ops& ops, unsigned index) {
+const Block* Page::other(const Ops& ops, const Block& block, std::uint8_t state) {
+  std::uint8_t& entry = block.others[state == kM33OddTarget ? 3U : state / 2U + (state & 1U)];
+  if (entry >= kFirstBlock) return blocks_[entry - kFirstBlock].get();
+  if (entry < kCold && ++entry == kCold) return compile(ops, block.index, entry, state);
+  return nullptr;
+}
+
+const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
+                           std::uint8_t exact) {
   if (!budget_ || blocks_.size() >= 256 - kFirstBlock) {
     FLUFFY_DBT_COUNT(no_budget);
     return nullptr;
@@ -524,6 +687,10 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
   Block block;
   block.index = static_cast<std::uint16_t>(index);
   block.address = address_ + index * 2;
+  if (exact != kAnyState) {
+    block.m33_entry = M33Entry::Exactly;
+    block.m33_from = block.m33_state = exact;
+  }
   // What each register holds, in terms of the registers at entry, so that an address made
   // in the block can still be checked before it: `reg` plus `add`, or with no `reg` a
   // constant.
@@ -568,12 +735,16 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     if (core_ == Core::M0Plus && is_wide_kind(op) && op.kind != OpKind::Bl) break;
     const std::uint8_t traits = m33::kTraits[static_cast<unsigned>(op.kind)];
     const bool nop = m33 && op.kind == OpKind::Nop && op.imm == 0;
+    const bool barrier = m33 && op.kind == OpKind::Barrier;
     if (m33) {
       if (op.kind == OpKind::Udf) break;
       // Its cycles depend on how the instruction before issued. As the first, it is timed for
       // one that a branch leads to, or that follows one not issued alone. As the second, for a
       // first that is not a branch's target at an odd halfword.
-      if ((traits & (m33::kBranch | m33::kCond)) != 0 || nop || op.kind == OpKind::It) {
+      const bool pairs = nop || op.kind == OpKind::BCond || op.kind == OpKind::It;
+      if (block.m33_entry == M33Entry::Exactly) {
+        if (block.count == 0) block.m33_joins = pairs && (exact & kM33Alone) != 0;
+      } else if (pairs || op.kind == OpKind::B) {
         if (block.count == 0) {
           block.m33_entry = M33Entry::NotAlone;
           block.m33_state = (index & 1) != 0 ? kM33OddTarget : std::uint8_t{0};
@@ -603,8 +774,17 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       block.indirect = true;
       // As the Cortex-M4's branches to an address in a register, it refills.
       block.taken_extra = m4 ? 2 : 1;
-    } else if (nop) {
-      // Nothing, but it can take a cycle.
+    } else if (nop || barrier) {
+      // Nothing, but it can take a cycle, or two.
+      block.barrier = block.barrier || barrier;
+    } else if (op.kind == OpKind::Movt && valid(op.a)) {
+      if (const Value low = values[op.a]; low.reg == kNone) {
+        item = Operation{Kind::Move, Flags::Keep, op.a,
+                         kNone,      kNone,       (low.add & 0xFFFF) | op.imm << 16};
+      } else {
+        ir[size++] = {Kind::And, Flags::Keep, op.a, op.a, kNone, 0xFFFF};
+        item = Operation{Kind::Or, Flags::Keep, op.a, op.a, kNone, op.imm << 16};
+      }
     } else if (op.kind == OpKind::AdjustSp) {
       item = Operation{Kind::Add, Flags::Keep, 13, 13, kNone, op.imm};
     } else if (op.kind == OpKind::AddSpImm && valid(op.a)) {
@@ -621,13 +801,16 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     } else {
       item = lower(op);
       // MOV and ADD of high registers may read SP.
-      const bool reads_sp =
-          op.kind == OpKind::MovHigh || op.kind == OpKind::AddHigh || op.kind == OpKind::AddShift;
+      const bool reads_sp = op.kind == OpKind::MovHigh || op.kind == OpKind::AddHigh ||
+                            op.kind == OpKind::AddShift || op.kind == OpKind::AddImmW ||
+                            op.kind == OpKind::SubImmW || op.kind == OpKind::AddWide ||
+                            op.kind == OpKind::SubWide;
       const auto readable = [&](unsigned r) { return valid(r) || (reads_sp && r == 13); };
       if (item && (!valid(item->dst) || !readable(item->lhs) || !readable(item->rhs) ||
                    !valid(item->acc)))
         break;
     }
+    const auto many = several(op);
     if (auto f = m4 || m33 ? floating(op, m33) : std::nullopt) {
       if (block.cycles > 200) break;  // An FpState counts to 255.
       // A block must be undone if a result is doubtful, so what can give one follows no store.
@@ -852,7 +1035,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       }
       block.m33_state &= static_cast<std::uint8_t>(~kM33Alone);
       paired = true;
-    } else if (item || nop) {
+    } else if (item || nop || barrier) {
       if (item) {
         ir[size++] = *item;
         follow(*item);
@@ -866,7 +1049,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
         if (before == Before::Store ||
             (before == Before::Load && (m33::reads(op) & m33::bit(loaded)) == 0))
           --block.cycles;
-        if (op.kind == OpKind::Mul) ++block.cycles;
+        if (op.kind == OpKind::Mul || barrier) ++block.cycles;
       }
       ++block.cycles;
       before = Before::Other;
@@ -884,25 +1067,25 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       block.last_accesses = true;
       block.last_loaded = op.a;
       block.literals = true;
-    } else if (const auto many = several(op)) {
+    } else if (many) {
       if (block.words == Block::kAccesses) break;
       if (many->store) block.stores = true;
       const Value origin = values[many->base];
       if (origin.reg == kUnknown) break;
       auto& access = block.accesses[block.words];
-      const auto words = static_cast<unsigned>(std::popcount(many->list));
+      const unsigned words = many->words;
       access = {};
       access.word.base = origin.reg;
-      access.word.offset = origin.add + (many->down ? 0U - words * 4 : 0U);
+      access.word.offset = origin.add + many->offset;
       access.size = 4;
       access.count = static_cast<std::uint8_t>(words);
       access.loaded = kNone;
       access.store = many->store;
       access.at = static_cast<std::uint8_t>(block.bytes / 2);
-      const bool returns = (many->list >> 15) != 0;
-      unsigned word = 0;
-      for (std::uint32_t list = many->list; list != 0; list &= list - 1, ++word) {
-        const auto r = static_cast<std::uint8_t>(std::countr_zero(list));
+      const std::uint8_t last = many->registers[words - 1];
+      const bool returns = !many->store && last == 15;
+      for (unsigned word = 0; word < words; ++word) {
+        const std::uint8_t r = many->registers[word];
         const std::uint32_t slot = block.words | 4U << 8 | word << kWordShift;
         if (many->store) {
           ir[size++] = {Kind::Store, Flags::Keep, kNone, r, kNone, slot};
@@ -913,9 +1096,8 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
           values[r].reg = kUnknown;
         }
       }
-      if (many->store || (many->list >> many->base & 1) == 0) {
-        ir[size++] = {Kind::Add, Flags::Keep, many->base, many->base, kNone,
-                      many->down ? 0U - words * 4 : words * 4};
+      if (many->change != 0) {
+        ir[size++] = {Kind::Add, Flags::Keep, many->base, many->base, kNone, many->change};
         follow(ir[size - 1]);
       }
       if (returns) {
@@ -932,7 +1114,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       access.phase = static_cast<std::uint8_t>(block.cycles + 1);
       block.cycles += 1 + words;
       before = !m33 || returns ? Before::Other : many->store ? Before::Store : Before::Load;
-      loaded = many->store ? kNone : 31U - static_cast<unsigned>(std::countl_zero(many->list));
+      loaded = many->store ? kNone : last;
       block.last_accesses = before != Before::Other;
       block.last_loaded = static_cast<std::uint8_t>(loaded);
       ++block.words;
@@ -990,7 +1172,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     block.earlier_cycles = block.last_cycles;
     block.last_cycles = static_cast<std::uint8_t>(block.cycles - start);
     // The interpreter counts one before its words, for the branch or IT that follows.
-    block.last_words = is_several(op.kind) ? static_cast<std::uint8_t>(block.last_cycles - 1)
+    block.last_words = many ? static_cast<std::uint8_t>(block.last_cycles - 1)
                        : op.kind == OpKind::VLdr || op.kind == OpKind::VStr ? op.c
                        : op.kind == OpKind::VLdm || op.kind == OpKind::VStm
                            ? static_cast<std::uint8_t>(op.imm)
@@ -999,7 +1181,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     block.last_offset = block.bytes;
     block.bytes += is_wide_kind(op) ? 4U : 2U;
     block.last = op.kind;
-    block.restartable = op.kind == OpKind::Pop || op.kind == OpKind::Ldm;
+    block.restartable = op.kind == OpKind::Pop || op.kind == OpKind::Ldm || op.kind == OpKind::LdmW;
     block.last_it = 0;
     if (m33 && !paired) {
       // As Cpu::m33_after, for one that does not branch.
@@ -1018,6 +1200,10 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       // From the instruction after it. Armv6-M takes a cycle more over it than over B.
       block.displacement = op.imm;
       if (core_ == Core::M0Plus) block.taken_extra = 2;
+      break;
+    }
+    if (op.kind == OpKind::BW || op.kind == OpKind::BCondW) {
+      block.displacement = op.imm;
       break;
     }
     if (op.kind == OpKind::BCond || op.kind == OpKind::B || op.kind == OpKind::Cbz) {
@@ -1041,8 +1227,9 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
                                        access.at * 2U == block.last_offset);
   }
 #ifdef FLUFFY_DBT_PROFILE
-  block.natural = block.indirect ||
-      block.last == OpKind::BCond || block.last == OpKind::B || block.last == OpKind::Cbz;
+  block.natural = block.indirect || block.last == OpKind::BCond || block.last == OpKind::B ||
+                  block.last == OpKind::Cbz || block.last == OpKind::BCondW ||
+                  block.last == OpKind::BW;
   if (!block.natural && block.count < kLimit && index + block.bytes / 2 < ops.size())
     block.stop = ops[index + block.bytes / 2].kind;
 #endif
@@ -1061,7 +1248,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
   if (origin_.dispatch != nullptr) enter(result, origin_, memory_);
   floats_ = floats_ || block.fp;
   --budget_;
-  entries_[index] = static_cast<std::uint8_t>(kFirstBlock + blocks_.size() - 1);
+  entry = static_cast<std::uint8_t>(kFirstBlock + blocks_.size() - 1);
   return &result;
 }
 
@@ -1150,13 +1337,16 @@ void Page::connect(const Ops& ops, Block& block, bool taken, const Block& to) {
     // Nothing carries over from one instruction to the next.
   } else if (core_ == Core::M33) {
     // As Cpu::m33_before for the second block's first instruction.
-    if (taken) {
-      const bool odd = (to.index & 1) != 0;
-      if (odd && to.m33_entry == M33Entry::EvenTarget) return;
-      if (odd && is_wide_kind(first)) delta = 1;
-    } else if (to.m33_entry == M33Entry::NotAlone &&
-               (block.m33_state != 0 || (to.index & 1) != 0)) {
+    const bool odd = (to.index & 1) != 0;
+    const std::uint8_t fresh = odd ? kM33OddTarget : std::uint8_t{0};
+    const std::uint8_t state = taken ? fresh : m33_entry_state(block.m33_state);
+    if ((to.m33_entry == M33Entry::EvenTarget && state == kM33OddTarget) ||
+        (to.m33_entry == M33Entry::NotAlone && state != fresh) ||
+        (to.m33_entry == M33Entry::Exactly && state != to.m33_from) ||
+        (to.m33_joins && (block.last_accesses || block.m33_late != 0)))
       return;
+    if (taken) {
+      if (odd && is_wide_kind(first)) delta = 1;
     } else if (block.last_accesses) {
       const auto kind = m4::kind_of(first);
       if ((block.m33_late & m33::reads(first)) != 0) return;

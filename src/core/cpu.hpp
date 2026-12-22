@@ -345,15 +345,16 @@ class Cpu final : public Master {
 
   struct CodePage;
 #ifdef FLUFFY_DBT
-  // `Guarded` with the MPU on.
+  // `Guarded` with the MPU on. `start` and `pending` are the time and m4_pending_ before
+  // m4_before or m33_before.
   template <dbt::Core C, bool Guarded>
-  bool run_native(const dbt::Block& block, Cycle start);
+  bool run_native(const dbt::Block& block, Cycle start, std::uint8_t pending);
   template <dbt::Core C, bool Guarded>
-  bool run_blocks(const Op& op, bool hooked, Cycle start);
+  bool run_blocks(const Op& op, bool hooked, Cycle start, std::uint8_t pending);
   template <dbt::Core C>
-  bool run_guarded(const Op& op, bool hooked, Cycle start);
+  bool run_guarded(const Op& op, bool hooked, Cycle start, std::uint8_t pending);
   template <dbt::Core C>
-  bool run_translated(const Op& op, bool hooked, Cycle start);
+  bool run_translated(const Op& op, bool hooked, Cycle start, std::uint8_t pending);
   bool turn_page();
 #endif
 

@@ -347,8 +347,7 @@ class Writer {
     if (op.kind == Kind::Multiply || op.kind == Kind::ShiftBy || op.kind == Kind::MultiplyHigh ||
         op.kind == Kind::Divide || op.cond != kNone)
       return false;
-    if (op.kind == Kind::XorShift || op.kind == Kind::AddShift || op.kind == Kind::Shift ||
-        op.kind == Kind::AndNot)
+    if ((op.kind >= Kind::XorShift && op.kind <= Kind::Shift) || op.kind == Kind::AndNot)
       return op.rhs == r && op.lhs != r;
     if (op.lhs == r && op.rhs == r) return false;
     if (op.kind == Kind::SetLess || op.kind == Kind::SetBelow || op.kind == Kind::BranchCompare)
@@ -431,6 +430,9 @@ class Writer {
     if (cond & 1) put({0x83, 0xf0, 0x01});  // xor eax,1
   }
 
+  static bool shifter_carry(Kind kind) {
+    return kind == Kind::XorShift || (kind >= Kind::AndShift && kind <= Kind::AndNotShift);
+  }
   // `nz`, `c` and `v` say which of its flags a later reader needs.
   void operation(const Operation& op, bool nz, bool c, bool v, std::span<const Operation> rest) {
     const auto offset = [](unsigned r) { return static_cast<std::uint8_t>(r * 4); };
@@ -467,7 +469,10 @@ class Writer {
         operand(reg, op.lhs);
         return;
       }
-      if (op.lhs == kNone) {
+      if (op.lhs == kNone && op.rhs != kNone && op.imm != 0) {
+        put({0xb8});  // mov eax,imm32
+        immediate(op.imm);
+      } else if (op.lhs == kNone) {
         put({0x31, 0xc0});  // xor eax,eax
       } else {
         load(op.lhs);
@@ -571,13 +576,51 @@ class Writer {
         break;
       case Kind::XorShift:
       case Kind::AddShift:
+      case Kind::AndShift:
+      case Kind::OrShift:
+      case Kind::AndNotShift:
+      case Kind::SubShift:
+      case Kind::SubFromShift:
       case Kind::Shift: {
         load(op.rhs);
         constexpr std::uint8_t shifts[]{0xe0, 0xe8, 0xf8, 0xc8};  // shl, shr, sar, ror
         put({0xc1, shifts[op.imm & 3], static_cast<std::uint8_t>(op.imm >> 8)});
-        if (op.kind != Kind::Shift) operand(op.kind == Kind::XorShift ? 0x33 : 0x03, op.lhs);
+        // A logical operation's C is the last bit shifted out.
+        if (c && shifter_carry(op.kind)) put({0x0f, 0x92, 0x46, 8});  // setc [rsi+8]
+        switch (op.kind) {
+          case Kind::XorShift:
+            operand(0x33, op.lhs);
+            break;
+          case Kind::AddShift:
+            operand(0x03, op.lhs);
+            break;
+          case Kind::OrShift:
+            operand(0x0b, op.lhs);
+            break;
+          case Kind::AndNotShift:
+            put({0xf7, 0xd0});  // not eax
+            [[fallthrough]];
+          case Kind::AndShift:
+            operand(0x23, op.lhs);
+            break;
+          case Kind::SubShift:
+            put({0x89, 0xc1});  // mov ecx,eax
+            operand(0x8b, op.lhs);
+            put({0x29, 0xc8});  // sub eax,ecx
+            break;
+          case Kind::SubFromShift:
+            operand(0x2b, op.lhs);
+            break;
+          default:
+            break;
+        }
         break;
       }
+      case Kind::LeadingZeros:
+        load(op.lhs);
+        // mov ecx,63; bsr eax,eax; cmovz eax,ecx; xor eax,31
+        put({0xb9, 63, 0, 0, 0, 0x0f, 0xbd, 0xc0, 0x0f, 0x44, 0xc1, 0x83, 0xf0, 0x1f});
+        break;
       case Kind::Multiply: {
         second();
         load(op.lhs);
@@ -803,7 +846,10 @@ class Writer {
     result(op, rest);
     // ARM subtraction records no borrow, and a shift its last bit out as
     // the host does. MOV and SETcc preserve EFLAGS.
-    if (c) put({0x0f, static_cast<std::uint8_t>(op.kind == Kind::Sub || op.kind == Kind::SubCarry ? 0x93 : 0x92), 0x46, 8});
+    const bool subtracts = op.kind == Kind::Sub || op.kind == Kind::SubCarry ||
+                           op.kind == Kind::SubShift || op.kind == Kind::SubFromShift;
+    if (c && !shifter_carry(op.kind))
+      put({0x0f, static_cast<std::uint8_t>(subtracts ? 0x93 : 0x92), 0x46, 8});
     if (v) put({0x0f, 0x90, 0x46, 9});  // seto [rsi+9]
     if (nz) {
       // One store of the result in both halves, after EFLAGS has been read.

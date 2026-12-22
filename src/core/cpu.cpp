@@ -2203,7 +2203,8 @@ void Cpu::m33_after_slow(const Op& op, Cycle start, Cycle issue, std::uint8_t pe
 // adjustment. Validate the entire block before changing any guest state.
 // `C` selects the pipeline state to keep: the Cortex-M4's, the Cortex-M33's or none.
 template <dbt::Core C, bool Guarded>
-[[gnu::always_inline]] inline bool Cpu::run_native(const dbt::Block& block, Cycle start) {
+[[gnu::always_inline]] inline bool Cpu::run_native(const dbt::Block& block, Cycle start,
+                                                   [[maybe_unused]] std::uint8_t pending) {
   constexpr bool M4 = C == dbt::Core::M4;
   constexpr bool M33 = C == dbt::Core::M33;
   static_assert(dbt::kM33Alone == kM33Alone && dbt::kM33Flags == kM33Flags &&
@@ -2240,12 +2241,11 @@ template <dbt::Core C, bool Guarded>
     }
   }
   if constexpr (M33) {
-    // m33_interrupt_before decides how a fresh PendSV interrupts. A block can be timed for
-    // only some ways to enter it.
-    const std::uint8_t fresh = (pc_ & 2) != 0 ? kM33OddTarget : 0;
+    // m33_interrupt_before decides how a fresh PendSV interrupts. An instruction that issues
+    // with the one before leaves what that one left for the next, which the block does not
+    // have: a late result, a load or store to overlap, or POP's target to check.
     if ((next_interrupt_ == m33_pendsv_at_ && next_interrupt_ != kNever) ||
-        (block.m33_entry == dbt::M33Entry::EvenTarget && (m33_before_ & kM33OddTarget) != 0) ||
-        (block.m33_entry == dbt::M33Entry::NotAlone && m33_before_ != fresh))
+        (block.m33_joins && (pending != 0 || m33_late_at_ == t_)))
       return false;
     // The interpreter finds which instruction takes SP below its limit, and if that matters.
     if (block.moves_sp && regs_[kSp] + static_cast<std::uint32_t>(block.sp_lowest) <
@@ -2273,7 +2273,8 @@ template <dbt::Core C, bool Guarded>
   const Cycle needed = block.cycles + block.taken_extra +
                        (block.last == OpKind::Bl ? (block.last_cycles == 0 ? 2U : 1U)
                         : block.restartable || (M33 && block.last_cycles == 0) ? 1U
-                                                                               : 0U);
+                                                                               : 0U) +
+                       (block.barrier ? 2U : 0U);
   if (t_ >= deadline || deadline - t_ < needed) {
     FLUFFY_DBT_COUNT(rejected_deadline);
     return false;
@@ -2561,7 +2562,7 @@ template <dbt::Core C, bool Guarded>
       branch_exchange(flags.target);
       if constexpr (M33) {
         // As m33_after and transfer() leave them.
-        const bool pops = last->last == OpKind::PopPc;
+        const bool pops = last->last == OpKind::PopPc || last->last == OpKind::LdmW;
         if (exception && (pops || phase_ != Phase::Running)) m4_pending_ = 0;
         m33_before_ = pops                                         ? last->m33_state
                       : phase_ == Phase::Running && (pc_ & 2) != 0 ? kM33OddTarget
@@ -2590,11 +2591,15 @@ template <dbt::Core C, bool Guarded>
 // Runs the translated block at `pc_`, if there is one and it may run, then those that follow
 // it on the page. False if the interpreter must run `op`, the instruction there.
 template <dbt::Core C, bool Guarded>
-[[gnu::always_inline]] inline bool Cpu::run_blocks(const Op& op, bool hooked, Cycle start) {
+[[gnu::always_inline]] inline bool Cpu::run_blocks(const Op& op, bool hooked, Cycle start,
+                                                   std::uint8_t pending) {
   if (page_ && page_->native && !hooked && !itstate_ && &op != &uncached_op_) {
     const unsigned index = (pc_ % DirectWindow::kPageSize) / 2;
     const auto* block = page_->native->lookup(page_->ops, index);
-    if (block && run_native<C, Guarded>(*block, start)) {
+    if constexpr (C == dbt::Core::M33) {
+      if (block) block = page_->native->entered(page_->ops, *block, m33_before_);
+    }
+    if (block && run_native<C, Guarded>(*block, start, pending)) {
       // Run the blocks that follow on this page without going round the
       // loop. These are its checks for a decoded instruction with the
       // MPU off: nothing native code runs can change the others.
@@ -2608,6 +2613,9 @@ template <dbt::Core C, bool Guarded>
         if (next.kind == OpKind::NotDecoded || next.kind >= OpKind::Breakpoint) break;
         if (t_ + kRecognitionDelay > next_interrupt_) break;
         block = page_->native->lookup(page_->ops, at / 2);
+        if constexpr (C == dbt::Core::M33) {
+          if (block) block = page_->native->entered(page_->ops, *block, m33_before_);
+        }
         if (!block) break;
 #ifndef FLUFFY_DBT_PROFILE  // Which counts every block.
         if (left != nullptr) left->native->link(page_->ops, *native_last_, native_taken_, *block);
@@ -2622,7 +2630,7 @@ template <dbt::Core C, bool Guarded>
         } else if constexpr (C == dbt::Core::M33) {
           m33_before(next);
         }
-        if (!run_native<C, Guarded>(*block, before)) {
+        if (!run_native<C, Guarded>(*block, before, waiting)) {
           // The loop will reach this instruction again, so undo what came before it.
           t_ = before;
           m4_pending_ = waiting;
@@ -2654,14 +2662,16 @@ template <dbt::Core C, bool Guarded>
 // On its own, so that what the MPU needs costs nothing with it off. Nothing native code does
 // can turn it on or off.
 template <dbt::Core C>
-[[gnu::noinline]] bool Cpu::run_guarded(const Op& op, bool hooked, Cycle start) {
-  return run_blocks<C, true>(op, hooked, start);
+[[gnu::noinline]] bool Cpu::run_guarded(const Op& op, bool hooked, Cycle start,
+                                        std::uint8_t pending) {
+  return run_blocks<C, true>(op, hooked, start, pending);
 }
 template <dbt::Core C>
-[[gnu::always_inline]] inline bool Cpu::run_translated(const Op& op, bool hooked, Cycle start) {
+[[gnu::always_inline]] inline bool Cpu::run_translated(const Op& op, bool hooked, Cycle start,
+                                                       std::uint8_t pending) {
   if (mpu_.enabled()) [[unlikely]]
-    return run_guarded<C>(op, hooked, start);
-  return run_blocks<C, false>(op, hooked, start);
+    return run_guarded<C>(op, hooked, start, pending);
+  return run_blocks<C, false>(op, hooked, start, pending);
 }
 #endif
 
@@ -2812,7 +2822,8 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
         // With the Security extension too: page_ is kept only while the state may run all
         // of the page, and a block's loads and stores are checked before it runs.
         if constexpr (!Careful && !M7) {
-          if (run_translated<M33 ? dbt::Core::M33 : dbt::Core::M4>(*op, hooked, start)) continue;
+          if (run_translated<M33 ? dbt::Core::M33 : dbt::Core::M4>(*op, hooked, start, pending))
+            continue;
         }
 #endif
         if (itstate_ != 0) [[unlikely]] {
@@ -2841,7 +2852,7 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
       } else {
 #ifdef FLUFFY_DBT
         if constexpr (!Careful) {
-          if (run_translated<dbt::Core::M0Plus>(*op, hooked, t_)) continue;
+          if (run_translated<dbt::Core::M0Plus>(*op, hooked, t_, 0)) continue;
         }
 #endif
         execute<false>(*op);

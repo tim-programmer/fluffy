@@ -887,20 +887,26 @@ class RandomProgram {
   // With `fpu`, much of it is single-precision arithmetic, some on values that generated code
   // leaves to the interpreter, in the handler too. With `loops` as well, main is short loops of
   // it, some with a call.
+  //
+  // With `wide`, much of it is 32-bit instructions, what reads their flags, and blocks that end
+  // where timing carries over to the next.
   struct Options {
     CoreType core = CoreType::CortexM0Plus;
     bool mpu = false, fpu = false, loops = false;
     bool trustzone = false;
     bool non_secure = false;  // Run in Non-secure state, by kSecureBoot.
+    bool wide = false;
+    [[nodiscard]] unsigned programs() const { return loops || wide ? 96 : 24; }
   };
   RandomProgram(unsigned seed, Addr ram, const Options& options)
       : random_(seed),
         ram_(ram),
         fpu_(options.fpu),
         loops_(options.loops),
+        wide_(options.wide),
         v7_(options.core != CoreType::CortexM0Plus),
         v8_(options.core == CoreType::CortexM33) {
-    const auto [core, mpu, fpu, loops, trustzone, non_secure] = options;
+    const auto [core, mpu, fpu, loops, trustzone, non_secure, much_wide] = options;
     const std::array<std::uint32_t, 2> start{ram + 0x2000, kCode | 1};
     std::memcpy(image.data(), start.data(), sizeof start);
     at_ = kCode;
@@ -911,13 +917,15 @@ class RandomProgram {
     for (unsigned n = 0; n < functions.size(); ++n) {
       while (at_ % 4) put(0xbf00);
       functions[n] = at_;
-      const bool frame = n % 2 == 0;
-      if (frame) put(0xb500 | (list() & 0x30));  // PUSH {..,lr}
+      const bool frame = n % 2 == 0, wide_frame = frame && v7_ && pick(2);
+      if (wide_frame) put(0xe92d);
+      if (frame) put((wide_frame ? 0x4100 : 0xb500) | (list() & 0x30));  // PUSH {..,lr}
       const std::uint32_t saved = halfword(at_ - 2) & 0xff;
       for (unsigned i = 0; i < 4 + pick(20); ++i) piece(nullptr);
       patched_[n] = at_;
       put(0x2000 | low() << 8 | pick(256));  // MOVS, which main changes.
-      put(frame ? 0xbd00 | saved : 0x4770);  // POP {..,pc} or BX lr
+      if (wide_frame) put(0xe8bd);
+      put(wide_frame ? 0x8100 | saved : frame ? 0xbd00 | saved : 0x4770);  // POP {..,pc} or BX lr
     }
     const unsigned handler = at_;
     const bool leaf = seed % 2 != 0;
@@ -1044,6 +1052,10 @@ class RandomProgram {
   // One 32-bit instruction, half of them with a result that the Cortex-M33 has late.
   void wide() {
     const unsigned d = low(), n = low(), m = low(), a = low();
+    if (pick(2)) {
+      wide_too(d, n, m);
+      return;
+    }
     switch (pick(10)) {
       case 0:
       case 1:  // MUL.W
@@ -1077,10 +1089,83 @@ class RandomProgram {
         break;
     }
   }
+  void wide_too(unsigned d, unsigned n, unsigned m) {
+    const unsigned shift = pick(3) ? pick(8) << 12 | pick(4) << 6 : 0, type = pick(4) << 4;
+    const unsigned sets = pick(2) << 4;
+    switch (pick(12)) {
+      case 0:
+      case 1:
+      case 2:
+      case 3: {  // Data processing with a shifted register, some of it MOV and MVN, or to compare.
+        constexpr std::array<unsigned, 10> kOperations{0, 1, 2, 3, 4, 8, 10, 11, 13, 14};
+        const unsigned operation = kOperations[pick(10)];
+        const bool moves = (operation == 2 || operation == 3) && pick(3) == 0;
+        const bool compares =
+            (operation == 0 || operation == 4 || operation == 8 || operation == 13) && pick(3) == 0;
+        put(0xea00 | operation << 5 | (compares ? 16 : sets) | (moves ? 15 : n));
+        put(shift | (compares ? 15 : d) << 8 | type | m);
+        break;
+      }
+      case 4:  // MOVT, by itself
+        put(0xf2c0 | pick(16));
+        put(pick(8) << 12 | d << 8 | pick(256));
+        break;
+      case 5:  // MOVW and MOVT
+        put(0xf240 | pick(16));
+        put(pick(8) << 12 | d << 8 | pick(256));
+        put(0xf2c0 | pick(16));
+        put(pick(8) << 12 | d << 8 | pick(256));
+        break;
+      case 6:  // RSB and MVN of a constant
+        put((pick(2) ? 0xf1c0 | n : 0xf06f) | sets);
+        put(pick(8) << 12 | d << 8 | (pick(4) ? pick(256) : 0));
+        break;
+      case 7:  // CLZ
+        put(0xfab0 | m);
+        put(0xf080 | d << 8 | m);
+        break;
+      case 8:  // SXTH, UXTH, SXTB and UXTB of a rotated register
+        put(0xfa0f | pick(2) << 4 | pick(2) << 6);
+        put(0xf080 | d << 8 | pick(4) << 4 | m);
+        break;
+      case 9:  // ADDW and SUBW, some of SP
+        put((pick(2) ? 0xf200 : 0xf2a0) | (pick(3) ? n : 13));
+        put(pick(8) << 12 | d << 8 | pick(256));
+        break;
+      case 10:  // ADD.W and SUB.W, the same
+        put((pick(2) ? 0xf100 : 0xf1a0) | sets | (pick(3) ? n : 13));
+        put(d << 8 | pick(256));
+        break;
+      default:  // LDRD or STRD, up or down, through r7
+        put(0xe9c7 | pick(2) << 4 | (pick(4) || in_it_ ? 0 : 0x20));
+        put(d << 12 | (d + 1 + pick(5)) % 6 << 8 | pick(64));
+        if (halfword(at_ - 4) & 0x20) {  // Back again, if it moved r7.
+          put(0xf1a7);
+          put(0x0700 | (halfword(at_ - 4) & 0xff) * 4 % 256);
+          if ((halfword(at_ - 6) & 0xff) * 4 >= 256) {
+            put(0xf5a7);
+            put(0x7780);
+          }
+        }
+        break;
+    }
+  }
+  // Of several registers, up or down, moving the base or not.
+  void wide_multiple() {
+    put(0x463e);                        // MOV r6,r7
+    put(0x3600 | (16 + pick(48)) * 4);  // ADDS r6,#n
+    const unsigned mode = pick(2) ? 0xe880 : 0xe900;
+    const bool loads = pick(2) != 0;
+    put(mode | pick(2) << 5 | (loads ? 16U : 0U) | 6);
+    unsigned registers = list() | list();
+    if (std::popcount(registers) < 2) registers = 0x15;
+    put(registers | (pick(3) ? 0 : 0x1000 | (loads ? 0 : 0x4000)));  // r12, and LR to store
+  }
   void it_block() {
     const unsigned length = 1 + pick(4);
     // Each after the first has that one's condition or the opposite. Then a 1.
     put(0xbf00 | pick(14) << 4 | pick(1U << (length - 1)) << (5 - length) | 1U << (4 - length));
+    in_it_ = true;
     for (unsigned i = 0; i < length; ++i) {
       if (pick(5) == 0) {
         wide();
@@ -1090,9 +1175,14 @@ class RandomProgram {
         simple();
       }
     }
+    in_it_ = false;
   }
   void memory() {
     const unsigned t = low();
+    if (v7_ && pick(5) == 0) {
+      wide_multiple();
+      return;
+    }
     switch (pick(8)) {
       case 0:
       case 1: put(0x6000 | pick(2) << 11 | pick(32) << 6 | 7 << 3 | t); break;
@@ -1395,7 +1485,100 @@ class RandomProgram {
     for (unsigned i = 0; i < pick(3); ++i) product();
     put(0xd100 | (((loop - (at_ + 4)) / 2) & 0xff));  // BNE
   }
+  void barrier() {  // DSB, DMB or ISB
+    put(0xf3bf);
+    put(0x8f4f + (pick(3) << 4));
+  }
+  // One that no block holds, so that one ends before it and another starts after.
+  void interpreted() {
+    const unsigned d = low(), m = low();
+    if (pick(2)) {
+      put(0xba00 | m << 3 | d);  // REV
+    } else {
+      put(0xfa90 | m);  // RBIT
+      put(0xf0a0 | d << 8 | m);
+    }
+  }
+  void wide_piece(const std::array<unsigned, 5>* functions) {
+    const auto branch = [&] {  // B<cond> over one.
+      put(0xd000 | pick(14) << 8);
+      simple();
+    };
+    switch (pick(10)) {
+      case 0:
+      case 1:
+      case 2:
+      case 3:
+        wide_too(low(), low(), low());
+        switch (pick(5)) {
+          case 0:
+            put(0x4140 | low() << 3 | low());
+            break;  // ADCS
+          case 1:
+          case 2:
+            branch();
+            break;
+          case 3:
+            it_block();
+            break;
+          default:
+            break;
+        }
+        break;
+      case 4:
+        for (unsigned i = 0; i < 1 + pick(3); ++i) wide_multiple();
+        if (pick(2)) interpreted();
+        break;
+      case 5:
+        if (pick(2)) put(0x6038 | pick(32) << 6 | low());  // STR
+        for (unsigned i = 0; i < 1 + pick(3); ++i) barrier();
+        if (pick(2)) interpreted();
+        break;
+      case 6:  // As a block fills up, or at its start, what can issue with the one before.
+        interpreted();
+        if (pick(3)) {
+          for (unsigned i = 0; i < 14 + pick(2); ++i) put(0x3000 | low() << 8 | pick(256));
+          if (pick(2)) put(0x6038 | pick(2) << 11 | pick(32) << 6 | low());
+        }
+        switch (pick(3)) {
+          case 0:
+            put(0xbf00);
+            break;
+          case 1:
+            branch();
+            break;
+          default:
+            it_block();
+            break;
+        }
+        break;
+      case 7: {  // What the branch leaves for the instruction after it: a late result.
+        const unsigned d = low();
+        put(0xbf08 | pick(14) << 4);   // IT
+        put(0x4340 | low() << 3 | d);  // MUL
+        branch();
+        put(0x1c40 | d << 3 | low());  // ADDS r,d,#1
+        break;
+      }
+      case 8:  // Or a call's return, before one at an odd halfword.
+        if (functions == nullptr) break;
+        if (at_ % 4) put(0xbf00);
+        branch_link((*functions)[pick(5)]);
+        put(0xbf00);
+        wide_too(low(), low(), low());
+        break;
+      default:
+        interpreted();
+        if (pick(2)) simple();
+        branch();
+        break;
+    }
+  }
   void piece(const std::array<unsigned, 5>* functions) {
+    if (wide_ && pick(2)) {
+      wide_piece(functions);
+      return;
+    }
     if (loops_) {
       loop_piece();
       return;
@@ -1405,8 +1588,24 @@ class RandomProgram {
       return;
     }
     if (v7_ && pick(4) == 0) {
-      const unsigned kind = pick(9);
-      if (kind == 8) {  // A pointer, stored and loaded, then used at once.
+      const unsigned kind = pick(12);
+      if (kind == 11) {  // DSB, DMB or ISB
+        barrier();
+      } else if (kind == 10) {  // B<cond>.W, or B.W, over a few.
+        const unsigned branch = at_;
+        at_ += 4;
+        for (unsigned i = 0; i < 1 + pick(4); ++i) pick(3) ? simple() : wide();
+        const unsigned end = at_;
+        at_ = branch;
+        const bool always = pick(4) == 0;
+        put(0xf000 | (always ? 0 : pick(14) << 6));
+        put((always ? 0xb800 : 0x8000) | (end - branch - 4) / 2);
+        at_ = end;
+      } else if (kind == 9) {  // Compared, then a branch over one: often at an odd halfword.
+        put(0x4280 | low() << 3 | low());
+        put(0xd000 | pick(14) << 8);
+        simple();
+      } else if (kind == 8) {  // A pointer, stored and loaded, then used at once.
         const unsigned at = pick(4) << 6;
         put(0x463e);
         put(0x3600 | pick(64) * 4);  // MOV r6,r7; ADDS r6,#n
@@ -1471,8 +1670,8 @@ class RandomProgram {
 
   std::mt19937 random_;
   Addr ram_;
-  bool fpu_, loops_, v7_, v8_;
-  bool room_ = false;
+  bool fpu_, loops_, wide_, v7_, v8_;
+  bool room_ = false, in_it_ = false;
   std::array<unsigned, 5> patched_{};
   unsigned at_ = 0;
 };
@@ -1650,13 +1849,15 @@ INSTANTIATE_TEST_SUITE_P(
         RandomProgram::Options{
             .core = CoreType::CortexM33, .mpu = true, .fpu = true, .trustzone = true},
         RandomProgram::Options{
-            .core = CoreType::CortexM33, .fpu = true, .trustzone = true, .non_secure = true}));
+            .core = CoreType::CortexM33, .fpu = true, .trustzone = true, .non_secure = true},
+        RandomProgram::Options{.core = CoreType::CortexM4, .wide = true},
+        RandomProgram::Options{.core = CoreType::CortexM33, .wide = true}));
 
 TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
   const RandomProgram::Options options = GetParam();
   const CoreType type = options.core;
   std::uint64_t translated = 0, instructions = 0, accesses = 0;
-  for (unsigned seed = 0; seed < (options.loops ? 96 : 24); ++seed) {
+  for (unsigned seed = 0; seed < options.programs(); ++seed) {
     // Where a Kinetis has it, and in the one region that the Cortex-M4's blocks may use.
     const Addr ram = type == CoreType::CortexM0Plus             ? 0x1fff'f000
                      : options.trustzone && !options.non_secure ? 0x3000'0000
@@ -2004,36 +2205,45 @@ TEST_P(DbtLinkedFaults, MatchTracedInterpreter) {
 }
 
 // SysTick's interrupt at each cycle of a POP that ends its block, and of what is about it: one
-// in the POP's last cycle undoes it.
+// in the POP's last cycle undoes it. With POP.W, an LDM.W, on the cores that have it.
 TEST(Dbt, InterruptInPopMatchesTracedInterpreter) {
   constexpr Addr base = 0x2000'0000;
   const std::array<std::uint32_t, 2> start{base + 4096, base + 257};
   // LDR r5,=SysTick; LDR r0,=period; STR r0,[r5,#4]; MOVS r0,#7; STR r0,[r5]
   // loop: SUB sp,#16; ADDS r1,#1; POP {r0,r2,r3,r4}; REV r1,r1; ADDS r6,r0; B loop
   // The handler: ADDS r7,#1; BX lr
-  constexpr std::array<std::uint16_t, 14> code{0x4d06, 0x4807, 0x6068, 0x2007, 0x6028, 0xb084, 0x3101,
-                                               0xbc1d, 0xba09, 0x1836, 0xe7f9, 0x46c0, 0x3701, 0x4770};
-  for (std::uint32_t period = 40; period < 80; ++period) {
-    std::vector<std::uint8_t> image(4096);
-    std::memcpy(image.data(), start.data(), sizeof start);
-    const std::uint32_t handler = base + 256 + 24 + 1;
-    std::memcpy(image.data() + 60, &handler, 4);
-    std::memcpy(image.data() + 256, code.data(), sizeof code);
-    const std::array<std::uint32_t, 2> literals{0xe000'e010, period};
-    std::memcpy(image.data() + 256 + 28, literals.data(), sizeof literals);
-    const auto run = [&](bool trace) {
-      Cpu cpu({.type = CoreType::CortexM0Plus, .vector_table = base});
-      System system;
-      const auto port = system.add_master(cpu);
-      system.map(port, base, 4096, system.add_device<Memory>(4096));
-      EXPECT_TRUE(system.debug_write(port, base, image));
-      cpu.use_direct_memory(system.direct_memory(port));
-      if (trace) cpu.trace_instructions([](Cycle, Addr) {});
-      system.run(5000);
-      EXPECT_GT(cpu.reg(7), 50u);
-      return std::tuple{cpu.cycle(), cpu.instructions(), cpu.reg(1), cpu.reg(7), cpu.reg(13), cpu.reg(15)};
-    };
-    ASSERT_TRUE(run(false) == run(true)) << period;
+  constexpr std::array<std::uint16_t, 14> narrow{0x4d06, 0x4807, 0x6068, 0x2007, 0x6028,
+                                                 0xb084, 0x3101, 0xbc1d, 0xba09, 0x1836,
+                                                 0xe7f9, 0x46c0, 0x3701, 0x4770};
+  constexpr std::array<std::uint16_t, 14> wide{0x4d06, 0x4807, 0x6068, 0x2007, 0x6028,
+                                               0xb084, 0x3101, 0xe8bd, 0x001d, 0xba09,
+                                               0x1836, 0xe7f8, 0x3701, 0x4770};
+  for (const auto type : {CoreType::CortexM0Plus, CoreType::CortexM4, CoreType::CortexM33}) {
+    const auto& code = type == CoreType::CortexM0Plus ? narrow : wide;
+    for (std::uint32_t period = 40; period < 80; ++period) {
+      std::vector<std::uint8_t> image(4096);
+      std::memcpy(image.data(), start.data(), sizeof start);
+      const std::uint32_t handler = base + 256 + 24 + 1;
+      std::memcpy(image.data() + 60, &handler, 4);
+      std::memcpy(image.data() + 256, code.data(), sizeof code);
+      const std::array<std::uint32_t, 2> literals{0xe000'e010, period};
+      std::memcpy(image.data() + 256 + 28, literals.data(), sizeof literals);
+      const auto run = [&](bool trace) {
+        Cpu cpu({.type = type, .dsp = type != CoreType::CortexM0Plus, .vector_table = base});
+        System system;
+        const auto port = system.add_master(cpu);
+        system.map(port, base, 4096, system.add_device<Memory>(4096));
+        EXPECT_TRUE(system.debug_write(port, base, image));
+        cpu.use_direct_memory(system.direct_memory(port));
+        if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+        system.run(5000);
+        EXPECT_GT(cpu.reg(7), 50u);
+        EXPECT_TRUE(trace || cpu.translated_instructions() > cpu.instructions() / 4);
+        return std::tuple{cpu.cycle(), cpu.instructions(), cpu.reg(1),
+                          cpu.reg(7),  cpu.reg(13),        cpu.reg(15)};
+      };
+      ASSERT_TRUE(run(false) == run(true)) << period;
+    }
   }
 }
 

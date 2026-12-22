@@ -1901,6 +1901,39 @@ What still leaves generated code is double precision, conversions with
 fraction bits, `VRINT`, `VMOV` of two core registers, `VMSR`, and any loop
 whose results are NaNs, infinities or subnormals.
 
+### The Cortex-M33's integer code, again
+
+What the M33 still interpreted was mostly instructions that a block
+existed for, but was timed for another way of being entered: after a
+branch to an odd halfword, or after a 16-bit instruction that the first
+one could issue with. The CPU now has a block made for each such entry.
+Blocks also hold `LDM.W`, `STM.W`, `LDRD`, `STRD`, `B.W`, `B<cond>.W`,
+`MOVW`, `MOVT`, `CLZ`, `RSB` and `MVN` of a constant, data processing with a
+shifted register and, on the M33, `DSB`, `DMB` and `ISB`. All but the
+barriers are for the M4 too. Medians of five runs, one for the
+interpreter, pinned, in MIPS as `--stats` gives them:
+
+| Workload | Interpreter | DBT before | DBT after |
+|---|---:|---:|---:|
+| M33 | 69.8 | 577.4 | 935.9 |
+| M33 MPU | 35.0 | 411.8 | 871.5 |
+| FreeRTOS with TrustZone | 62.5 | 221.4 | 249.7 |
+| M4 | 92.5 | 616.6 | 723.7 |
+| M4 MPU | 63.8 | 501.5 | 582.0 |
+| M0+ | 143.2 | 1,471.9 | 1,473.8 |
+
+Instructions and cycles were the same in all three. The interpreter now
+runs 0.15% of the mixed workload's instructions on the M33, and 1.4% of
+FreeRTOS's. `MSR` and `MRS` lead there: they change what may interrupt or
+read what only the CPU holds, so they stay with it, as does an IT block
+with a load, a store or a compare in it.
+
+The random programs have two settings dense in these instructions. They
+found two errors before this was committed, both in a `NOP` or branch that
+issues with the instruction before it as a block starts: it leaves that
+one's late result, and the check of the address that a `POP {pc}` went to,
+for the instruction after.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661
@@ -1916,9 +1949,8 @@ order until a profile suggests a better one.
    and `POP {pc}` are done. Candidates are blocks of one
    instruction on the M4, whose timing needs the instruction before, a
    conditional branch among them, and an IT block at the start of a block
-   there. On the M33, whose blocks now have the same endings, the mixed
-   workload still interprets some `CMP`, `LDM.W` and `STM.W`, and FreeRTOS
-   barriers, `MSR` and `MRS`. Byte and halfword transfers and the halfword DSP multiplies are
+   there. The M33's are done: see "The Cortex-M33's integer code, again".
+   Byte and halfword transfers and the halfword DSP multiplies are
    done. Other saturating DSP forms need Q and GE tests against the
    interpreter.
 3. **More of the M33 with its MPU on.** Blocks run with both the MPU and
