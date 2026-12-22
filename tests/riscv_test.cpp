@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: Apache-2.0
+// The RV32 hart, from raw instruction words, so that no cross compiler is needed.
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstdint>
+#include <fstream>
+#include <initializer_list>
+#include <iterator>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "core/riscv/hart.hpp"
+#include "host/elf.hpp"
+#include "system/system.hpp"
+
+namespace fluffy::riscv {
+namespace {
+
+constexpr Addr kRam = 0x8000'0000;
+constexpr std::uint32_t kRamSize = 0x1'0000;
+constexpr Addr kData = kRam + 0x8000;
+constexpr Addr kVector = kRam + 0x4000;
+
+// Encoders for the instructions the tests use. Registers by number.
+constexpr std::uint32_t r(std::uint32_t f7, unsigned rs2, unsigned rs1, std::uint32_t f3,
+                          unsigned rd, std::uint32_t op) {
+  return f7 << 25 | rs2 << 20 | rs1 << 15 | f3 << 12 | rd << 7 | op;
+}
+constexpr std::uint32_t i(std::int32_t imm, unsigned rs1, std::uint32_t f3, unsigned rd,
+                          std::uint32_t op) {
+  return (static_cast<std::uint32_t>(imm) & 0xFFF) << 20 | rs1 << 15 | f3 << 12 | rd << 7 | op;
+}
+constexpr std::uint32_t s(std::int32_t imm, unsigned rs2, unsigned rs1, std::uint32_t f3) {
+  const auto u = static_cast<std::uint32_t>(imm);
+  return (u >> 5 & 0x7F) << 25 | rs2 << 20 | rs1 << 15 | f3 << 12 | (u & 0x1F) << 7 | 0x23;
+}
+constexpr std::uint32_t addi(unsigned rd, unsigned rs1, std::int32_t imm) {
+  return i(imm, rs1, 0, rd, 0x13);
+}
+constexpr std::uint32_t lui(unsigned rd, std::uint32_t upper) {
+  return upper << 12 | rd << 7 | 0x37;
+}
+constexpr std::uint32_t add(unsigned rd, unsigned a, unsigned b) { return r(0, b, a, 0, rd, 0x33); }
+constexpr std::uint32_t mop(std::uint32_t f3, unsigned rd, unsigned a, unsigned b) {
+  return r(1, b, a, f3, rd, 0x33);
+}
+constexpr std::uint32_t lw(unsigned rd, unsigned rs1, std::int32_t imm) {
+  return i(imm, rs1, 2, rd, 3);
+}
+constexpr std::uint32_t load(std::uint32_t f3, unsigned rd, unsigned rs1, std::int32_t imm) {
+  return i(imm, rs1, f3, rd, 3);
+}
+constexpr std::uint32_t sw(unsigned rs2, unsigned rs1, std::int32_t imm) {
+  return s(imm, rs2, rs1, 2);
+}
+constexpr std::uint32_t csr(std::uint32_t f3, unsigned rd, unsigned number, unsigned rs1) {
+  return number << 20 | rs1 << 15 | f3 << 12 | rd << 7 | 0x73;
+}
+constexpr std::uint32_t csrr(unsigned rd, unsigned number) { return csr(2, rd, number, 0); }
+constexpr std::uint32_t csrw(unsigned number, unsigned rs1) { return csr(1, 0, number, rs1); }
+constexpr std::uint32_t amo(std::uint32_t f5, unsigned rd, unsigned addr, unsigned src) {
+  return f5 << 27 | src << 20 | addr << 15 | 2 << 12 | rd << 7 | 0x2F;
+}
+constexpr std::uint32_t kEcall = 0x0000'0073;
+constexpr std::uint32_t kEbreak = 0x0010'0073;
+constexpr std::uint32_t kMret = 0x3020'0073;
+constexpr std::uint32_t kWfi = 0x1050'0073;
+
+// Loads 32-bit words or 16-bit halves into RAM. A half is given as 0x1'0000 | bits.
+constexpr std::uint32_t half(std::uint32_t bits) { return 0x1'0000 | bits; }
+
+// A hart, RAM and nothing else. Accesses outside the RAM fault.
+struct Machine {
+  explicit Machine(Config config = {.reset_pc = kRam}) : hart(config) {
+    port = system.add_master(hart);
+    system.map_all(kRam, kRamSize, system.add_device<Memory>(kRamSize));
+    hart.connect({.wake = [this] { system.wake(port); }});
+    hart.reset(0);
+  }
+
+  void load(Addr addr, std::initializer_list<std::uint32_t> code) {
+    for (const std::uint32_t word : code) {
+      if (word >> 16 == 1) {
+        const std::array<std::uint8_t, 2> bytes{static_cast<std::uint8_t>(word),
+                                                static_cast<std::uint8_t>(word >> 8)};
+        ASSERT_TRUE(system.debug_write(port, addr, bytes));
+        addr += 2;
+      } else {
+        poke(addr, word);
+        addr += 4;
+      }
+    }
+  }
+  void poke(Addr addr, std::uint32_t word) {
+    const std::array<std::uint8_t, 4> bytes{
+        static_cast<std::uint8_t>(word), static_cast<std::uint8_t>(word >> 8),
+        static_cast<std::uint8_t>(word >> 16), static_cast<std::uint8_t>(word >> 24)};
+    ASSERT_TRUE(system.debug_write(port, addr, bytes));
+  }
+  std::uint32_t peek(Addr addr) {
+    std::array<std::uint8_t, 4> bytes{};
+    EXPECT_TRUE(system.debug_read(port, addr, bytes));
+    return static_cast<std::uint32_t>(bytes[0] | bytes[1] << 8 | bytes[2] << 16 | bytes[3] << 24);
+  }
+  // Runs the code at kRam, which must end in WFI with nothing pending.
+  StopReason run(std::initializer_list<std::uint32_t> code) {
+    load(kRam, code);
+    return system.run(100'000);
+  }
+
+  Hart hart;
+  System system;
+  PortId port{};
+};
+
+TEST(RiscvHart, RunsIntegerInstructions) {
+  Machine m;
+  EXPECT_EQ(m.run({addi(1, 0, 5), addi(2, 0, -3), add(3, 1, 2), r(0x20, 2, 1, 0, 4, 0x33),
+                   lui(5, 0x12345), addi(5, 5, 0x678), i(4, 5, 1, 6, 0x13),
+                   i(0x404, 2, 5, 7, 0x13),  // SRAI by 4
+                   i(-1, 1, 3, 8, 0x13),     // SLTIU 5 < 0xFFFFFFFF
+                   0x0000'0997,              // AUIPC x19, 0
+                   kWfi}),
+            StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(3), 2U);
+  EXPECT_EQ(m.hart.reg(4), 8U);
+  EXPECT_EQ(m.hart.reg(5), 0x12345678U);
+  EXPECT_EQ(m.hart.reg(6), 0x23456780U);
+  EXPECT_EQ(m.hart.reg(7), 0xFFFFFFFFU);
+  EXPECT_EQ(m.hart.reg(8), 1U);
+  EXPECT_EQ(m.hart.reg(19), kRam + 36);
+  EXPECT_EQ(m.hart.instructions(), 11U);
+}
+
+TEST(RiscvHart, KeepsX0Zero) {
+  Machine m;
+  EXPECT_EQ(m.run({addi(0, 0, 7), add(1, 0, 0), kWfi}), StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(0), 0U);
+  EXPECT_EQ(m.hart.reg(1), 0U);
+}
+
+TEST(RiscvHart, DividesAsTheSpecificationSays) {
+  Machine m;
+  // x1 = INT_MIN, x2 = -1, x3 = 0, x4 = 7
+  EXPECT_EQ(m.run({lui(1, 0x80000), addi(2, 0, -1), addi(4, 0, 7), mop(4, 10, 1, 2),
+                   mop(6, 11, 1, 2),                    // DIV and REM overflow
+                   mop(4, 12, 4, 3), mop(5, 13, 4, 3),  // DIV, DIVU by zero
+                   mop(6, 14, 4, 3), mop(7, 15, 4, 3),  // REM, REMU by zero
+                   mop(1, 16, 1, 1), mop(3, 17, 2, 2),  // MULH, MULHU
+                   mop(2, 18, 2, 2), mop(0, 19, 2, 4),  // MULHSU, MUL
+                   kWfi}),
+            StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(10), 0x80000000U);
+  EXPECT_EQ(m.hart.reg(11), 0U);
+  EXPECT_EQ(m.hart.reg(12), 0xFFFFFFFFU);
+  EXPECT_EQ(m.hart.reg(13), 0xFFFFFFFFU);
+  EXPECT_EQ(m.hart.reg(14), 7U);
+  EXPECT_EQ(m.hart.reg(15), 7U);
+  EXPECT_EQ(m.hart.reg(16), 0x40000000U);
+  EXPECT_EQ(m.hart.reg(17), 0xFFFFFFFEU);
+  EXPECT_EQ(m.hart.reg(18), 0xFFFFFFFFU);
+  EXPECT_EQ(m.hart.reg(19), 0xFFFFFFF9U);
+}
+
+TEST(RiscvHart, LoadsAndStoresEverySize) {
+  Machine m;
+  m.poke(kData, 0x80FF7F01);
+  EXPECT_EQ(m.run({lui(1, kData >> 12), load(0, 2, 1, 3), load(4, 3, 1, 3), load(1, 4, 1, 2),
+                   load(5, 5, 1, 2), lw(6, 1, 0), s(5, 6, 1, 0) /* SB at +5 */,
+                   s(6, 6, 1, 1) /* SH at +6 */, kWfi}),
+            StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(2), 0xFFFFFF80U);
+  EXPECT_EQ(m.hart.reg(3), 0x80U);
+  EXPECT_EQ(m.hart.reg(4), 0xFFFF80FFU);
+  EXPECT_EQ(m.hart.reg(5), 0x80FFU);
+  EXPECT_EQ(m.peek(kData + 4), 0x7F010100U);
+}
+
+TEST(RiscvHart, RunsCompressedInstructions) {
+  Machine m;
+  m.load(kRam + 0x100, {half(0x8082)});  // C.JR ra: back from C.JAL's call
+  EXPECT_EQ(m.run({lui(2, kData >> 12),  // sp
+                   half(0x4515),         // C.LI a0, 5
+                   half(0x0511),         // C.ADDI a0, 4
+                   half(0x85AA),         // C.MV a1, a0
+                   half(0x95AA),         // C.ADD a1, a0
+                   half(0xC02E),         // C.SWSP a1, 0(sp)
+                   half(0x4602),         // C.LWSP a2, 0(sp)
+                   half(0x717D),         // C.ADDI16SP -16
+                   half(0x0034),         // C.ADDI4SPN a3, sp, 8
+                   half(0x20F5),         // C.JAL +0xEC, to kRam + 0x100
+                   half(0xC111),         // C.BEQZ a0, +4: not taken
+                   half(0x8D09),         // C.SUB a0, a0: zero
+                   half(0xC111),         // C.BEQZ a0, +4: taken, past the next
+                   half(0x4705),         // C.LI a4, 1: skipped
+                   kWfi}),
+            StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(10), 0U);
+  EXPECT_EQ(m.hart.reg(11), 18U);
+  EXPECT_EQ(m.hart.reg(12), 18U);
+  EXPECT_EQ(m.hart.reg(2), kData - 16);
+  EXPECT_EQ(m.hart.reg(13), kData - 8);
+  EXPECT_EQ(m.hart.reg(1), kRam + 0x16);  // C.JAL links two bytes on.
+  EXPECT_EQ(m.hart.reg(14), 0U);
+}
+
+TEST(RiscvHart, FetchesA32BitInstructionAtAHalfwordBoundary) {
+  Machine m;
+  EXPECT_EQ(m.run({half(0x0001), addi(1, 0, 42), kWfi}), StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(1), 42U);
+}
+
+// Installs a handler at kVector that records mcause, mepc and mtval in x28..x30 and skips
+// the instruction that trapped (two or four bytes, from its low bits).
+void install_handler(Machine& m) {
+  m.load(kVector,
+         {csrr(28, 0x342), csrr(29, 0x341), csrr(30, 0x343), load(5, 31, 29, 0),  // LHU x31, 0(x29)
+          i(3, 31, 7, 31, 0x13), addi(31, 31, -3),  // ANDI 3, ADDI -3: zero if 32-bit
+          0x000F'9463,                              // BNEZ x31, +8
+          addi(29, 29, 2), addi(29, 29, 2),         // mepc += 4 or 2
+          csrw(0x341, 29), kMret});
+}
+
+TEST(RiscvHart, TrapsOnIllegalInstructionsWithTheirBits) {
+  Machine m;
+  install_handler(m);
+  EXPECT_EQ(m.run({lui(1, kVector >> 12), i(kVector & 0xFFF, 1, 0, 1, 0x13), csrw(0x305, 1),
+                   half(0x0000), half(0x0001), 0x4000'1013, 0xFFFF'FFFF, kWfi}),
+            StopReason::Asleep);
+  ASSERT_TRUE(m.hart.last_trap());
+  EXPECT_EQ(m.hart.last_trap()->cause, kIllegalInstruction);
+  EXPECT_EQ(m.hart.last_trap()->value, 0xFFFFFFFFU);
+  EXPECT_EQ(m.hart.last_trap()->pc, kRam + 20);
+  EXPECT_EQ(*m.hart.csr(0x300) & 0x1888, 0x1880U);  // After MRET: MPP machine, MPIE set
+}
+
+TEST(RiscvHart, TrapsOnInstructionsOfMissingExtensions) {
+  Machine m({.extensions = 0, .reset_pc = kRam});
+  install_handler(m);
+  // Without C, fetches are 32 bits, and compressed encodings are illegal 32-bit words.
+  EXPECT_EQ(m.run({lui(1, kVector >> 12), i(kVector & 0xFFF, 1, 0, 1, 0x13), csrw(0x305, 1),
+                   mop(0, 2, 1, 1), kWfi}),
+            StopReason::Asleep);
+  EXPECT_EQ(m.hart.last_trap()->cause, kIllegalInstruction);
+  EXPECT_EQ(m.hart.last_trap()->value, mop(0, 2, 1, 1));
+  EXPECT_EQ(m.hart.reg(2), 0U);
+  EXPECT_EQ(*m.hart.csr(0x301), 0x40000100U);
+}
+
+TEST(RiscvHart, EntersAndReturnsFromTraps) {
+  Machine m;
+  install_handler(m);
+  EXPECT_EQ(
+      m.run({lui(1, kVector >> 12), i(kVector & 0xFFF, 1, 0, 1, 0x13), csrw(0x305, 1), kEcall,
+             addi(20, 28, 0), addi(21, 30, 0), kEbreak, addi(22, 28, 0), addi(23, 30, 0), kWfi}),
+      StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(20), kMachineCall);
+  EXPECT_EQ(m.hart.reg(21), 0U);
+  EXPECT_EQ(m.hart.reg(22), kBreakpoint);
+  EXPECT_EQ(m.hart.reg(23), kRam + 24);  // The generic profile reports EBREAK's address.
+  // ECALL and EBREAK do not retire. The handler runs 11 instructions for each.
+  EXPECT_EQ(m.hart.instructions(), 3U + 2 + 2 + 1 + 2 * 11);
+}
+
+TEST(RiscvHart, Esp32C6ReportsEcallAndEbreakBits) {
+  Machine m(esp32c6_hp(kRam));
+  install_handler(m);
+  // The C6's vectored mtvec wants 256-byte alignment, which kVector has.
+  EXPECT_EQ(m.run({lui(1, kVector >> 12), csrw(0x305, 1), kEcall, addi(20, 30, 0), half(0x9002),
+                   half(0x0001), addi(21, 30, 0), kWfi}),
+            StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(20), kEcall);
+  EXPECT_EQ(m.hart.reg(21), 0x9002U);
+  EXPECT_EQ(*m.hart.csr(0x305), kVector | 1);
+}
+
+TEST(RiscvHart, MisalignedAccessesTrapOnTheGenericProfile) {
+  Machine m;
+  install_handler(m);
+  m.poke(kData, 0x44332211);
+  m.poke(kData + 4, 0x88776655);
+  EXPECT_EQ(m.run({lui(1, kVector >> 12), i(kVector & 0xFFF, 1, 0, 1, 0x13), csrw(0x305, 1),
+                   lui(2, kData >> 12), addi(3, 0, 9), lw(3, 2, 1), kWfi}),
+            StopReason::Asleep);
+  EXPECT_EQ(m.hart.last_trap()->cause, kLoadMisaligned);
+  EXPECT_EQ(m.hart.last_trap()->value, kData + 1);
+  EXPECT_EQ(m.hart.reg(3), 9U);
+}
+
+TEST(RiscvHart, Esp32C6CompletesMisalignedAccesses) {
+  Machine m(esp32c6_hp(kRam));
+  m.poke(kData, 0x44332211);
+  m.poke(kData + 4, 0x88776655);
+  EXPECT_EQ(m.run({lui(2, kData >> 12), lw(3, 2, 1), load(1, 4, 2, 3), lui(5, 0xA1B2C), sw(5, 2, 5),
+                   kWfi}),
+            StopReason::Asleep);
+  EXPECT_FALSE(m.hart.last_trap());
+  EXPECT_EQ(m.hart.reg(3), 0x55443322U);
+  EXPECT_EQ(m.hart.reg(4), 0x00005544U);
+  EXPECT_EQ(m.peek(kData + 4), 0xB2C00055U);
+  EXPECT_EQ(m.peek(kData + 8), 0x000000A1U);
+}
+
+TEST(RiscvHart, ReportsAccessFaultsWithoutWritingTheDestination) {
+  Machine m;
+  install_handler(m);
+  EXPECT_EQ(m.run({lui(1, kVector >> 12), i(kVector & 0xFFF, 1, 0, 1, 0x13), csrw(0x305, 1),
+                   addi(3, 0, 9), lw(3, 0, 16), addi(20, 28, 0), addi(21, 30, 0), sw(3, 0, 32),
+                   addi(22, 28, 0), kWfi}),
+            StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(3), 9U);
+  EXPECT_EQ(m.hart.reg(20), kLoadFault);
+  EXPECT_EQ(m.hart.reg(21), 16U);
+  EXPECT_EQ(m.hart.reg(22), kStoreFault);
+}
+
+TEST(RiscvHart, ReportsFetchFaults) {
+  Machine m;
+  install_handler(m);
+  // The handler cannot skip an instruction it cannot read, so it goes back to x1.
+  m.load(kVector, {csrr(28, 0x342), csrr(30, 0x343), csrw(0x341, 1), kMret});
+  EXPECT_EQ(m.run({lui(1, kVector >> 12), i(kVector & 0xFFF, 1, 0, 1, 0x13), csrw(0x305, 1),
+                   i(0x100, 0, 0, 1, 0x67) /* JALR ra, 0x100(x0) */, kWfi}),
+            StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(28), kFetchFault);
+  EXPECT_EQ(m.hart.reg(30), 0x100U);
+  EXPECT_EQ(m.hart.current_instruction(), kRam + 16);
+}
+
+TEST(RiscvHart, TakesVectoredInterruptsAndWakesFromWfi) {
+  Machine m;
+  // Interrupt 11 goes to kVector + 44, which counts in x20 and masks the interrupt.
+  m.load(kVector + 44, {addi(20, 20, 1), csr(3, 0, 0x304, 21) /* CSRRC mie, x21 */, kMret});
+  EXPECT_EQ(m.run({lui(1, kVector >> 12), addi(1, 1, 1), csrw(0x305, 1),  // vectored
+                   lui(21, 1), addi(21, 21, -2048),                       // 0x800: MEIE
+                   csrw(0x304, 21), csr(6, 0, 0x300, 8) /* CSRRSI mstatus, MIE */, kWfi,
+                   addi(22, 0, 1), kWfi}),
+            StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(22), 0U);
+  const Addr sleeping = m.hart.pc();
+  m.hart.set_interrupt(11, true);
+  EXPECT_EQ(m.system.run(m.system.now() + 1000), StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(20), 1U);
+  EXPECT_EQ(m.hart.reg(22), 1U);
+  EXPECT_EQ(m.hart.last_trap()->cause, kInterruptBit | 11);
+  EXPECT_EQ(m.hart.last_trap()->pc, sleeping);
+}
+
+TEST(RiscvHart, CountsCyclesAndInstructions) {
+  Machine m;
+  EXPECT_EQ(m.run({csrr(1, 0xB02), csrr(2, 0xB02), addi(3, 0, 100), csrw(0xB02, 3), csrr(4, 0xB02),
+                   csrr(5, 0xC00), csrr(6, 0xB80), kWfi}),
+            StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(1), 0U);
+  EXPECT_EQ(m.hart.reg(2), 1U);
+  EXPECT_EQ(m.hart.reg(4), 100U);
+  EXPECT_GT(m.hart.reg(5), 0U);
+  EXPECT_EQ(m.hart.reg(6), 0U);
+}
+
+TEST(RiscvHart, ChecksCsrAccess) {
+  Machine m;
+  install_handler(m);
+  EXPECT_EQ(m.run({lui(1, kVector >> 12), i(kVector & 0xFFF, 1, 0, 1, 0x13), csrw(0x305, 1),
+                   csr(2, 3, 0xF11, 0),  // CSRRS x3, mvendorid, x0: reads, no write
+                   csr(1, 0, 0xF11, 1),  // CSRRW mvendorid: read-only
+                   addi(20, 28, 0), addi(28, 0, 0), csrr(4, 0x7FF),  // nothing there
+                   addi(21, 28, 0), kWfi}),
+            StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(20), kIllegalInstruction);
+  EXPECT_EQ(m.hart.reg(21), kIllegalInstruction);
+  EXPECT_EQ(m.hart.last_trap()->value, csrr(4, 0x7FF));
+}
+
+TEST(RiscvHart, RunsAtomicOperations) {
+  Machine m(esp32c6_hp(kRam));
+  m.poke(kData, 10);
+  EXPECT_EQ(
+      m.run({lui(1, kData >> 12), addi(2, 0, 5), amo(0x00, 3, 1, 2),  // AMOADD: x3 = 10, memory 15
+             amo(0x02, 4, 1, 0),                                      // LR: 15
+             amo(0x03, 5, 1, 2),                                      // SC: succeeds, memory 5
+             amo(0x03, 6, 1, 2),                                      // SC: fails, no reservation
+             addi(7, 0, -1), amo(0x10, 8, 1, 7),                      // AMOMIN: x8 = 5, memory -1
+             kWfi}),
+      StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(3), 10U);
+  EXPECT_EQ(m.hart.reg(4), 15U);
+  EXPECT_EQ(m.hart.reg(5), 0U);
+  EXPECT_EQ(m.hart.reg(6), 1U);
+  EXPECT_EQ(m.hart.reg(8), 5U);
+  EXPECT_EQ(m.peek(kData), 0xFFFFFFFFU);
+}
+
+TEST(RiscvHart, HaltsAtBreakpointsAndGoesOn) {
+  Machine m;
+  m.hart.add_breakpoint(kRam + 4);
+  EXPECT_EQ(m.run({addi(1, 0, 1), addi(1, 1, 1), kWfi}), StopReason::Stopped);
+  EXPECT_EQ(m.hart.pc(), kRam + 4);
+  EXPECT_EQ(m.hart.reg(1), 1U);
+  EXPECT_EQ(m.system.run(m.system.now() + 100), StopReason::Asleep);
+  EXPECT_EQ(m.hart.reg(1), 2U);
+}
+
+TEST(RiscvHart, RejectsBadConfigurations) {
+  EXPECT_THROW(Hart({.profile = Profile::Esp32C6Hp, .extensions = kM | kC}), std::invalid_argument);
+  EXPECT_THROW(Hart({.extensions = kM, .reset_pc = 2}), std::invalid_argument);
+  EXPECT_THROW(Hart({.extensions = 1U << ('F' - 'A')}), std::invalid_argument);
+  EXPECT_NO_THROW(Hart({.extensions = kC, .reset_pc = 2}));
+}
+
+std::vector<std::uint8_t> read_file(const std::string& path) {
+  std::ifstream stream(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(stream), {}};
+}
+
+TEST(RiscvElf, AcceptsRiscvExecutablesOnlyWhenAskedFor) {
+  const auto file = read_file(FLUFFY_SOURCE_DIR "/hw/captures/esp32c6-probe.elf");
+  ASSERT_FALSE(file.empty());
+  EXPECT_TRUE(std::holds_alternative<ElfError>(parse_elf(file)));
+  const auto parsed = parse_elf(file, ElfMachine::RiscV);
+  ASSERT_TRUE(std::holds_alternative<ElfImage>(parsed));
+  const auto& image = std::get<ElfImage>(parsed);
+  EXPECT_EQ(image.entry, 0x40800000U);
+  EXPECT_EQ(image.machine, ElfMachine::RiscV);
+  EXPECT_NE(image.flags & kElfRiscvCompressed, 0U);
+
+  auto hard_float = file;
+  hard_float[36] |= 0x4;  // Double-precision ABI.
+  EXPECT_TRUE(std::holds_alternative<ElfError>(parse_elf(hard_float, ElfMachine::RiscV)));
+  auto embedded = file;
+  embedded[36] |= 0x8;
+  EXPECT_TRUE(std::holds_alternative<ElfError>(parse_elf(embedded, ElfMachine::RiscV)));
+}
+
+// The probe in hw/esp32c6, run as it was on an ESP32-C6 revision v0.1: the same ELF, and the
+// signature it wrote there. Unmapped addresses read as zero and ignore writes, as on the chip.
+TEST(Esp32C6, ProbeMatchesTheChip) {
+  const auto file = read_file(FLUFFY_SOURCE_DIR "/hw/captures/esp32c6-probe.elf");
+  const auto parsed = parse_elf(file, ElfMachine::RiscV);
+  ASSERT_TRUE(std::holds_alternative<ElfImage>(parsed));
+  const auto& image = std::get<ElfImage>(parsed);
+
+  Hart hart(esp32c6_hp(image.entry));
+  System system;
+  const PortId port = system.add_master(hart);
+  system.map_all(0x4080'0000, 512 * 1024, system.add_device<Memory>(512 * 1024));
+  system.on_problem([](const AccessProblem& problem) {
+    return problem.kind == AccessProblem::Kind::Unmapped ? Resolution::Ignore : Resolution::Default;
+  });
+  ASSERT_EQ(load_elf(image, system, port), "");
+  hart.reset(0);
+  Addr done = 0;
+  for (const CodeSymbol& symbol : code_symbols(file)) {
+    if (symbol.name == "done") done = symbol.address;
+  }
+  ASSERT_NE(done, 0U);
+  hart.add_breakpoint(done);
+  ASSERT_EQ(system.run(10'000'000), StopReason::Stopped);
+  ASSERT_EQ(hart.pc(), done);
+
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> expected;
+  std::ifstream capture(FLUFFY_SOURCE_DIR "/hw/captures/esp32c6-probe.txt");
+  for (std::string line; std::getline(capture, line);) {
+    if (line.empty() || line[0] == '#') continue;
+    std::istringstream fields(line);
+    std::string tag, value;
+    fields >> tag >> value;
+    expected.emplace_back(std::stoul(tag, nullptr, 16), std::stoul(value, nullptr, 16));
+  }
+  ASSERT_FALSE(expected.empty());
+
+  std::array<std::uint8_t, 4> word{};
+  const auto read = [&](Addr addr) {
+    EXPECT_TRUE(system.debug_read(port, addr, word));
+    return static_cast<std::uint32_t>(word[0] | word[1] << 8 | word[2] << 16 | word[3] << 24);
+  };
+  const Addr signature = 0x4080'E000;
+  const std::uint32_t count = read(signature);
+  EXPECT_EQ(count, expected.size());
+  for (std::uint32_t n = 0; n < std::min<std::size_t>(count, expected.size()); ++n) {
+    const std::uint32_t tag = read(signature + 4 + 8 * n);
+    const std::uint32_t value = read(signature + 8 + 8 * n);
+    EXPECT_EQ(tag, expected[n].first) << "pair " << n;
+    EXPECT_EQ(value, expected[n].second) << "tag 0x" << std::hex << tag;
+  }
+}
+
+}  // namespace
+}  // namespace fluffy::riscv

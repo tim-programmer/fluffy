@@ -3,7 +3,7 @@
 What exists today, and where it differs from [DESIGN.md](DESIGN.md). Update this with
 every change that affects behaviour, structure, accuracy or known gaps.
 
-Last updated: 2026-12-21
+Last updated: 2026-12-22
 
 ## Status
 
@@ -24,6 +24,7 @@ Last updated: 2026-12-21
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
 | M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. Mixed benchmark now reproducible on silicon and in Fluffy. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
+| M15 RISC-V and the ESP32-C6 | Started. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) and writes the same 248 results as the chip. Not yet on boards, the CLI, suites, GDB or the C interface. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | In progress. The experimental x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4 and M33 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation). |
 
 ## Cortex-M4 dynamic translation
@@ -232,6 +233,29 @@ change interrupt state. After a block, the CPU runs a following block on
 the same page directly, repeating the instruction loop's checks between
 them. Additional transfer sizes and addressing modes, jumps between
 native blocks and other host architectures remain open.
+
+## RV32 hart and the ESP32-C6
+
+`riscv::Hart` (`src/core/riscv`) is a `Master`, like the Arm `Cpu`, built from a
+`riscv::Config`: a profile, the extensions beyond RV32I and a reset address. It runs one
+instruction at a time over the bus, with no direct memory or decoded instruction cache. It
+fetches 16 bits at a time when C is enabled, so a 32-bit instruction can straddle any
+boundary, and 32 bits otherwise. Compressed instructions are expanded to their 32-bit forms,
+keeping the original bits for `mtval`. It has M, A and C, the CSR instructions, machine-mode
+traps, `MRET`, `WFI`, vectored and direct `mtvec`, interrupts on `mip` lines and, on the C6,
+user mode. Every instruction takes one cycle, plus its bus accesses. None of that timing is
+measured yet.
+
+The `Generic` profile is machine mode only, with `mcycle`, `minstret` and their high halves,
+read-only zeros for the other counters, and traps for misaligned accesses. The
+`Esp32C6Hp` profile follows what the chip showed, listed in
+[hw/esp32c6](../hw/esp32c6/README.md#results-on-revision-v01): its CSRs and their writable
+bits, misaligned accesses that complete, and instruction bits in `mtval` for `ECALL` and
+`EBREAK`. Its PMP registers are stored but not enforced, its trigger is not modelled, and
+its counter `mpccr` counts only cycles and instructions.
+
+`parse_elf` takes the machine to expect, Arm unless told otherwise, and rejects RISC-V files
+that need a floating-point or RV32E ABI.
 
 ## Cortex-M7 bring-up
 
@@ -618,6 +642,16 @@ the same area of code:
 - A global exclusive monitor, shared by cores, and peripherals acting as bus masters.
 - The event queue can allocate if more events are pending than ever before.
 
+For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
+
+- The hart came before the common core view (step 1). Boards, the CLI, suites, GDB and the C
+  interface still know only the Arm `Cpu`, so the hart runs from tests that build a `System`
+  for it.
+- Instructions are decoded by a switch, not by tables built from extension descriptors, so
+  there is no vendor extension yet.
+- Atomic instructions are made by the hart as a read and a write, with its own reservation,
+  not as one operation in `System`. They are atomic only while nothing else uses the bus.
+
 ## Decisions
 
 | Date | Decision | Reason |
@@ -669,6 +703,10 @@ the same area of code:
 | 2026-12-19 | Cores in slices (`core_slice_cycles`) take turns at boundaries that are multiples of the slice, and their fetches never compete for the bus | The same on every run, and about as fast as one core. Exact timing between cores is what is given up |
 | 2026-12-19 | The C interface is also a static library, and only a top-level build makes the tests and the `fluffy` program | A host links one static program, and brings Fluffy in by its release archive, needing no test tools |
 | 2026-12-19 | Where the unit tests are built, GoogleTest is required | Found missing, they had been left out without a word |
+| 2026-12-22 | The ESP32-C6 is probed from RAM over its own USB-Serial/JTAG, with Espressif's OpenOCD, after a reset halt at the ROM's first instruction | No debug probe is needed, the flash is left alone, and the CPU starts with nothing set up by the ROM |
+| 2026-12-22 | The ESP32-C6 probe's ELF is kept in `hw/captures` | Its signature holds code addresses, which depend on the compiler |
+| 2026-12-22 | An RV32 hart fetches 16 bits at a time when C is enabled | Exact for instructions that straddle a page or the end of memory. Speed comes later, from direct memory |
+| 2026-12-22 | Misaligned accesses on the C6 go to the bus as single bytes | As unaligned Arm accesses do. The chip completes them, and their timing is not measured |
 
 ## Timing status
 
@@ -980,6 +1018,19 @@ showed:
 - After LinkServer's reset, RAM from `0x30060000` could not be read or written through the
   debugger. The Secure stack is kept below it.
 
+### ESP32-C6
+
+`hw/esp32c6` loads a RAM image into the HP SRAM of an ESP32-C6 revision v0.1 over its
+built-in USB-Serial/JTAG, with Espressif's OpenOCD, after halting the CPU at its first ROM
+instruction. The image probes 39 CSRs, the RV32IM register operations over 256 operand pairs
+each, loads and stores, and 18 traps. Its 248 results were the same in three captures, and
+`Esp32C6.ProbeMatchesTheChip` runs the same ELF on the hart and matches all of them.
+
+Found this way, where the C6 differs from a generic machine-mode hart: misaligned accesses
+complete; address 0 reads as zero, so a jump there is an illegal instruction rather than an
+access fault; `mtval` holds the instruction for `ECALL` and `EBREAK`; there are no standard
+counters; `mtvec` is always vectored; and `mideleg` exists without supervisor mode.
+
 ## Verification against QEMU
 
 `tests/firmware/compare_v7m.c` runs random Armv7E-M sequences: data processing, saturating,
@@ -1271,3 +1322,10 @@ either would wipe the bootloader.
 - Bit-band aliases are reached by single loads and stores, not `LDM` and `STM`.
 - The DWT has only the cycle counter. Its comparators, and the ITM, are not modelled.
 - The licence of any third-party test suite must be checked before use.
+- The RV32 hart runs only from code that builds a `System` for it: there is no board file,
+  CLI, suite, GDB or C interface support yet.
+- RV32 timing is one cycle for each instruction plus its bus accesses, not measured.
+- On the ESP32-C6, the interrupt matrix, interrupt priorities, system timer, UART0 and other
+  devices are not modelled, nor are the PMP, triggers or most of `mpccr`'s events. With
+  several lines pending, the hart takes the lowest.
+- RV32 atomic instructions are not atomic against other masters.

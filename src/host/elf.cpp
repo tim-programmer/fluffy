@@ -17,7 +17,6 @@ constexpr std::array<std::uint8_t, 4> kMagic{0x7F, 'E', 'L', 'F'};
 constexpr std::uint8_t kClass32 = 1;
 constexpr std::uint8_t kLittleEndian = 1;
 constexpr std::uint32_t kTypeExecutable = 2;
-constexpr std::uint32_t kMachineArm = 40;
 constexpr std::uint32_t kSegmentLoad = 1;
 
 std::uint32_t read16(std::span<const std::uint8_t> file, std::size_t at) {
@@ -30,16 +29,24 @@ std::uint32_t read32(std::span<const std::uint8_t> file, std::size_t at) {
 
 }  // namespace
 
-std::variant<ElfImage, ElfError> parse_elf(std::span<const std::uint8_t> file) {
+std::variant<ElfImage, ElfError> parse_elf(std::span<const std::uint8_t> file,
+                                           ElfMachine machine) {
   if (file.size() < kHeaderSize || !std::equal(kMagic.begin(), kMagic.end(), file.begin())) {
     return ElfError{"not an ELF file"};
   }
-  if (file[4] != kClass32 || file[5] != kLittleEndian || read16(file, 18) != kMachineArm) {
-    return ElfError{"not a 32-bit little-endian Arm file"};
+  if (file[4] != kClass32 || file[5] != kLittleEndian ||
+      read16(file, 18) != static_cast<std::uint32_t>(machine)) {
+    return ElfError{machine == ElfMachine::Arm ? "not a 32-bit little-endian Arm file"
+                                               : "not a 32-bit little-endian RISC-V file"};
   }
   if (read16(file, 16) != kTypeExecutable) return ElfError{"not an executable"};
+  const std::uint32_t flags = read32(file, 36);
+  if (machine == ElfMachine::RiscV) {
+    if ((flags & kElfRiscvFloatAbi) != 0) return ElfError{"needs a floating-point ABI"};
+    if ((flags & kElfRiscvEmbedded) != 0) return ElfError{"needs the RV32E ABI"};
+  }
 
-  ElfImage image{.entry = read32(file, 24), .segments = {}};
+  ElfImage image{.entry = read32(file, 24), .segments = {}, .machine = machine, .flags = flags};
   const std::uint64_t table = read32(file, 28);
   const std::size_t entry_size = read16(file, 42);
   const std::size_t count = read16(file, 44);
