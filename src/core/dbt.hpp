@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -25,6 +26,9 @@ enum class Kind {
   Xor,
   ExtractSigned,
   Extract,
+  AddCarry,  // With C from Results.
+  SubCarry,
+  AndNot,    // `lhs` and the complement of `rhs`.
   XorShift,  // `rhs` shifted by `imm` (type, and amount << 8), then combined with `lhs`.
   AddShift,
   Shift,     // `rhs` shifted alone.
@@ -165,6 +169,7 @@ struct Access {
   std::uint8_t phase = 0;   // Cycles from block entry to its data phase.
   bool store = false;
   bool guarded = false;  // A store that must not change the code being run.
+  std::uint8_t at = 0;   // Its instruction's first halfword, from the block's.
 };
 
 struct Block {
@@ -223,7 +228,7 @@ struct Block {
   std::array<std::uint8_t, 32> fp_ready{};  // When each new value is ready.
   std::array<Access, kAccesses> accesses;
   // Times running that the CPU has refused the block because one of its accesses was not to
-  // memory a block may use: a device's register, mostly. At kRefusals the block is given up.
+  // memory a block may use: a device's register, mostly. At kRefusals the block is split.
   static constexpr unsigned kRefusals = 8;
   mutable std::uint8_t refused = 0;
 #ifdef FLUFFY_DBT_PROFILE
@@ -300,9 +305,15 @@ class Page {
   // Releases the page's blocks and forgets its visits and failed starts, as a new page has
   // none. Not while one of its blocks runs.
   void clear();
-  // Leaves the block's start to the interpreter from now on, as one that failed to translate.
-  // Blocks already linked to this one still reach it, and make its checks themselves.
-  void give_up(const Block& block) { entries_[block.index] = kCold; }
+  // The CPU could not run `access` of the block, which the first of the block's could not be
+  // told from: a block made here from now on ends before that instruction, or if it is the
+  // first, the interpreter runs it, as a start that failed to translate. Blocks already
+  // linked to this one still reach it, and make its checks themselves.
+  void split(const Block& block, unsigned access) {
+    const unsigned at = block.accesses[access].at;
+    splits_[block.index + at] = true;
+    entries_[block.index] = at == 0 ? kCold : kCold - 1;
+  }
 
  private:
   void connect(const Ops& ops, unsigned from, bool taken, const Block& to);
@@ -311,6 +322,7 @@ class Page {
   static constexpr unsigned kFirstBlock = kCold + 1;
   const Block* compile(const Ops& ops, unsigned index);
   std::array<std::uint8_t, DirectWindow::kPageSize / 2> entries_{};
+  std::bitset<DirectWindow::kPageSize / 2> splits_;  // Where no block goes on: split().
   std::vector<Block> blocks_;
   CodeMemory memory_;
   unsigned& budget_;

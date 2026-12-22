@@ -121,6 +121,27 @@ std::optional<Operation> lower(const Op& op) {
       return Operation{Kind::Or, Flags::NZ, a, b, c, 0};
     case K::Eor:
       return Operation{Kind::Xor, Flags::NZ, a, b, c, 0};
+    case K::Bic:
+      return Operation{Kind::AndNot, Flags::NZ, a, b, c, 0};
+    case K::Mvn:
+      return Operation{Kind::Xor, Flags::NZ, a, c, kNone, ~0U};
+    case K::Tst:
+      return Operation{Kind::And, Flags::NZ, kNone, b, c, 0};
+    case K::Cmn:
+      return Operation{Kind::Add, Flags::NZCV, kNone, b, c, 0};
+    case K::Adc:
+      return Operation{Kind::AddCarry, Flags::NZCV, a, b, c, 0};
+    case K::Sbc:
+      return Operation{Kind::SubCarry, Flags::NZCV, a, b, c, 0};
+    case K::Sxth:
+    case K::Sxtb:
+    case K::Uxth:
+    case K::Uxtb: {
+      const bool sign = op.kind == K::Sxth || op.kind == K::Sxtb;
+      const std::uint32_t width = op.kind == K::Sxth || op.kind == K::Uxth ? 16 : 8;
+      return Operation{sign ? Kind::ExtractSigned : Kind::Extract, Flags::Keep, a, c, kNone,
+                       width << 8};
+    }
     case K::EorShift:
       if ((c & kS) || (imm >> 8 & 255) > 3 || (imm >> 16) >= 32) return {};
       return Operation{Kind::XorShift, Flags::Keep, a, b, static_cast<std::uint8_t>(imm & 15),
@@ -184,6 +205,25 @@ std::optional<Operation> lower(const Op& op) {
       return Operation{Kind::Jump, Flags::Keep, kNone, kNone, kNone, 0};
     default:
       return {};
+  }
+}
+
+// Not yet with the Cortex-M33's timing, of those that lower() knows.
+bool not_for_m33(OpKind kind) {
+  switch (kind) {
+    case OpKind::Bic:
+    case OpKind::Mvn:
+    case OpKind::Tst:
+    case OpKind::Cmn:
+    case OpKind::Adc:
+    case OpKind::Sbc:
+    case OpKind::Sxth:
+    case OpKind::Sxtb:
+    case OpKind::Uxth:
+    case OpKind::Uxtb:
+      return true;
+    default:
+      return false;
   }
 }
 
@@ -256,6 +296,7 @@ void Page::clear() {
   blocks_.clear();
   memory_.clear();
   entries_.fill(0);
+  splits_.reset();
 }
 
 const Block* Page::compile(const Ops& ops, unsigned index) {
@@ -301,6 +342,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
   const auto valid = [](unsigned r) { return r < 13 || r == 14 || r == kNone; };
   while (block.count < kLimit && index + block.bytes / 2 < ops.size()) {
     const auto& op = ops[index + block.bytes / 2];
+    if (block.count != 0 && splits_[index + block.bytes / 2]) break;
     const unsigned start = block.cycles;
     const bool m4 = core_ == Core::M4, m33 = core_ == Core::M33;
     // Armv6-M translates 16-bit ones, and BL.
@@ -310,7 +352,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
     // Not yet with the Cortex-M33's timing: NOP, IT and MULS, floating point, and a branch
     // straight after a load or store.
     if (m33 && ((traits & m33::kSpecial) != 0 || op.kind == OpKind::VArith ||
-                (before != Before::Other && branch)))
+                (before != Before::Other && branch) || not_for_m33(op.kind)))
       break;
     // The address of this instruction, for what is relative to the PC.
     const std::uint32_t here = index * 2 + block.bytes;
@@ -330,6 +372,9 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       item = Operation{Kind::Add, Flags::Keep, 13, 13, kNone, op.imm};
     } else if (op.kind == OpKind::AddSpImm && valid(op.a)) {
       item = Operation{Kind::Add, Flags::Keep, op.a, 13, kNone, op.imm};
+    } else if (op.kind == OpKind::Adr && code_ != nullptr && !m33 && valid(op.a)) {
+      item = Operation{Kind::Move, Flags::Keep, op.a, kNone, kNone,
+                       address_ + ((here + 4) & ~3U) + op.imm};
     } else if (op.kind == OpKind::LdrLiteral && code_ != nullptr && valid(op.a)) {
       // From this page, whose translations go when it changes.
       const std::uint32_t at = ((here + 4) & ~3U) + op.imm;
@@ -338,8 +383,11 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
                 std::uint32_t{code_[at + 2]} << 16 | std::uint32_t{code_[at + 3]} << 24;
     } else {
       item = lower(op);
-      if (item &&
-          (!valid(item->dst) || !valid(item->lhs) || !valid(item->rhs) || !valid(item->acc)))
+      // MOV and ADD of high registers may read SP.
+      const bool reads_sp = !m33 && (op.kind == OpKind::MovHigh || op.kind == OpKind::AddHigh);
+      const auto readable = [&](unsigned r) { return valid(r) || (reads_sp && r == 13); };
+      if (item && (!valid(item->dst) || !readable(item->lhs) || !readable(item->rhs) ||
+                   !valid(item->acc)))
         break;
     }
     if (op.kind == OpKind::VArith) {
@@ -458,6 +506,7 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       if (origin.reg == kNone && scaled.reg != kNone && word.shift != 0) break;
       auto& access = block.accesses[block.words];
       access = s->access;
+      access.at = static_cast<std::uint8_t>(block.bytes / 2);
       access.word.base = origin.reg == kNone ? scaled.reg : origin.reg;
       access.word.index = origin.reg == kNone ? kNone : scaled.reg;
       access.word.offset = word.offset + origin.add + (scaled.add << word.shift);
@@ -532,7 +581,8 @@ const Block* Page::compile(const Ops& ops, unsigned index) {
       break;
     }
   }
-  if (block.count < 2) return nullptr;
+  // The other cores' timing of a branch and of a pair needs the instruction before.
+  if (block.count < (core_ == Core::M0Plus ? 1U : 2U)) return nullptr;
   for (unsigned i = 0; i < block.words; ++i) {
     auto& access = block.accesses[i];
     (access.store ? block.stores : block.loads) = true;

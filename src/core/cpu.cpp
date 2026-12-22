@@ -2270,8 +2270,9 @@ template <dbt::Core C>
     // accesses are aligned and in one window that native_data allows.
     bool ok = direct_data_ && !watching_ && m4_pending_ == 0;
     // An access is not to memory that a block may use, which no later entry is likely to
-    // change: the block is given up after kRefusals of these running.
+    // change: the block is split before it after kRefusals of these running.
     bool elsewhere = false;
+    unsigned at_fault = 0;
     if (ok) {
       w = window(block.accesses[0].word.address(regs_.data()));
       ok = w && !w->wait_states && native_data(*w) && (w->readable || !block.loads) &&
@@ -2293,6 +2294,7 @@ template <dbt::Core C>
       ok = inside && !(addr & (access.size - 1U)) &&
            t_ + access.phase >= w->arbiter(offset).free_at && !(access.guarded && running);
       elsewhere = !inside;
+      at_fault = i;
       // After a store to the code being run, nothing more of it may run.
       linkable = linkable && !running;
       offsets[i] = offset;
@@ -2300,7 +2302,7 @@ template <dbt::Core C>
     }
     if (!ok) {
       FLUFFY_DBT_COUNT(rejected_memory);
-      if (elsewhere && ++block.refused == dbt::Block::kRefusals) page_->native->give_up(block);
+      if (elsewhere && ++block.refused == dbt::Block::kRefusals) page_->native->split(block, at_fault);
       return false;
     }
     block.refused = 0;

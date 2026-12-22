@@ -309,26 +309,39 @@ TEST(Dbt, CodeMemoryPacksCodeIntoMappings) {
   EXPECT_EQ(memory.mappings(), 0u);
 }
 
-TEST(Dbt, GivenUpBlockIsLeftToTheInterpreter) {
-  unsigned budget = 2;
-  dbt::Page page(budget);
+TEST(Dbt, SplitBlockEndsBeforeTheAccess) {
+  unsigned budget = 4;
+  dbt::Page page(budget, dbt::Core::M0Plus);
   dbt::Page::Ops ops{};
   ops[0] = {OpKind::AddImm, 0, 0, 0, 1};
-  ops[1] = {OpKind::BCond, 0, 0, 0, 6};
-  ops[4] = ops[0];
-  ops[5] = ops[1];
-  const dbt::Block* block = nullptr;
-  for (int n = 0; n < 8; ++n) block = page.lookup(ops, 0);
-  ASSERT_NE(block, nullptr);
-  page.give_up(*block);
-  for (int n = 0; n < 16; ++n) EXPECT_EQ(page.lookup(ops, 0), nullptr);
-  EXPECT_EQ(budget, 1u);  // The block is kept, for blocks linked to it.
-  for (int n = 0; n < 8; ++n) block = page.lookup(ops, 4);
-  EXPECT_NE(block, nullptr);
+  ops[1] = {OpKind::LoadImm, 1, 2, 4, 0};
+  ops[2] = ops[0];
+  ops[3] = {OpKind::BCond, 0, 0, 0, 6};
+  const auto made = [&](unsigned at) {
+    const dbt::Block* block = nullptr;
+    for (int n = 0; n < 8; ++n) block = page.lookup(ops, at);
+    return block;
+  };
+  const dbt::Block* whole = made(0);
+  ASSERT_NE(whole, nullptr);
+  EXPECT_EQ(whole->count, 4u);
+  page.split(*whole, 0);
+  const dbt::Block* before = page.lookup(ops, 0);
+  ASSERT_NE(before, nullptr);
+  EXPECT_EQ(before->count, 1u);
+  EXPECT_EQ(budget, 2u);  // The first is kept, for blocks linked to it.
+  // Where the block starts with the access, the interpreter has it.
+  const dbt::Block* from = made(1);
+  ASSERT_NE(from, nullptr);
+  page.split(*from, 0);
+  EXPECT_EQ(made(1), nullptr);
+  const dbt::Block* after = made(2);
+  ASSERT_NE(after, nullptr);
+  EXPECT_EQ(after->count, 2u);
 }
 
 // A loop that reads a device's register between its loads and stores: the blocks that hold
-// that read are refused each time and then given up, and the run is the interpreter's at
+// that read are refused each time and then split before it, and the run is the interpreter's at
 // every limit.
 TEST(Dbt, LoopWithDeviceRegisterMatchesTracedInterpreterAtEveryLimit) {
   constexpr Addr base = 0x2000'0000, device = 0x4000'0000;
@@ -856,6 +869,244 @@ TEST(Dbt, CortexM4CbzMatchesTracedInterpreterAtEveryLimit) {
       0x2607, 0xeb04, 0x0400, 0x2828, 0xd1ed, 0xbf30, 0x0000, 0x0000};
   // 306 with these translated, and 224 if they ended their blocks untranslated.
   EXPECT_GT(m4_matches_traced_interpreter(code, 40).first, 270u);
+}
+
+// Random programs of 16-bit instructions with loads and stores of one register and several,
+// stack frames, calls, returns, conditional branches and a device's register, over several
+// pages, with an interrupt now and then. Translated and traced, they stop at the same random
+// cycles and must agree at each.
+class RandomProgram {
+ public:
+  static constexpr Addr kCode = 0x100, kRam = 0x1fff'f000, kDevice = 0x4000'0000;
+  static constexpr Addr kData = kRam + 0x400;
+
+  explicit RandomProgram(unsigned seed) : random_(seed) {
+    const std::array<std::uint32_t, 2> start{kRam + 0x2000, kCode | 1};
+    std::memcpy(image.data(), start.data(), sizeof start);
+    at_ = kCode;
+    const unsigned entry = at_;
+    // Functions first, so that calls know them; the start jumps over them.
+    at_ += 4;
+    std::array<unsigned, 5> functions{};
+    for (unsigned n = 0; n < functions.size(); ++n) {
+      while (at_ % 4) put(0xbf00);
+      functions[n] = at_;
+      const bool frame = n % 2 == 0;
+      if (frame) put(0xb500 | (list() & 0x30));  // PUSH {..,lr}
+      const std::uint32_t saved = halfword(at_ - 2) & 0xff;
+      for (unsigned i = 0; i < 4 + pick(20); ++i) piece(nullptr);
+      put(frame ? 0xbd00 | saved : 0x4770);  // POP {..,pc} or BX lr
+    }
+    const unsigned handler = at_;
+    put(0xb510);  // PUSH {r4,lr}
+    for (unsigned i = 0; i < 6; ++i) piece(nullptr);
+    put(0xbd10);
+    const std::uint32_t vector = handler | 1;
+    std::memcpy(image.data() + 64, &vector, 4);
+    while (at_ % 4) put(0xbf00);
+    const unsigned main = at_;
+    at_ = entry;
+    branch_link(main);
+    at_ = main;
+    literal(7, kData);
+    literal(5, 0xe000'e100);
+    put(0x2001);                 // MOVS r0,#1
+    put(0x6028);                 // STR r0,[r5]: interrupt 0 enabled
+    const unsigned loop = at_;
+    while (at_ - loop < 1500) piece(&functions);
+    put(0xe000 | (((loop - (at_ + 4)) / 2) & 0x7ff));
+    EXPECT_LT(at_, 0x1000u);
+  }
+
+  std::vector<std::uint8_t> image = std::vector<std::uint8_t>(0x1000);
+
+ private:
+  unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(random_); }
+  unsigned low() { return pick(6); }                 // r6 and r7 point to data.
+  unsigned list() { return 1 + pick(63); }           // Of r0 to r5.
+  std::uint16_t halfword(unsigned at) {
+    std::uint16_t value = 0;
+    std::memcpy(&value, image.data() + at, 2);
+    return value;
+  }
+  void put(unsigned halfword) {
+    const auto value = static_cast<std::uint16_t>(halfword);
+    std::memcpy(image.data() + at_, &value, 2);
+    at_ += 2;
+  }
+  void branch_link(unsigned to) {
+    const std::uint32_t offset = to - (at_ + 4);
+    const std::uint32_t s = offset >> 24 & 1, i1 = offset >> 23 & 1, i2 = offset >> 22 & 1;
+    put(0xf000 | s << 10 | (offset >> 12 & 0x3ff));
+    put(0xd000 | ((i1 ^ s) ^ 1) << 13 | ((i2 ^ s) ^ 1) << 11 | (offset >> 1 & 0x7ff));
+  }
+  // LDR rt,[pc,#0 or 2]; B over the word.
+  void literal(unsigned rt, std::uint32_t value) {
+    if (at_ % 4) put(0xbf00);
+    put(0x4800 | rt << 8);
+    put(0xe001);
+    put(value & 0xffff);
+    put(value >> 16);
+  }
+  void simple() {
+    const unsigned d = low(), n = low(), m = low();
+    switch (pick(16)) {
+      case 0: put(0x0000 | pick(32) << 6 | m << 3 | d); break;
+      case 1: put(0x0800 | pick(32) << 6 | m << 3 | d); break;
+      case 2: put(0x1000 | pick(32) << 6 | m << 3 | d); break;
+      case 3: put((pick(2) ? 0x1800 : 0x1a00) | m << 6 | n << 3 | d); break;
+      case 4: put((pick(2) ? 0x1c00 : 0x1e00) | pick(8) << 6 | n << 3 | d); break;
+      case 5: put(0x2000 | pick(4) << 11 | d << 8 | pick(256)); break;
+      case 6:
+      case 7:
+      case 8:
+      case 9: put(0x4000 | pick(16) << 6 | m << 3 | d); break;
+      case 10: put(0x4600 | pick(2) << 7 | (pick(3) ? m : 13) << 3 | d); break;  // MOV, some to r8-r13
+      case 11: put(0x4400 | (pick(4) ? 8 + pick(4) : 13) << 3 | d); break;       // ADD d,r8-r11 or SP
+      case 12: put(0xb200 | pick(4) << 6 | m << 3 | d); break;
+      case 13: put(0xa000 | pick(2) << 11 | d << 8 | pick(256)); break;  // ADR, ADD d,sp
+      case 14: put(0xba00 | (pick(2) ? 0U : 1U) << 6 | m << 3 | d); break;
+      default: put(0x4280 | m << 3 | d); break;
+    }
+  }
+  void memory() {
+    const unsigned t = low();
+    switch (pick(8)) {
+      case 0:
+      case 1: put(0x6000 | pick(2) << 11 | pick(32) << 6 | 7 << 3 | t); break;
+      case 2: put(0x7000 | pick(2) << 11 | pick(32) << 6 | 7 << 3 | t); break;
+      case 3: put(0x8000 | pick(2) << 11 | pick(32) << 6 | 7 << 3 | t); break;
+      case 4: put(0x9000 | pick(2) << 11 | t << 8 | pick(4)); break;  // SP's
+      case 5: {  // By a register, of any size.
+        const unsigned index = low();
+        put(0x2000 | index << 8 | pick(32) * 4);
+        put(0x5000 | pick(8) << 9 | index << 6 | 7 << 3 | t);
+        break;
+      }
+      default:
+        put(0x463e);                                       // MOV r6,r7
+        put(0xc000 | pick(2) << 11 | 6 << 8 | list());     // STM or LDM r6!
+        break;
+    }
+  }
+  void piece(const std::array<unsigned, 5>* functions) {
+    const unsigned kind = pick(20);
+    if (kind < 9) {
+      simple();
+    } else if (kind < 13) {
+      memory();
+    } else if (kind < 15) {  // B<cond> over a few.
+      const unsigned branch = at_;
+      put(0);
+      for (unsigned i = 0; i < 1 + pick(4); ++i) simple();
+      const unsigned end = at_;
+      at_ = branch;
+      put(0xd000 | pick(14) << 8 | (end - branch - 4) / 2);
+      at_ = end;
+    } else if (kind < 17) {  // A frame.
+      const unsigned saved = list();
+      unsigned taken = 0;
+      while (std::popcount(taken) != std::popcount(saved)) taken = list();
+      put(0xb400 | saved);
+      put(0xb084);  // SUB sp,#16
+      for (unsigned i = 0; i < pick(5); ++i) pick(2) ? simple() : memory();
+      put(0xb004);
+      put(0xbc00 | taken);
+    } else if (kind == 17) {
+      literal(5, kDevice + pick(4) * 4);
+      put(0x6800 | pick(2) << 11 | 5 << 3 | pick(5));  // LDR or STR
+    } else if (functions != nullptr) {
+      const unsigned to = (*functions)[pick(5)];
+      if (kind == 18) {
+        branch_link(to);
+      } else {
+        literal(4, to | 1);
+        put(0x47a0);  // BLX r4
+      }
+    }
+  }
+
+  std::mt19937 random_;
+  unsigned at_ = 0;
+};
+
+class DbtRandomPrograms : public testing::TestWithParam<CoreType> {};
+INSTANTIATE_TEST_SUITE_P(Cores, DbtRandomPrograms,
+                         testing::Values(CoreType::CortexM0Plus, CoreType::CortexM4));
+
+TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
+  struct Machine {
+    Machine(CoreType core, const RandomProgram& program, bool trace)
+        : cpu(config(core)) {
+      port = system.add_master(cpu);
+      system.map(port, 0, 0x1000, system.add_device<Memory>(0x1000));
+      system.map(port, RandomProgram::kRam, 0x3000, system.add_device<Memory>(0x3000));
+      system.map(port, RandomProgram::kDevice, 0x1000,
+                 system.add_device<CallbackDevice>(
+                     [this](std::uint64_t offset, unsigned) {
+                       ++accesses;
+                       return system.now() * 0x9e3779b1U + offset;
+                     },
+                     [this](std::uint64_t, unsigned, std::uint64_t value) {
+                       ++accesses;
+                       written = written * 31 + value;
+                     }));
+      EXPECT_TRUE(system.debug_write(port, 0, program.image));
+      cpu.use_direct_memory(system.direct_memory(port));
+      if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+    }
+    static CoreConfig config(CoreType core) {
+      CoreConfig config;
+      config.type = core;
+      config.dsp = core == CoreType::CortexM4;
+      config.irq_count = 1;
+      return config;
+    }
+    bool agrees(Machine& other) {
+      for (unsigned r = 0; r < 16; ++r)
+        if (cpu.reg(r) != other.cpu.reg(r)) return false;
+      std::vector<std::uint8_t> mine(0x3000), theirs(0x3000);
+      EXPECT_TRUE(system.debug_read(port, RandomProgram::kRam, mine));
+      EXPECT_TRUE(other.system.debug_read(port, RandomProgram::kRam, theirs));
+      return cpu.cycle() == other.cpu.cycle() && cpu.xpsr() == other.cpu.xpsr() &&
+             cpu.instructions() == other.cpu.instructions() && accesses == other.accesses &&
+             written == other.written && mine == theirs;
+    }
+    Cpu cpu;
+    System system;
+    PortId port{};
+    std::uint64_t accesses = 0, written = 0;
+  };
+  std::uint64_t translated = 0, instructions = 0;
+  for (unsigned seed = 0; seed < 24; ++seed) {
+    const RandomProgram program(seed);
+    Machine traced(GetParam(), program, true), native(GetParam(), program, false);
+    std::mt19937 random(seed + 1000);
+    const auto pick = [&](unsigned n) {
+      return std::uniform_int_distribution<unsigned>(0, n - 1)(random);
+    };
+    Cycle until = 0;
+    bool level = false;
+    for (unsigned stop = 0; stop < 150; ++stop) {
+      // Most stops are far apart, so that linked blocks run on; the rest are anywhere.
+      until += pick(3) ? 200 + pick(2000) : 1 + pick(40);
+      if (level || pick(4) == 0) {
+        level = !level;
+        traced.cpu.set_irq(0, level, traced.system.now());
+        native.cpu.set_irq(0, level, native.system.now());
+      }
+      const StopReason expected = traced.system.run(until);
+      ASSERT_EQ(native.system.run(until), expected);
+      ASSERT_TRUE(native.agrees(traced))
+          << "seed " << seed << " stop " << stop << " at " << until << " pc " << std::hex
+          << native.cpu.reg(15) << " expected " << traced.cpu.reg(15);
+    }
+    EXPECT_EQ(traced.cpu.translated_instructions(), 0u);
+    translated += native.cpu.translated_instructions();
+    instructions += native.cpu.instructions();
+  }
+  RecordProperty("translated_percent", static_cast<int>(100 * translated / instructions));
+  EXPECT_GT(translated * 100, instructions * 30);
 }
 
 // A block that loads from RAM below 0x20000000, with nothing there, and is linked to one that

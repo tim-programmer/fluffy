@@ -110,10 +110,11 @@ class Writer {
     // Multiply reads its operands from their slots or the register file, and
     // so does a conditional operation its old result.
     if (op.kind == Kind::Multiply || op.cond != kNone) return false;
-    if (op.kind == Kind::XorShift || op.kind == Kind::AddShift || op.kind == Kind::Shift)
+    if (op.kind == Kind::XorShift || op.kind == Kind::AddShift || op.kind == Kind::Shift ||
+        op.kind == Kind::AndNot)
       return op.rhs == r && op.lhs != r;
     if (op.lhs == r && op.rhs == r) return false;
-    return op.lhs == r || (op.kind != Kind::Sub && op.rhs == r);
+    return op.lhs == r || (op.kind != Kind::Sub && op.kind != Kind::SubCarry && op.rhs == r);
   }
 
   void result(const Operation& op, std::span<const Operation> rest) {
@@ -209,8 +210,16 @@ class Writer {
     const auto pointer = [&](std::uint32_t slot) {
       put({0x48, 0x8b, 0x4a, static_cast<std::uint8_t>((slot & 255) * 8)});  // mov rcx,[rdx+slot*8]
     };
+    // The host's CF for ADC, or for SBB, which subtracts it where ARM adds C.
+    const auto carry_in = [&] {
+      if (op.kind != Kind::AddCarry && op.kind != Kind::SubCarry) return;
+      put({0x0f, 0xba, 0x66, 0x08, 0x00});  // bt dword [rsi+8],0
+      if (op.kind == Kind::SubCarry) put({0xf5});  // cmc
+    };
     const auto binary = [&](std::uint8_t reg, std::uint8_t imm) {
-      if (op.kind != Kind::Sub && op.rhs != kNone && op.rhs == cached) {
+      if (op.kind != Kind::Sub && op.kind != Kind::SubCarry && op.rhs != kNone &&
+          op.rhs == cached) {
+        carry_in();
         operand(reg, op.lhs);
         return;
       }
@@ -219,6 +228,7 @@ class Writer {
       } else {
         load(op.lhs);
       }
+      carry_in();
       if (op.rhs == kNone) {
         put({imm});
         immediate(op.imm);
@@ -272,6 +282,17 @@ class Writer {
         break;
       case Kind::Sub:
         binary(0x2b, 0x2d);
+        break;
+      case Kind::AddCarry:
+        binary(0x13, 0x15);
+        break;
+      case Kind::SubCarry:
+        binary(0x1b, 0x1d);
+        break;
+      case Kind::AndNot:
+        load(op.rhs);
+        put({0xf7, 0xd0});  // not eax
+        operand(0x23, op.lhs);
         break;
       case Kind::And:
         binary(0x23, 0x25);
@@ -394,7 +415,7 @@ class Writer {
     result(op, rest);
     // ARM subtraction records no borrow, and a shift its last bit out as
     // the host does. MOV and SETcc preserve EFLAGS.
-    if (c) put({0x0f, static_cast<std::uint8_t>(op.kind == Kind::Sub ? 0x93 : 0x92), 0x46, 8});
+    if (c) put({0x0f, static_cast<std::uint8_t>(op.kind == Kind::Sub || op.kind == Kind::SubCarry ? 0x93 : 0x92), 0x46, 8});
     if (v) put({0x0f, 0x90, 0x46, 9});  // seto [rsi+9]
     if (nz) {
       // One store of the result in both halves, after EFLAGS has been read.
@@ -418,7 +439,9 @@ bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memor
   const auto needed = [&](std::size_t from, Flags least) {
     for (std::size_t i = from + 1; i < operations.size(); ++i) {
       const auto& next = operations[i];
-      if (next.cond != kNone || next.kind == Kind::Branch) return true;
+      if (next.cond != kNone || next.kind == Kind::Branch || next.kind == Kind::AddCarry ||
+          next.kind == Kind::SubCarry)
+        return true;
       if (next.flags >= least) return false;
     }
     return true;
