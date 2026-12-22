@@ -723,7 +723,7 @@ struct FloatBlock {
   std::size_t set = 0, set_back = 0, inexact = 0, inexact_back = 0;
 
   // An instruction with [rsi+disp32], and EAX, RAX or RCX.
-  void far(std::initializer_list<std::uint8_t> opcode, std::uint32_t at) const {
+  void with_results(std::initializer_list<std::uint8_t> opcode, std::uint32_t at) const {
     w.put(opcode);
     w.immediate(at);
   }
@@ -761,19 +761,19 @@ struct FloatBlock {
       const auto r = static_cast<unsigned>(std::countr_zero(left));
       const auto at = static_cast<std::uint8_t>(r * 4);
       if (save) w.put({0x8b, 0x47, at});  // mov eax,[rdi+r*4]
-      far({static_cast<std::uint8_t>(save ? 0x89 : 0x8b), 0x86}, kRegsBefore + r * 4);
+      with_results({static_cast<std::uint8_t>(save ? 0x89 : 0x8b), 0x86}, kRegsBefore + r * 4);
       if (!save) w.put({0x89, 0x47, at});  // mov [rdi+r*4],eax
     }
     if (!flags) return;
     if (save) {
       w.put({0x48, 0x8b, 0x06});           // mov rax,[rsi]
-      far({0x48, 0x89, 0x86}, kNzBefore);  // mov [rsi+disp32],rax
+      with_results({0x48, 0x89, 0x86}, kNzBefore);  // mov [rsi+disp32],rax
       w.put({0x8b, 0x46, 0x08});           // mov eax,[rsi+8]
-      far({0x89, 0x86}, kFlagsBefore);     // mov [rsi+disp32],eax
+      with_results({0x89, 0x86}, kFlagsBefore);  // mov [rsi+disp32],eax
     } else {
-      far({0x48, 0x8b, 0x86}, kNzBefore);
+      with_results({0x48, 0x8b, 0x86}, kNzBefore);
       w.put({0x48, 0x89, 0x06});
-      far({0x8b, 0x86}, kFlagsBefore);
+      with_results({0x8b, 0x86}, kFlagsBefore);
       w.put({0x89, 0x46, 0x08});
     }
   }
@@ -817,7 +817,7 @@ struct FloatBlock {
     }
     for (const std::size_t from : undone) aim(from);
     keep(false);
-    far({0x48, 0x8b, 0x8e}, kUndo);                     // mov rcx,[rsi+disp32]
+    with_results({0x48, 0x8b, 0x8e}, kUndo);            // mov rcx,[rsi+disp32]
     w.put({0x48, 0x85, 0xc9, 0x74, 0x02, 0xff, 0xe1});  // test rcx,rcx; jz over; jmp rcx
     w.put({0xb8, Block::kUndone, 0, 0, 0, 0xc3});       // mov eax,kUndone; ret
   }
