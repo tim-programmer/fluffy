@@ -2,7 +2,8 @@
 ENTRY(reset)
 image_base = 0x24008000;
 SECTIONS {
-  /DISCARD/ : { *(.ARM.exidx*) }
+  /* Unwind tables, which some newlib builds carry, would land on .data's load address. */
+  /DISCARD/ : { *(.ARM.exidx*) *(.eh_frame*) }
   .text image_base : {
     KEEP(*(.vectors))
     *probe.o(.text* .rodata*)

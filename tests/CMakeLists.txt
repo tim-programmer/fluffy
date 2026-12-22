@@ -564,7 +564,8 @@ if(TARGET fluffy_c)
   endif()
   add_test(NAME c_api_instances COMMAND c_api_instances_test)
   if(WIN32)
-    set_tests_properties(c_api c_api_instances PROPERTIES
+    set_tests_properties(c_api c_api_instances host_slices host_slices_keep_running
+      host_slices_timer PROPERTIES
       ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:fluffy_c>")
   endif()
 endif()

@@ -13,7 +13,7 @@ jobs:
       matrix:
         preset: [gcc, clang, sanitize]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libgtest-dev gcc-arm-none-eabi libnewlib-arm-none-eabi
       - run: cmake --preset ${{ matrix.preset }}
       - run: cmake --build --preset ${{ matrix.preset }}
@@ -25,7 +25,7 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -55,7 +55,7 @@ jobs:
   package:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y ninja-build
       - run: cmake --preset release && cmake --build --preset release
       - run: cd build/release && cpack && mkdir unpack && tar -xf fluffy-*.tar.gz -C unpack --strip-components=1
@@ -65,7 +65,7 @@ jobs:
   randomized:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y ninja-build clang libclang-rt-dev gcc-arm-none-eabi
       - run: cmake --preset fuzz && cmake --build --preset fuzz
       - run: tests/fuzz/run.sh build/fuzz 600
