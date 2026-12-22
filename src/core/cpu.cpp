@@ -2209,11 +2209,12 @@ template <dbt::Core C, bool Guarded>
   static_assert(dbt::kM33Alone == kM33Alone && dbt::kM33Flags == kM33Flags);
   // Where a block's loads and stores may be. The Cortex-M0+ has no bit-band alias and
   // times every region alike, so any direct window below the core's own registers will
-  // do: a Kinetis has RAM from 0x1fff'f000. The others' stay in SRAM below the alias.
+  // do: a Kinetis has RAM from 0x1fff'f000. The Cortex-M4's stay in SRAM below the alias. The
+  // Cortex-M33 has none, and may have its Secure SRAM from 0x3000'0000.
   const auto native_data = [](const DirectWindow& window) {
     const std::uint64_t end = std::uint64_t{window.base} + window.size;
     if constexpr (C == dbt::Core::M0Plus) return end <= 0xe000'0000U;
-    return window.base >= 0x2000'0000U && end <= 0x2200'0000U;
+    return window.base >= 0x2000'0000U && end <= (M33 ? 0x4000'0000U : 0x2200'0000U);
   };
   // The block starts with a load or store whose address phase may be in the data phase of
   // the one before the block, as m4_before found: a cycle earlier if both use the same bus,
@@ -2281,7 +2282,8 @@ template <dbt::Core C, bool Guarded>
   if (block.literals) {
     const Addr first = pc_ / DirectWindow::kPageSize * DirectWindow::kPageSize;
     if (!literals || m4_pending_ != 0 ||
-        (M33 && !(data_known(first) && data_known(first + DirectWindow::kPageSize - 1)))) {
+        // What the current state may run from its own memory it may read, too.
+        (M33 && !(first >= fetch_low_ && first + (DirectWindow::kPageSize - 1) <= fetch_high_))) {
       FLUFFY_DBT_COUNT(rejected_memory);
       return false;
     }
@@ -2303,9 +2305,6 @@ template <dbt::Core C, bool Guarded>
       ok = w && !w->wait_states && native_data(*w) && (w->readable || !block.loads) &&
            (w->writable || !block.stores);
       elsewhere = !ok;
-
-      // With the Security extension, all of the window must be the current state's.
-      if constexpr (M33) ok = ok && data_known(w->base) && data_known(static_cast<Addr>(w->base + (w->size - 1)));
     }
     for (unsigned i = 0; ok && i < block.words; ++i) {
       const auto& access = block.accesses[i];
@@ -2323,6 +2322,10 @@ template <dbt::Core C, bool Guarded>
            (access.count == 1 ||
             (w->bank_mask == 0 && offset % DirectWindow::kPageSize + bytes <= DirectWindow::kPageSize));
       elsewhere = !inside;
+      // With the Security extension, it must be memory that the current state may use.
+      if (M33 && ok) {
+        ok = (data_known(addr) || data_allowed(addr)) && data_known(addr + (bytes - 1));
+      }
       if (guarded && ok) {
         const Mpu::Span& span =
             mpu_.span(addr, access.store ? Mpu::Access::Write : Mpu::Access::Read, privileged_now);
@@ -2369,30 +2372,43 @@ template <dbt::Core C, bool Guarded>
   // bank's arbiter before the horizon.
   flags.budget =
       linkable ? static_cast<std::int32_t>(std::min<Cycle>(deadline - t_, 1U << 30)) - 4 : -1;
-  const DirectWindow& sram = windows_[0x2000'0000U >> kWindowShift];
-  if (direct_data_ && !watching_ && sram.data != nullptr && native_data(sram) &&
-      sram.size >= 4 && sram.wait_states == 0 &&
-      sram.readable && sram.writable && sram.bank_mask == 0 && sram.arbiters[0].free_at <= t_ &&
-      (!M33 || (data_known(sram.base) &&
-                data_known(static_cast<Addr>(sram.base + (sram.size - 1)))))) {
+  // Around the block's first access, or the stack if it has none.
+  const Addr near = w != nullptr ? w->base + offsets[0] : regs_[13];
+  const DirectWindow& sram = windows_[(M33 ? near : Addr{0x2000'0000}) >> kWindowShift];
+  if (direct_data_ && !watching_ && sram.data != nullptr && native_data(sram) && sram.size >= 4 &&
+      sram.wait_states == 0 && sram.readable && sram.writable && sram.bank_mask == 0 &&
+      sram.arbiters[0].free_at <= t_) {
     flags.base = sram.base;
     flags.limit = static_cast<std::uint32_t>(sram.size) - 3;
     flags.data = sram.data;
     flags.versions = sram.versions;
-    if (guarded) {
-      // Only the part around the block's first access, or the stack if it has none, that may
-      // be both read and written: from the start of a page, for its versions.
-      const Addr near = w == &sram ? sram.base + offsets[0] : regs_[13];
-      const Mpu::Span& read = mpu_.span(near, Mpu::Access::Read, privileged_now);
-      const Mpu::Span& write = mpu_.span(near, Mpu::Access::Write, privileged_now);
-      const std::uint32_t before = std::max({read.first, write.first, sram.base}) - sram.base;
+    const bool divided = M33 && security_ && !secure_;
+    if (guarded || divided) {
+      // Only the part that the current state may use, and that may be both read and written:
+      // from the start of a page, for its versions.
+      const Addr at = &sram == w || M33 ? near : regs_[13];
+      Addr first = sram.base;
+      std::uint64_t end = std::uint64_t{sram.base} + sram.size;
+      bool allowed = true;
+      const auto within = [&](Addr low, std::uint64_t past) {
+        first = std::max(first, low);
+        end = std::min(end, past);
+      };
+      if (divided) {
+        allowed = data_known(at) || data_allowed(at);
+        if (allowed) within(static_cast<Addr>(data_low_), data_low_ + data_span_ + 1);
+      }
+      if (guarded) {
+        for (const auto access : {Mpu::Access::Read, Mpu::Access::Write}) {
+          const Mpu::Span& span = mpu_.span(at, access, privileged_now);
+          allowed = allowed && span.allowed;
+          within(span.first, std::uint64_t{span.last} + 1);
+        }
+      }
       const std::uint32_t skipped =
-          (before + (DirectWindow::kPageSize - 1)) / DirectWindow::kPageSize;
+          (first - sram.base + (DirectWindow::kPageSize - 1)) / DirectWindow::kPageSize;
       const std::uint32_t from = skipped * DirectWindow::kPageSize;
-      const std::uint64_t end =
-          std::min({std::uint64_t{read.last} + 1, std::uint64_t{write.last} + 1,
-                    std::uint64_t{sram.base} + sram.size});
-      if (read.allowed && write.allowed && sram.base + std::uint64_t{from} + 4 <= end) {
+      if (allowed && sram.base + std::uint64_t{from} + 4 <= end) {
         flags.base = sram.base + from;
         flags.limit = static_cast<std::uint32_t>(end - flags.base) - 3;
         flags.data = sram.data + from;
@@ -2550,8 +2566,7 @@ template <dbt::Core C, bool Guarded>
 // it on the page. False if the interpreter must run `op`, the instruction there.
 template <dbt::Core C, bool Guarded>
 [[gnu::always_inline]] inline bool Cpu::run_blocks(const Op& op, bool hooked, Cycle start) {
-  if (page_ && page_->native && !hooked && !itstate_ && !(Guarded && security_) &&
-      &op != &uncached_op_) {
+  if (page_ && page_->native && !hooked && !itstate_ && &op != &uncached_op_) {
     const unsigned index = (pc_ % DirectWindow::kPageSize) / 2;
     const auto* block = page_->native->lookup(page_->ops, index);
     if (block && run_native<C, Guarded>(*block, start)) {

@@ -437,10 +437,14 @@ class Cpu final : public Master {
   [[nodiscard]] bool protection_on() const {
     if (!mpu_.enabled()) return false;
     if (mpu_.covers_faults()) return true;
-    if (security_) return execution_priority() >= 0;
-    // Outside TrustZone only NMI, HardFault and FAULTMASK can lower the
-    // execution priority below zero. Avoid scanning all active interrupts.
-    return !faultmask_ && !nvic_.active(exception::kNmi) && !nvic_.active(exception::kHardFault);
+    // Only NMI, HardFault and FAULTMASK can lower the execution priority below zero. Avoid
+    // scanning all active interrupts.
+    if (!faultmask_ && !nvic_.active(exception::kNmi) && !nvic_.active(exception::kHardFault) &&
+        (!security_ ||
+         (!other_.faultmask && !nvic_.active(exception::kHardFault + exception::kNonSecure))))
+      return true;
+    // Non-secure state's FAULTMASK may not.
+    return security_ && execution_priority() >= 0;
   }
   [[nodiscard]] bool permitted(Addr addr, Mpu::Access access) {
     return permitted(addr, access, privileged());

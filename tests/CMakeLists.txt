@@ -156,7 +156,7 @@ if(ARM_GCC)
   add_dual_test(dual_sliced dual_short --cores 2 --slice 1000)
   add_dual_test(dual_m33_sliced dual_short_m33 --core cortex-m33 --cores 2 --slice 1000)
   add_firmware(${PROJECT_SOURCE_DIR}/bench/firmware/mixed.c 0)
-  foreach(core m0plus m4)
+  foreach(core m0plus m4 m33)
     build_firmware(${core} mixed_mpu_${core} ${PROJECT_SOURCE_DIR}/bench/firmware/mixed.c -DMIXED_MPU)
     add_test(NAME firmware_mixed_mpu_${core} COMMAND fluffy run --core cortex-${core}
       ${CMAKE_CURRENT_BINARY_DIR}/mixed_mpu_${core}.elf)

@@ -1778,6 +1778,36 @@ takes 1.8% more cycles than before (1,492 against 1,464 million) and the
 M4 as many. The table is from the first build; the M4 MPU image is 2%
 slower in the second.
 
+### The Cortex-M33 with its MPU and Security extension
+
+An M33 with the Security extension still interpreted everything while its
+MPU was on, and with the MPU off a block touched memory only if all of the
+SRAM window was the current state's. Firmware that divides its SRAM
+between the states never has that in Non-secure state. A block's accesses
+are now checked one at a time against both, and linked blocks get the
+stretch around the first that both allow.
+
+`mixed_mpu_m33.elf` has regions as the M4's image does, and runs in Secure
+state. The FreeRTOS image of `examples/freertos` for the MCXN947 calls
+Secure functions from Non-secure tasks. Medians of five runs, two for the
+interpreter, pinned, in MIPS as `--stats` gives them:
+
+| Workload | Interpreter | DBT before | DBT after | Translated |
+|---|---:|---:|---:|---:|
+| M33 MPU | 34.2 | 31.0 | 209.9 | 94.5% |
+| FreeRTOS with TrustZone | 61.5 | 57.5 | 78.8 | 75.1% |
+| M33 | 72.2 | 324.1 | 323.8 | |
+| M4 MPU | 63.5 | 495.7 | 492.3 | |
+| M4 | 91.6 | 611.1 | 615.7 | |
+| M0+ | 141.9 | 1,483.1 | 1,475.1 | |
+
+Instructions and cycles were the same in all three. Of the gain with the
+MPU, 150 to 203 MIPS came from the interpreter: for each fetch it worked
+out the execution priority from every active interrupt, to know whether
+the MPU applies. It now does so only while an NMI, a HardFault or
+FAULTMASK is active. To compare two builds, `bench/measure.py --mpu` runs
+the MPU images.
+
 ### Floating point on the Cortex-M4
 
 A block with floating point returned to the CPU after each pass, and most
@@ -1830,9 +1860,10 @@ order until a profile suggests a better one.
    and a conditional branch alone in a block. Byte and halfword transfers and the halfword DSP multiplies are
    done. Other saturating DSP forms need Q and GE tests against the
    interpreter.
-3. **MPU and Security extension use on the M33.** With both, everything
-   is interpreted. Profile firmware that uses them before choosing what
-   to translate. The MPU alone is done: see "Code with the MPU on".
+3. **More of the M33 with its MPU on.** Blocks run with both the MPU and
+   the Security extension: see "The Cortex-M33 with its MPU and Security
+   extension". What is left there is what the interpreter runs, whose
+   fetches the MPU checks one by one: the endings in item 2.
 4. **Allocator only on evidence.** The last allocator trial was within
    noise. A page's blocks now share mappings: see "The budget of
    translations" above.

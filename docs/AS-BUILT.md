@@ -40,14 +40,17 @@ each instruction takes its own cycles, a load or store two, and nothing
 overlaps the instruction after it, so a link between two blocks adds no
 cycles. Its blocks load and store through any direct window below
 0xe0000000, since it has no bit-band alias and times every region
-alike: a Kinetis has RAM from 0x1ffff000. The others' stay in
-0x20000000–0x21ffffff. The M33 uses it too, with or without the Security extension,
+alike: a Kinetis has RAM from 0x1ffff000. The M4's stay in
+0x20000000–0x21ffffff, and the M33's in 0x20000000–0x3fffffff, where its
+Secure SRAM may be. The M33 uses it too, with or without the Security extension,
 for register operations and single loads and stores. A block follows
 the M33's timing: a wait for a late result, what may overlap a load or
 store, and the cycles a 16-bit branch saves after an instruction issued
 alone. A link between M33 blocks carries the same rules. With the
-Security extension, the memory a block reads and writes must all be
-the current state's. No core's interpreter changes. The M7 continues to use its interpreter. See
+Security extension, a block may read and write only what the current
+state may: the CPU checks a first block's accesses, and gives linked
+blocks only the stretch of SRAM around the first access that has one
+attribution. No core's interpreter changes. The M7 continues to use its interpreter. See
 [performance and build instructions](PERFORMANCE.md#cortex-m4-dynamic-translation).
 
 `fluffy_set_timer` gives a host a callback at a cycle of a run, which
@@ -104,8 +107,8 @@ have the same permission, and keeps the last few. The CPU checks a first
 block's loads and stores with it, and gives linked blocks only the part
 of SRAM that may be both read and written, so generated code is the
 same as with the MPU off. Whatever this refuses, the interpreter runs,
-and takes the fault. A core with the Security extension interprets
-everything while its MPU is on.
+and takes the fault. On a core with the Security extension, both limits
+apply.
 
 An IT instruction joins a block with every instruction it governs, or
 not at all, and never as one of the block's first two instructions,
@@ -137,8 +140,7 @@ is not in memory that a block may use, a device's register mostly, is
 split: blocks made from then on end before that instruction, and one
 that starts with it is given up in the same way. Cold code, code hooks, breakpoints and undecoded slots terminate
 translation. The interpreter handles other IT blocks, tracing, stepping,
-instruction limits, timed fetches, execution with both the MPU
-and the Security extension, the other DSP
+instruction limits, timed fetches, the other DSP
 instructions, floating point other than what is described below, and
 exceptions.
 
@@ -567,14 +569,16 @@ only against runs of that same image.
 
 The MPU caches allowed permissions for 64 recent granules per access kind
 and privilege, instead of one granule per combination. Every MPU register
-write invalidates these entries. The core can skip the execution priority
-scan for the fault-handler exemption on cores without the Security
-extension, using FAULTMASK and the active HardFault and NMI bits. With the
+write invalidates these entries. The core skips the execution priority
+scan for the fault-handler exemption, using FAULTMASK and the active
+HardFault and NMI bits. With the Security extension it scans only if one
+of either state's is set, since Non-secure state's FAULTMASK may not
+lower the priority below zero. With the
 MPU enabled, fetches only need a separate check for a wide instruction's
 second half when it crosses a permission granule or the first half can
 use the privilege of a prefetched word.
 
-The `mixed_mpu_m0plus` and `mixed_mpu_m4` firmware tests enable the MPU
+The `mixed_mpu_m0plus`, `mixed_mpu_m4` and `mixed_mpu_m33` firmware tests enable the MPU
 with read-only executable flash and writable non-executable RAM. The
 [performance results](PERFORMANCE.md#cortex-m0-and-cortex-m4-mpu-profiling)
 show substantial throughput gains for these workloads with unchanged

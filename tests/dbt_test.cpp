@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstring>
 #include <random>
+#include <span>
 #include <tuple>
 #include <vector>
 
@@ -886,8 +887,19 @@ class RandomProgram {
   // With `fpu`, much of it is single-precision arithmetic, some on values that generated code
   // leaves to the interpreter, in the handler too. With `loops` as well, main is short loops of
   // it, some with a call.
-  RandomProgram(unsigned seed, Addr ram, bool mpu = false, bool fpu = false, bool loops = false)
-      : random_(seed), ram_(ram), fpu_(fpu), loops_(loops) {
+  struct Options {
+    CoreType core = CoreType::CortexM0Plus;
+    bool mpu = false, fpu = false, loops = false;
+    bool trustzone = false;
+    bool non_secure = false;  // Run in Non-secure state, by kSecureBoot.
+  };
+  RandomProgram(unsigned seed, Addr ram, const Options& options)
+      : random_(seed),
+        ram_(ram),
+        fpu_(options.fpu),
+        loops_(options.loops),
+        v8_(options.core == CoreType::CortexM33) {
+    const auto [core, mpu, fpu, loops, trustzone, non_secure] = options;
     const std::array<std::uint32_t, 2> start{ram + 0x2000, kCode | 1};
     std::memcpy(image.data(), start.data(), sizeof start);
     at_ = kCode;
@@ -908,9 +920,10 @@ class RandomProgram {
     }
     const unsigned handler = at_;
     const bool leaf = seed % 2 != 0;
-    if (!leaf) put(0xb510);  // PUSH {r4,lr}
+    put(leaf ? 0xb470 : 0xb570);  // PUSH {r4-r6} or {r4-r6,lr}: main may be about to use them.
     for (unsigned i = 0; i < 6; ++i) piece(nullptr);
-    put(leaf ? 0x4770 : 0xbd10);  // BX lr or POP {r4,pc}
+    put(leaf ? 0xbc70 : 0xbd70);  // POP {r4-r6}, then BX lr, or POP {r4-r6,pc}
+    if (leaf) put(0x4770);
     const std::uint32_t vector = handler | 1;
     std::memcpy(image.data() + 60, &vector, 4);  // SysTick's.
     std::memcpy(image.data() + 64, &vector, 4);
@@ -931,7 +944,13 @@ class RandomProgram {
     branch_link(main);
     at_ = main;
     literal(7, ram + 0x7b0);  // Near a page's end.
-    if (mpu) region(0, 0, 32, 3, false);  // User mode may use everything else.
+    if (mpu && v8_) {         // User mode may use everything until regions replace these.
+      for (unsigned part = 0; part < 4; ++part) region_v8(part, part_v8(part), 0x800, 1, false);
+      region_v8(4, ram + 0x1000, 0x2000, 1, false);  // The stack.
+      region_v8(5, kDevice, 0x1000, 1, false);
+    } else if (mpu) {
+      region(0, 0, 32, 3, false);  // User mode may use everything else.
+    }
     if (fpu) {
       literal(5, 0xe000'ed88);
       literal(4, 0x00f0'0000);
@@ -1011,7 +1030,9 @@ class RandomProgram {
       case 7:
       case 8:
       case 9: put(0x4000 | pick(16) << 6 | m << 3 | d); break;
-      case 10: put(0x4600 | pick(2) << 7 | (pick(3) ? m : 13) << 3 | d); break;  // MOV, some to r8-r13
+      case 10:  // MOV, some to r8-r12: SP must stay where the stack is.
+        put(0x4600 | (d < 5 ? pick(2) : 0U) << 7 | (pick(3) ? m : 13) << 3 | d);
+        break;
       case 11: put(0x4400 | (pick(4) ? 8 + pick(4) : 13) << 3 | d); break;       // ADD d,r8-r11 or SP
       case 12: put(0xb200 | pick(4) << 6 | m << 3 | d); break;
       case 13: put(0xa000 | pick(2) << 11 | d << 8 | pick(256)); break;  // ADR, ADD d,sp
@@ -1026,7 +1047,9 @@ class RandomProgram {
       case 1: put(0x6000 | pick(2) << 11 | pick(32) << 6 | 7 << 3 | t); break;
       case 2: put(0x7000 | pick(2) << 11 | pick(32) << 6 | 7 << 3 | t); break;
       case 3: put(0x8000 | pick(2) << 11 | pick(32) << 6 | 7 << 3 | t); break;
-      case 4: put(0x9000 | pick(2) << 11 | t << 8 | pick(4)); break;  // SP's
+      case 4:  // SP's: a store only where there is room, not over what a function has saved.
+        put((room_ && pick(2) ? 0x9000 : 0x9800) | t << 8 | pick(4));
+        break;
       case 5: {  // By a register, of any size.
         const unsigned index = low();
         put(0x2000 | index << 8 | pick(32) * 4);
@@ -1057,14 +1080,40 @@ class RandomProgram {
     put(0x2405);  // MOVS r4,#5
     put(0x602c);
   }
+  // Armv8-M's regions may not overlap, so each has 2 KiB of code or data of its own. Privileged
+  // code may use what is in none, and user mode may not.
+  Addr part_v8(unsigned number) const { return (number < 2 ? 0 : ram_ - 0x1000) + number * 0x800; }
+  void region_v8(unsigned number, Addr at, unsigned size, unsigned permission, bool never_execute) {
+    literal(5, 0xe000'ed98);
+    put(0x2400 | number);
+    put(0x602c);  // STR r4,[r5]: RNR
+    literal(4, at | permission << 1 | (never_execute ? 1U : 0U));
+    put(0x606c);  // STR r4,[r5,#4]: RBAR
+    literal(4, (at + size - 32) | 1);
+    put(0x60ac);  // STR r4,[r5,#8]: RLAR
+    put(0x3d04);  // SUBS r5,#4
+    put(0x2405);  // MOVS r4,#5: on, with the default map for what is in no region
+    put(0x602c);
+  }
   // Not where the stack is, since a fault's frame goes there.
   void protect() {
+    if (v8_) {
+      const unsigned number = pick(4), size = 0x100U << pick(4);
+      constexpr std::array<unsigned, 8> kPermissions{1, 1, 1, 3, 3, 0, 1, 2};
+      region_v8(number, part_v8(number) + pick(0x800 / size) * size, size, kPermissions[pick(8)],
+                pick(6) == 0);
+      user_mode();
+      return;
+    }
     const bool code = pick(2) == 0;
     const unsigned log2 = 8 + pick(5), size = 1U << log2;
     const Addr at = (code ? 0 : ram_) + pick(0x1000 / size) * size;
     constexpr std::array<unsigned, 8> kPermissions{3, 3, 3, 6, 6, 2, 1, 0};
     region(1 + pick(6), at, log2, kPermissions[pick(8)], pick(6) == 0,
            pick(3) == 0 ? pick(256) : 0);
+    user_mode();
+  }
+  void user_mode() {
     if (pick(4) == 0) {
       put(0x2401);
       put(0xf384);  // MSR CONTROL,r4
@@ -1270,7 +1319,9 @@ class RandomProgram {
       while (std::popcount(taken) != std::popcount(saved)) taken = list();
       put(0xb400 | saved);
       put(0xb084);  // SUB sp,#16
+      room_ = true;
       for (unsigned i = 0; i < pick(5); ++i) pick(2) ? simple() : memory();
+      room_ = false;
       put(0xb004);
       put(0xbc00 | taken);
     } else if (kind == 17) {
@@ -1289,7 +1340,8 @@ class RandomProgram {
 
   std::mt19937 random_;
   Addr ram_;
-  bool fpu_, loops_;
+  bool fpu_, loops_, v8_;
+  bool room_ = false;
   std::array<unsigned, 5> patched_{};
   unsigned at_ = 0;
 };
@@ -1344,73 +1396,110 @@ TEST(Mpu, SpansAreAsLongAsTheirAnswerHolds) {
   }
 }
 
-// The core, whether its MPU is used, whether it has an FPU and whether main is short loops.
-class DbtRandomPrograms : public testing::TestWithParam<std::tuple<CoreType, bool, bool, bool>> {};
-INSTANTIATE_TEST_SUITE_P(Cores, DbtRandomPrograms,
-                         testing::Values(std::tuple{CoreType::CortexM0Plus, false, false, false},
-                                         std::tuple{CoreType::CortexM0Plus, true, false, false},
-                                         std::tuple{CoreType::CortexM4, false, false, false},
-                                         std::tuple{CoreType::CortexM4, true, false, false},
-                                         std::tuple{CoreType::CortexM4, false, true, false},
-                                         std::tuple{CoreType::CortexM4, true, true, false},
-                                         std::tuple{CoreType::CortexM4, false, true, true}));
+// Secure code at 0x1000'5000 for a Cortex-M33 with the Security extension. It makes the
+// program's memory Non-secure with the SAU, but for 32 bytes near the start of the data's second
+// page, gives Non-secure state interrupt 0, and starts the program there with BXNS. An
+// instruction that then uses those 32 bytes is a SecureFault, which it steps over: they are all of
+// 16 bits. For any other fault it turns Non-secure state's MPU off and makes it privileged.
+constexpr std::array<std::uint32_t, 50> kSecureBoot{
+    0x1000'5400, 0x1000'5041, 0x0000'0000, 0x1000'507b, 0x0000'0000, 0x0000'0000, 0x0000'0000,
+    0x1000'507b, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000, 0x0000'0000,
+    0x0000'0000, 0x0000'0000, 0xa115'481d, 0xc918'2200, 0x60c3'6082, 0x3201'6104, 0xd1f8'2a04,
+    0x6003'2301, 0x6003'4818, 0x8f4f'f3bf, 0x8f6f'f3bf, 0x6803'2000, 0x8888'f383, 0xf023'6843,
+    0x2100'0301, 0x2400'2200, 0x4a11'471c, 0x6011'6811, 0xf3ef'b129, 0x6981'8088, 0x6181'3102,
+    0x4a0d'4770, 0xf381'6011, 0x4770'8894, 0x0000'0000, 0x0000'0fe1, 0x2000'0000, 0x2000'0801,
+    0x2000'0840, 0x2000'2fe1, 0x4000'0000, 0x4fff'ffe1, 0xe000'edd0, 0xe000'e380, 0xe000'ede4,
+    0xe002'ed94};
+constexpr Addr kSecureBootAt = 0x1000'5000;  // In no other page's place among those cached.
+
+// One of two that run a program and are compared, the other with every instruction interpreted.
+struct Machine {
+  Machine(const RandomProgram::Options& options, std::span<const std::uint8_t> program, Addr memory,
+          bool trace)
+      : ram(memory), cpu(config(options)) {
+    port = system.add_master(cpu);
+    system.map(port, 0, 0x1000, system.add_device<Memory>(0x1000));
+    system.map(port, ram, 0x3000, system.add_device<Memory>(0x3000));
+    system.map(port, RandomProgram::kDevice, 0x1000,
+               system.add_device<CallbackDevice>(
+                   [this](std::uint64_t offset, unsigned) {
+                     ++accesses;
+                     return system.now() * 0x9e3779b1U + offset;
+                   },
+                   [this](std::uint64_t, unsigned, std::uint64_t value) {
+                     ++accesses;
+                     written = written * 31 + value;
+                   }));
+    EXPECT_TRUE(system.debug_write(port, 0, program));
+    if (options.non_secure) {
+      system.map(port, kSecureBootAt, 0x1000, system.add_device<Memory>(0x1000));
+      std::array<std::uint8_t, sizeof kSecureBoot> boot;
+      std::memcpy(boot.data(), kSecureBoot.data(), sizeof boot);
+      EXPECT_TRUE(system.debug_write(port, kSecureBootAt, boot));
+    }
+    cpu.use_direct_memory(system.direct_memory(port));
+    if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+  }
+  static CoreConfig config(const RandomProgram::Options& options) {
+    CoreConfig config;
+    config.fpu = options.fpu;
+    config.type = options.core;
+    config.trustzone = options.trustzone;
+    if (options.non_secure) config.vector_table = kSecureBootAt;
+    config.dsp = options.core != CoreType::CortexM0Plus;
+    config.irq_count = 1;
+    config.mpu = true;
+    return config;
+  }
+  bool agrees(Machine& other) {
+    for (unsigned r = 0; r < 16; ++r)
+      if (cpu.reg(r) != other.cpu.reg(r)) return false;
+    for (unsigned s = 0; s < 32; ++s)
+      if (cpu.fp_reg(s) != other.cpu.fp_reg(s)) return false;
+    if (cpu.fpscr() != other.cpu.fpscr()) return false;
+    std::vector<std::uint8_t> mine(0x3000), theirs(0x3000);
+    EXPECT_TRUE(system.debug_read(port, ram, mine));
+    EXPECT_TRUE(other.system.debug_read(port, ram, theirs));
+    return cpu.cycle() == other.cpu.cycle() && cpu.xpsr() == other.cpu.xpsr() &&
+           cpu.instructions() == other.cpu.instructions() && accesses == other.accesses &&
+           written == other.written && mine == theirs;
+  }
+  Addr ram;
+  Cpu cpu;
+  System system;
+  PortId port{};
+  std::uint64_t accesses = 0, written = 0;
+};
+
+class DbtRandomPrograms : public testing::TestWithParam<RandomProgram::Options> {};
+INSTANTIATE_TEST_SUITE_P(
+    Cores, DbtRandomPrograms,
+    testing::Values(
+        RandomProgram::Options{.core = CoreType::CortexM0Plus},
+        RandomProgram::Options{.core = CoreType::CortexM0Plus, .mpu = true},
+        RandomProgram::Options{.core = CoreType::CortexM4},
+        RandomProgram::Options{.core = CoreType::CortexM4, .mpu = true},
+        RandomProgram::Options{.core = CoreType::CortexM4, .fpu = true},
+        RandomProgram::Options{.core = CoreType::CortexM4, .mpu = true, .fpu = true},
+        RandomProgram::Options{.core = CoreType::CortexM4, .fpu = true, .loops = true},
+        RandomProgram::Options{.core = CoreType::CortexM33},
+        RandomProgram::Options{.core = CoreType::CortexM33, .mpu = true},
+        RandomProgram::Options{.core = CoreType::CortexM33, .mpu = true, .trustzone = true},
+        RandomProgram::Options{.core = CoreType::CortexM33, .trustzone = true, .non_secure = true},
+        RandomProgram::Options{
+            .core = CoreType::CortexM33, .mpu = true, .trustzone = true, .non_secure = true}));
 
 TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
-  const auto [type, mpu, fpu, loops] = GetParam();
-  struct Machine {
-    Machine(CoreType core, bool floats, const RandomProgram& program, Addr memory, bool trace)
-        : ram(memory), cpu(config(core, floats)) {
-      port = system.add_master(cpu);
-      system.map(port, 0, 0x1000, system.add_device<Memory>(0x1000));
-      system.map(port, ram, 0x3000, system.add_device<Memory>(0x3000));
-      system.map(port, RandomProgram::kDevice, 0x1000,
-                 system.add_device<CallbackDevice>(
-                     [this](std::uint64_t offset, unsigned) {
-                       ++accesses;
-                       return system.now() * 0x9e3779b1U + offset;
-                     },
-                     [this](std::uint64_t, unsigned, std::uint64_t value) {
-                       ++accesses;
-                       written = written * 31 + value;
-                     }));
-      EXPECT_TRUE(system.debug_write(port, 0, program.image));
-      cpu.use_direct_memory(system.direct_memory(port));
-      if (trace) cpu.trace_instructions([](Cycle, Addr) {});
-    }
-    static CoreConfig config(CoreType core, bool floats) {
-      CoreConfig config;
-      config.fpu = floats;
-      config.type = core;
-      config.dsp = core == CoreType::CortexM4;
-      config.irq_count = 1;
-      config.mpu = true;
-      return config;
-    }
-    bool agrees(Machine& other) {
-      for (unsigned r = 0; r < 16; ++r)
-        if (cpu.reg(r) != other.cpu.reg(r)) return false;
-      for (unsigned s = 0; s < 32; ++s)
-        if (cpu.fp_reg(s) != other.cpu.fp_reg(s)) return false;
-      if (cpu.fpscr() != other.cpu.fpscr()) return false;
-      std::vector<std::uint8_t> mine(0x3000), theirs(0x3000);
-      EXPECT_TRUE(system.debug_read(port, ram, mine));
-      EXPECT_TRUE(other.system.debug_read(port, ram, theirs));
-      return cpu.cycle() == other.cpu.cycle() && cpu.xpsr() == other.cpu.xpsr() &&
-             cpu.instructions() == other.cpu.instructions() && accesses == other.accesses &&
-             written == other.written && mine == theirs;
-    }
-    Addr ram;
-    Cpu cpu;
-    System system;
-    PortId port{};
-    std::uint64_t accesses = 0, written = 0;
-  };
+  const RandomProgram::Options options = GetParam();
+  const CoreType type = options.core;
   std::uint64_t translated = 0, instructions = 0, accesses = 0;
-  for (unsigned seed = 0; seed < (loops ? 96 : 24); ++seed) {
+  for (unsigned seed = 0; seed < (options.loops ? 96 : 24); ++seed) {
     // Where a Kinetis has it, and in the one region that the Cortex-M4's blocks may use.
-    const Addr ram = type == CoreType::CortexM4 ? 0x2000'0000 : 0x1fff'f000;
-    const RandomProgram program(seed, ram, mpu, fpu, loops);
-    Machine traced(type, fpu, program, ram, true), native(type, fpu, program, ram, false);
+    const Addr ram = type == CoreType::CortexM0Plus             ? 0x1fff'f000
+                     : options.trustzone && !options.non_secure ? 0x3000'0000
+                                                                : 0x2000'0000;
+    const RandomProgram program(seed, ram, options);
+    Machine traced(options, program.image, ram, true), native(options, program.image, ram, false);
     std::mt19937 random(seed + 1000);
     const auto pick = [&](unsigned n) {
       return std::uniform_int_distribution<unsigned>(0, n - 1)(random);
@@ -1432,10 +1521,10 @@ TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
       } else if (pick(25) == 0) {
         const Addr from = 0x100 + 2 * pick(800);
         hook = native.cpu.add_code_hook(from, from + 64, [&](Addr) { ++hooked; });
-        // A hooked Cortex-M4 instruction that overlaps the one before does not start in the
+        // A hooked Cortex-M4 or M33 instruction that overlaps the one before does not start in the
         // cycle that a run ends in, as it would without, so there it goes at once: what was
         // decoded is still forgotten.
-        if (type == CoreType::CortexM4) native.cpu.remove_code_hook(std::exchange(hook, 0));
+        if (type != CoreType::CortexM0Plus) native.cpu.remove_code_hook(std::exchange(hook, 0));
       }
       const StopReason expected = traced.system.run(until);
       ASSERT_EQ(native.system.run(until), expected);
@@ -1448,13 +1537,128 @@ TEST_P(DbtRandomPrograms, MatchTracedInterpreterAtRandomStops) {
     instructions += native.cpu.instructions();
     accesses += native.accesses;
   }
-  if (!loops) {
+  if (!options.loops) {
     EXPECT_GT(accesses, 24u * 100);  // None stopped in a fault.
   }
   RecordProperty("instructions", static_cast<int>(instructions));
   RecordProperty("accesses", static_cast<int>(accesses));
   RecordProperty("translated_percent", static_cast<int>(100 * translated / instructions));
-  EXPECT_GT(translated * 100, instructions * 30);
+  // More instructions end a block on the Cortex-M33.
+  EXPECT_GT(translated * 100, instructions * (type == CoreType::CortexM33 ? 10 : 30));
+}
+
+// A loop of two blocks. The first loads from `load`. The second, linked to it, uses `good` until
+// both have been translated and then `bad`, which faults. HardFault's handler steps over it.
+struct LinkedFault {
+  const char* name;
+  RandomProgram::Options options;
+  Addr load, good, bad;
+  std::vector<std::uint16_t> access;  // By r6.
+  std::vector<std::pair<Addr, std::uint32_t>> setup;
+};
+class DbtLinkedFaults : public testing::TestWithParam<LinkedFault> {};
+constexpr Addr kRbar = 0xe000'ed9c, kRlar = 0xe000'eda0, kMpuCtrl = 0xe000'ed94;
+INSTANTIATE_TEST_SUITE_P(
+    Cores, DbtLinkedFaults,
+    testing::Values(
+        // Into the Secure 32 bytes from the memory before them, and from that after.
+        LinkedFault{"SecureAbove",
+                    {.core = CoreType::CortexM33, .trustzone = true, .non_secure = true},
+                    0x2000'0400,
+                    0x2000'0500,
+                    0x2000'0820,
+                    {0x6032},
+                    {}},
+        LinkedFault{"SecureBelow",
+                    {.core = CoreType::CortexM33, .trustzone = true, .non_secure = true},
+                    0x2000'1400,
+                    0x2000'1500,
+                    0x2000'0820,
+                    {0x6032},
+                    {}},
+        // From memory that may only be read, to it.
+        LinkedFault{"ReadOnlyM33",
+                    {.core = CoreType::CortexM33, .mpu = true, .trustzone = true},
+                    0x3000'0400,
+                    0x3000'0100,
+                    0x3000'0440,
+                    {0x6032},
+                    {{kRbar, 0x3000'0404}, {kRlar, 0x3000'04e1}, {kMpuCtrl, 5}}},
+        LinkedFault{"ReadOnlyM4",
+                    {.core = CoreType::CortexM4, .mpu = true},
+                    0x2000'0400,
+                    0x2000'0100,
+                    0x2000'0440,
+                    {0x6032},
+                    {{kRbar, 0x2000'0410}, {kRlar, 0x0500'000f}, {kMpuCtrl, 5}}},
+        // VLDM r6,{s0-s7}, of which the last 4 words are in memory that may not be read.
+        LinkedFault{"PartOfVldmM4",
+                    {.core = CoreType::CortexM4, .mpu = true, .fpu = true},
+                    0x2000'0100,
+                    0x2000'0200,
+                    0x2000'04f0,
+                    {0xec96, 0x0a08},
+                    {{0xe000'ed88, 0x00f0'0000},
+                     {kRbar, 0x2000'0510},
+                     {kRlar, 0x0000'000f},
+                     {kMpuCtrl, 5}}}),
+    [](const auto& test) { return std::string(test.param.name); });
+
+TEST_P(DbtLinkedFaults, MatchTracedInterpreter) {
+  const LinkedFault& test = GetParam();
+  const Addr ram = test.options.trustzone && !test.options.non_secure ? 0x3000'0000 : 0x2000'0000;
+  std::vector<std::uint16_t> code(0x200);
+  const auto word = [&](std::size_t at, std::uint32_t value) {
+    code[at / 2] = static_cast<std::uint16_t>(value);
+    code[at / 2 + 1] = static_cast<std::uint16_t>(value >> 16);
+  };
+  word(0, ram + 0x2000);
+  word(4, 0x101);
+  word(12, 0x81);
+  std::size_t at = 0x80 / 2;
+  const auto put = [&](std::initializer_list<unsigned> halves) {
+    for (const unsigned half : halves) code[at++] = static_cast<std::uint16_t>(half);
+  };
+  // MOVW and MOVT
+  const auto set = [&](unsigned rd, std::uint32_t value) {
+    for (const auto& [op, half] : {std::pair{0xf240U, value & 0xffff}, {0xf2c0U, value >> 16}})
+      put({op | half >> 12 | (half >> 11 & 1) << 10,
+           (half >> 8 & 7) << 12 | rd << 8 | (half & 255)});
+  };
+  put({0x9806, 0x3000 | static_cast<unsigned>(2 * test.access.size()), 0x9006, 0x4770});
+  at = 0x100 / 2;
+  for (const auto& [address, value] : test.setup) {
+    set(5, address);
+    set(4, value);
+    put({0x602c});
+  }
+  put({0xf3bf, 0x8f4f, 0xf3bf, 0x8f6f, 0x2200});  // DSB, ISB, MOVS r2,#0
+  set(1, test.load);
+  set(4, test.good);
+  set(5, test.bad - test.good);
+  if (at % 2 != 0) put({0xbf00});
+  const std::size_t loop = at;
+  // r6 = r4, plus r5 from the 64th time: only instructions that the Cortex-M33's blocks have.
+  put({0x3201, 0x0996, 0x4276, 0x402e, 0x1936});
+  put({0x6808, 0x2a00, 0xd100, 0xbf00});  // LDR r0,[r1]; CMP r2,#0; BNE over a NOP
+  for (const std::uint16_t half : test.access) put({half});
+  put({0x1880, 0x2a64});  // ADDS r0,r0,r2; CMP r2,#100
+  put({0xd100 | (static_cast<unsigned>(loop - at - 2) & 0xff), 0xe7fe});  // BNE loop; B .
+  std::vector<std::uint8_t> image(2 * code.size());
+  std::memcpy(image.data(), code.data(), image.size());
+
+  Machine traced(test.options, image, ram, true), native(test.options, image, ram, false);
+  bool faulted = false;
+  for (Cycle until = 50; until <= 6000; until += 50) {
+    traced.system.run(until);
+    native.system.run(until);
+    ASSERT_TRUE(native.agrees(traced)) << "at " << until << " pc " << std::hex << native.cpu.reg(15)
+                                       << " expected " << traced.cpu.reg(15);
+    faulted = faulted || (traced.cpu.xpsr() & 511) == 3;
+  }
+  EXPECT_EQ(native.cpu.reg(2), 100u);
+  EXPECT_TRUE(faulted);
+  EXPECT_GT(native.cpu.translated_instructions(), 300u);
 }
 
 // SysTick's interrupt at each cycle of a POP that ends its block, and of what is about it: one

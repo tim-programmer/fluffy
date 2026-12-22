@@ -65,12 +65,22 @@ static void enable_mpu(void) {
   volatile uint32_t* const mpu = (volatile uint32_t*)0xe000ed90u;
   // The generic board has 4 MiB each of flash and RAM. Cover both
   // explicitly, with read-only executable flash and non-executable RAM.
+#if __ARM_ARCH >= 8
+  *(volatile uint32_t*)0xe000edc0u = 0x44u;  // MAIR0: Normal, not cached
+  mpu[2] = 0;
+  mpu[3] = 3u << 1;
+  mpu[4] = 0x003fffe0u | 1u;
+  mpu[2] = 1;
+  mpu[3] = 0x20000000u | (1u << 1) | 1u;
+  mpu[4] = 0x203fffe0u | 1u;
+#else
   mpu[2] = 0;
   mpu[3] = 0;
   mpu[4] = (6u << 24) | (21u << 1) | 1u;
   mpu[2] = 1;
   mpu[3] = 0x20000000u;
   mpu[4] = (1u << 28) | (3u << 24) | (21u << 1) | 1u;
+#endif
   mpu[1] = 1;
   __asm__ volatile("dsb\n\tisb" ::: "memory");
 }

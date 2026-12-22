@@ -14,7 +14,7 @@ parser.add_argument("programs", nargs="+")
 parser.add_argument("--images", type=Path, default=Path("build/gcc/tests"))
 parser.add_argument("--repeat", type=int, default=3)
 parser.add_argument("--m7", action="store_true", help="include the generic Cortex-M7 image")
-parser.add_argument("--mpu", action="store_true", help="include Cortex-M0+ and Cortex-M4 with MPU enabled")
+parser.add_argument("--mpu", action="store_true", help="include Cortex-M0+, Cortex-M4 and Cortex-M33 with MPU enabled")
 parser.add_argument("--fpu", action="store_true", help="include single-precision loops on the Cortex-M4")
 parser.add_argument("--rv32", action="store_true", help="include the generic RV32IMC image")
 args = parser.parse_args()
@@ -39,6 +39,7 @@ if args.rv32:
 if args.mpu:
     cases["M0+ MPU"] = ["run", "--stats", args.images / "mixed_mpu_m0plus.elf"]
     cases["M4 MPU"] = ["run", "--stats", "--core", "cortex-m4", args.images / "mixed_mpu_m4.elf"]
+    cases["M33 MPU"] = ["run", "--stats", "--core", "cortex-m33", args.images / "mixed_mpu_m33.elf"]
 
 for case, command in cases.items():
     samples = {program: [] for program in args.programs}
