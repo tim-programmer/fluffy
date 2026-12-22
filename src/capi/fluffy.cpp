@@ -1285,7 +1285,7 @@ int fluffy_get_stats(const fluffy_system* f, fluffy_stats* stats) {
     const fluffy::CoreView view = f->board->core(core);
     out.instructions += view.instructions();
 #ifdef FLUFFY_DBT
-    if (view.arm() != nullptr) out.translated_instructions += view.arm()->translated_instructions();
+    out.translated_instructions += view.translated_instructions();
 #endif
   }
   return copy_out(out, stats) ? FLUFFY_OK : FLUFFY_ERROR_ARGUMENT;

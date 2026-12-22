@@ -337,6 +337,22 @@ static void check_board(const char* board_file) {
   OK(fluffy_irq_set(f, 0, 76, 1));
   CHECK(run(f, 0, 0, 0x40800024u) == FLUFFY_STOP_UNTIL);
   CHECK(reg(f, X(10)) == 4);
+
+  /* A loop that can be translated: addi a0, a0, 1; add a1, a1, a0; j to the start. */
+  static const uint32_t loop[] = {0x00150513u, 0x00A585B3u, 0xFF9FF06Fu};
+  OK(fluffy_mem_write(f, 0x40800000u, loop, sizeof loop));
+  OK(fluffy_reset(f));
+  CHECK(run(f, 3000, 0, 0) == FLUFFY_STOP_CYCLES);
+  fluffy_stats stats;
+  memset(&stats, 0, sizeof stats);
+  stats.size = sizeof stats;
+  OK(fluffy_get_stats(f, &stats));
+  CHECK(stats.instructions > 2900 && reg(f, X(10)) > 900);
+#ifdef FLUFFY_DBT
+  CHECK(stats.translated_instructions > 2500 && stats.translated_instructions < stats.instructions);
+#else
+  CHECK(stats.translated_instructions == 0);
+#endif
   fluffy_close(f);
 }
 

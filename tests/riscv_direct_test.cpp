@@ -480,6 +480,361 @@ TEST(RiscvAtomics, FaultWithoutReading) {
   EXPECT_TRUE(m.device->log.empty());
 }
 
+// Programs that go round a loop, with calls, branches and loads and stores of every size, some of
+// them beside the code. x1 is ra, x2 to x5 hold addresses, and x6 to x15 the rest.
+class LoopingProgram {
+ public:
+  LoopingProgram(unsigned seed, std::uint32_t extensions, bool changes)
+      : random_(seed),
+        compressed_((extensions & kC) != 0),
+        atomics_((extensions & kA) != 0),
+        changes_(changes) {
+    at_ = kData;
+    for (auto& function : functions_) {
+      if (at_ % 4 != 0 && pick(2) == 0) half(0x0001);
+      function = at_;
+      if (changes_ && seed % 2 == 0 && pick(2) == 0) {
+        change_next();
+      } else {
+        if (pick(2) == 0) through();
+        for (unsigned i = 0; i < 1 + pick(6); ++i) piece();
+      }
+      patches_.push_back(align());
+      word(pick(256) << 20 | reg() << 15 | reg() << 7 | 0x13);  // ADDI, which the loop changes.
+      if (compressed_ && pick(2) == 0) {
+        half(0x8082);  // C.JR ra
+      } else {
+        word(0x0000'8067);
+      }
+    }
+    start = align();
+    word(1U << 20 | 26 << 15 | 26 << 7 | 0x13);  // ADDI x26,x26,1
+    const std::uint32_t end = changes_ ? 0x500 : 0xB00;
+    while (at_ < end) {
+      piece();
+      if (pick(4) == 0) call(functions_[pick(6)]);
+      if (pick(9) == 0) skip();
+      if (changes_ && pick(seed % 2 == 0 ? 40 : 20) == 0) change(patches_[pick(6)]);
+      if (atomics_ && pick(60) == 0) late();
+      if (pick(12) == 0) inner();
+      if (pick(5) == 0) pointer();
+    }
+    jump(0, start);
+    EXPECT_LT(at_, kPointer);
+    at_ = kPointer;
+    word(kCode + 0xC00);
+    for (std::uint32_t at = 0xC00; at < kSize; ++at)
+      image[at] = static_cast<std::uint8_t>(random_());
+  }
+  std::vector<std::uint8_t> image = std::vector<std::uint8_t>(kSize);
+  std::uint32_t start = 0;
+
+ private:
+  std::uint32_t pick(std::uint32_t n) { return static_cast<std::uint32_t>(random_() % n); }
+  std::uint32_t reg() { return pick(12) == 0 ? 0 : 6 + pick(10); }
+  void half(std::uint32_t value) {
+    image[at_++] = static_cast<std::uint8_t>(value);
+    image[at_++] = static_cast<std::uint8_t>(value >> 8);
+  }
+  void word(std::uint32_t value) {
+    half(value);
+    half(value >> 16);
+  }
+  std::uint32_t align() {
+    if (at_ % 4 != 0) half(0x0001);
+    return at_;
+  }
+  void jump(std::uint32_t rd, std::uint32_t to) {
+    const std::uint32_t by = to - at_;
+    word((by >> 20 & 1) << 31 | (by >> 1 & 0x3FF) << 21 | (by >> 11 & 1) << 20 |
+         (by >> 12 & 0xFF) << 12 | rd << 7 | 0x6F);
+  }
+  void branch(std::uint32_t f3, std::uint32_t a, std::uint32_t b, std::uint32_t by) {
+    word((by >> 12 & 1) << 31 | (by >> 5 & 63) << 25 | b << 20 | a << 15 | f3 << 12 |
+         (by >> 1 & 15) << 8 | (by >> 11 & 1) << 7 | 0x63);
+  }
+  void call(std::uint32_t to) {
+    if (pick(3) == 0) address();
+    if (pick(3) != 0) {
+      jump(1, to);
+      return;
+    }
+    const std::uint32_t by = to - at_;  // AUIPC, then JALR through the same register or another.
+    const std::uint32_t through = pick(2) == 0 ? 1 : 6;
+    word(((by + 0x800) & 0xFFFF'F000) | through << 7 | 0x17);
+    word((by & 0xFFF) << 20 | through << 15 | 1 << 7 | 0x67);
+  }
+  // Loads or multiplies to make an address in x29, which always has one.
+  void address() {
+    if (pick(2) == 0) {
+      word(((kPointer - 0xC00) & 0xFFF) << 20 | 2 << 15 | 2 << 12 | 29 << 7 |
+           0x03);  // LW x29,-n(x2)
+    } else {
+      word(1U << 25 | 27 << 20 | 2 << 15 | 29 << 7 | 0x33);  // MUL x29,x2,x27, which is 1
+    }
+  }
+  // Uses it soon or at once.
+  void pointer() {
+    address();
+    for (unsigned i = pick(3); i != 0; --i) word(pick(256) << 20 | reg() << 15 | reg() << 7 | 0x13);
+    through();
+  }
+  void through() { word(pick(190) << 22 | 29 << 15 | 2 << 12 | reg() << 7 | 0x03); }
+  // A branch over a few instructions, on what they compute.
+  void skip() {
+    constexpr std::array<std::uint32_t, 6> kConditions{0, 1, 4, 5, 6, 7};
+    const std::uint32_t from = at_;
+    const std::uint32_t f3 = kConditions[pick(6)], a = reg(), b = reg();
+    word(0);
+    for (unsigned i = 0; i < 1 + pick(5); ++i) piece();
+    const std::uint32_t end = at_;
+    at_ = from;
+    branch(f3, a, b, end - from);
+    at_ = end;
+  }
+  // A loop of a few turns, on x28: the interrupt handler has x31.
+  void inner() {
+    word((1 + pick(12)) << 20 | 28 << 7 | 0x13);
+    const std::uint32_t from = at_;
+    for (unsigned i = 0; i < 1 + pick(5); ++i) piece();
+    if (pick(2) == 0) call(functions_[pick(6)]);
+    word(0xFFFU << 20 | 28 << 15 | 28 << 7 | 0x13);
+    branch(1, 28, 0, from - at_);
+  }
+  // Another ADDI rd,x0,n in place of a function's, with an n that changes every
+  // few turns of the loop, so that the code before was translated.
+  void change(std::uint32_t patch) {
+    word(4 << 20 | 26 << 15 | 5 << 12 | 30 << 7 | 0x13);          // SRLI x30,x26,4
+    word(15 << 20 | 30 << 15 | 7 << 12 | 30 << 7 | 0x13);         // ANDI x30,x30,15
+    word(20 << 20 | 30 << 15 | 1 << 12 | 30 << 7 | 0x13);         // SLLI x30,x30,20
+    word((reg() << 7 | 0x13) << 20 | 30 << 15 | 30 << 7 | 0x13);  // ADDI x30,x30,rest
+    word((patch >> 5) << 25 | 30 << 20 | 5 << 15 | 2 << 12 | (patch & 31) << 7 | 0x23);
+  }
+  // The same to the very next instruction, but for 16 turns in 32 to data instead, so that a block
+  // which holds both is made. The address is from that block or from the one before.
+  void change_next() {
+    const bool before = pick(2) == 0;
+    const std::uint32_t patch = align() + (before ? 40 : 36);
+    word(4 << 20 | 26 << 15 | 5 << 12 | 25 << 7 | 0x13);    // SRLI x25,x26,4
+    word(1 << 20 | 25 << 15 | 7 << 12 | 25 << 7 | 0x13);    // ANDI x25,x25,1
+    word(patch << 20 | 24 << 7 | 0x13);                     // ADDI x24,x0,patch
+    word(1U << 25 | 24 << 20 | 25 << 15 | 25 << 7 | 0x33);  // MUL x25,x25,x24
+    word(5 << 20 | 25 << 15 | 25 << 7 | 0x33);              // ADD x25,x25,x5
+    if (before) jump(0, at_ + 4);
+    word(15 << 20 | 26 << 15 | 7 << 12 | 30 << 7 | 0x13);  // ANDI x30,x26,15
+    word(20 << 20 | 30 << 15 | 1 << 12 | 30 << 7 | 0x13);  // SLLI x30,x30,20
+    word((reg() << 7 | 0x13) << 20 | 30 << 15 | 30 << 7 | 0x13);
+    word(30 << 20 | 25 << 15 | 2 << 12 | 0x23);  // SW x30,0(x25)
+    EXPECT_EQ(at_, patch);
+  }
+  // A block of 16 that ends in a load, one of two that waits for it after a load of its own, and
+  // an atomic that uses that.
+  void late() {
+    word(30 << 20 | 28 << 7 | 0x13);
+    const std::uint32_t from = at_;
+    for (unsigned i = 0; i < 15; ++i) word(1U << 20 | 6 << 15 | 6 << 7 | 0x13);
+    const std::uint32_t load = ((kPointer - 0xC00) & 0xFFF) << 20 | 2 << 15 | 2 << 12 | 0x03;
+    word(load | 29 << 7);
+    word(load | 24 << 7);
+    word(29 << 15 | 2 << 12 | reg() << 7 | 0x03);
+    word(reg() << 20 | 24 << 15 | 2 << 12 | reg() << 7 | 0x2F);  // AMOADD.W
+    word(0xFFFU << 20 | 28 << 15 | 28 << 7 | 0x13);
+    branch(1, 28, 0, from - at_);
+  }
+  void piece() {
+    if (compressed_ && pick(2) == 0) {
+      const std::uint32_t rd = 6 + pick(10), rs = 6 + pick(10), low = pick(6) + 2,
+                          low2 = pick(6) + 2;
+      switch (pick(7)) {
+        case 0:
+          return half(0x0001 | rd << 7 | pick(32) << 2);  // C.ADDI or a hint
+        case 1:
+          return half(0x4001 | rd << 7 | pick(32) << 2);  // C.LI
+        case 2:
+          return half(0x8002 | rd << 7 | rs << 2);  // C.MV
+        case 3:
+          return half(0x9002 | rd << 7 | rs << 2);  // C.ADD
+        case 4:
+          return half(0x8C01 | low << 7 | pick(4) << 5 | low2 << 2);  // C.SUB to C.AND
+        case 5:
+          return half(0x0002 | rd << 7 | (1 + pick(31)) << 2);  // C.SLLI
+        default:
+          return half(0x4002 | rd << 7 | pick(7) << 4);  // C.LWSP
+      }
+    }
+    const std::uint32_t rd = reg(), a = reg(), b = reg(), f3 = pick(8);
+    switch (pick(14)) {
+      case 11: {  // Data on the functions' page.
+        const std::uint32_t imm = pick(kData / 4) * 4;
+        return pick(2) == 0
+                   ? word(imm << 20 | 5 << 15 | 2 << 12 | rd << 7 | 0x03)
+                   : word((imm >> 5) << 25 | b << 20 | 5 << 15 | 2 << 12 | (imm & 31) << 7 | 0x23);
+      }
+      case 0:
+        return word(pick(1 << 20) << 12 | rd << 7 | (pick(2) == 0 ? 0x37 : 0x17));
+      case 1:
+      case 2:
+      case 3: {
+        constexpr std::array<std::uint32_t, 5> kLoads{0, 1, 2, 4, 5};
+        const std::uint32_t size = kLoads[pick(5)];
+        return word(offset(size & 3) << 20 | (2 + pick(3)) << 15 | size << 12 | rd << 7 | 0x03);
+      }
+      case 4:
+      case 5: {
+        const std::uint32_t size = pick(3), imm = offset(size);
+        return word((imm >> 5) << 25 | b << 20 | (2 + pick(3)) << 15 | size << 12 |
+                    (imm & 31) << 7 | 0x23);
+      }
+      case 6: {  // An address made here, from a register's low bits: x29 = x2 + (a & 0xFC).
+        word(0xFCU << 20 | a << 15 | 7 << 12 | 25 << 7 | 0x13);
+        word(25 << 20 | 2 << 15 | 29 << 7 | 0x33);
+        return pick(2) == 0 ? word(29 << 15 | 2 << 12 | rd << 7 | 0x03)
+                            : word(b << 20 | 29 << 15 | 2 << 12 | 0x23);
+      }
+      case 7:
+      case 8:
+        return word(1U << 25 | b << 20 | a << 15 | f3 << 12 | rd << 7 | 0x33);  // M
+      case 9:
+      case 10: {
+        const std::uint32_t alternate = (f3 == 0 || f3 == 5) && pick(2) == 0 ? 0x20U << 25 : 0;
+        return word(alternate | b << 20 | a << 15 | f3 << 12 | rd << 7 | 0x33);
+      }
+      default:
+        if (f3 % 4 == 1) {
+          return word((f3 == 5 && pick(2) == 0 ? 0x400U : 0U) << 20 | pick(32) << 20 | a << 15 |
+                      f3 << 12 | rd << 7 | 0x13);
+        }
+        return word(pick(4096) << 20 | a << 15 | f3 << 12 | rd << 7 | 0x13);
+    }
+  }
+  std::uint32_t offset(std::uint32_t size) { return pick(1024 >> size) << size; }
+
+  std::mt19937_64 random_;
+  bool compressed_;
+  bool atomics_;
+  bool changes_;
+  std::array<std::uint32_t, 6> functions_{};
+  static constexpr std::uint32_t kPointer = 0xBF8;  // Where the address of the data is.
+  static constexpr std::uint32_t kData = 64;        // Before the functions, bytes of data.
+  std::vector<std::uint32_t> patches_;
+  std::uint32_t at_ = 0;
+};
+
+TEST(RiscvLoops, MatchTheBusAtRandomStops) {
+  std::uint64_t instructions = 0;
+  [[maybe_unused]] std::uint64_t translated = 0;
+  for (unsigned seed = 0; seed < 40; ++seed) {
+    const Shape setup = seed % 2 == 0
+                            ? Shape{.extensions = kM | (seed % 4 == 0 ? kC : 0U)}
+                            : Shape{.extensions = kM | kA | kC, .profile = Profile::Esp32C6Hp};
+    const LoopingProgram program(seed, setup.extensions, seed % 5 == 0 || seed % 7 == 0);
+    Machine direct(setup, true);
+    Machine bus(setup, false);
+    std::mt19937_64 random(seed);
+    const auto below = [&](std::uint64_t n) { return random() % n; };
+    for (Machine* m : {&direct, &bus}) {
+      ASSERT_TRUE(m->ram->debug_write(0, program.image));
+      std::vector<std::uint8_t> handler;
+      for (const std::uint32_t word : kHandlerCode) {
+        for (int i = 0; i < 32; i += 8) handler.push_back(static_cast<std::uint8_t>(word >> i));
+      }
+      // The ESP32-C6 enters at line 11's own vector: j kHandler.
+      handler.resize(44);
+      for (int i = 0; i < 32; i += 8)
+        handler.push_back(static_cast<std::uint8_t>(0xFD5F'F06FU >> i));
+      ASSERT_TRUE(m->handler->debug_write(0, handler));
+      Hart& hart = *m->harts[0];
+      hart.set_reg(2, kCode + 0xC00);
+      hart.set_reg(3, seed % 4 < 2 ? kCode + 0xC00 : kAlias + 0xC00);
+      hart.set_reg(4, seed % 3 == 0 ? kSlow : kCode + 0xC00);
+      hart.set_reg(5, kCode);
+      hart.set_reg(27, 1);
+      hart.set_reg(29, kCode + 0xC00);
+      for (unsigned r = 6; r < 16; ++r) hart.set_reg(r, r * 0x1234'5677U);
+      ASSERT_TRUE(hart.set_csr(0x305, kHandler));
+      ASSERT_TRUE(hart.set_csr(0x304, 1U << 11));
+      ASSERT_TRUE(hart.set_csr(0x300, 0x1888));
+      hart.set_pc(kCode + program.start);
+    }
+    for (unsigned stop = 0; stop < 300; ++stop) {
+      const Cycle until = direct.system.now() + 1 + below(stop % 3 == 0 ? 40 : 2500);
+      ASSERT_EQ(direct.system.run(until), bus.system.run(until));
+      Hart& a = *direct.harts[0];
+      Hart& b = *bus.harts[0];
+      ASSERT_EQ(a.pc(), b.pc()) << "seed " << seed << " stop " << stop;
+      ASSERT_EQ(a.instructions(), b.instructions()) << "seed " << seed << " stop " << stop;
+      ASSERT_EQ(a.between_instructions(), b.between_instructions()) << seed;
+      for (unsigned r = 0; r < 32; ++r) {
+        ASSERT_EQ(a.reg(r), b.reg(r)) << "seed " << seed << " stop " << stop << " x" << r;
+      }
+      if (a.last_trap()) {
+        ASSERT_NE(a.last_trap()->cause >> 31, 0U)
+            << "seed " << seed << " cause " << a.last_trap()->cause << std::hex << " pc "
+            << a.last_trap()->pc << " value " << a.last_trap()->value;
+      }
+    }
+    std::vector<std::uint8_t> x(kSize), y(kSize);
+    ASSERT_TRUE(direct.ram->debug_read(0, x));
+    ASSERT_TRUE(bus.ram->debug_read(0, y));
+    ASSERT_EQ(x, y) << seed;
+    instructions += direct.harts[0]->instructions();
+#ifdef FLUFFY_DBT
+    translated += direct.harts[0]->translated_instructions();
+#endif
+  }
+  EXPECT_GT(instructions, 40U * 50'000);
+#ifdef FLUFFY_DBT
+  RecordProperty("translated_percent", static_cast<int>(100 * translated / instructions));
+  EXPECT_GT(translated * 100, instructions * 65);
+#endif
+}
+
+// A loop that stores an instruction of a function on another page, a new one every 64 turns, and
+// calls it. No FENCE.I: every path fetches what memory holds.
+TEST(RiscvLoops, CallWhatTheyHaveJustChanged) {
+  constexpr std::array<std::uint32_t, 2> kFunction{0x0013'0313, 0x0000'8067};  // ADDI x6,x6,1; RET
+  constexpr std::array<std::uint32_t, 8> kLoop{
+      0x0013'8393,  // ADDI x7,x7,1
+      0x0063'D413,  // SRLI x8,x7,6
+      0x0144'1413,  // SLLI x8,x8,20
+      0x0094'0433,  // ADD x8,x8,x9
+      0x0082'A023,  // SW x8,0(x5)
+      0x0000'0013,  // NOP
+      0xBE9F'F0EF,  // JAL ra,kCode
+      0xFE5F'F06F,  // J to the start
+  };
+  for (const Shape setup : {Shape{.extensions = kM | kC},
+                            Shape{.extensions = kM | kA | kC, .profile = Profile::Esp32C6Hp}}) {
+    Machine direct(setup, true);
+    Machine bus(setup, false);
+    for (Machine* m : {&direct, &bus}) {
+      const auto write = [&](std::uint32_t at, std::span<const std::uint32_t> words) {
+        std::vector<std::uint8_t> bytes;
+        for (const std::uint32_t word : words) {
+          for (int i = 0; i < 32; i += 8) bytes.push_back(static_cast<std::uint8_t>(word >> i));
+        }
+        ASSERT_TRUE(m->ram->debug_write(at, bytes));
+      };
+      write(0, kFunction);
+      write(0x400, kLoop);
+      m->harts[0]->set_reg(5, kCode);
+      m->harts[0]->set_reg(9, kFunction[0] - (1U << 20));
+      m->harts[0]->set_pc(kCode + 0x400);
+    }
+    for (unsigned stop = 1; stop <= 40; ++stop) {
+      const Cycle until = stop * 997;
+      ASSERT_EQ(direct.system.run(until), bus.system.run(until));
+      const Hart& a = *direct.harts[0];
+      const Hart& b = *bus.harts[0];
+      ASSERT_EQ(a.pc(), b.pc()) << stop;
+      ASSERT_EQ(a.instructions(), b.instructions()) << stop;
+      ASSERT_EQ(a.reg(6), b.reg(6)) << stop;
+    }
+    EXPECT_GT(direct.harts[0]->reg(7), 64U * 16);
+    EXPECT_GT(direct.harts[0]->reg(6), direct.harts[0]->reg(7) * 2);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(Seeds, RiscvDirect,
                          testing::Combine(testing::Range(0, 7), testing::Range(1U, 9U)),
                          [](const testing::TestParamInfo<Case>& test) {

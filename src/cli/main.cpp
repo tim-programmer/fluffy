@@ -222,6 +222,12 @@ int run_riscv(const Options& options, Board& board, riscv::Hart& hart, Semihosti
     std::fprintf(stderr, "%llu instructions, %llu cycles, %.1f million instructions per second\n",
                  static_cast<unsigned long long>(hart.instructions()),
                  static_cast<unsigned long long>(board.system().now()), mips);
+#ifdef FLUFFY_DBT
+    std::fprintf(stderr, "hart translated %llu of %llu guest instructions (%llu word transfers)\n",
+                 static_cast<unsigned long long>(hart.translated_instructions()),
+                 static_cast<unsigned long long>(hart.instructions()),
+                 static_cast<unsigned long long>(hart.translated_words()));
+#endif
   }
   if (reason == RunEnd::Timeout) {
     std::fprintf(stderr, "fluffy: host timeout at pc 0x%08X\n", hart.pc());

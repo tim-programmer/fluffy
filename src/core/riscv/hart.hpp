@@ -16,6 +16,9 @@
 #include "core/riscv/config.hpp"
 #include "core/riscv/decode.hpp"
 #include "core/riscv/timing.hpp"
+#ifdef FLUFFY_DBT
+#include "core/riscv/translate.hpp"
+#endif
 
 namespace fluffy::riscv {
 
@@ -91,6 +94,11 @@ class Hart final : public Master {
   }
   [[nodiscard]] Privilege privilege() const { return privilege_; }
   // Instructions retired since reset.
+#ifdef FLUFFY_DBT
+  // Of those, in translated blocks, and the loads and stores there.
+  [[nodiscard]] std::uint64_t translated_instructions() const { return translated_; }
+  [[nodiscard]] std::uint64_t translated_words() const { return translated_words_; }
+#endif
   [[nodiscard]] std::uint64_t instructions() const { return retired_; }
   // The CSR's value as an instruction would read it, without side effects, or nothing if
   // the hart has no such CSR.
@@ -215,13 +223,28 @@ class Hart final : public Master {
     Cycle cost = 1;                          // Of a fetch.
     DirectWindow window{};
     std::array<Op, DirectWindow::kPageSize / 2> ops{};
+    std::array<std::uint8_t, DirectWindow::kPageSize> code{};  // What they, and blocks, are from.
+#ifdef FLUFFY_DBT
+    std::unique_ptr<NativePage> native;  // Null if its memory is not for blocks.
+#endif
   };
+#ifdef FLUFFY_DBT
+  // Runs a block, and those linked to it, on page_ at `t`. False, having done nothing, if it may
+  // not run now. Otherwise it has moved all of these on, and `page_` too.
+  template <bool Pipelined>
+  bool run_native(const Translated& block, Cycle horizon, Cycle& t, Addr& pc, Addr& last,
+                  std::uint64_t& count);
+#endif
   // Runs what it can without the bus. True if `action` is what comes next, or false, having done
   // nothing, if the next instruction has to be run over the bus.
   bool run_direct(Cycle now, Cycle horizon, Action& action);
   template <bool Checked, bool Pipelined>
   bool run_decoded(Cycle now, Cycle horizon, Action& action);
   CodePage* turn_page(Addr pc);
+  // The page's memory has changed, there or, for refresh(), somewhere: forgets the instructions
+  // that it held, and keeps those beside them.
+  void forget(CodePage& page, std::uint32_t begin, std::uint32_t end);
+  void refresh(CodePage& page);
   const DirectWindow* window(Addr addr);
   // Whether a breakpoint or a code hook wants the instruction at `pc`.
   [[nodiscard]] bool wanted(Addr pc) const;
@@ -291,8 +314,24 @@ class Hart final : public Master {
   std::array<DirectWindow, 4> windows_{};  // Used lately, for data.
   unsigned next_window_ = 0;
   static constexpr std::size_t kPages = 256;
-  std::vector<std::unique_ptr<CodePage>> pages_;  // By the low bits of the page's number.
+#ifdef FLUFFY_DBT
+  std::unique_ptr<dbt::Dispatch> dispatch_;  // Must outlive pages_.
+#endif
+  // Of the page that holds `addr`. Memories tend to start at round addresses, so not only by the
+  // low bits of the page's number.
+  [[nodiscard]] static std::size_t slot_of(Addr addr) {
+    const Addr page = addr / DirectWindow::kPageSize;
+    return (page ^ page >> 8 ^ page >> 16) % kPages;
+  }
+  std::vector<std::unique_ptr<CodePage>> pages_;  // By slot_of().
   CodePage* page_ = nullptr;                      // The one run last, if still good.
+#ifdef FLUFFY_DBT
+  const Translated* native_last_ = nullptr;  // The block run last, and whether it branched.
+  bool native_taken_ = false;
+  Addr native_near_ = 0;  // An address that a block used.
+  std::uint64_t translated_ = 0;
+  std::uint64_t translated_words_ = 0;
+#endif
 
   // Debugging.
   struct Watchpoint {

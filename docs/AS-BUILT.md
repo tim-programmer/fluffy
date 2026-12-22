@@ -25,7 +25,7 @@ Last updated: 2026-12-22
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
 | M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. Mixed benchmark now reproducible on silicon and in Fluffy. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
 | M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
-| M16 Dynamic binary translation | In progress. The experimental x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4 and M33 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation). |
+| M16 Dynamic binary translation | In progress. The experimental x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
 
 ## Cortex-M4 dynamic translation
 
@@ -254,14 +254,16 @@ fetches 16 bits at a time when C is enabled, so a 32-bit instruction can straddl
 boundary, and 32 bits otherwise. Compressed instructions are expanded to their 32-bit forms,
 keeping the original bits for `mtval`. It has M, A and C, the CSR instructions, machine-mode
 traps, `MRET`, `WFI`, vectored and direct `mtvec`, interrupts on `mip` lines and, on the C6,
-user mode. Every instruction takes one cycle, plus its bus accesses. None of that timing is
-measured yet.
+user mode. On a generic hart every instruction takes one cycle for each bus access, its fetches
+included. The C6's has the timing measured on the chip.
 
 `Hart::advance` can run every instruction over the bus, and is the reference. From plain memory
 `Hart::run_direct` (`direct.cpp`) does the same work without the bus, with the same results in
 the same cycles, under the rules of `DirectWindow`. It keeps pages of decoded instructions
-(`decode.hpp`), one `Op` for each halfword, and drops a page's when the memory's version
-changes. A store by the hart to the page it is running drops only the instructions it touches.
+(`decode.hpp`), one `Op` for each halfword, and a copy of the bytes that they came from. When the
+memory's version changes, it compares the two and drops only the instructions whose bytes
+changed, so data beside code costs little. A store by the hart to the page it is running drops
+the instructions it touches.
 `SYSTEM` instructions, atomics, whatever may trap, and instructions that go on past a page are
 left to the bus path, as is everything while tracing, stepping or watching data. A callback can stop the
 system or bring its next event closer, so the fetch after one always goes over the bus.
@@ -372,6 +374,35 @@ are in `fluffy_options.riscv`. `x0` to `x31` and the CSRs have numbers of their 
 at an ELF's entry. `fluffy_irq_set` drives a `mip` line, or a source of the C6's matrix. What
 only Arm cores have returns `FLUFFY_ERROR_UNSUPPORTED`. An instruction limit counts instructions
 that trap, so a trap handler that cannot be fetched does not run for ever.
+
+### RV32 translation
+
+With `FLUFFY_DBT` the RV32 hart runs blocks of host code from `Hart::run_direct`, made by the
+[emitter that the Arm cores use](#cortex-m4-dynamic-translation). `riscv::NativePage`
+(`src/core/riscv/translate.hpp`) turns up to 16 instructions of a page into operations on the
+eighth visit to an address: all of RV32I but `FENCE` and the `SYSTEM` instructions, and M and C.
+RV32 has no flags, so it has operations of its own that compare registers. A block ends after a
+jump or branch, and before a load or store whose address depends on something the block computes
+beyond adding constants. Without C, a jump or branch to an address that is not a multiple of 4
+ends a block before it, since it traps if taken, and so does every `JALR`.
+
+As on the Arm cores, the hart checks a first block's addresses, permissions and time before it runs, and
+generated code checks the same before it goes on to a linked block, or through `dbt::Dispatch` to a
+block on another page or after an indirect jump. Whatever is refused, the interpreter runs.
+A store to the page being run is refused too, so that it can take effect at the very next
+instruction. A page whose blocks have been dropped 32 times is left to the interpreter.
+
+A block's cycles are fixed when it is made. On a hart with a pipeline they are those of an entry
+with no result still to come, and `Translated::pending` holds the results that are late at its
+end. A link on the same page adds what those cost the next block, and is not made if they would change what
+is late after that one. A link to another page is made only if nothing is late.
+Whether the chip remembers a jump's target depends on the jumps before it, so such a link compares
+the jump with the four remembered, and leaves the others to the hart. A block has at least two
+instructions there, because what the first costs can depend on how it was reached.
+
+`RiscvLoops` in `tests/riscv_direct_test.cpp` compares random looping programs with the bus path
+at random stops, some of which change their own code, and requires that most instructions ran
+translated. [Performance](PERFORMANCE.md#rv32-translation) has the speeds.
 
 ## Cortex-M7 bring-up
 
@@ -833,6 +864,7 @@ For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 | 2026-12-22 | A suite may not drive an interrupt that the board gives to a peripheral on an RV32 board | Two drivers of one level would undo each other |
 | 2026-12-22 | Every RV32 hart gives up a reservation as the C6 does, whatever its profile | The standard promises success only for such short sequences, so code that needs more is not portable |
 | 2026-12-22 | RV32 is part of C interface version 5, not a version of its own | Version 5 has not been released: 1.0.0 has version 4 |
+| 2026-12-22 | A decoded RV32 page keeps a copy of its code | Small programs have data in the same 1 KiB as code. Dropping the page at each store left a third of the mixed benchmark to the interpreter |
 | 2026-12-22 | The C6's matrix, INTPRI and PLIC block are three peripheral types that a board must combine | Each has its own address and policy for unmodelled registers, but none works alone |
 
 ## Timing status

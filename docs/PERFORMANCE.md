@@ -1852,3 +1852,23 @@ builds, with `mixed_rv32.elf` in the images' directory:
 ```sh
 taskset -c 3 python3 bench/measure.py --rv32 /tmp/fluffy-before build/gcc/fluffy
 ```
+
+### RV32 translation
+
+With `FLUFFY_DBT` the RV32 hart runs translated blocks. See
+[AS-BUILT.md](AS-BUILT.md#rv32-translation). `mixed.c`, built for RV32IMC
+as above and for the ESP32-C6 as RV32IMAC, ran five times in each build, in
+alternating order, pinned to one core of the Ryzen 5 5600X. Medians, in
+millions of instructions per second as `--stats` gives them:
+
+| Board | Interpreter | Translated | Instructions | Cycles |
+| --- | --- | --- | --- | --- |
+| `boards/riscv32.toml` | 164.1 | 1548.2 | 150,943,227 | 242,788,046 |
+| `boards/esp32c6.toml` | 120.0 | 630.1 | 150,943,227 | 177,139,460 |
+
+Both builds of each took the same instructions and cycles. More than 99.9%
+of the generic hart's instructions ran translated, and 97.4% of the C6's.
+On the C6, 63% of the host's time goes to the hart and not to generated code:
+a chain of blocks ends at a jump whose target the chip would not remember, and
+the hart works out what that costs. Generated code that kept the four
+remembered jumps itself would be the next step. The rates of the Arm cores, with and without translation, stayed within 2%.

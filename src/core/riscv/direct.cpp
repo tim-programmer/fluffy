@@ -42,7 +42,12 @@ void Hart::use_direct_memory(DirectMemory* memory) {
 void Hart::map_changed() {
   windows_.fill({});
   for (const auto& page : pages_) {
-    if (page) page->base = 1;
+    if (!page) continue;
+    page->base = 1;
+#ifdef FLUFFY_DBT
+    page->native.reset();
+    native_last_ = nullptr;
+#endif
   }
   page_ = nullptr;
 }
@@ -62,11 +67,10 @@ const DirectWindow* Hart::window(Addr addr) {
 Hart::CodePage* Hart::turn_page(Addr pc) {
   const Addr base = pc / kPage * kPage;
   if (pages_.empty()) pages_.resize(kPages);
-  auto& slot = pages_[base / kPage % kPages];
+  auto& slot = pages_[slot_of(base)];
   if (slot != nullptr && slot->base == base) {
     if (slot->version != *slot->current) {
-      slot->ops.fill({});
-      slot->version = *slot->current;
+      refresh(*slot);
     }
     return page_ = slot.get();
   }
@@ -82,7 +86,45 @@ Hart::CodePage* Hart::turn_page(Addr pc) {
   slot->cost = Cycle{1} + found.wait_states;
   slot->window = found;
   slot->ops.fill({});
+  std::memcpy(slot->code.data(), slot->data, slot->bytes);
+#ifdef FLUFFY_DBT
+  slot->native.reset();
+  native_last_ = nullptr;
+  if (found.bank_mask == 0) {
+    if (dispatch_ == nullptr) dispatch_ = std::make_unique<dbt::Dispatch>();
+    slot->native = std::make_unique<NativePage>(
+        NativePage::Code{slot->data, slot->bytes, base, config_.extensions, slot->cost, timing_},
+        dbt::Origin{.dispatch = dispatch_.get(),
+                    .current_version = slot->current,
+                    .window = found.base,
+                    .version_at = &slot->version});
+  }
+#endif
   return page_ = slot.get();
+}
+
+void Hart::forget(CodePage& page, std::uint32_t begin, std::uint32_t end) {
+  std::memcpy(page.code.data() + begin, page.data + begin, end - begin);
+  // The instruction before may go on into the first halfword.
+  for (std::uint32_t i = begin / 2 - (begin >= 2 ? 1 : 0); i <= (end - 1) / 2; ++i)
+    page.ops[i] = {};
+#ifdef FLUFFY_DBT
+  if (page.native && page.native->changed(begin, end)) native_last_ = nullptr;
+#endif
+}
+
+void Hart::refresh(CodePage& page) {
+  constexpr std::uint32_t kStep = 32;
+  for (std::uint32_t at = 0; at < page.bytes; at += kStep) {
+    const std::uint32_t size = std::min(kStep, page.bytes - at);
+    if (std::memcmp(page.code.data() + at, page.data + at, size) == 0) continue;
+    std::uint32_t begin = at;
+    std::uint32_t end = at + size;
+    while (page.code[begin] == page.data[begin]) ++begin;
+    while (page.code[end - 1] == page.data[end - 1]) --end;
+    forget(page, begin, end);
+  }
+  page.version = *page.current;
 }
 
 bool Hart::wanted(Addr pc) const {
@@ -105,6 +147,104 @@ bool Hart::run_direct(Cycle now, Cycle horizon, Action& action) {
                  : run_decoded<false, false>(now, horizon, action);
 }
 
+#ifdef FLUFFY_DBT
+template <bool Pipelined>
+bool Hart::run_native(const Translated& block, Cycle horizon, Cycle& t, Addr& pc, Addr& last,
+                      std::uint64_t& count) {
+  Cycle start = t;
+  if constexpr (Pipelined) {
+    // An earlier result may still delay it. Only how it was reached can otherwise.
+    if (pipeline_.late_until() > t) return false;
+    start += pipeline_.stall(timing_, block.ops.front(), pc, t).cycles();
+  }
+  if (start + block.cycles >= horizon) return false;
+  Arbiter& code = page_->window.arbiters[0];
+  if (code.free_at > t) return false;
+
+  const DirectWindow* w =
+      window(block.words != 0 ? block.accesses[0].word.address(x_.data()) : native_near_);
+  const bool usable =
+      w != nullptr && w->wait_states == 0 && w->bank_mask == 0 && w->arbiters[0].free_at <= t;
+  std::array<std::uint8_t*, dbt::Block::kAccesses> host;
+  std::array<std::uint32_t, dbt::Block::kAccesses> offsets;
+  if (block.words != 0) {
+    bool ok = usable && (w->readable || !block.loads) && (w->writable || !block.stores);
+    bool elsewhere = !ok;
+    unsigned refused = 0;
+    for (unsigned i = 0; ok && i < block.words; ++i) {
+      const auto& access = block.accesses[i];
+      const Addr addr = access.word.address(x_.data());
+      const std::uint32_t offset = addr - w->base;
+      ok = std::uint64_t{offset} + access.size <= w->size;
+      elsewhere = !ok;
+      refused = i;
+      // What changes the page being run is for the interpreter, which looks at what it was.
+      ok = ok && addr % access.size == 0 &&
+           !(access.store && &w->versions[offset / kPage] == page_->current);
+      offsets[i] = offset;
+      host[i] = w->data + offset;
+    }
+    if (!ok) {
+      if (elsewhere && ++block.refused == dbt::Block::kRefusals)
+        page_->native->split(block, refused);
+      return false;
+    }
+    block.refused = 0;
+    native_near_ = block.accesses[0].word.address(x_.data());
+  }
+
+  dbt::Results results{0, 0, 0};
+  results.budget = static_cast<std::int32_t>(std::min<Cycle>(horizon - start - 1, 1U << 30));
+  if (usable && w->readable && w->writable && w->size >= 4) {
+    results.base = w->base;
+    results.limit = static_cast<std::uint32_t>(std::min<std::uint64_t>(w->size, ~0U)) - 3;
+    results.data = w->data;
+    results.versions = w->versions;
+  }
+  results.code_version = page_->current;
+  results.code_base = page_->window.base;
+  results.dispatch = dispatch_.get();
+  if constexpr (Pipelined) results.remembered = pipeline_.remembered();
+  for (unsigned i = 0; i < block.words; ++i) {
+    if (block.accesses[i].store) ++w->versions[offsets[i] / kPage];
+  }
+  const bool taken = block.run(x_.data(), results, host.data());
+  code.last_granted = page_->window.port;
+
+  const Translated* end = &block;
+  if (results.count != 0) {
+    // Linked blocks ran, and this is the last.
+    end = static_cast<const Translated*>(results.last);
+    start += static_cast<Cycle>(results.cycles);
+    page_ = pages_[slot_of(end->address)].get();
+  }
+  const std::uint32_t words = results.words + end->words;
+  if (words != 0) w->arbiters[0].last_granted = w->port;
+  count += results.count + end->count;
+  translated_ += results.count + end->count;
+  translated_words_ += words;
+  t = start + end->cycles;
+  last = end->address + end->last_offset;
+  const Op& op = end->ops.back();
+  pc = end->address + end->bytes;
+  if (end->indirect) {
+    pc = results.target;
+  } else if (taken) {
+    pc += end->displacement;
+  }
+  if constexpr (Pipelined) {
+    for (const auto& late : end->pending) pipeline_.produce(late.reg, t, late.data, late.address);
+    std::uint8_t came = Pipeline::kStraight;
+    pipeline_.followed(came);
+    if (end->ends_in_flow) t += pipeline_.flow(timing_, op, last, pc, came);
+    pipeline_.followed(came);
+  }
+  native_last_ = end;
+  native_taken_ = taken;
+  return true;
+}
+#endif
+
 // `Checked` looks for breakpoints and code hooks, and `Pipelined` is for a hart with a pipeline.
 //
 // Nothing outside the hart changes before `horizon`, and nothing here changes what interrupts
@@ -122,6 +262,9 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
   Addr last = instruction_pc_;
   if ((pc & misaligned) != 0) return false;
   CodePage* page = page_;
+#ifdef FLUFFY_DBT
+  native_last_ = nullptr;  // What ran since may have changed the course.
+#endif
   if (page != nullptr && page->version != *page->current) page = nullptr;
   auto& x = x_;
 
@@ -147,6 +290,31 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
       if (page == nullptr) break;
     }
     const std::uint32_t at = pc - page->base;
+#ifdef FLUFFY_DBT
+    if constexpr (!Checked) {
+      if (page->native != nullptr && most == kNever) {
+        const Translated* const block = page->native->lookup(at / 2);
+        if (block != nullptr) {
+          // Generated code can go from the one before to this, now that both are known.
+          if (native_last_ != nullptr) {
+            CodePage& before = *pages_[slot_of(native_last_->address)];
+            // By its address after an indirect jump, or from another page.
+            if (native_last_->indirect || (native_taken_ && &before != page)) {
+              dispatch_->set(block->address, block->entry);
+            }
+            before.native->link(*native_last_, native_taken_, *block);
+            native_last_ = nullptr;
+          }
+          page_ = page;
+          if (run_native<Pipelined>(*block, horizon, t, pc, last, count)) {
+            page = page_;
+            continue;
+          }
+        }
+      }
+      native_last_ = nullptr;
+    }
+#endif
     Op& op = page->ops[at / 2];
     if (op.kind <= OpKind::Slow) [[unlikely]] {
       if (op.kind == OpKind::Slow) break;
@@ -240,10 +408,8 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
       /* Data beside the code being run: forget only what could hold these bytes. */         \
       page->version = version;                                                               \
       const auto changed = static_cast<std::uint32_t>(w->data + offset - page->data);        \
-      const std::uint32_t begin = changed / 2 - (changed >= 2 ? 1 : 0);                      \
-      const std::uint32_t end = (changed + std::uint32_t{sizeof(type)} - 1) / 2;             \
       const Op self = op;                                                                    \
-      for (std::uint32_t i = begin; i <= end; ++i) page->ops[i] = {};                        \
+      forget(*page, changed, changed + std::uint32_t{sizeof(type)});                         \
       last = pc;                                                                             \
       pc += self.length;                                                                     \
       t = done;                                                                              \

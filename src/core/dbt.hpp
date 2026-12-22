@@ -32,14 +32,22 @@ enum class Kind {
   AndNot,    // `lhs` and the complement of `rhs`.
   XorShift,  // `rhs` shifted by `imm` (type, and amount << 8), then combined with `lhs`.
   AddShift,
-  Shift,     // `rhs` shifted alone.
-  Multiply,  // `lhs` times `rhs` plus `acc`, with the kMultiply* options in `imm`.
-  Float,     // Single precision, on the S registers named in `imm`.
-  Branch,  // On condition `imm`, from the flags in Results.
+  Shift,       // `rhs` shifted alone.
+  Multiply,    // `lhs` times `rhs` plus `acc`, with the kMultiply* options in `imm`.
+  Float,       // Single precision, on the S registers named in `imm`.
+  Branch,      // On condition `imm`, from the flags in Results.
   BranchZero,  // If `lhs` is zero, or with `imm` 1 if it is not.
   Target,      // `lhs` is where the Jump that follows goes.
   LoadTarget,  // As Load, of the same.
-  Jump
+  Jump,
+  // For RV32, which has no flags. A right operand of kNone is `imm`, where that is not taken.
+  SetLess,       // 1 if `lhs` is less than the right operand, signed, or 0.
+  SetBelow,      // The same, unsigned.
+  ShiftBy,       // `lhs` by the low five bits of `rhs`; `imm` is the type, as for Shift.
+  MultiplyHigh,  // The product's high half. `imm` is 0 for signed, 1 if `rhs` is not, 2 if neither.
+  Divide,        // With kDivide* options in `imm`.
+  BranchCompare,  // If `lhs` compares with `rhs` as `imm`, a kCompare* value, says.
+  TargetAdd       // As Target, with `imm` added and bit 0 cleared.
 };
 // Whose timing a page's blocks follow.
 // - M0Plus: 16-bit instructions only, each taking its own cycles.
@@ -67,6 +75,10 @@ constexpr std::uint32_t kMultiplySubtracts = 32;
 constexpr std::uint32_t kMultiplyExchange = 64;
 // For Kind::Float, in `imm`: one of these, then Sd << 8, Sn << 16 and Sm << 24.
 constexpr std::uint32_t kFloatMultiply = 0, kFloatAdd = 1, kFloatSubtract = 2;
+constexpr std::uint32_t kDivideUnsigned = 1, kDivideRemainder = 2;
+// The host's condition codes.
+constexpr std::uint32_t kCompareEqual = 4, kCompareNotEqual = 5, kCompareLess = 12,
+                        kCompareNotLess = 13, kCompareBelow = 2, kCompareNotBelow = 3;
 struct Operation {
   Kind kind;
   Flags flags;
@@ -153,6 +165,7 @@ struct Results {
   std::uint32_t code_base;        // The window that they are in.
   const Dispatch* dispatch;       // Where blocks look for one on another page.
   const Block* last;              // The block that ran last, if `count` is not 0.
+  std::array<std::uint32_t, 4> remembered;  // For RV32: the jumps whose targets are.
 
   // Not an aggregate, which would clear the members above that need not be: with them GCC
   // clears the whole with REP STOS, some 30 cycles at each entry to a block.
@@ -235,6 +248,8 @@ struct Block {
   bool indirect = false;
   // It ends in a load of several words that an interrupt in its last cycle undoes.
   bool restartable = false;
+  // Cycles more to enter it from another page. 0 for the Thumb cores.
+  std::uint8_t entry_extra = 0;
   // Cortex-M4 timing with no wait states, fixed when the block is made.
   unsigned cycles = 0;              // For the block, without a taken branch's refill.
   std::uint8_t last_cycles = 0;     // For its last instruction, likewise.
@@ -324,6 +339,8 @@ struct Origin {
   const std::uint32_t* current_version = nullptr;
   std::uint32_t version = 0;
   std::uint32_t window = 0;
+  // Where to find the version instead, for a page that keeps blocks that a change to it missed.
+  const std::uint32_t* version_at = nullptr;
 };
 
 // Fills in the block's `code`, `used` and `exits`, with its code in `memory`.
@@ -331,12 +348,14 @@ bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memor
 // Fills in its `entry`.
 void enter(Block& block, const Origin& origin, CodeMemory& memory);
 // Makes `from` go to whatever block Dispatch has for `target` when it leaves by `exit`.
+//
+// For both, with `jump`, only while that is among the `remembered` in Results.
 void link_far(Block& from, unsigned exit, bool taken, std::uint32_t target, int delta,
-              CodeMemory& memory);
+              CodeMemory& memory, const std::uint32_t* jump = nullptr);
 // Makes `from` jump to `to`, on the same page, when it leaves by `exit`. `delta` is what the Cortex-M4 pipeline adds between the two. Both blocks' code
 // is in `memory`, and so is what this adds.
-void link(Block& from, unsigned exit, bool taken, const Block& to, int delta,
-          CodeMemory& memory);
+void link(Block& from, unsigned exit, bool taken, const Block& to, int delta, CodeMemory& memory,
+          const std::uint32_t* jump = nullptr);
 
 class Page {
  public:

@@ -70,6 +70,11 @@ class CoreView {
   [[nodiscard]] bool between_instructions() const {
     return visit([](const auto& core) { return core.between_instructions(); });
   }
+#ifdef FLUFFY_DBT
+  [[nodiscard]] std::uint64_t translated_instructions() const {
+    return visit([](const auto& core) { return core.translated_instructions(); });
+  }
+#endif
   [[nodiscard]] std::uint64_t instructions() const {
     return visit([](const auto& core) { return core.instructions(); });
   }

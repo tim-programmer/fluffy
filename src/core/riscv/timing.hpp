@@ -80,6 +80,29 @@ inline constexpr Timing kEsp32C6Timing{
 // branches taken as predicted are remembered, and the oldest is replaced.
 class Pipeline {
  public:
+  // A result that will come late: how much later than now it can be used.
+  struct Pending {
+    std::uint8_t reg = 0;
+    std::uint8_t data = 0;
+    std::uint8_t address = 0;
+    bool operator==(const Pending&) const = default;
+  };
+  // Those still to come at `now`, the older first. produce() with one as it is, ending now, has
+  // the same effect as what made it.
+  [[nodiscard]] std::array<Pending, 2> pending(Cycle now) const {
+    std::array<Pending, 2> result;
+    for (unsigned i = 0; i < 2; ++i) {
+      const Late& late = late_[newest_ ^ 1U ^ i];
+      if (late.address <= now) continue;
+      result[i] = {late.reg, static_cast<std::uint8_t>(late.data > now ? late.data - now : 0),
+                   static_cast<std::uint8_t>(late.address - now)};
+    }
+    return result;
+  }
+  [[nodiscard]] Cycle late_until() const { return late_until_; }
+  // The addresses of the jumps whose targets are remembered.
+  [[nodiscard]] const std::array<Addr, 4>& remembered() const { return targets_; }
+
   struct Stall {
     unsigned hazard = 0;  // For a register.
     unsigned split = 0;

@@ -615,6 +615,7 @@ if(TARGET fluffy_c)
   target_compile_options(c_api_riscv_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion
     $<$<BOOL:${FLUFFY_WERROR}>:-Werror>)
   target_link_libraries(c_api_riscv_test PRIVATE fluffy::c)
+  target_compile_definitions(c_api_riscv_test PRIVATE $<$<BOOL:${FLUFFY_DBT}>:FLUFFY_DBT>)
   if(FLUFFY_SANITIZE)
     target_link_options(c_api_riscv_test PRIVATE -fsanitize=address,undefined)
   endif()

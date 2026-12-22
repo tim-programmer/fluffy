@@ -51,11 +51,10 @@ void unmap_code(void* mapping) {
   munmap(mapping, kCapacity);
 #endif
 }
-static_assert(offsetof(Results, nz) == 0 &&
-              offsetof(Results, carry) == 8 && offsetof(Results, overflow) == 9 &&
-              offsetof(Results, q) == 10 && offsetof(Results, budget) == 12 &&
-              offsetof(Results, cycles) == 16 && offsetof(Results, count) == 20 &&
-              offsetof(Results, words) == 24 &&
+static_assert(offsetof(Results, nz) == 0 && offsetof(Results, carry) == 8 &&
+              offsetof(Results, overflow) == 9 && offsetof(Results, q) == 10 &&
+              offsetof(Results, budget) == 12 && offsetof(Results, cycles) == 16 &&
+              offsetof(Results, count) == 20 && offsetof(Results, words) == 24 &&
               offsetof(Results, delta) == 29 && offsetof(Results, base) == 32 &&
               offsetof(Results, limit) == 36 && offsetof(Results, data) == 40 &&
               offsetof(Results, versions) == 48 && offsetof(Results, code_version) == 56 &&
@@ -64,7 +63,8 @@ static_assert(offsetof(Results, nz) == 0 &&
               offsetof(Results, target) == 84 && offsetof(Results, literals) == 88 &&
               offsetof(Results, literals_ran) == 89 && offsetof(Results, code_base) == 92 &&
               offsetof(Results, dispatch) == 96 && offsetof(Results, last) == 104 &&
-              sizeof(Dispatch::Slot) == 16 && offsetof(Dispatch::Slot, entry) == 8);
+              offsetof(Results, remembered) == 112 && sizeof(Dispatch::Slot) == 16 &&
+              offsetof(Dispatch::Slot, entry) == 8);
 
 // System V x86-64. RDI points to the guest registers and RSI to Results.
 // RDX points to the checked host pointers of the block's loads and stores.
@@ -115,11 +115,15 @@ class Writer {
   bool forwarded(const Operation& op, std::uint8_t r) const {
     // Multiply reads its operands from their slots or the register file, and
     // so does a conditional operation its old result.
-    if (op.kind == Kind::Multiply || op.cond != kNone) return false;
+    if (op.kind == Kind::Multiply || op.kind == Kind::ShiftBy || op.kind == Kind::MultiplyHigh ||
+        op.kind == Kind::Divide || op.cond != kNone)
+      return false;
     if (op.kind == Kind::XorShift || op.kind == Kind::AddShift || op.kind == Kind::Shift ||
         op.kind == Kind::AndNot)
       return op.rhs == r && op.lhs != r;
     if (op.lhs == r && op.rhs == r) return false;
+    if (op.kind == Kind::SetLess || op.kind == Kind::SetBelow || op.kind == Kind::BranchCompare)
+      return op.lhs == r;
     return op.lhs == r || (op.kind != Kind::Sub && op.kind != Kind::SubCarry && op.rhs == r);
   }
 
@@ -247,6 +251,27 @@ class Writer {
         operand(reg, op.rhs);
       }
     };
+    // The second factor, or an amount, goes to ECX before EAX changes.
+    const auto second = [&] {
+      for (unsigned i = 0; i < live.size(); ++i) {
+        if (live[i].guest != op.rhs) continue;
+        put({0x44, 0x89, static_cast<std::uint8_t>(0xc1 + 8 * i)});  // mov ecx,r8d+i
+        return;
+      }
+      put({0x8b, 0x4f, offset(op.rhs)});  // mov ecx,[rdi+disp8]
+    };
+    // Leaves whether EAX compares with the right operand in this way in EAX.
+    const auto compare = [&](std::uint32_t how) {
+      load(op.lhs);
+      if (op.rhs == kNone) {
+        put({0x3d});  // cmp eax,imm32
+        immediate(op.imm);
+      } else {
+        operand(0x3b, op.rhs);
+      }
+      put({0x0f, static_cast<std::uint8_t>(0x90 | how), 0xc0, 0x0f, 0xb6,
+           0xc0});  // setcc al; movzx eax,al
+    };
     if (op.cond != kNone) {
       // Nothing between here and the choice below changes ECX.
       condition(op.cond);
@@ -325,14 +350,7 @@ class Writer {
         break;
       }
       case Kind::Multiply: {
-        // The second factor goes to ECX before EAX changes.
-        bool slot = false;
-        for (unsigned i = 0; i < live.size() && !slot; ++i) {
-          if (live[i].guest != op.rhs) continue;
-          put({0x44, 0x89, static_cast<std::uint8_t>(0xc1 + 8 * i)});  // mov ecx,r8d+i
-          slot = true;
-        }
-        if (!slot) put({0x8b, 0x4f, offset(op.rhs)});  // mov ecx,[rdi+disp8]
+        second();
         load(op.lhs);
         if (op.imm & kMultiplyDual) {
           if (op.imm & kMultiplyExchange) put({0xc1, 0xc9, 0x10});  // ror ecx,16
@@ -426,6 +444,78 @@ class Writer {
       case Kind::Jump:
         put({0xb8, 1, 0, 0, 0});
         return;
+      case Kind::SetLess:
+        compare(kCompareLess);
+        break;
+      case Kind::SetBelow:
+        compare(kCompareBelow);
+        break;
+      case Kind::BranchCompare:
+        compare(op.imm);
+        return;
+      case Kind::ShiftBy: {
+        second();
+        load(op.lhs);
+        constexpr std::uint8_t shifts[]{0xe0, 0xe8, 0xf8, 0xc8};
+        put({0xd3, shifts[op.imm & 3]});  // shl, shr, sar or ror eax,cl
+        break;
+      }
+      case Kind::MultiplyHigh:
+        // 32-bit operations leave the top halves clear.
+        second();
+        load(op.lhs);
+        if (op.imm < 2) put({0x48, 0x63, 0xc0});                // movsxd rax,eax
+        if (op.imm == 0) put({0x48, 0x63, 0xc9});               // movsxd rcx,ecx
+        put({0x48, 0x0f, 0xaf, 0xc1, 0x48, 0xc1, 0xe8, 0x20});  // imul rax,rcx; shr rax,32
+        break;
+      case Kind::Divide: {
+        second();
+        load(op.lhs);
+        const bool remainder = (op.imm & kDivideRemainder) != 0;
+        std::vector<std::size_t> ends;
+        const auto jump = [&](std::uint8_t opcode) {
+          put({opcode, 0});
+          return bytes.size();
+        };
+        const auto here = [&](std::size_t from) {
+          bytes[from - 1] = static_cast<std::uint8_t>(bytes.size() - from);
+        };
+        // By zero: all ones, or the dividend.
+        put({0x85, 0xc9});                                    // test ecx,ecx
+        const std::size_t divides = jump(0x75);               // jnz
+        if (!remainder) put({0xb8, 0xff, 0xff, 0xff, 0xff});  // mov eax,-1
+        ends.push_back(jump(0xeb));
+        here(divides);
+        if ((op.imm & kDivideUnsigned) == 0) {
+          // By -1, which overflows on the host for one dividend.
+          put({0x83, 0xf9, 0xff});  // cmp ecx,-1
+          const std::size_t other = jump(0x75);
+          if (remainder) {
+            put({0x31, 0xc0});  // xor eax,eax
+          } else {
+            put({0xf7, 0xd8});  // neg eax
+          }
+          ends.push_back(jump(0xeb));
+          here(other);
+          put({0x52, 0x99, 0xf7, 0xf9});  // push rdx; cdq; idiv ecx
+        } else {
+          put({0x52, 0x31, 0xd2, 0xf7, 0xf1});  // push rdx; xor edx,edx; div ecx
+        }
+        if (remainder) put({0x89, 0xd0});  // mov eax,edx
+        put({0x5a});                       // pop rdx
+        for (const std::size_t from : ends) here(from);
+        break;
+      }
+      case Kind::TargetAdd:
+        load(op.lhs);
+        cached = kNone;
+        for (auto& slot : live) {
+          if (slot.last_use == &op) slot = {};
+        }
+        put({0x05});  // add eax,imm32
+        immediate(op.imm);
+        put({0x83, 0xe0, 0xfe, 0x89, 0x46, 0x54});  // and eax,~1; mov [rsi+84],eax
+        return;
     }
     if (op.cond != kNone) {
       // Keep the old value unless the condition held.
@@ -491,7 +581,7 @@ bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memor
     dispatch(writer, block, true, 0);
   }
   // Each way out is a jump to the return, which link() can redirect.
-  if (last == Kind::Branch || last == Kind::BranchZero) {
+  if (last == Kind::Branch || last == Kind::BranchZero || last == Kind::BranchCompare) {
     writer.put({0x85, 0xc0, 0x0f, 0x85, 5, 0, 0, 0});  // test eax,eax; jnz return
     block.exits[1] = static_cast<std::uint16_t>(writer.bytes.size() - 4);
   } else if (last != Kind::Jump) {
@@ -548,6 +638,17 @@ void pointer_immediate(Writer& w, const void* pointer) {
   const auto value = reinterpret_cast<std::uintptr_t>(pointer);
   w.immediate(static_cast<std::uint32_t>(value));
   w.immediate(static_cast<std::uint32_t>(value >> 32));
+}
+
+// That `jump` is one of the four remembered in Results.
+void check_remembered(Writer& w, std::uint32_t jump, Fails& fail) {
+  // Each comparison is 7 bytes, and each jump over those left 2.
+  for (unsigned i = 0; i < 4; ++i) {
+    w.put({0x81, 0x7e, static_cast<std::uint8_t>(0x70 + 4 * i)});  // cmp dword [rsi+112+i*4],imm32
+    w.immediate(jump);
+    if (i < 3) w.put({0x74, static_cast<std::uint8_t>((2 - i) * 9 + 13)});  // je over the rest
+  }
+  fail(0x85);  // jne
 }
 
 // The checks of a block's loads and stores, as Cpu::run_native makes them for a first block,
@@ -656,10 +757,11 @@ void add(Block& from, unsigned exit, const Writer& w, CodeMemory& memory) {
 // The code added to `from` checks that `to` may run, as Cpu::run_native
 // does for a first block, before it changes anything. If not, it returns
 // as the unlinked block would.
-void link(Block& from, unsigned exit, bool taken, const Block& to, int delta,
-          CodeMemory& memory) {
+void link(Block& from, unsigned exit, bool taken, const Block& to, int delta, CodeMemory& memory,
+          const std::uint32_t* jump) {
   Writer w;
   Fails fail{w, {}};
+  if (jump != nullptr) check_remembered(w, *jump, fail);
   const std::uint32_t edge =
       from.cycles + (taken ? from.taken_extra : 0U) + static_cast<std::uint32_t>(delta);
   w.put({0x8b, 0x46, 0x10, 0x05});  // mov eax,[rsi+16]; add eax,imm32
@@ -687,11 +789,17 @@ void link(Block& from, unsigned exit, bool taken, const Block& to, int delta,
 }
 
 void link_far(Block& from, unsigned exit, bool taken, std::uint32_t target, int delta,
-              CodeMemory& memory) {
+              CodeMemory& memory, const std::uint32_t* jump) {
   Writer w;
+  Fails fail{w, {}};
+  if (jump != nullptr) check_remembered(w, *jump, fail);
   w.put({0xb8});  // mov eax,imm32
   w.immediate(target);
   dispatch(w, from, taken, delta);
+  if (jump != nullptr) {
+    fail.here();
+    w.put({0xb8, static_cast<std::uint8_t>(taken ? 1 : 0), 0, 0, 0, 0xc3});  // mov eax,taken; ret
+  }
   add(from, exit, w, memory);
 }
 
@@ -702,9 +810,16 @@ void enter(Block& block, const Origin& origin, CodeMemory& memory) {
   w.put({0xf3, 0x0f, 0x1e, 0xfa});  // endbr64
   w.put({0x49, 0xb8});              // mov r8,imm64
   pointer_immediate(w, origin.current_version);
-  w.put({0x41, 0x81, 0x38});  // cmp dword [r8],imm32
-  w.immediate(origin.version);
-  fail(0x85);                             // jne
+  if (origin.version_at != nullptr) {
+    w.put({0x48, 0xb9});  // mov rcx,imm64
+    pointer_immediate(w, origin.version_at);
+    w.put({0x8b, 0x09, 0x41, 0x3b, 0x08});  // mov ecx,[rcx]; cmp ecx,[r8]
+  } else {
+    w.put({0x41, 0x81, 0x38});  // cmp dword [r8],imm32
+    w.immediate(origin.version);
+  }
+  fail(0x85);                                                                // jne
+  if (block.entry_extra != 0) w.put({0x41, 0x83, 0xc1, block.entry_extra});  // add r9d,imm8
   w.put({0x4c, 0x89, 0x46, 0x38});        // mov [rsi+56],r8
   w.put({0x8b, 0x46, 0x10, 0x44, 0x01, 0xc8, 0x05});  // mov eax,[rsi+16]; add eax,r9d; add eax,imm32
   w.immediate(block.cycles);
