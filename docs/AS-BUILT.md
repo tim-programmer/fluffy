@@ -3,7 +3,7 @@
 What exists today, and where it differs from [DESIGN.md](DESIGN.md). Update this with
 every change that affects behaviour, structure, accuracy or known gaps.
 
-Last updated: 2026-12-22
+Last updated: 2026-12-23
 
 ## Status
 
@@ -25,7 +25,7 @@ Last updated: 2026-12-22
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
 | M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. Mixed benchmark now reproducible on silicon and in Fluffy. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
 | M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
-| M16 Dynamic binary translation | In progress. The experimental x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
+| M16 Dynamic binary translation | Done, and [measured](PERFORMANCE.md#m16-exit). It is off unless built with `FLUFFY_DBT`. The x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
 
 ## Cortex-M4 dynamic translation
 
@@ -89,7 +89,7 @@ any other build. `fluffy_cycles` gives the count of cycles alone, for a
 host that asks the time at each access.
 
 On the eighth visit to a halfword address in the fast M4 path, the CPU
-tries to translate a run of two to sixteen already decoded instructions
+tries to translate a run of one to sixteen already decoded instructions
 within the current 1 KiB code page. The front end in `src/core/dbt.cpp`
 lowers a subset of moves, arithmetic, compares, logical operations,
 bitfield extraction, data processing with a register shifted by an
@@ -125,9 +125,7 @@ and takes the fault. On a core with the Security extension, both limits
 apply.
 
 An IT instruction joins a block with every instruction it governs, or
-not at all, and on the M4 never as one of the block's first two instructions,
-because whether IT takes a cycle depends on the cycles of the instruction
-before it. On the M33 none may read a result that comes late, since it
+not at all. On the M33 none may read a result that comes late, since it
 waits for that only if its condition holds. The governed instructions must be register operations that
 write a register. Each computes its result, then keeps the register's
 old value if its condition fails, so it takes its cycle either way as on
@@ -177,8 +175,17 @@ in the last cycle of a `POP` or `LDM` undoes it, so a block that ends in
 one runs only with a cycle more to spare. `BX`, `BLX` and `POP {pc}`, or
 an `LDM` of PC, end a block. It leaves the address in `dbt::Results`, and
 the CPU goes on through `branch_exchange`, so that an exception's return
-and an even address are the interpreter's. A block on the M0+ and M33
-may be of one instruction.
+and an even address are the interpreter's. A block may be of one
+instruction.
+
+On the M4 some blocks need to know one thing about how they are entered
+(`Block::m4_needs`). A branch alone in its block needs whether the
+instruction before took more than a cycle, during which its target was
+fetched. An IT that starts a block needs whether it folds into that
+instruction, and one that comes second whether the first overlapped it.
+Such a block is timed for one answer, and the CPU finds or makes another
+for the other, as on the M33. Only a link that knows the answer leads to
+one, never `dbt::Dispatch`, below.
 
 A literal load becomes a constant, read from the page when the block
 is made: a write to the page discards its blocks. The literal must be

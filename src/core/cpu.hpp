@@ -356,6 +356,8 @@ class Cpu final : public Master {
   template <dbt::Core C>
   bool run_translated(const Op& op, bool hooked, Cycle start, std::uint8_t pending);
   bool turn_page();
+  template <dbt::Core C>
+  const dbt::Block* entered(const dbt::Block& block, Cycle start);
 #endif
 
   // Execution.

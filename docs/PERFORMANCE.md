@@ -1934,22 +1934,68 @@ issues with the instruction before it as a block starts: it leaves that
 one's late result, and the check of the address that a `POP {pc}` went to,
 for the instruction after.
 
+### Cortex-M4 blocks of one instruction
+
+An M4 block had at least two instructions, and no `IT` among its first
+two, because a branch's timing and an `IT`'s depend on the instruction
+before. Such a block is now timed for one case, and the CPU finds or makes
+another for the other, as on the M33. Medians of five runs, one for the
+interpreter, pinned, in MIPS as `--stats` gives them:
+
+| Workload | Interpreter | DBT before | DBT after |
+|---|---:|---:|---:|
+| M4 | 92.0 | 724.9 | 959.0 |
+| M4 MPU | 63.2 | 581.9 | 891.6 |
+| M4 FIR filter | 29.4 | 708.7 | 719.4 |
+| M4 biquad | 26.2 | 911.1 | 922.8 |
+| M4 matrix product | 39.8 | 767.4 | 982.9 |
+| M4 controller | 33.6 | 1,073.7 | 1,237.8 |
+| M33 | 71.5 | 938.4 | 930.8 |
+| M33 MPU | 35.1 | 874.8 | 869.5 |
+| FreeRTOS with TrustZone | 62.9 | 248.7 | 249.2 |
+| M0+ | 142.9 | 1,469.9 | 1,476.9 |
+
+Instructions and cycles were the same in all three. The interpreter runs
+0.11% of the M4's mixed workload, mostly `SEL` and parallel arithmetic.
+
+### M16 exit
+
+Measured on 2026-12-23 on the Ryzen 5 5600X, pinned to one core, with
+`bench/compare-unicorn.py`: medians of five alternating runs, each from a
+new CPU, so that they include translation. In MIPS:
+
+| Workload | Interpreter | Translator | Unicorn 2.1.4 |
+|---|---:|---:|---:|
+| Mixed integer | 92.9 | 954.9 | 357.4 |
+| ALU and branches | 105.2 | 1,726.9 | 1,365.9 |
+| Scattered memory | 106.8 | 1,686.4 | 249.2 |
+| DSP multiply-accumulate | 113.9 | 1,918.0 | 663.9 |
+| Floating point | 31.9 | 954.7 | 217.8 |
+
+The target was 200 for the mixed workload. Its instructions, cycles,
+return value and RAM digest are the interpreter's, as are those of the
+others. With the MPU on the mixed workload runs at 891.6, in the table
+above. The boundary harness passes at every cycle limit, and with hooks
+and code replaced. The random programs of `tests/dbt_test.cpp` agree with
+the interpreter at scheduler and interrupt boundaries, with the MPU, the
+FPU and the Security extension.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661
 instructions in 0.659 seconds. The sections above record the steps taken:
 the exit profile, all branch conditions, the successor loop, loads and
 stores inside blocks, multiplies, IT blocks and shifts, and linked
-blocks. Mixed measures 591 MIPS on an idle host. Use the following
-order until a profile suggests a better one.
+blocks. Mixed measures 955 MIPS: see "M16 exit". What follows is not needed
+for M16.
 
 1. **Single precision.** Done on the M4 and M33: see "Floating point on
    the Cortex-M33, and the rest of single precision" for what is left.
 2. **Remaining coverage, by the profile.** `PUSH`, `POP`, `STM`, `BX`
-   and `POP {pc}` are done. Candidates are blocks of one
-   instruction on the M4, whose timing needs the instruction before, a
-   conditional branch among them, and an IT block at the start of a block
-   there. The M33's are done: see "The Cortex-M33's integer code, again".
+   and `POP {pc}` are done, and so are "The Cortex-M33's integer code,
+   again" and "Cortex-M4 blocks of one instruction". Candidates are loads,
+   stores and compares in IT blocks, `MRS` and `MSR`, `SEL` with the
+   parallel arithmetic, divides, long multiplies and shifts by a register.
    Byte and halfword transfers and the halfword DSP multiplies are
    done. Other saturating DSP forms need Q and GE tests against the
    interpreter.
@@ -1988,7 +2034,7 @@ Keep a speed change only when the improvement repeats on its intended
 workload and other regressions are understood. Require identical guest
 instruction and cycle totals, return values and RAM digests. Run the
 boundary harness, full suite and focused sanitizers before combining
-experiments. Leave DBT opt-in while the M16 exit criteria remain open.
+experiments. DBT stays opt-in.
 
 ## RV32 hart: direct memory and decoded pages
 

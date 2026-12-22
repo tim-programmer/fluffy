@@ -179,10 +179,10 @@ identical instruction counts, cycle totals, return value and RAM digest.
 Report the results for MPU-enabled, memory, DSP and floating-point workloads
 separately before considering wider deployment.
 
-The RV32 hart's instructions are translated too, with the timing measured on the ESP32-C6. Code that
+Done: see [the exit measurements](PERFORMANCE.md#m16-exit). The RV32 hart's instructions are translated too, with the timing measured on the ESP32-C6. Code that
 runs with the MPU on is translated, on a Cortex-M33 with the Security extension too.
 
-See the [M16 experiment plan and speed targets](PERFORMANCE.md#m16-future-experiments-and-speed-targets) for the next profiling and optimisation steps.
+See the [M16 experiment plan and speed targets](PERFORMANCE.md#m16-future-experiments-and-speed-targets) for what could come next.
 
 ## M17: The ESP32-C6's low-power core
 

@@ -235,21 +235,26 @@ TEST(Dbt, RegisterAllocationMatchesStraightLineArithmetic) {
   }
 }
 
-TEST(Dbt, RejectsPageCrossingAndUnsupportedOperations) {
+TEST(Dbt, EndsAtThePageAndRejectsUnsupportedOperations) {
   unsigned budget = 1;
   dbt::Page page(budget);
   dbt::Page::Ops ops{};
   ops.back() = {OpKind::AddImm, 0, 0, 0, 1};
-  ops[0] = ops.back();
   ops[1] = {OpKind::LoadW};
   ops[2] = {OpKind::MovHigh, 0, 0, 15};
   ops[3] = ops.back();
+  const dbt::Block* last = nullptr;
   for (int n = 0; n < 16; ++n) {
-    EXPECT_EQ(page.lookup(ops, 0), nullptr);
+    EXPECT_EQ(page.lookup(ops, 1), nullptr);
     EXPECT_EQ(page.lookup(ops, 2), nullptr);
-    EXPECT_EQ(page.lookup(ops, static_cast<unsigned>(ops.size() - 1)), nullptr);
+    if (n == 7) {
+      EXPECT_EQ(budget, 1u);
+    }
+    last = page.lookup(ops, static_cast<unsigned>(ops.size() - 1));
   }
-  EXPECT_EQ(budget, 1u);
+  ASSERT_NE(last, nullptr);
+  EXPECT_EQ(last->count, 1u);
+  EXPECT_EQ(budget, 0u);
 }
 
 TEST(Dbt, ClearedPageTranslatesAgain) {
@@ -1494,17 +1499,26 @@ class RandomProgram {
     const unsigned d = low(), m = low();
     if (pick(2)) {
       put(0xba00 | m << 3 | d);  // REV
+    } else if (pick(2)) {
+      put(0xfbb0 | low());  // UDIV, of several cycles
+      put(0xf0f0 | d << 8 | m);
     } else {
       put(0xfa90 | m);  // RBIT
       put(0xf0a0 | d << 8 | m);
     }
+  }
+  void lone_branch() {
+    const unsigned over = at_ % 4 ? 1 : 2;
+    put(pick(3) ? 0xd000 | pick(14) << 8 | (over - 1) : 0xe000 | (over - 1));
+    for (unsigned i = 0; i < over; ++i) simple();
+    wide_too(low(), low(), low());
   }
   void wide_piece(const std::array<unsigned, 5>* functions) {
     const auto branch = [&] {  // B<cond> over one.
       put(0xd000 | pick(14) << 8);
       simple();
     };
-    switch (pick(10)) {
+    switch (pick(14)) {
       case 0:
       case 1:
       case 2:
@@ -1566,6 +1580,45 @@ class RandomProgram {
         branch_link((*functions)[pick(5)]);
         put(0xbf00);
         wide_too(low(), low(), low());
+        break;
+      case 9:  // Branches alone in their blocks, the last to a 32-bit one at an odd halfword.
+        if (functions != nullptr && pick(2)) {
+          branch_link((*functions)[pick(5)]);
+        } else {
+          interpreted();
+        }
+        lone_branch();
+        break;
+      case 11: {  // B<cond>.W at an odd halfword, reached by a branch, then others.
+        if (at_ % 4) put(0xbf00);
+        put(0xd000 | pick(14) << 8);
+        simple();
+        simple();
+        put(0xf000 | pick(14) << 6);  // Over one.
+        put(0x8001);
+        put(0xd000 | pick(14) << 8);
+        simple();
+        lone_branch();
+        break;
+      }
+      case 12: {  // A load or store that starts a block and overlaps the one that ends the last.
+        const unsigned r = low();
+        put(0x2000 | r << 8 | pick(32) * 4);
+        put(0x1800 | r << 6 | 7 << 3 | 6);                    // ADDS r6,r7,r
+        put(0x6838 | pick(32) << 6 | low());                  // LDR
+        put(0x6030 | pick(2) << 11 | pick(32) << 6 | low());  // STR or LDR, by r6
+        if (pick(4)) {
+          it_block();
+        } else {
+          lone_branch();
+        }
+        break;
+      }
+      case 10:  // IT as a block's first or second.
+        interpreted();
+        if (pick(3) == 0) put(0x6038 | pick(2) << 11 | pick(32) << 6 | low());  // STR or LDR
+        if (pick(2)) simple();
+        it_block();
         break;
       default:
         interpreted();

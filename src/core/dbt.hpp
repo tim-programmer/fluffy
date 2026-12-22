@@ -86,6 +86,13 @@ constexpr std::uint8_t m33_entry_state(std::uint8_t before) {
   return (before & kM33Alone) != 0 ? before : before & kM33OddTarget;
 }
 
+// What a Cortex-M4 block's timing can need to know of how it was entered: that the instruction
+// before took a cycle at most, that an IT would fold into it, and that the block's first
+// instruction starts where that one ended, not a cycle before.
+inline constexpr std::uint8_t kM4Short = 1;
+inline constexpr std::uint8_t kM4Folds = 2;
+inline constexpr std::uint8_t kM4Apart = 4;
+
 enum class Flags { Keep, NZ, NZC, NZCV };
 constexpr std::uint8_t kNone = 0xff;
 constexpr std::uint8_t kLoadsFloat = 0xfd;  // As Block::last_loaded.
@@ -344,6 +351,8 @@ struct Block {
   bool m33_joins = false;
   // It has a DSB, DMB or ISB, before which an interrupt is taken up to 3 cycles early.
   bool barrier = false;
+  // Cortex-M4: which one of the three above it needs, if any, and that bit as it is timed for.
+  std::uint8_t m4_needs = 0, m4_from = 0;
   // The blocks for its other entries, by state, each as in Page::entries_.
   mutable std::array<std::uint8_t, 4> others{};
   // Cortex-M33: it changes SP, and the lowest that it goes, from where it is at entry.
@@ -501,6 +510,12 @@ class Page {
     if (block.m33_entry == M33Entry::EvenTarget ? state != kM33OddTarget : state == fresh)
       return &block;
     return other(ops, block, state);
+  }
+  // The same on the Cortex-M4, with those of the kM4* bits that hold in `state`.
+  [[gnu::always_inline]] const Block* entered_m4(const Ops& ops, const Block& block,
+                                                 std::uint8_t state) {
+    const std::uint8_t bit = state & block.m4_needs;
+    return bit == block.m4_from ? &block : other(ops, block, bit);
   }
 #ifdef FLUFFY_DBT_PROFILE
   bool failed(unsigned index) const { return entries_[index] == kCold; }

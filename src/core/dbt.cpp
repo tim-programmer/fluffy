@@ -345,6 +345,13 @@ std::optional<Floating> floating(const Op& op, bool m33) {
   }
 }
 
+// Branches decoded early, so that the target is fetched during the instruction before if that
+// takes more than a cycle.
+constexpr bool fetches_early(OpKind kind) {
+  return kind == OpKind::B || kind == OpKind::BCond || kind == OpKind::Bl || kind == OpKind::BW ||
+         kind == OpKind::BCondW;
+}
+
 // Data processing with a shifted register, but for MVN and ORN of one that is shifted.
 std::optional<Operation> lower_shifted(const Op& op) {
   using K = OpKind;
@@ -687,7 +694,7 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
   Block block;
   block.index = static_cast<std::uint16_t>(index);
   block.address = address_ + index * 2;
-  if (exact != kAnyState) {
+  if (core_ == Core::M33 && exact != kAnyState) {
     block.m33_entry = M33Entry::Exactly;
     block.m33_from = block.m33_state = exact;
   }
@@ -895,15 +902,28 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
       if (single) block.last_loaded = store ? kNone : kLoadsFloat;
       block.fp_written |= f->step.writes;
     } else if (op.kind == OpKind::It) {
-      // All of an IT block joins, or none of it. Whether IT folds into the
-      // instruction before depends on that one's cycles, which are only
-      // fixed here if it is not the block's first.
+      // All of an IT block joins, or none of it. On the M4 whether IT folds
+      // into the instruction before depends on that one's cycles, which for
+      // the block's first depend on how the block is entered.
       std::array<Operation, 4> body;
       std::array<std::uint8_t, 4> sizes{};
       std::uint8_t last_it = 0;
       unsigned length = 0;
       unsigned bytes = 2;
-      bool ok = m33 || block.count >= 2;
+      bool ok = true;
+      std::uint8_t needs = 0;
+      bool m4_folds = block.last_cycles == 1 && block.last_words == 0 &&
+                      m4::kFoldsIt[static_cast<unsigned>(block.last)];
+      if (m4 && block.count == 0) {
+        needs = kM4Folds;
+        m4_folds = exact == kM4Folds;
+      } else if (m4 && block.count == 1) {
+        ok = !block.last_accesses;
+        if (m4_folds) {
+          needs = kM4Apart;
+          m4_folds = exact != 0;
+        }
+      }
       // On the Cortex-M33 it takes no time after a 16-bit instruction issued alone, and leaves
       // what that one left. Otherwise it is one itself.
       const bool folds = m33 && (block.m33_state & kM33Alone) != 0;
@@ -918,10 +938,7 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
       }
       // On the M4 it runs in the data phase of a store before it. Otherwise it takes
       // no time after a 16-bit instruction that took one cycle of its own.
-      if (m4 && before != Before::Store &&
-          !(block.last_cycles == 1 && block.last_words == 0 &&
-            m4::kFoldsIt[static_cast<unsigned>(block.last)]))
-        ++cycles;
+      if (m4 && before != Before::Store && !m4_folds) ++cycles;
       FpState fp_state = block.fp_state;
       std::vector<FpStep> fp_steps;
       std::uint32_t used = fp_used, written = 0;
@@ -996,6 +1013,10 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
         body[length++] = *inner;
       }
       if (!ok || block.count + 1 + length > kLimit) break;
+      if (needs != 0) {
+        block.m4_needs = needs;
+        block.m4_from = m4_folds ? needs : std::uint8_t{0};
+      }
       block.cycles = cycles;
       if (m33) {
         block.m33_state = state;
@@ -1213,8 +1234,13 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
       break;
     }
   }
-  // The Cortex-M4's timing of a branch and of a pair needs the instruction before.
-  if (block.count < (core_ == Core::M4 ? 2U : 1U) || size == 0) return nullptr;
+  if (block.count == 0 || size == 0) return nullptr;
+  if (core_ == Core::M4 && block.count == 1 && fetches_early(block.last)) {
+    // The instruction before a branch says whether its target was fetched early.
+    block.m4_needs = kM4Short;
+    block.m4_from = exact == kM4Short ? kM4Short : std::uint8_t{0};
+    block.earlier_cycles = block.m4_from != 0 ? 1 : 2;
+  }
   // At an odd halfword that a branch led to, the first does not issue alone.
   if (core_ == Core::M33 && block.count == 1 && block.m33_entry == M33Entry::Any &&
       block.m33_state != 0)
@@ -1245,7 +1271,8 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
     }
     return nullptr;
   }
-  if (origin_.dispatch != nullptr) enter(result, origin_, memory_);
+  // What goes on through Dispatch does not know how it enters.
+  if (origin_.dispatch != nullptr && block.m4_needs == 0) enter(result, origin_, memory_);
   floats_ = floats_ || block.fp;
   --budget_;
   entry = static_cast<std::uint8_t>(kFirstBlock + blocks_.size() - 1);
@@ -1396,6 +1423,17 @@ void Page::connect(const Ops& ops, Block& block, bool taken, const Block& to) {
   // Every link must use up some of the budget.
   if (static_cast<int>(block.cycles) + (taken ? block.taken_extra : 0) + delta < 1) return;
   const bool near = block.address / DirectWindow::kPageSize == to.address / DirectWindow::kPageSize;
+  if (to.m4_needs != 0) {
+    // Nor if this block has one instruction, whose cycles depend on how it was entered itself.
+    if (!near || block.count == 1) return;
+    const bool several = block.last_words != 0;
+    const unsigned before = block.last_cycles + (taken && !several ? block.taken_extra : 0U);
+    const bool folds = !taken && !several && before == 1 && delta == 0 &&
+                       m4::kFoldsIt[static_cast<unsigned>(block.last)];
+    const unsigned state =
+        (before <= 1 ? kM4Short : 0U) | (folds ? kM4Folds : 0U) | (delta == 0 ? kM4Apart : 0U);
+    if ((state & to.m4_needs) != to.m4_from) return;
+  }
   // A block is timed for an FPU that has finished what came before it. If it has not, the
   // link adds what the block waits for that.
   const FpState waiting = block.fp_state.after(static_cast<int>(block.cycles) +

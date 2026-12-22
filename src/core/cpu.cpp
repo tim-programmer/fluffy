@@ -2489,6 +2489,7 @@ template <dbt::Core C, bool Guarded>
   }
   native_last_ = last;
   native_taken_ = taken;
+  const Cycle overlap = last->count == 1 ? t_ - start : 0;  // What entering its only one added.
   flag_n_ = flags.n();
   flag_z_ = flags.z();
   flag_c_ = flags.carry != 0;
@@ -2531,7 +2532,7 @@ template <dbt::Core C, bool Guarded>
     m4_accessed(store, 0x2000'0000,
                 store || last->last_loaded == dbt::kLoadsFloat ? kNoRegister : last->last_loaded);
   }
-  m4_previous_cycles_ = last->last_cycles;
+  m4_previous_cycles_ = last->last_cycles + overlap;
   m4_previous_end_ = t_;
   if (last->last_words != 0) {
     m4_previous_end_ -= last->last_words + (taken ? last->taken_extra : 0U);
@@ -2558,7 +2559,7 @@ template <dbt::Core C, bool Guarded>
       // On the Cortex-M33 one that returns to Secure state takes a cycle more than others.
       if (M33 && last->last == OpKind::Bx && security_ && !secure_ && (flags.target >> 24) == 0xFE)
         ++t_;
-      const Cycle issued = t_ - last->last_cycles;
+      const Cycle issued = t_ - last->last_cycles - overlap;
       branch_exchange(flags.target);
       if constexpr (M33) {
         // As m33_after and transfer() leave them.
@@ -2588,6 +2589,21 @@ template <dbt::Core C, bool Guarded>
   return true;
 }
 
+// The block to run in place of `block`, which starts at `pc_`, for how it is entered: its first
+// instruction would have begun at `start` if it did not overlap the one before. Null if there
+// is none yet.
+template <dbt::Core C>
+[[gnu::always_inline]] inline const dbt::Block* Cpu::entered(const dbt::Block& block, Cycle start) {
+  if constexpr (C == dbt::Core::M33) return page_->native->entered(page_->ops, block, m33_before_);
+  if (C != dbt::Core::M4 || block.m4_needs == 0) return &block;
+  const bool folds = m4_previous_end_ == t_ && m4_previous_cycles_ == 1 &&
+                     m4::kFoldsIt[static_cast<unsigned>(m4_previous_kind_)];
+  return page_->native->entered_m4(
+      page_->ops, block,
+      static_cast<std::uint8_t>((m4_previous_cycles_ <= 1 ? dbt::kM4Short : 0) |
+                                (folds ? dbt::kM4Folds : 0) | (t_ == start ? dbt::kM4Apart : 0)));
+}
+
 // Runs the translated block at `pc_`, if there is one and it may run, then those that follow
 // it on the page. False if the interpreter must run `op`, the instruction there.
 template <dbt::Core C, bool Guarded>
@@ -2596,9 +2612,7 @@ template <dbt::Core C, bool Guarded>
   if (page_ && page_->native && !hooked && !itstate_ && &op != &uncached_op_) {
     const unsigned index = (pc_ % DirectWindow::kPageSize) / 2;
     const auto* block = page_->native->lookup(page_->ops, index);
-    if constexpr (C == dbt::Core::M33) {
-      if (block) block = page_->native->entered(page_->ops, *block, m33_before_);
-    }
+    if (block) block = entered<C>(*block, start);
     if (block && run_native<C, Guarded>(*block, start, pending)) {
       // Run the blocks that follow on this page without going round the
       // loop. These are its checks for a decoded instruction with the
@@ -2613,16 +2627,7 @@ template <dbt::Core C, bool Guarded>
         if (next.kind == OpKind::NotDecoded || next.kind >= OpKind::Breakpoint) break;
         if (t_ + kRecognitionDelay > next_interrupt_) break;
         block = page_->native->lookup(page_->ops, at / 2);
-        if constexpr (C == dbt::Core::M33) {
-          if (block) block = page_->native->entered(page_->ops, *block, m33_before_);
-        }
         if (!block) break;
-#ifndef FLUFFY_DBT_PROFILE  // Which counts every block.
-        if (left != nullptr) left->native->link(page_->ops, *native_last_, native_taken_, *block);
-        // On the Cortex-M4 not one that a branch there takes a cycle more to reach.
-        if (block->entry != nullptr && (C == dbt::Core::M0Plus || (pc_ & 2) == 0 || !is_wide_kind(next)))
-          dispatch_->set(pc_ | 1, block->entry);
-#endif
         const Cycle before = t_;
         const std::uint8_t waiting = m4_pending_;
         if constexpr (C == dbt::Core::M4) {
@@ -2630,6 +2635,19 @@ template <dbt::Core C, bool Guarded>
         } else if constexpr (C == dbt::Core::M33) {
           m33_before(next);
         }
+        block = entered<C>(*block, before);
+        if (!block) {
+          t_ = before;
+          m4_pending_ = waiting;
+          break;
+        }
+#ifndef FLUFFY_DBT_PROFILE  // Which counts every block.
+        if (left != nullptr) left->native->link(page_->ops, *native_last_, native_taken_, *block);
+        // On the Cortex-M4 not one that a branch there takes a cycle more to reach.
+        if (block->entry != nullptr &&
+            (C == dbt::Core::M0Plus || (pc_ & 2) == 0 || !is_wide_kind(next)))
+          dispatch_->set(pc_ | 1, block->entry);
+#endif
         if (!run_native<C, Guarded>(*block, before, waiting)) {
           // The loop will reach this instruction again, so undo what came before it.
           t_ = before;
