@@ -104,7 +104,8 @@ cores with `trustzone`.
 ### RV32 harts
 
 A `[core]` with `type = "riscv32"` makes the board's one core an RV32 hart, in place of
-Arm cores. It has 32 interrupt lines, bits of `mip`, which peripherals' `irqs` drive.
+Arm cores. It has 32 interrupt lines, bits of `mip`, which peripherals' `irqs` drive. On a
+board with an `esp32c6-intmtx`, they drive that matrix's sources instead, 0 to 76.
 Core-control peripherals, `[[core]]` tables and Arm keys are errors.
 
 ```toml
@@ -119,7 +120,7 @@ reset-pc = 0x8000_0000 # Only with boot = "reset-pc".
 `zicsr` and `zifencei` may be listed, but are always there. A generic hart runs in machine
 mode only, and traps on misaligned accesses. [boards/riscv32.toml](../boards/riscv32.toml) is
 a generic hart with RAM and a UART, and [boards/esp32c6.toml](../boards/esp32c6.toml) the
-ESP32-C6's CPU and SRAM. `fluffy run --board` loads a RISC-V ELF on either. Firmware can print
+ESP32-C6's CPU, SRAM, interrupt controller, CLINT, system timer and UART0. `fluffy run --board` loads a RISC-V ELF on either. Firmware can print
 and exit through RISC-V semihosting. Suites, GDB and the C interface do not support RV32 harts
 yet.
 
@@ -131,6 +132,12 @@ yet.
 | `gpio` | 32 read-only inputs at offset 0 and 32 read-write outputs at offset 4. Both reset to zero. [Test events](TESTING.md) drive the inputs. | |
 | `core-control` | Starts, stops and interrupts cores. See `src/board/core_control.hpp` | `irqs` must hold one line, raised on whichever core is signalled |
 | `mcxn-cpu-control` | The part of NXP's MCXN94x SYSCON that starts the second core: `CPUCTRL`, `CPBOOT` and `CPUSTAT`. See `src/board/mcxn_cpu_control.hpp` | Needs a board with two cores |
+| `esp32c6-intmtx` | The ESP32-C6's interrupt matrix. See `src/board/esp32c6_interrupts.hpp` for this and the next two | Needs an `esp32-c6-hp` hart and an `esp32c6-intpri` |
+| `esp32c6-intpri` | Its interrupt controller, INTPRI. Outputs: the four software interrupts, sources 22 to 25 | Needs an `esp32c6-intmtx` |
+| `esp32c6-plic` | The block at `0x20001000` that ESP-IDF calls the PLIC | Needs the other two |
+| `esp32c6-clint` | The ESP32-C6 CPU's own software and timer interrupts. They reach the hart directly, so it takes no `irqs`. See `src/board/esp32c6_clint.hpp` | Needs an `esp32c6-intmtx` and an `esp32c6-intpri` |
+| `esp32c6-systimer` | The ESP32-C6's system timer. Outputs: its three alarms, sources 57 to 59. See `src/board/esp32c6_systimer.hpp` | |
+| `esp32c6-uart` | The ESP32-C6's UART0. Output: its interrupt, source 43. See `src/board/esp32c6_uart.hpp` | |
 | `registers` | Plain storage, for a block nothing reads back specially | |
 | `svd` | The registers of one SVD peripheral, with no behaviour | `svd`, `peripheral` |
 | `model` | A model library, see below | `library`, `options`, and optionally `svd`, `peripheral` |

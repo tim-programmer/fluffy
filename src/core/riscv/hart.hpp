@@ -49,6 +49,10 @@ class Hart final : public Master {
     // Offered each EBREAK before it traps. Returning true means the host handled it, and the
     // hart goes on after it, as for semihosting. Null to always trap.
     std::function<bool()> ebreak = {};
+    // For an interrupt controller with priorities. Called as the hart takes an interrupt, to
+    // choose from the enabled lines that are pending: at least one bit of `pending` is set, and
+    // the result is the number of one that is. Null for the profile's own order.
+    std::function<unsigned(std::uint32_t pending)> take_interrupt = {};
   };
   void connect(Hooks hooks) { hooks_ = std::move(hooks); }
 
@@ -113,7 +117,9 @@ class Hart final : public Master {
     return (config_.extensions & extension) != 0;
   }
   [[nodiscard]] bool esp32c6() const { return config_.profile == Profile::Esp32C6Hp; }
-  [[nodiscard]] std::uint32_t pending() const { return mip_ & mie_; }
+  // Lines that mideleg delegates never interrupt machine mode, or show in mip. On the ESP32-C6
+  // user mode would take them, which is not modelled.
+  [[nodiscard]] std::uint32_t pending() const { return mip_ & mie_ & ~mideleg_; }
   [[nodiscard]] Cycle cycles(Cycle now) const { return now - reset_at_; }
 
   bool take_interrupt();

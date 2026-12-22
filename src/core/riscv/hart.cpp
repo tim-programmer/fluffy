@@ -396,10 +396,13 @@ bool Hart::take_interrupt() {
   if (pending_bits == 0) return false;
   if (privilege_ == Privilege::Machine && (mstatus_ & kMie) == 0) return false;
   // The standard order: external, software, timer. Then other lines, lowest first. The
-  // ESP32-C6 orders its lines by the priorities its interrupt controller holds; that
-  // controller is not modelled yet.
+  // ESP32-C6 takes lines of equal priority lowest first, and has a controller for the rest.
   unsigned code = 0;
-  if (pending_bits & 1U << 11) {
+  if (hooks_.take_interrupt) {
+    code = hooks_.take_interrupt(pending_bits);
+  } else if (esp32c6()) {
+    code = static_cast<unsigned>(std::countr_zero(pending_bits));
+  } else if (pending_bits & 1U << 11) {
     code = 11;
   } else if (pending_bits & 1U << 3) {
     code = 3;
@@ -803,7 +806,7 @@ std::optional<std::uint32_t> Hart::read_csr(unsigned number, Cycle now) const {
     case 0x343:
       return mtval_;
     case 0x344:
-      return mip_;
+      return esp32c6() ? pending() : mip_;  // The ESP32-C6 shows only enabled lines.
     case 0xF11:
       return esp32c6() ? 0x612U : 0U;  // mvendorid: Espressif
     case 0xF12:

@@ -7,9 +7,11 @@
 #include <stdexcept>
 #include <utility>
 
+#include "board/esp32c6_systimer.hpp"
+#include "board/esp32c6_uart.hpp"
+#include "board/gpio.hpp"
 #include "board/mcxn_cpu_control.hpp"
 #include "board/svd.hpp"
-#include "board/gpio.hpp"
 #include "board/uart.hpp"
 
 namespace fluffy {
@@ -40,6 +42,7 @@ Board::Board(const BoardSpec& spec, Options options)
     named_.push_back({m.name, m.base, m.size, &memory});
   }
 
+  make_esp32c6_interrupts();
   for (const PeripheralSpec& p : spec_.peripherals) {
     MadePeripheral made;
     if (p.type == "core-control" && !options_.types.contains(p.type)) {
@@ -69,6 +72,10 @@ Board::Board(const BoardSpec& spec, Options options)
           throw BoardFileError(p.table.line, p.name + " has a null interrupt output");
         }
         const unsigned irq = p.irqs[i];
+        if (matrix_ != nullptr) {
+          made.interrupts[i]->connect([this, irq](bool level) { matrix_->set_source(irq, level); });
+          continue;
+        }
         if (hart_) {
           made.interrupts[i]->connect([this, irq](bool level) { hart_->set_interrupt(irq, level); });
           continue;
@@ -120,14 +127,58 @@ Board::Board(const BoardSpec& spec, Options options)
                         }});
   }
   if (hart_) {
-    hart_->connect({.wake = [this] { system_.wake(port(0)); },
-                    .ebreak = [this] { return on_ebreak && on_ebreak(); }});
+    riscv::Hart::Hooks hooks{.wake = [this] { system_.wake(port(0)); },
+                             .ebreak = [this] { return on_ebreak && on_ebreak(); }};
+    if (intpri_ != nullptr) {
+      hooks.take_interrupt = [this](std::uint32_t pending) { return intpri_->take(pending); };
+    }
+    hart_->connect(std::move(hooks));
   }
   system_.on_problem([this](const AccessProblem& p) { return problem(p); });
   reset();
 }
 
 Board::~Board() = default;
+
+void Board::make_esp32c6_interrupts() {
+  const auto find = [&](std::string_view type) -> const PeripheralSpec* {
+    if (options_.types.contains(std::string(type))) return nullptr;
+    const PeripheralSpec* found = nullptr;
+    for (const PeripheralSpec& p : spec_.peripherals) {
+      if (p.type != type) continue;
+      if (found != nullptr) {
+        throw BoardFileError(p.table.line, "only one " + p.type + " is allowed");
+      }
+      found = &p;
+    }
+    return found;
+  };
+  const PeripheralSpec* matrix = find("esp32c6-intmtx");
+  const PeripheralSpec* intpri = find("esp32c6-intpri");
+  const PeripheralSpec* plic = find("esp32c6-plic");
+  const PeripheralSpec* clint = find("esp32c6-clint");
+  const PeripheralSpec* any = nullptr;
+  for (const PeripheralSpec* found : {matrix, intpri, plic, clint}) {
+    if (any == nullptr) any = found;
+  }
+  if (any == nullptr) return;
+  if (!hart_ || hart_->config().profile != riscv::Profile::Esp32C6Hp) {
+    throw BoardFileError(any->table.line, any->type + " needs a hart with profile esp32-c6-hp");
+  }
+  if (matrix == nullptr || intpri == nullptr) {
+    throw BoardFileError(any->table.line, "a board with " + any->type +
+                                              " needs both esp32c6-intmtx and esp32c6-intpri");
+  }
+  matrix_ = &system_.add_device<esp32c6::InterruptMatrix>(matrix->wait_states);
+  intpri_ = &system_.add_device<esp32c6::InterruptController>(*hart_, intpri->wait_states);
+  matrix_->on_lines = [this](std::uint32_t lines) { intpri_->set_lines(lines); };
+  if (plic != nullptr) {
+    plic_ = &system_.add_device<esp32c6::Plic>(*hart_, *intpri_, plic->wait_states);
+  }
+  if (clint != nullptr) {
+    clint_ = &system_.add_device<esp32c6::Clint>(*hart_, clint->wait_states);
+  }
+}
 
 MadePeripheral Board::make(const PeripheralSpec& spec) {
   if (const auto found = options_.types.find(spec.type); found != options_.types.end()) {
@@ -142,6 +193,24 @@ MadePeripheral Board::make(const PeripheralSpec& spec) {
   if (spec.type == "uart") {
     auto& uart = system_.add_device<Uart>(options_.uart_output, spec.wait_states);
     return {&uart, &uart, {&uart.receive_irq, &uart.transmit_irq}};
+  }
+  if (spec.type == "esp32c6-intmtx") return {matrix_, matrix_, {}};
+  if (spec.type == "esp32c6-intpri") {
+    MadePeripheral made{intpri_, intpri_, {}};
+    for (Signal& signal : intpri_->software) made.interrupts.push_back(&signal);
+    return made;
+  }
+  if (spec.type == "esp32c6-plic") return {plic_, plic_, {}};
+  if (spec.type == "esp32c6-clint") return {clint_, clint_, {}};
+  if (spec.type == "esp32c6-systimer") {
+    auto& timer = system_.add_device<esp32c6::SystemTimer>(spec.wait_states);
+    MadePeripheral made{&timer, &timer, {}};
+    for (Signal& signal : timer.interrupts) made.interrupts.push_back(&signal);
+    return made;
+  }
+  if (spec.type == "esp32c6-uart") {
+    auto& uart = system_.add_device<esp32c6::Uart>(options_.uart_output, spec.wait_states);
+    return {&uart, &uart, {&uart.interrupt}};
   }
   if (spec.type == "model") return make_model(*this, spec);
   if (spec.type == "registers") {

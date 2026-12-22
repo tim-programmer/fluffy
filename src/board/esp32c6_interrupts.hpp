@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+
+#include "core/riscv/hart.hpp"
+#include "system/peripheral.hpp"
+#include "system/signal.hpp"
+
+namespace fluffy::esp32c6 {
+
+// The interrupt path of the ESP32-C6's high-performance CPU, as a revision v0.1 chip behaves:
+// hw/esp32c6/intc.c measures it, and hw/esp32c6/README.md lists the results.
+//
+//   peripherals -> InterruptMatrix -> 31 lines -> InterruptController -> the hart's mip
+
+// The interrupt matrix, at 0x60010000. Each source has a register that names the CPU line it
+// drives, at 4 times its number. Line 0 means none. Sources that share a line are ORed. The
+// three status registers after them show the sources' own levels.
+class InterruptMatrix final : public Peripheral {
+ public:
+  static constexpr unsigned kSources = 77;
+
+  explicit InterruptMatrix(std::uint32_t wait_states = 0);
+
+  // Told of the lines' levels, bit n for line n, on each change.
+  std::function<void(std::uint32_t lines)> on_lines = [](std::uint32_t) {};
+
+  void set_source(unsigned source, bool level);
+
+ private:
+  void on_reset() override { update(); }
+  void update();
+
+  std::array<Register*, kSources> map_{};
+  std::array<bool, kSources> levels_{};
+  std::uint32_t lines_ = 0;
+};
+
+// INTPRI, at 0x600C5000: the controller that decides which lines reach the hart, and in what
+// order. It also has the four software interrupts, whose outputs are matrix sources.
+//
+//   0x00  ENABLE      One bit for each line.
+//   0x04  TYPE        0 for level, 1 for edge.
+//   0x08  EIP_STATUS  Lines that are enabled, active and at or above the threshold.
+//   0x0C  PRI         32 registers of four bits. Priority 0 is not special.
+//   0x8C  THRESH      Eight bits.
+//   0x90  FROM_CPU    Four software interrupts, bit 0 of each.
+//   0xA8  CLEAR       Drops the latched edge of each line written as 1, if it is claimed or
+//                     the line is disabled.
+//
+// An edge stays latched until firmware drops it. On an enabled line that needs a claim: the hart
+// taking the interrupt, until a new edge arrives, or any access to the CLAIM register of the block
+// below.
+class InterruptController final : public Peripheral {
+ public:
+  explicit InterruptController(riscv::Hart& hart, std::uint32_t wait_states = 0);
+
+  std::array<Signal, 4> software;
+
+  // From the matrix.
+  void set_lines(std::uint32_t lines);
+  // The hart takes an interrupt: chooses the line, from those pending there. The CLINT's come
+  // after all others, whatever their priorities, in the order 3, 7, 0 and 4.
+  unsigned take(std::uint32_t pending);
+
+  // For the CLAIM register. A read gives the line the hart would take, whatever the
+  // threshold, or 0, and claims it. A write does too, and drops the latched edge of the line
+  // written if it was claimed before.
+  std::uint32_t claim();
+  void complete(std::uint32_t line);
+  // EIP_STATUS.
+  [[nodiscard]] std::uint32_t pending() const;
+
+ private:
+  void on_reset() override;
+  void update();
+  void drop(std::uint32_t lines);
+  [[nodiscard]] std::uint32_t active() const;
+  [[nodiscard]] unsigned highest(std::uint32_t lines) const;
+
+  riscv::Hart& hart_;
+  Register* enable_ = nullptr;
+  Register* type_ = nullptr;
+  Register* threshold_ = nullptr;
+  Register* clear_ = nullptr;
+  std::array<Register*, 32> priority_{};
+  std::uint32_t lines_ = 0;
+  std::uint32_t latched_ = 0;  // Active lines. A level line follows its input.
+  std::uint32_t claimed_ = 0;  // Edge lines only.
+  std::uint32_t taken_ = 0;    // Those claimed by the hart taking them.
+  std::uint32_t outputs_ = 0;  // As last given to the hart.
+};
+
+// The block at 0x20001000 that ESP-IDF calls the PLIC. On revision v0.1 its enables, types,
+// priorities, threshold and CLEAR hold what is written and do nothing. EIP_STATUS (0x0C)
+// shows INTPRI's, less the lines that mideleg delegates, and CLAIM (0x94) works.
+class Plic final : public Peripheral {
+ public:
+  Plic(riscv::Hart& hart, InterruptController& controller, std::uint32_t wait_states = 0);
+};
+
+}  // namespace fluffy::esp32c6

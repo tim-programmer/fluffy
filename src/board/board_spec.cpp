@@ -8,6 +8,8 @@
 #include <limits>
 #include <utility>
 
+#include "board/esp32c6_interrupts.hpp"
+
 namespace fluffy {
 namespace {
 
@@ -282,8 +284,11 @@ MemorySpec read_memory(const toml::Value& table) {
 
 PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type) {
   // Types the host adds may have keys of their own, so only built-in types are strict.
-  const bool built_in = type == "uart" || type == "gpio" || type == "core-control" || type == "registers" ||
-                        type == "svd" || type == "model" || type == "mcxn-cpu-control";
+  const bool built_in =
+      type == "uart" || type == "gpio" || type == "core-control" || type == "registers" ||
+      type == "svd" || type == "model" || type == "mcxn-cpu-control" || type == "esp32c6-intmtx" ||
+      type == "esp32c6-intpri" || type == "esp32c6-plic" || type == "esp32c6-clint" ||
+      type == "esp32c6-systimer" || type == "esp32c6-uart";
   PeripheralSpec peripheral;
   peripheral.table = table;
   toml::Value checked{toml::Table{}, table.line};
@@ -442,6 +447,12 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
       }
     }
     reader.finish();
+  }
+  // With the ESP32-C6's interrupt matrix, irqs are its sources rather than the hart's lines.
+  if (spec.riscv &&
+      std::any_of(spec.peripherals.begin(), spec.peripherals.end(),
+                  [](const PeripheralSpec& p) { return p.type == "esp32c6-intmtx"; })) {
+    spec.core.irq_count = esp32c6::InterruptMatrix::kSources;
   }
 
   // Names are unique, and nothing overlaps.

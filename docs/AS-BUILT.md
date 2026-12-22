@@ -24,7 +24,7 @@ Last updated: 2026-12-22
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
 | M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. Mixed benchmark now reproducible on silicon and in Fluffy. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
-| M15 RISC-V and the ESP32-C6 | Started. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. Board files and `fluffy run` support it, with semihosting. Suites, GDB and the C interface do not yet. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
+| M15 RISC-V and the ESP32-C6 | Started. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) and [UART0](../hw/esp32c6/README.md#uart0). Board files and `fluffy run` support it, with semihosting. Suites, GDB and the C interface do not yet. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | In progress. The experimental x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4 and M33 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation). |
 
 ## Cortex-M4 dynamic translation
@@ -253,6 +253,25 @@ read-only zeros for the other counters, and traps for misaligned accesses. The
 bits, misaligned accesses that complete, and instruction bits in `mtval` for `ECALL` and
 `EBREAK`. Its PMP registers are stored but not enforced, its trigger is not modelled, and
 its counter `mpccr` counts only cycles and instructions.
+
+The C6's interrupt matrix, its INTPRI controller and the block at `0x20001000` are board
+devices (`src/board/esp32c6_interrupts.hpp`) that share their state. Peripherals' `irqs` drive
+matrix sources. INTPRI drives the hart's `mip` lines with those that are enabled, active and at
+or above the threshold, and `Hart::Hooks::take_interrupt` lets it choose which the hart takes:
+the highest priority, then the lowest number. They follow the
+[interrupt probe](../hw/esp32c6/README.md#interrupts), whose 855 results
+`Esp32C6.InterruptProbeMatchesTheChip` compares. Lines that `mideleg` delegates never interrupt
+machine mode. The chip's user-mode interrupts are not modelled, and interrupt latency is not measured.
+
+Lines 0, 3, 4 and 7 come from the CPU's CLINT (`esp32c6_clint.hpp`), which drives the hart
+directly. INTPRI's model still chooses among pending lines, and puts these after all others. The
+CLINT's one event comes at its counter's next compare value or overflow.
+
+The system timer (`esp32c6_systimer.hpp`) and UART0 (`esp32c6_uart.hpp`) follow their own probes
+in the same way. Both have fixed clocks, those of a reset halt: the CPU at 80 MHz, the timer at 16
+MHz and the UART at 40 MHz. The chip's clock registers are not modelled, so firmware that changes
+them gets the wrong rates. UART0 sends to the board's `uart_output`, except in loopback, and
+`receive` gives it input. Timer alarms are events, so a running counter costs nothing.
 
 `parse_elf` takes the machine to expect, Arm unless told otherwise, and rejects RISC-V files
 that need a floating-point or RV32E ABI.
@@ -716,6 +735,8 @@ For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 | 2026-12-22 | The ESP32-C6 probe's ELF is kept in `hw/captures` | Its signature holds code addresses, which depend on the compiler |
 | 2026-12-22 | An RV32 hart fetches 16 bits at a time when C is enabled | Exact for instructions that straddle a page or the end of memory. Speed comes later, from direct memory |
 | 2026-12-22 | Misaligned accesses on the C6 go to the bus as single bytes | As unaligned Arm accesses do. The chip completes them, and their timing is not measured |
+| 2026-12-22 | The C6's interrupt controller is a board device, and the hart asks it which line to take through one hook | Priorities belong to the chip, not to RISC-V, and other harts keep the standard order |
+| 2026-12-22 | The C6's matrix, INTPRI and PLIC block are three peripheral types that a board must combine | Each has its own address and policy for unmodelled registers, but none works alone |
 
 ## Timing status
 
@@ -1040,6 +1061,12 @@ complete; address 0 reads as zero, so a jump there is an illegal instruction rat
 access fault; `mtval` holds the instruction for `ECALL` and `EBREAK`; there are no standard
 counters; `mtvec` is always vectored; and `mideleg` exists without supervisor mode.
 
+The interrupt probe raises the software interrupts through the matrix and INTPRI: enables,
+thresholds, priorities and ties, every line, edges, and the ways to clear them. It found that
+only INTPRI's settings matter on this revision, not those of the block ESP-IDF calls the PLIC,
+and that an edge on an enabled line can be cleared only once it is claimed, by the CPU taking it
+or an access to CLAIM. On a disabled line, CLEAR alone does it. [The probes' README](../hw/esp32c6/README.md#interrupts) has the rules.
+
 ## Verification against QEMU
 
 `tests/firmware/compare_v7m.c` runs random Armv7E-M sequences: data processing, saturating,
@@ -1333,7 +1360,7 @@ either would wipe the bootloader.
 - The licence of any third-party test suite must be checked before use.
 - Suites, GDB and the C interface do not support RV32 harts yet. `fluffy run` does.
 - RV32 timing is one cycle for each instruction plus its bus accesses, not measured.
-- On the ESP32-C6, the interrupt matrix, interrupt priorities, system timer, UART0 and other
-  devices are not modelled, nor are the PMP, triggers or most of `mpccr`'s events. With
-  several lines pending, the hart takes the lowest.
+- On the ESP32-C6, the clock registers and other devices are not modelled, nor are UART0's
+  parity errors, breaks, flow control and RS-485, or user-mode interrupts, the PMP, triggers
+  or most of `mpccr`'s events.
 - RV32 atomic instructions are not atomic against other masters.

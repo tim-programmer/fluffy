@@ -13,8 +13,9 @@
 #include <utility>
 #include <vector>
 
-#include "core/riscv/hart.hpp"
 #include "board/board.hpp"
+#include "board/esp32c6_uart.hpp"
+#include "core/riscv/hart.hpp"
 #include "host/elf.hpp"
 #include "system/system.hpp"
 
@@ -437,15 +438,17 @@ TEST(RiscvElf, AcceptsRiscvExecutablesOnlyWhenAskedFor) {
   EXPECT_TRUE(std::holds_alternative<ElfError>(parse_elf(embedded, ElfMachine::RiscV)));
 }
 
-// The probe in hw/esp32c6, run as it was on an ESP32-C6 revision v0.1: the same ELF, on the
-// board file for the chip, and the signature it wrote there.
-TEST(Esp32C6, ProbeMatchesTheChip) {
-  const auto file = read_file(FLUFFY_SOURCE_DIR "/hw/captures/esp32c6-probe.elf");
+// Runs one of the probes in hw/esp32c6 as it ran on an ESP32-C6 revision v0.1: the same ELF, on
+// the board file for the chip, and compares the signature it wrote there. `name` is that of the
+// files in hw/captures, and `expected_warnings` the accesses to unmapped addresses.
+void compare_with_chip(const std::string& name, unsigned expected_warnings) {
+  const std::string path = FLUFFY_SOURCE_DIR "/hw/captures/" + name;
+  const auto file = read_file(path + ".elf");
   const auto parsed = parse_elf(file, ElfMachine::RiscV);
   ASSERT_TRUE(std::holds_alternative<ElfImage>(parsed));
   const auto& image = std::get<ElfImage>(parsed);
 
-  unsigned warnings = 0;  // The probe reads and writes address 0 on purpose.
+  unsigned warnings = 0;
   Board board(load_board(FLUFFY_SOURCE_DIR "/boards/esp32c6.toml"),
               {.warn = [&](const AccessProblem&) { ++warnings; }});
   ASSERT_NE(board.hart(), nullptr);
@@ -463,10 +466,10 @@ TEST(Esp32C6, ProbeMatchesTheChip) {
   hart.add_breakpoint(done);
   ASSERT_EQ(system.run(10'000'000), StopReason::Stopped);
   ASSERT_EQ(hart.pc(), done);
-  EXPECT_EQ(warnings, 5U);
+  EXPECT_EQ(warnings, expected_warnings);
 
   std::vector<std::pair<std::uint32_t, std::uint32_t>> expected;
-  std::ifstream capture(FLUFFY_SOURCE_DIR "/hw/captures/esp32c6-probe.txt");
+  std::ifstream capture(path + ".txt");
   for (std::string line; std::getline(capture, line);) {
     if (line.empty() || line[0] == '#') continue;
     std::istringstream fields(line);
@@ -490,6 +493,119 @@ TEST(Esp32C6, ProbeMatchesTheChip) {
     EXPECT_EQ(tag, expected[n].first) << "pair " << n;
     EXPECT_EQ(value, expected[n].second) << "tag 0x" << std::hex << tag;
   }
+}
+
+TEST(Esp32C6, ProbeMatchesTheChip) {
+  compare_with_chip("esp32c6-probe", 5);  // It reads and writes address 0 on purpose.
+}
+
+TEST(Esp32C6, InterruptProbeMatchesTheChip) { compare_with_chip("esp32c6-intc", 0); }
+
+TEST(Esp32C6, ClintProbeMatchesTheChip) { compare_with_chip("esp32c6-clint", 0); }
+
+TEST(Esp32C6, SystemTimerProbeMatchesTheChip) { compare_with_chip("esp32c6-systimer", 0); }
+
+TEST(Esp32C6, UartProbeMatchesTheChip) {
+  compare_with_chip("esp32c6-uart", 2);  // It reads two gaps between registers.
+}
+
+// What the probe cannot see from inside the chip: bytes to and from the host, and their timing.
+TEST(Esp32C6, UartSendsAndReceives) {
+  std::string output;
+  Board board(load_board(FLUFFY_SOURCE_DIR "/boards/esp32c6.toml"),
+              {.uart_output = [&](char c) { output += c; }});
+  auto& uart = static_cast<esp32c6::Uart&>(*board.device("uart0"));
+  System& system = board.system();
+  // The hart spins, so that time passes.
+  const std::array<std::uint8_t, 4> spin{0x6F, 0, 0, 0};
+  ASSERT_TRUE(system.debug_write(board.port(), 0x4080'0000, spin));
+  board.hart()->set_reset_pc(0x4080'0000);
+  board.reset();
+  const auto run = [&](Cycle cycles) { system.run(system.now() + cycles); };
+  const auto status = [&] { return uart.access({.addr = 0x1C}).data & 0xFF'00FF; };
+
+  for (const char c : std::string("Hi")) {
+    uart.access({.addr = 0, .data = static_cast<std::uint32_t>(c), .write = true});
+  }
+  EXPECT_EQ(status(), 0x1'0000U);  // One is on its way.
+  // 115200 baud: 6943 cycles of 80 MHz for each frame.
+  run(6900);
+  EXPECT_EQ(output, "");
+  run(100);
+  EXPECT_EQ(output, "H");
+  run(7000);
+  EXPECT_EQ(output, "Hi");
+
+  uart.receive("ok");
+  run(6900);
+  EXPECT_EQ(status(), 0U);
+  run(100);
+  EXPECT_EQ(status(), 1U);
+  run(7000);
+  EXPECT_EQ(status(), 2U);
+  EXPECT_EQ(uart.access({.addr = 0}).data, 'o');
+  EXPECT_EQ(uart.access({.addr = 0}).data, 'k');
+  EXPECT_EQ(status(), 0U);
+}
+
+TEST(Esp32C6, InterruptDevicesNeedEachOtherAndTheHart) {
+  const auto build = [](const std::string& profile, const std::string& types) {
+    std::string text = "[core]\ntype = \"riscv32\"\nprofile = \"" + profile + "\"\n";
+    std::istringstream list(types);
+    unsigned n = 0;
+    for (std::string type; list >> type; ++n) {
+      text += "[[peripheral]]\nname = \"p" + std::to_string(n) + "\"\ntype = \"esp32c6-" + type +
+              "\"\nbase = " + std::to_string(0x1000 * (n + 1)) + "\n";
+    }
+    const Board board(parse_board(text), {});
+  };
+  EXPECT_NO_THROW(build("esp32-c6-hp", "intmtx intpri plic"));
+  EXPECT_NO_THROW(build("esp32-c6-hp", "plic intpri intmtx"));
+  EXPECT_NO_THROW(build("esp32-c6-hp", "clint intpri intmtx"));
+  EXPECT_THROW(build("esp32-c6-hp", "clint"), BoardFileError);
+  EXPECT_NO_THROW(build("esp32-c6-hp", "intmtx intpri"));
+  EXPECT_THROW(build("generic", "intmtx intpri"), BoardFileError);
+  EXPECT_THROW(build("esp32-c6-hp", "intmtx"), BoardFileError);
+  EXPECT_THROW(build("esp32-c6-hp", "intpri plic"), BoardFileError);
+  EXPECT_THROW(build("esp32-c6-hp", "intmtx intpri intpri"), BoardFileError);
+}
+
+// A peripheral's irqs are matrix sources, up to 76, and reset disconnects them.
+TEST(Esp32C6, PeripheralsDriveMatrixSources) {
+  const auto text = [](unsigned irq) {
+    return "unmodelled = \"warn\"\n[core]\ntype = \"riscv32\"\nprofile = \"esp32-c6-hp\"\n"
+           "[[peripheral]]\nname = \"line\"\ntype = \"test-line\"\nbase = 0x1000\nirqs = [" +
+           std::to_string(irq) +
+           "]\n[[peripheral]]\nname = \"m\"\ntype = \"esp32c6-intmtx\"\nbase = 0x2000\n"
+           "[[peripheral]]\nname = \"i\"\ntype = \"esp32c6-intpri\"\nbase = 0x3000\n";
+  };
+  EXPECT_THROW((void)parse_board(text(77)), BoardFileError);
+  Signal line;
+  Board board(parse_board(text(76)), {.types = {{"test-line", [&](Board& b, const PeripheralSpec&) {
+                                                   auto& block =
+                                                       b.system().add_device<RegisterBlock>();
+                                                   return MadePeripheral{&block, &block, {&line}};
+                                                 }}}});
+  const auto write = [&](const char* device, std::uint32_t offset, std::uint32_t data) {
+    const auto response =
+        board.device(device)->access({.addr = offset, .data = data, .write = true});
+    EXPECT_FALSE(response.fault);
+  };
+  const auto setup = [&] {
+    write("m", 4 * 76, 31);
+    write("i", 0, 1U << 31);
+    EXPECT_TRUE(board.hart()->set_csr(0x304, 0xFFFF'FFFF));
+  };
+  setup();
+  EXPECT_EQ(board.hart()->csr(0x344), 0U);
+  line.set(true);
+  EXPECT_EQ(board.hart()->csr(0x344), 1U << 31);
+  EXPECT_EQ(board.device("m")->access({.addr = 0x13C}).data, 1U << 12);
+  board.reset();
+  EXPECT_TRUE(board.hart()->set_csr(0x304, 0xFFFF'FFFF));
+  EXPECT_EQ(board.hart()->csr(0x344), 0U);
+  setup();
+  EXPECT_EQ(board.hart()->csr(0x344), 1U << 31);
 }
 
 }  // namespace
