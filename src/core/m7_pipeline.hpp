@@ -53,7 +53,8 @@ struct alignas(8) Info {
   bool barrier : 1 = false;      // DSB and DMB, which wait for stores too.
   bool special : 1 = false;      // MRS, MSR and CPS, which wait for what is before them.
   bool plain : 1 = false;        // Does nothing but issue and give a result.
-  std::uint8_t unused : 6 = 0;   // No padding, as the model's state is compared as bytes.
+  bool divide : 1 = false;       // UDIV and SDIV.
+  std::uint8_t unused : 5 = 0;   // No padding, as the model's state is compared as bytes.
   std::array<std::uint8_t, 3> unused_too{};
 
   static constexpr std::uint8_t kNone = 16;  // Always ready.
@@ -405,6 +406,7 @@ constexpr Info info(const Op& op) {
     i = {};
     i.wide = is_wide_kind(op);
   }
+  i.divide = op.kind == OpKind::Udiv || op.kind == OpKind::Sdiv;
   i.plain = i.kind != Class::Other && !i.memory && !i.branch;
   return i;
 }
@@ -480,9 +482,10 @@ inline constexpr Cycle kMissLate = 6;
 
 // How many cycles ago something fetched can still matter. A branch that went another way than
 // expected looks up to 18 back for when a line was there, and that can go by an instruction that
-// left 13 before it. While the branch target cache changes it is kLong, as that goes by when a
-// branch was fetched.
-inline constexpr unsigned kShort = 36;
+// left 13 before it. What left the queue with a divide can have done so long before, and two lines
+// may have been read since, which have to be there for Model::kThere even so. While the branch
+// target cache changes it is kLong, as that goes by when a branch was fetched.
+inline constexpr unsigned kShort = 48;
 inline constexpr unsigned kLong = 60;
 // How long before a branch issued it can have been fetched, as far as that cache knows. What is
 // left out of a state makes fetching seem later by less than the difference to kLong.
@@ -809,7 +812,12 @@ class Model {
     }
     record(i, access, t, latest <= t);
     if (alone) slots_ = 2;
+    const bool held = behind_ != 0;  // By another divide.
     leave(t, i.wide);
+    if (i.divide) {
+      behind_ = held ? 0 : kBehind;
+      behind_at_ = t;
+    }
     issued_ = t;
     return t;
   }
@@ -880,14 +888,19 @@ class Model {
   static constexpr Cycle kSecond = 10;
   static constexpr unsigned kRow = 3;  // Only if it was run through from there.
   // A new line comes `kRoom` cycles after all but the last `kLeft` halfwords before it, a
-  // doubleword, have issued, and `kTwo` cycles after the instruction `kDepth` back, and after
-  // everything before the line that precedes it. There is room for two lines, so the last of
-  // these is only for lines that follow each other without a branch. Fitted to streams of many
-  // kinds.
+  // doubleword, have issued, and `kTwo` cycles after the instruction `kDepth` back. It is asked for
+  // when there is room for it, once the last instruction that begins in the first doubleword of the
+  // line before is among the next `kWaiting` to issue, and comes `kTwo` cycles after that. If that
+  // line was not run through from its start, it is after everything before it instead, unless a
+  // branch led there. Fitted to streams of many kinds.
   static constexpr std::uint32_t kLeft = 4;
   static constexpr Cycle kRoom = 2;
   static constexpr std::uint32_t kDepth = 17;
   static constexpr Cycle kTwo = 10;
+  static constexpr std::uint32_t kWaiting = 4;
+  // This many instructions after a divide leave the queue with it, and wait for it elsewhere. After
+  // one that waited for another divide none do.
+  static constexpr std::uint32_t kBehind = 2;
   static constexpr Cycle kData = 3;   // From a load's read to the fetch whose place it takes.
   static constexpr Cycle kAhead = 4;  // How long before it issues an instruction is there.
   // Lines to be written to AXI SRAM wait for the second tick of a timer, which starts with the
@@ -991,6 +1004,7 @@ class Model {
     held_ = pc >> 5;
     ahead_ = kNever;
     left_.fill(0);
+    behind_ = 0;
     parts_.fill(0);
     entered_ = 0;
   }
@@ -1036,7 +1050,8 @@ class Model {
         // A branch taken to it left nothing before it. A whole 32-bit instruction makes room a
         // cycle sooner than one that this line has the second half of.
         entered_ = word_ == kNowhere ? 0 : left_[(count_ - 1) % left_.size()];
-        if (wide_ && !across && entered_ != 0) --entered_;
+        whole_ = wide_ && !across && entered_ != 0;
+        if (whole_) --entered_;
         ahead_ = kNever;
       }
       // The rest of the line follows.
@@ -1065,6 +1080,12 @@ class Model {
   // Whether this is the second doubleword of a line, and the line before was run through from its
   // second to its end.
   [[nodiscard]] bool waits_for_second(Addr pc) const { return (pc >> 3 & 3) == 1 && row_ == kRow; }
+  // How many instructions ago the last one began in the doubleword three before this one. One that
+  // is only partly in it counts.
+  [[nodiscard]] std::uint32_t since_third() const {
+    return since(begun_[(entry_ - 2) % begun_.size()]) +
+           (across_[(entry_ - 2) % across_.size()] ? 0U : 1U);
+  }
   // When the next eight bytes can be used.
   [[nodiscard]] Cycle arrival(Addr pc) const {
     if (in_lines(pc)) {
@@ -1076,9 +1097,7 @@ class Model {
       if ((pc >> 5) == held_) {
         Cycle ready = std::max(available_ + 1, room + kSame);
         if (waits_for_second(pc)) {
-          // An instruction that is only partly in it counts.
-          const std::uint32_t back = since(begun_[(entry_ - 2) % begun_.size()]) +
-                                     (across_[(entry_ - 2) % across_.size()] ? 0U : 1U);
+          const std::uint32_t back = since_third();
           ready = std::max(ready, left_[(count_ - back - (kDecoded - 1)) % left_.size()] + kSecond);
         }
         return ready;
@@ -1087,10 +1106,14 @@ class Model {
       // A line that was there already is gone through before the next is read, but a branch from
       // it does not wait for that.
       const Cycle walked = pc >> 5 == held_ + 1 ? walked_ : kept_ ? available_ : 0;
+      Cycle passed = word_ == kNowhere ? 0 : entered_ + kTwo;
+      if (row_ >= kRow && pc >> 5 == held_ + 1) {
+        const std::uint32_t back = std::min(since_third() + kWaiting, 31U);
+        passed = left_[(count_ - back) % left_.size()] + kTwo - (whole_ ? 1 : 0);
+      }
       return std::max({std::max(last_, walked) + kLine, port_,
                        parts_[(parts_out_ - 1 - kLeft) % parts_.size()] + kRoom,
-                       left_[(count_ - kDepth) % left_.size()] + kTwo,
-                       word_ == kNowhere ? 0 : entered_ + kTwo});
+                       left_[(count_ - kDepth) % left_.size()] + kTwo, passed});
     }
     Cycle read = std::max(available_ + 1, left_[(count_ - kQueue) % left_.size()] + kFetch);
     if (read <= data_until_ + kData) [[unlikely]] {
@@ -1102,6 +1125,10 @@ class Model {
   }
   // An instruction leaves the queue.
   void leave(Cycle t, bool wide) {
+    if (behind_ != 0) {
+      --behind_;
+      t = std::min(t, behind_at_);
+    }
     wide_ = wide;
     left_[count_++ % left_.size()] = t;
     for (unsigned n = wide ? 2 : 1; n != 0; --n) parts_[parts_out_++ % parts_.size()] = t;
@@ -1685,6 +1712,9 @@ class Model {
     s.time(walked_, kLong);
     s.time(entered_, s.fetched);
     small(wide_);
+    small(whole_);
+    small(behind_);
+    if (behind_ != 0) s.time(behind_at_, s.fetched);
     small(kept_);
     s.time(last_, kLong);  // Up to two lines are read before a branch is known to go elsewhere.
     s.time(port_, s.fetched);
@@ -1815,6 +1845,9 @@ class Model {
   Cycle busy_ = 0;                 // Until when AXI SRAM is.
   bool turned_ = false;            // It was written to since it was read,
   bool partly_ = false;            // and the last doubleword only in part.
+  bool whole_ = false;             // Whether a 32-bit instruction ended where this line begins.
+  std::uint32_t behind_ = 0;       // How many of the next instructions have left the queue already,
+  Cycle behind_at_ = 0;            // and when.
   Cycle ahead_ = kNever;  // When the next line's first bytes are there, if it was asked for.
   Cycle port_ = 0;        // When the data side of AXI SRAM is free.
   Cycle drain_ = 0;

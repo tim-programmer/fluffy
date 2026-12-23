@@ -278,6 +278,7 @@ TEST(M7Pipeline, RemembersExactly) {
       line.pc = pc;
       const std::uint32_t half = below(0x10000);
       line.op = decode_v7m(half, is_wide(half) ? below(0x10000) : 0, true, true, false, true);
+      if (below(16) == 0) line.op = decode_v7m(0xFBB2, 0xF2F3, true, true, false, true);  // UDIV
       line.info = m7::info(line.op);
       if (below(8) == 0) line.info.make_conditional();
       if (line.info.memory) {
@@ -421,6 +422,28 @@ TEST_F(M7Cycles, AxiSecondDoubleword) {
     EXPECT_EQ(cycles(words, 3), 9U) << words;
     EXPECT_EQ(cycles(words, 9), 16U) << words;
   }
+}
+
+// The next line of AXI SRAM can be asked for while a divide is waited for. After a divide that had
+// to wait for another, fewer instructions make room for it. All as measured on an STM32H723.
+TEST_F(M7Cycles, AxiLineDuringDivide) {
+  const Code wide{0xF3AF, 0x8000};    // NOP.W
+  const Code divide{0xFBB7, 0xF2F3};  // UDIV R2, R7, R3
+  const Code again{0xFBB2, 0xF2F3};   // UDIV R2, R2, R3
+  const auto cycles = [&](unsigned nops, unsigned divides, unsigned wides) {
+    const Code body = repeat(again, divides - 1, join(repeat(kNop, nops), divide));
+    return measure(kAxi, repeat(wide, wides, join(body, kAdds)));
+  };
+  EXPECT_EQ(cycles(0, 1, 14), 31U);
+  EXPECT_EQ(cycles(4, 1, 14), 33U);
+  EXPECT_EQ(cycles(5, 1, 14), 28U);
+  EXPECT_EQ(cycles(6, 1, 14), 30U);
+  EXPECT_EQ(cycles(7, 1, 14), 30U);
+  EXPECT_EQ(cycles(7, 1, 8), 26U);
+  EXPECT_EQ(cycles(5, 2, 14), 51U);
+  EXPECT_EQ(cycles(6, 2, 14), 52U);
+  EXPECT_EQ(cycles(7, 2, 14), 47U);
+  EXPECT_EQ(cycles(8, 2, 14), 49U);
 }
 
 // A load of what was only just stored waits, for longer the more is still to be written to that

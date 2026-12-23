@@ -579,7 +579,11 @@ issued:
   cycles between one line's last and the next one's first. The next line
   is asked for when there is room for it, which goes by the bytes and by
   the instructions that wait, so a stream of 16-bit instructions gets one
-  in 8 or 9 cycles. The second doubleword of a line also waits until the
+  in 8 or 9 cycles. There is room once the last instruction that begins in
+  the first doubleword of the line before is among the next four to issue. The
+  two instructions after a divide leave the queue with it, so the next line can
+  come while they wait for the result. After a divide that waited for
+  another divide they do not. The second doubleword of a line also waits until the
   second of the line before is nearly through the queue, so it is a cycle
   late if the first 16 bytes of that line hold seven instructions or more.
   All 256 ways to fill a line with `NOP` and `NOP.W` take the board's cycles.
@@ -653,15 +657,16 @@ where the run starts: one that starts 4 bytes into a doubleword lost none. The
 queue there holds four doublewords (Arm's DDI 0489F), and the model counts 12
 instructions instead.
 
-In AXI SRAM the chip can ask for the next line while an instruction waits for a
-divide. The model often asks only after the wait, and is then 4 to 6 cycles long at
-that line.
+300 random mixes of code in AXI SRAM, 200 of them with divides, measured after the
+rule for when there is room for the next line, are off by 88 cycles and 223 are
+exact. Before that rule it was 136 and 200. After three divides that wait for each
+other a line can still be 4 cycles off.
 
 300 random mixes with stores to AXI SRAM, measured after the rules were chosen,
 ran once more with the stores in DTCM. What AXI SRAM adds is 828 cycles on the
-board in all. The model is off by 243 of them, and 168 mixes are exact. Before
+board in all. The model is off by 244 of them, and 167 mixes are exact. Before
 it had these rules it added nothing. The mixes themselves are less exact, off by
-461 cycles even with DTCM, and 112 of them are exact.
+323 cycles even with DTCM, and 133 of them are exact.
 
 300 random mixes of word loads and stores to the same few words of DTCM, also
 measured after the rules for loading what was just stored, are off by 38 cycles
