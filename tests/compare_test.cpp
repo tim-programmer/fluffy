@@ -15,6 +15,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -390,6 +391,61 @@ TEST_F(M7Cycles, AxiStoresAreWrittenLater) {
   EXPECT_EQ(cycles({0, 8}, 70, 80), 220U);
 }
 
+// The second eight bytes of a line are late if the first sixteen of the line before held seven
+// instructions or more. All as measured on an STM32H723.
+TEST_F(M7Cycles, AxiSecondDoubleword) {
+  const Code wide{0xF3AF, 0x8000};  // NOP.W
+  // One word for each letter: a NOP.W, or two NOPs. Then NOP.W.
+  const auto cycles = [&](std::string_view words, unsigned then) {
+    Code body;
+    for (const char word : words) body = word == 'W' ? join(body, wide) : repeat(kNop, 2, body);
+    return measure(kAxi, repeat(wide, then, body));
+  };
+  EXPECT_EQ(cycles("nnnWWWW", 1), 8U);
+  EXPECT_EQ(cycles("nnnWWWW", 3), 10U);
+  EXPECT_EQ(cycles("nnnWWWW", 9), 17U);
+  for (const auto* words : {"nnWWWWW", "WWWWnnn", "nWnWWWW", "WnnnWWW"}) {
+    EXPECT_EQ(cycles(words, 1), 8U) << words;
+    EXPECT_EQ(cycles(words, 3), 9U) << words;
+    EXPECT_EQ(cycles(words, 9), 16U) << words;
+  }
+}
+
+// A load of what was only just stored waits, for longer the more is still to be written to that
+// half of the memory. All as measured on an STM32H723.
+TEST_F(M7Cycles, ReloadsWhatWasStored) {
+  const Code store{0xF8CD, 0x3000};  // STR.W R3, [SP]
+  const Code half{0xF8AD, 0x3000};   // STRH.W R3, [SP]
+  const Code other{0xF8CD, 0x3008};  // STR.W R3, [SP, #8]
+  const Code load{0xF8DD, 0x3000};   // LDR.W R3, [SP]
+  const auto cycles = [&](const Code& stores, unsigned adds, const Code& after = {}) {
+    return measure(kItcm, join(join(repeat(kAdds, adds, stores), load), after));
+  };
+  EXPECT_EQ(cycles(store, 0), 8U);
+  EXPECT_EQ(cycles(store, 1), 7U);
+  EXPECT_EQ(cycles(store, 4), 7U);
+  EXPECT_EQ(cycles(store, 5), 6U);
+  EXPECT_EQ(cycles(repeat(store, 2), 0), 10U);
+  EXPECT_EQ(cycles(repeat(store, 2), 1), 9U);
+  EXPECT_EQ(cycles(repeat(store, 2), 4), 8U);
+  EXPECT_EQ(cycles(repeat(store, 4), 0), 13U);
+  EXPECT_EQ(cycles(repeat(store, 4), 1), 12U);
+  // A store to the same half counts if it came before, but not one after it.
+  EXPECT_EQ(cycles(join(other, store), 0), 10U);
+  EXPECT_EQ(cycles(join(store, other), 0), 7U);
+  // While part of a word is written the load tries again every other cycle.
+  EXPECT_EQ(cycles(half, 0), 11U);
+  EXPECT_EQ(cycles(half, 4), 10U);
+  EXPECT_EQ(cycles(half, 5), 9U);
+  EXPECT_EQ(cycles(half, 6), 10U);
+  // What issues after it. An ADDS that was to issue with the load waits too.
+  EXPECT_EQ(cycles(repeat(store, 2), 0, repeat(kAdds, 2)), 10U);
+  EXPECT_EQ(cycles(store, 2, repeat(kAdds, 3)), 9U);
+  EXPECT_EQ(cycles(repeat(store, 2), 0, {0x3301}), 10U);  // ADDS R3, #1
+  EXPECT_EQ(cycles(store, 2, other), 9U);
+  EXPECT_EQ(cycles(store, 0, other), 8U);
+}
+
 // When a loop ends, the line it is in is still there. A branch from it to another line does not
 // wait for the rest of it. All as measured on an STM32H723.
 TEST_F(M7Cycles, AxiLoopEnds) {
@@ -453,7 +509,7 @@ TEST(Firmware, Stm32h723Integer) { replay_m7("integer", {}); }
 // The core timing profiles buffer results in DTCM. Every sample in every
 // sweep must agree, including both kinds of extended exception frame.
 TEST(Firmware, Stm32h723BatchDtcm) { replay_m7("batch_dtcm", {}); }
-TEST(Firmware, Stm32h723SplitDtcm) { replay_m7("split_dtcm", {{"mul7", 12}}); }
+TEST(Firmware, Stm32h723SplitDtcm) { replay_m7("split_dtcm", {{"pair6", 7}, {"mul7", 12}}); }
 TEST(Firmware, Stm32h723ItcmDtcm) { replay_m7("itcm_dtcm", {}); }
 TEST(Firmware, Stm32h723FramesDtcm) { replay_m7("frames_dtcm", {}); }
 
@@ -468,7 +524,9 @@ TEST(Firmware, Stm32h723Batch) {
 }
 
 TEST(Firmware, Stm32h723Split) {
-  replay_m7("split", {{"entry_off6", 27}, {"entry_off12", 27}, {"return_off12", 18}, {"mul7", 12}});
+  replay_m7(
+      "split",
+      {{"entry_off6", 27}, {"entry_off12", 27}, {"return_off12", 18}, {"pair6", 7}, {"mul7", 12}});
 }
 
 TEST(Firmware, Stm32h723Frames) {

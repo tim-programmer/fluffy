@@ -568,14 +568,22 @@ issued:
 - The branch target cache has four sets of 16 ways, replaced in order. A
   wrong prediction costs 4 cycles, or 6 if it was found out late.
 - DTCM is written through two store buffers, one for each word of a
-  doubleword. A load of what is still in them starts again.
+  doubleword. A load of what is still in them starts again, a cycle later
+  for each earlier store that the same buffer still holds. If it was to issue
+  with the store itself it loses one more, unless three or more wait, and
+  comes back alone. While a byte or halfword is written it tries again every
+  other cycle.
 - ITCM has one port. A load from it takes the place of a fetch, and two
   that clash follow each other.
 - AXI SRAM gives code in lines of 32 bytes, a doubleword a cycle, with 5
   cycles between one line's last and the next one's first. The next line
   is asked for when there is room for it, which goes by the bytes and by
   the instructions that wait, so a stream of 16-bit instructions gets one
-  in 8 or 9 cycles. When a loop within a line ends,
+  in 8 or 9 cycles. The second doubleword of a line also waits until the
+  second of the line before is nearly through the queue, so it is a cycle
+  late if the first 16 bytes of that line hold seven instructions or more.
+  All 256 ways to fill a line with `NOP` and `NOP.W` take the board's cycles.
+  When a loop within a line ends,
   the line is still there: a branch to another line waits only for the
   doubleword that the branch ends in, not for the rest of the line.
 - A load from AXI SRAM takes 5 cycles more than one from DTCM and blocks
@@ -607,7 +615,7 @@ Probes that match the board in all five sweeps, of 48:
 | Probes | Results and stack in AXI SRAM | In DTCM |
 |---|---:|---:|
 | Batch | 43 | 48 |
-| Split entry and return | 44 | 47 |
+| Split entry and return | 43 | 46 |
 | Exception frames | 37 | 48 |
 | Code in ITCM | 43 | 48 |
 | Context, integer | 48, 48 | |
@@ -634,9 +642,16 @@ in the model, and joins it on the chip.
 
 300 random mixes with stores to AXI SRAM, measured after the rules were chosen,
 ran once more with the stores in DTCM. What AXI SRAM adds is 828 cycles on the
-board in all. The model is off by 252 of them, and 171 mixes are exact. Before
+board in all. The model is off by 246 of them, and 167 mixes are exact. Before
 it had these rules it added nothing. The mixes themselves are less exact, off by
-616 cycles even with DTCM.
+461 cycles even with DTCM, and 112 of them are exact.
+
+300 random mixes of word loads and stores to the same few words of DTCM, also
+measured after the rules for loading what was just stored, are off by 38 cycles
+in all, and 286 are exact. Before it was 271 cycles and 174 mixes. With bytes and
+halfwords too, 253 of 300 are exact and the others are off by 126 cycles, against
+188 and 231 before. `pair6` is 1 cycle long since the rule for a line's second
+doubleword.
 
 Loops that run
 twice can be up to 10 cycles off, loops that lie across two doublewords up to

@@ -742,7 +742,6 @@ class Model {
     }
     Cycle latest = 0;
     Cycle t = std::max({cycle_, available, earliest, operands(i, latest)});
-    if (i.kind == Class::Load && t == replayed_) ++t;
     if (i.in_it) t = std::max(t, late_flags_);
     if (i.kind == Class::Other) [[unlikely]] {
       t = std::max(t, drain_ == 0 ? 0 : drain_ - 1);
@@ -770,13 +769,19 @@ class Model {
     if (i.memory) {
       // If it waits for the store buffer, so does what issued with it.
       const bool shared = in_lines(access.addr);
-      Cycle ready = shared ? after_shared(i, access, t) : after_stores(access, t);
+      bool again = false;
+      Cycle ready = shared ? after_shared(i, access, t) : after_stores(access, t, &again);
       if (i.kind == Class::Load && i.dest == Info::kNone) ready = std::min(ready, t + 2);  // PLD
       if (shared) {
         if (ready != t) cycle_ = t = ready;
       } else if (ready != t) {
+        // Unless that is the very store it waits for. Then it comes back by itself.
+        if (again) {
+          slots_ = 0;
+        } else if (slots_ == 1 && first_.dest != Info::kNone) {
+          ready_[first_.dest] += ready - t;
+        }
         cycle_ = t = ready;
-        if (i.kind != Class::Dual) replayed_ = t + 1;
       } else if (access.elsewhere) [[unlikely]] {
         cycle_ = ++t;  // It starts again.
       }
@@ -842,6 +847,7 @@ class Model {
   static constexpr Cycle kFetch = 4;
   // The queue holds instructions of either size: how far back the one is that has to have left.
   static constexpr std::uint32_t kQueue = 12;
+  static constexpr Cycle kNarrow = 4;  // How long the word that a narrow store changes takes.
   static constexpr Cycle kLine = 5;  // From the last of one line's bytes to the first of the next.
   // How far past a branch lines are asked for before it is known to have gone another way.
   static constexpr Addr kAheadBytes = 36;
@@ -850,6 +856,10 @@ class Model {
   static constexpr std::uint32_t kDecoded = 7;
   static constexpr std::uint32_t kBuffer = 3;
   static constexpr Cycle kSame = 5;
+  // The second doubleword of a line comes `kSecond` cycles after the last instruction that begins
+  // in the second of the line before is among the next `kDecoded` to issue.
+  static constexpr Cycle kSecond = 10;
+  static constexpr unsigned kRow = 3;  // Only if it was run through from there.
   // A new line comes `kRoom` cycles after all but the last `kLeft` halfwords before it, a
   // doubleword, have issued, and `kTwo` cycles after the instruction `kDepth` back, and after
   // everything before the line that precedes it. There is room for two lines, so the last of
@@ -892,6 +902,7 @@ class Model {
     Cycle done = 0;      // when this part of it has been written,
     Cycle readable = 0;  // and when a load may read any of it.
     Cycle room = 0;      // When the fourth store after it may issue.
+    Cycle at = 0;        // When it issued.
     bool narrow = false;
     bool multiple = false;
   };
@@ -931,6 +942,7 @@ class Model {
   };
 
   void refetch(Cycle now, Addr pc, Cycle last = 0) {
+    row_ = 0;
     word_ = pc >> 3;
     available_ = now;
     last_ = std::max(last, now + 3 - (pc >> 3 & 3));
@@ -987,8 +999,12 @@ class Model {
         if (wide_ && !across && entered_ != 0) --entered_;
         ahead_ = kNever;
       }
+      // The rest of the line follows.
+      if (in_lines(pc) && waits_for_second(pc)) last_ = std::max(last_, available_ + 2);
+      row_ = word_ + 1 == pc >> 3 ? std::min(row_ + 1, kRow) : 0;
       word_ = pc >> 3;
       begun_[++entry_ % begun_.size()] = count_;
+      across_[entry_ % across_.size()] = across;
     }
     return available_;
   }
@@ -1006,6 +1022,9 @@ class Model {
   [[nodiscard]] std::uint32_t since(std::uint32_t begun) const {
     return std::min<std::uint32_t>(count_ - begun, 31 - kDecoded);
   }
+  // Whether this is the second doubleword of a line, and the line before was run through from its
+  // second to its end.
+  [[nodiscard]] bool waits_for_second(Addr pc) const { return (pc >> 3 & 3) == 1 && row_ == kRow; }
   // When the next eight bytes can be used.
   [[nodiscard]] Cycle arrival(Addr pc) const {
     if (in_lines(pc)) {
@@ -1014,7 +1033,16 @@ class Model {
       // Seven instructions wait to issue, and three doublewords before them.
       const std::uint32_t begun = begun_[(entry_ + 2 - kBuffer) % begun_.size()];
       const Cycle room = left_[(count_ - 1 - kDecoded - since(begun)) % left_.size()];
-      if ((pc >> 5) == held_) return std::max(available_ + 1, room + kSame);
+      if ((pc >> 5) == held_) {
+        Cycle ready = std::max(available_ + 1, room + kSame);
+        if (waits_for_second(pc)) {
+          // An instruction that is only partly in it counts.
+          const std::uint32_t back = since(begun_[(entry_ - 2) % begun_.size()]) +
+                                     (across_[(entry_ - 2) % across_.size()] ? 0U : 1U);
+          ready = std::max(ready, left_[(count_ - back - (kDecoded - 1)) % left_.size()] + kSecond);
+        }
+        return ready;
+      }
       if (ahead_ != kNever && pc >> 5 == held_ + 1 && (pc & 31) < 8) return ahead_;
       // A line that was there already is gone through before the next is read, but a branch from
       // it does not wait for that.
@@ -1202,11 +1230,11 @@ class Model {
     for (Addr word = access.addr & ~Addr{3}; word < access.addr + access.size; word += 4) {
       Half& half = halves_[word >> 2 & 1];
       const Cycle start = std::max(t + 3 + ((word >> 3) - (access.addr >> 3)), half.done);
-      half.done = start + (narrow ? 4 : 1);
+      half.done = start + (narrow ? kNarrow : 1);
       done = std::max(done, half.done);
       Stored& s = half.stores[half.next++ % half.stores.size()];
-      s = {stored_, access.addr,    access.size, half.done, 0, narrow ? start + 1 : start - 1,
-           narrow,  access.multiple};
+      s = {stored_, access.addr, access.size,    half.done, 0, narrow ? start + 1 : start - 1,
+           t,       narrow,      access.multiple};
       if (count < parts.size()) parts[count++] = &s;
     }
     for (std::size_t n = 0; n < count; ++n) parts[n]->readable = done + 1;
@@ -1215,7 +1243,7 @@ class Model {
 
   // A load of what is still to be written starts again once it has been, and a store waits
   // for room.
-  [[nodiscard]] Cycle after_stores(const Access& access, Cycle t) const {
+  [[nodiscard]] Cycle after_stores(const Access& access, Cycle t, bool* alone = nullptr) const {
     if (t >= readable_ || access.is_private()) return t;
     const bool both = access.size > 4 || (access.addr & 7) + access.size > 8 ||
                       (access.addr & 3) + access.size > 4;
@@ -1228,21 +1256,39 @@ class Model {
         continue;
       }
       if (half.done < t) continue;
+      std::size_t live = 1;
+      while (live < half.stores.size() - 1 && half.last(live + 1).done >= t) ++live;
+      // The last store that it overlaps, and how many are written before it or with it.
       std::size_t back = 1;
-      while (back < half.stores.size() && half.last(back + 1).done >= t) ++back;
-      for (; back != 0; --back) {
+      while (back <= live && (access.addr >= half.last(back).addr + half.last(back).size ||
+                              half.last(back).addr >= access.addr + access.size)) {
+        ++back;
+      }
+      if (back <= live && half.last(back).done > t) {
         const Stored& s = half.last(back);
-        if (s.readable > until + 1 && access.addr < s.addr + s.size &&
-            s.addr < access.addr + access.size) {
-          until = s.readable;
-          if (s.multiple && access.multiple) {
-            // Longer by how many more words it reads from the lower half, unless it came late.
-            const Cycle lower = (1 - access.addr / 4 % 2 + access.size / 4) / 2;
-            if (lower > 1 && until > t + 2) until += std::min<Cycle>(lower - 1, until - t - 2);
-          }
-        } else if (s.narrow && s.done == until + 1) {
-          ++until;  // The changed word is being written.
+        std::size_t first = live;
+        while (half.last(first).done <= t) --first;
+        const std::size_t count = first - back + 1;
+        Cycle ready = s.readable + count - 1;
+        // The load was on its way with the store, and has to start again.
+        if (s.at == t) {
+          if (count < 3) ++ready;
+          if (alone != nullptr) *alone = true;
         }
+        if (s.narrow && t + kNarrow > half.last(first).done) {
+          // While a word is being changed it tries again every other cycle.
+          ready = s.done + (s.done - t + 1) % 2;
+        }
+        if (s.multiple && access.multiple) {
+          // Longer by how many more words it reads from the lower half, unless it came late.
+          const Cycle lower = (1 - access.addr / 4 % 2 + access.size / 4) / 2;
+          if (lower > 1 && ready > t + 2) ready += std::min<Cycle>(lower - 1, ready - t - 2);
+        }
+        until = std::max(until, ready);
+      }
+      for (std::size_t n2 = live; n2 != 0; --n2) {
+        const Stored& s = half.last(n2);
+        if (s.narrow && n2 != back && s.done == until + 1) ++until;  // It is being written.
       }
     }
     return until;
@@ -1528,7 +1574,6 @@ class Model {
     s.time(drain_, 0);
     s.time(flags_, kFlagsEarly);
     s.time(late_flags_, 0);
-    s.time(replayed_, 1);
 
     s.raw(word_);
     s.raw(held_);
@@ -1555,12 +1600,14 @@ class Model {
         s.time(parts_[(parts_out_ - n) % parts_.size()], s.fetched);
       }
     }
-    for (std::uint32_t n = 0; n < 2; ++n) {
+    for (std::uint32_t n = 0; n < (lines ? 3U : 2U); ++n) {
       std::uint32_t& begun = begun_[(entry_ - n) % begun_.size()];
       std::uint32_t back = since(begun);
       small(back);
       if constexpr (S::kReads) begun = count_ - back;
+      if (lines) small(across_[(entry_ - n) % across_.size()]);
     }
+    if (lines) small(row_);
     // How many branches were taken in a row.
     unsigned run = last_taken_ + 1 >= cycle_ ? std::min(run_, 5U) : 0;
     small(run);
@@ -1605,6 +1652,7 @@ class Model {
         s.time(x.done, 1);
         s.time(x.readable, 0);
         s.time(x.room, 0);
+        s.time(x.at, 1);
         small(x.narrow);
         small(x.multiple);
       }
@@ -1683,7 +1731,6 @@ class Model {
   Cycle drain_ = 0;
   Cycle flags_ = 0;
   Cycle late_flags_ = 0;  // When an IT block may read what a multiplication set.
-  Cycle replayed_ = 0;    // Straight after a load that waited for the store buffer.
 
   Addr word_ = kNowhere;
   Cycle available_ = 0;
@@ -1695,6 +1742,8 @@ class Model {
   std::uint32_t parts_out_ = 0;
   std::uint32_t count_ = 0;               // Instructions.
   std::array<std::uint32_t, 4> begun_{};  // Which instruction was the first of each doubleword.
+  std::array<bool, 4> across_{};          // Whether that began in the one before.
+  unsigned row_ = 0;  // How many doublewords before the current one were run through.
   std::uint32_t entry_ = 0;
   Cycle last_taken_ = 0;
   Cycle last_ = 0;      // When the line's last bytes are there.
