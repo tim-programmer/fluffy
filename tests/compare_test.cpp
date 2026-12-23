@@ -389,6 +389,18 @@ TEST_F(M7Cycles, AxiStoresAreWrittenLater) {
   EXPECT_EQ(cycles({0, 8}, 60, 40), 162U);
   EXPECT_EQ(cycles({0, 8}, 70, 20), 161U);
   EXPECT_EQ(cycles({0, 8}, 70, 80), 220U);
+  // Back to a line that still waits.
+  EXPECT_EQ(cycles({0, 32, 1}, 8, 150), 172U);
+  EXPECT_EQ(cycles({0, 32, 1, 33}, 3, 60), 71U);
+  EXPECT_EQ(cycles({0, 32, 1, 33}, 3, 150), 162U);
+  EXPECT_EQ(cycles({0, 32, 1, 33, 2, 34}, 3, 60), 74U);
+  EXPECT_EQ(cycles({0, 32, 33, 1}, 1, 150), 154U);
+  // The fifth makes the line go, and what is stored to it soon after follows at once.
+  EXPECT_EQ(cycles({0, 2, 4, 6}, 8, 104), 135U);
+  EXPECT_EQ(cycles({0, 2, 4, 6, 0}, 8, 96), 141U);
+  EXPECT_EQ(cycles({0, 2, 4, 6, 0, 0}, 8, 88), 142U);
+  EXPECT_EQ(cycles({0, 2, 4, 6, 0, 0, 0, 0}, 8, 72), 144U);
+  EXPECT_EQ(cycles({0, 2, 4, 6, 1, 3, 5, 7}, 8, 72), 143U);
 }
 
 // The second eight bytes of a line are late if the first sixteen of the line before held seven

@@ -655,6 +655,8 @@ class Model {
  public:
   // The cycle of the last issue in an unpacked state.
   static constexpr Cycle kNow = 256;
+  // How many stores to AXI SRAM back one may be for its line to take more.
+  static constexpr std::uint32_t kShares = 63;
 
   struct Bytes {
     Addr addr = 0;
@@ -671,12 +673,17 @@ class Model {
   }
   // `last` is what was accessed last, `line` the line of AXI SRAM that was stored to last, and
   // `store` gives the bytes stored so many stores ago.
-  template <class Store>
-  void unpack(const std::string& in, Addr last, Addr line, const Store& store) {
+  // `share` gives those of stores to AXI SRAM.
+  template <class Store, class Share>
+  void unpack(const std::string& in, Addr last, Addr line, const Store& store, const Share& share) {
     Reader reader{in.data()};
     visit(reader);
     if (slots_ == 1 && first_.memory) first_addr_ = last;
     if (wrote_ != 0) writes_[wrote_ - 1].line = line;
+    for (std::size_t n = 0; n < waiting_; ++n) {
+      Write& w = waits_[n];
+      w.line = w.mask == 0 ? kNowhere : (share(shared_ - w.nth + 1).addr >> 5) + w.part;
+    }
     for (Half& half : halves_) {
       for (std::size_t n = 0; n < half.next; ++n) {
         Stored& s = half.stores[n];
@@ -714,6 +721,18 @@ class Model {
       }
     }
     return static_cast<std::uint8_t>(most);
+  }
+  // How many stores to AXI SRAM back an older line may have been stored to that takes more.
+  [[nodiscard]] std::uint8_t shares() const {
+    std::uint32_t most = 0;
+    for (std::size_t n = 0; n < waiting_; ++n) {
+      if (takes(waits_[n], cycle_)) most = std::max(most, shared_ - waits_[n].nth + 1);
+    }
+    return static_cast<std::uint8_t>(most);
+  }
+  // The newest line of AXI SRAM.
+  [[nodiscard]] Addr newest() const {
+    return wrote_ == 0 ? kNowhere : writes_[(wrote_ - 1) % writes_.size()].line;
   }
   [[nodiscard]] bool flags_just_set() const { return cycle_ < flags_ + kFlagsEarly; }
   [[nodiscard]] bool beside() const { return slots_ == 1 && first_.memory; }
@@ -878,6 +897,8 @@ class Model {
   static constexpr Cycle kDrain = 4;
   static constexpr Cycle kFull = 4;
   static constexpr Cycle kMerges = 2;     // How long a store has a place of its own.
+  static constexpr Cycle kCloses = 1;     // It takes no more stores from this long before.
+  static constexpr Cycle kFollows = 16;   // How long after it stores to that line go at once.
   static constexpr Cycle kForwards = 16;  // How long a load can still take what was made to go.
   static constexpr Cycle kLoad = 2;       // From the issue of a load to its read,
   static constexpr Cycle kAsk = 8;        // and from the read of a line of code to its arrival.
@@ -918,8 +939,10 @@ class Model {
     Cycle ready = 0;  // When it can be written,
     Cycle last = 0;   // and when the last store to it issued.
     Cycle done = 0;
-    bool due = false;   // It is written before its time, as the room is needed.
-    bool gone = false;  // It is being written, and takes no more stores.
+    std::uint32_t nth = 0;  // Which store to AXI SRAM was the last to it,
+    std::uint8_t part = 0;  // and which of the lines of that store it is.
+    bool due = false;       // It is written before its time, as the room is needed.
+    bool gone = false;      // It is being written, and takes no more stores.
   };
   // Such a write, to come: from when on it can be, and for how long it keeps the memory. A
   // doubleword takes a cycle, or two if only some of it is new, as the memory corrects errors.
@@ -927,8 +950,25 @@ class Model {
     Cycle ready = 0;
     std::uint8_t cycles = 0;
     std::uint8_t beats = 0;
-    bool partly = false;  // The last doubleword.
-    bool due = false;     // It goes before its time, as the room is needed.
+    bool partly = false;    // The last doubleword.
+    bool due = false;       // It goes before its time, as the room is needed.
+    std::uint8_t part = 0;  // As in Written.
+    std::uint32_t nth = 0;
+    std::uint32_t mask = 0;
+    Addr line = 0;
+
+    // Finds the times that writing it takes.
+    void measure() {
+      cycles = 1;
+      beats = 0;
+      for (unsigned at = 0; at < 32; at += 8) {
+        const unsigned bytes = mask >> at & 0xFF;
+        if (bytes == 0) continue;
+        partly = bytes != 0xFF;
+        ++beats;
+        cycles = static_cast<std::uint8_t>(cycles + (partly ? 2 : 1));
+      }
+    }
   };
   struct Half {
     std::array<Stored, 16> stores{};
@@ -1344,34 +1384,68 @@ class Model {
     return t;
   }
   // Stores to the same 32 bytes are written together, some time after the first of them.
+  // An older line that can still take what is stored to it.
+  [[nodiscard]] Write* waits_for(Addr line, Cycle t) {
+    for (std::size_t n = 0; n < waiting_; ++n) {
+      if (waits_[n].line == line && takes(waits_[n], t)) return &waits_[n];
+    }
+    return nullptr;
+  }
+  [[nodiscard]] bool takes(const Write& w, Cycle t) const {
+    return !w.due && w.ready > t && shared_ - w.nth < kShares;
+  }
+  // A store to a doubleword with these bytes needs room for a while, even if it was there already.
+  void takes_place(std::uint32_t mask, Addr at, Cycle t) {
+    if (room_left(t) == 0) push_out(t);
+    if ((mask >> (at & 24) & 0xFF) == 0) return;
+    merged_[1] = merged_[0];
+    merged_[0] = t;
+  }
   void write_shared(const Access& access, Cycle t) {
+    ++shared_;
+    Write* older = nullptr;
     if (wrote_ != 0) {
       const Written& w = writes_[(wrote_ - 1) % writes_.size()];
       if (w.line == access.addr >> 5 && w.line == (access.addr + access.size - 1) >> 5 &&
-          t >= w.ready && t < written_by(to_write(w)))
+          t >= w.ready && t < written_by(to_write(w)) && !w.due)
         return;
     }
     for (Addr at = access.addr; at < access.addr + access.size; ++at) {
+      const auto part = static_cast<std::uint8_t>((at >> 5) - (access.addr >> 5));
       const Written* const open = wrote_ == 0 ? nullptr : &writes_[(wrote_ - 1) % writes_.size()];
-      if (open == nullptr || open->line != at >> 5 || open->gone || t >= open->ready) {
+      if (open == nullptr || open->line != at >> 5 || open->gone ||
+          t + (open->due ? kCloses : 0) >= open->ready) {
+        if (older == nullptr || older->line != at >> 5) older = waits_for(at >> 5, t);
+        if (older != nullptr) {
+          if (at == access.addr) takes_place(older->mask, at, t);
+          older->mask |= 1U << (at & 31);
+          older->nth = shared_;
+          older->part = part;
+          older->measure();
+          continue;
+        }
         if (wrote_ != 0) {
           Written& w = writes_[(wrote_ - 1) % writes_.size()];
           const Cycle before = wrote_ < 2 ? 0 : writes_[(wrote_ - 2) % writes_.size()].done;
           w.done = std::max(before, t) + 3 + 2 * w.beats();
           write(w);
         }
+        // What is stored to a line soon after it was made to go follows it at once.
+        const bool follows =
+            open != nullptr && open->line == at >> 5 && open->due && t < open->ready + kFollows;
         writes_[wrote_++ % writes_.size()] = {at >> 5, 0, second_tick(t), t, kNever};
-      }
-      Written& w = writes_[(wrote_ - 1) % writes_.size()];
-      if (at == access.addr) {
-        if (room_left(t) == 0) push_out(t);
-        if ((w.mask >> (at & 24) & 0xFF) != 0) {
-          merged_[1] = merged_[0];
-          merged_[0] = t;
+        if (follows) {
+          Written& next = writes_[(wrote_ - 1) % writes_.size()];
+          next.ready = t + kFull;
+          next.due = true;
         }
       }
+      Written& w = writes_[(wrote_ - 1) % writes_.size()];
+      if (at == access.addr) takes_place(w.mask, at, t);
       w.mask |= 1U << (at & 31);
       w.last = t;
+      w.nth = shared_;
+      w.part = part;
     }
   }
   // How many doublewords more can wait. A store that has just issued has a place of its own, even
@@ -1420,13 +1494,8 @@ class Model {
     waits_[waiting_++] = to_write(w);
   }
   [[nodiscard]] static Write to_write(const Written& w) {
-    Write x{w.ready, 1, static_cast<std::uint8_t>(w.beats()), false, w.due};
-    for (unsigned at = 0; at < 32; at += 8) {
-      const unsigned bytes = w.mask >> at & 0xFF;
-      if (bytes == 0) continue;
-      x.partly = bytes != 0xFF;
-      x.cycles = static_cast<std::uint8_t>(x.cycles + (x.partly ? 2 : 1));
-    }
+    Write x{w.ready, 0, 0, false, w.due, w.part, w.nth, w.mask, w.line};
+    x.measure();
     return x;
   }
   // When a write is over if nothing is in its way. Until then it takes in what is stored there.
@@ -1658,6 +1727,10 @@ class Model {
       }
     }
 
+    // After a step of many cycles, writes that are over would seem to be still to come.
+    if constexpr (!S::kReads) {
+      if (wrote_ != 0 || waiting_ != 0) start_writes(std::max(cycle_, kSettled) - kSettled);
+    }
     // The lines still to be written, the newest last. Of the others only how much matters.
     std::size_t lines_left = 0;
     if constexpr (!S::kReads) {
@@ -1669,6 +1742,7 @@ class Model {
     }
     small(lines_left);
     if constexpr (S::kReads) wrote_ = lines_left;
+    if constexpr (S::kReads) shared_ = 256;
     for (std::size_t back = lines_left; back != 0; --back) {
       Written& w = writes_[(wrote_ - back) % writes_.size()];
       std::uint32_t mask = w.mask;
@@ -1679,6 +1753,10 @@ class Model {
       s.raw(mask);
       if constexpr (S::kReads) w.mask = mask;
       if (back == 1) {
+        std::uint32_t since = std::min(shared_ - w.nth, kShares);
+        small(since);
+        if constexpr (S::kReads) w.nth = shared_ - since;
+        small(w.part);
         small(w.gone);
         s.time(w.ready, 60);
         small(w.due);
@@ -1700,6 +1778,16 @@ class Model {
       small(waits_[n].beats);
       small(waits_[n].partly);
       small(waits_[n].due);
+      // What is in it, if there can be more.
+      bool more = false;
+      if constexpr (!S::kReads) more = takes(waits_[n], cycle_);
+      small(more);
+      if (!more) continue;
+      std::uint32_t since = shared_ - waits_[n].nth;
+      small(since);
+      if constexpr (S::kReads) waits_[n].nth = shared_ - since;
+      small(waits_[n].part);
+      s.raw(waits_[n].mask);
     }
     s.time(busy_, 60);
     small(turned_);
@@ -1721,6 +1809,7 @@ class Model {
   std::size_t wrote_ = 0;
   std::array<Write, 8> waits_{};
   std::size_t waiting_ = 0;
+  std::uint32_t shared_ = 0;       // Stores to AXI SRAM.
   std::array<Cycle, 2> merged_{};  // The last stores to a doubleword that was there already.
   Cycle tick_ = 0;                 // One of the timer's.
   Cycle busy_ = 0;                 // Until when AXI SRAM is.
@@ -1809,8 +1898,15 @@ class Pipeline {
     std::uint32_t kind = kIssue | changing() | std::uint32_t{i.in_it} << 3 | kind_of(access);
     if (!access.write && node_->seen.stores != 0 && overlaps(access)) [[unlikely]]
       kind = kUnknown;
+    const bool older = access.write && (node_->seen.shares != 0 || node_->seen.open) &&
+                       in_lines(access.addr) && goes_back(access);
+    if (older) [[unlikely]]
+      kind = kUnknown;
+    const bool lone = node_ == &lone_;
     const Cycle t = issue({std::bit_cast<std::uint64_t>(op), pc, kind}, i, &access, earliest);
     note(access);
+    // The line that was stored to last is then not the newest.
+    if ((older || lone) && access.write && in_lines(access.addr)) line_ = model_.newest();
     return t;
   }
 
@@ -1874,6 +1970,7 @@ class Pipeline {
           loaded(static_cast<std::uint16_t>(m.loaded())),
           available(static_cast<std::uint8_t>(m.available())),
           stores(m.stores()),
+          shares(m.shares()),
           flags(m.flags_just_set()),
           misled(m.misled()),
           beside(m.beside()),
@@ -1882,7 +1979,8 @@ class Pipeline {
     Addr wrong = 0;
     std::uint16_t loaded = 0;  // Registers with something loaded.
     std::uint8_t available = 0;
-    std::uint8_t stores = 0;  // How many stores back one may still have to be written.
+    std::uint8_t stores = 0;  // How many stores back one may still have to be written,
+    std::uint8_t shares = 0;  // and one to a line of AXI SRAM that takes more.
     bool flags : 1 = false;   // They were set just now.
     bool misled : 1 = false;  // See misled().
     bool beside : 1 = false;  // An access can issue with the one before,
@@ -1960,12 +2058,25 @@ class Pipeline {
     }
     return false;
   }
+  // Whether it may go to a line of AXI SRAM that waits, but is not the newest.
+  [[nodiscard]] bool goes_back(const Access& x) const {
+    // From another line into the newest, which then no longer is.
+    if (x.addr >> 5 != line_ && (x.addr + x.size - 1) >> 5 == line_) return true;
+    for (std::uint32_t back = 1; back <= node_->seen.shares; ++back) {
+      const Model::Bytes& s = shares_[(shared_ - back) % shares_.size()];
+      for (Addr line = x.addr >> 5; line <= (x.addr + x.size - 1) >> 5; ++line) {
+        if (line != line_ && line >= s.addr >> 5 && line <= (s.addr + s.size - 1) >> 5) return true;
+      }
+    }
+    return false;
+  }
   // The addresses that the next steps may need.
   void note(const Access& x) {
     last_ = x.addr;
     if (!x.write) return;
     if (in_lines(x.addr)) {
       line_ = (x.addr + x.size - 1) >> 5;
+      shares_[shared_++ % shares_.size()] = {x.addr, x.size};
     } else {
       stores_[stored_++ % stores_.size()] = {x.addr, x.size};
     }
@@ -2027,9 +2138,10 @@ class Pipeline {
   void load() {
     if (node_ == &lone_) return;
     model_ = {};
-    model_.unpack(states_[node_->number], last_, line_, [this](std::uint32_t back) {
-      return stores_[(stored_ - back) % stores_.size()];
-    });
+    model_.unpack(
+        states_[node_->number], last_, line_,
+        [this](std::uint32_t back) { return stores_[(stored_ - back) % stores_.size()]; },
+        [this](std::uint32_t back) { return shares_[(shared_ - back) % shares_.size()]; });
     model_at_ = kNow;
   }
   // The model was moved on, by a step that gets remembered if it can be.
@@ -2100,6 +2212,8 @@ class Pipeline {
   Addr line_ = 0;    // and the line of AXI SRAM that was stored to last.
   std::uint32_t stored_ = 0;
   std::array<Model::Bytes, 64> stores_{};
+  std::uint32_t shared_ = 0;
+  std::array<Model::Bytes, 64> shares_{};
   Branches branches_;
   std::uint32_t changing_ = 0;
 

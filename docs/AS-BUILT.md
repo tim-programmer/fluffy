@@ -593,7 +593,9 @@ issued:
   with the first of them ticks every 64 cycles, and a line is written on
   the second tick after its first store. Four doublewords can wait. A store
   that finds no room, even one to DTCM, makes the oldest line go at once,
-  and for two cycles each store takes a place of its own. The memory is busy
+  and for two cycles each store takes a place of its own. A store can join
+  any line that still waits. One to a line that was made to go in the last 16
+  cycles or so follows it at once, and so does the next. The memory is busy
   for a cycle for each doubleword, or two if only part of it was stored.
 - `MRS`, `MSR`, `CPS`, `DSB` and `DMB` wait for what is before them and
   take 4 cycles by themselves.
@@ -637,12 +639,27 @@ error correction for each 64 bits, so it is read, changed and written (ST's
 AN5342). When the stores themselves were timed, with code in ITCM and up to two
 lines waiting, the model wrote nearly every line in the board's cycle. One case
 with three lines differed, and one with a store within a few cycles of a line
-that had just gone. A store to an older line that still waits starts a new one
-in the model, and joins it on the chip.
+that had just gone.
+
+300 random orders of 3 to 14 stores to one, two or three lines, measured after the
+rules for joining a line that waits and for following one that goes, are off by
+467 cycles and 121 are exact. Before those rules it was 631 and 98. Not modelled
+yet: following a line that is not the newest, and three lines or stores in
+consecutive instructions, which are often off by 1 to 3 cycles.
+
+After 16-bit instructions in ITCM, or an instruction that waited for a divide, a
+run of 32-bit ones can lose a cycle, once, that the model does not. It depends on
+where the run starts: one that starts 4 bytes into a doubleword lost none. The
+queue there holds four doublewords (Arm's DDI 0489F), and the model counts 12
+instructions instead.
+
+In AXI SRAM the chip can ask for the next line while an instruction waits for a
+divide. The model often asks only after the wait, and is then 4 to 6 cycles long at
+that line.
 
 300 random mixes with stores to AXI SRAM, measured after the rules were chosen,
 ran once more with the stores in DTCM. What AXI SRAM adds is 828 cycles on the
-board in all. The model is off by 246 of them, and 167 mixes are exact. Before
+board in all. The model is off by 243 of them, and 168 mixes are exact. Before
 it had these rules it added nothing. The mixes themselves are less exact, off by
 461 cycles even with DTCM, and 112 of them are exact.
 
@@ -650,7 +667,9 @@ it had these rules it added nothing. The mixes themselves are less exact, off by
 measured after the rules for loading what was just stored, are off by 38 cycles
 in all, and 286 are exact. Before it was 271 cycles and 174 mixes. With bytes and
 halfwords too, 253 of 300 are exact and the others are off by 126 cycles, against
-188 and 231 before. `pair6` is 1 cycle long since the rule for a line's second
+188 and 231 before. With the code in AXI SRAM, a load of the word just stored, or
+of another, was put at 18 places in a line, after one to three stores: 316 of 324
+are exact and the others are a cycle off. `pair6` is 1 cycle long since the rule for a line's second
 doubleword.
 
 Loops that run
