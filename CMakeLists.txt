@@ -46,6 +46,11 @@ add_library(fluffy_core STATIC src/core/config.cpp src/core/cpu.cpp src/core/cpu
   src/core/cpu_coprocessor.cpp src/core/cpu_fp.cpp src/core/cpu_security.cpp src/core/fpu.cpp
   src/core/thumb.cpp src/core/thumb2.cpp src/core/riscv/decode.cpp src/core/riscv/vendor.cpp
   src/core/riscv/direct.cpp src/core/riscv/hart.cpp)
+if(FLUFFY_SANITIZE AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+  # The cores run every instruction of the comparisons, which take minutes each without it.
+  # The checks stay.
+  target_compile_options(fluffy_core PRIVATE -O1)
+endif()
 if(FLUFFY_DBT)
   # Its callers need GCC's or Clang's sysv_abi attribute on Windows, and the profile
   # build writes a map for Linux perf.

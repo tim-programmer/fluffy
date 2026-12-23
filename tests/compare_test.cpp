@@ -146,14 +146,141 @@ void replay_m7(const std::string& name, const std::map<std::string, unsigned>& p
   EXPECT_TRUE(verified.empty()) << "Missing a required probe in " << name;
 }
 
+// Cycles between two reads of DWT_CYCCNT with instructions between them, which follow an ISB at
+// the start of 32 aligned bytes.
+class M7Cycles : public ::testing::Test {
+ protected:
+  using Code = std::vector<std::uint16_t>;
+  static constexpr Addr kItcm = 0x1000;
+  static constexpr Addr kAxi = 0x2401'0000;
+  static constexpr Addr kStart = kAxi - 0x100;
+
+  static Code repeat(const Code& code, unsigned times, Code before = {}) {
+    for (unsigned n = 0; n < times; ++n) before.insert(before.end(), code.begin(), code.end());
+    return before;
+  }
+  static Code join(Code a, const Code& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+  }
+
+  static std::uint32_t measure(Addr at, const Code& body, Cycle slice = 100'000) {
+    auto spec = load_board(FLUFFY_SOURCE_DIR "/hw/stm32h723/board.toml");
+    spec.core.vector_table = 0x2400'8000;
+    Board board(spec, {});
+    const auto write = [&](Addr addr, const Code& code) {
+      std::vector<std::uint8_t> bytes(code.size() * 2);
+      std::memcpy(bytes.data(), code.data(), bytes.size());
+      EXPECT_TRUE(board.system().debug_write(board.port(), addr, bytes));
+    };
+    write(0x2400'8000, {0x0000, 0x2001, (kStart & 0xFFFF) | 1, kStart >> 16});  // SP and reset.
+    // DEMCR.TRCENA and DWT_CTRL.CYCCNTENA, then the start of the measured code.
+    write(kStart, {0x6001, 0x6013, 0x4738});
+    Code code(14, 0xBF00);
+    code = join(code, {0xF3BF, 0x8F6F});  // ISB
+    code = join(code, {0xF8D9, 0x4000});  // LDR.W R4, [R9]
+    code = join(code, body);
+    code = join(code, {0xF8D9, 0x5000});  // LDR.W R5, [R9]
+    code = join(code, repeat({0xBF00}, 24));
+    write(at, code);
+    Cpu& cpu = board.cpu();
+    cpu.add_breakpoint(kStart);
+    EXPECT_EQ(board.system().run(100'000), StopReason::Stopped);
+    cpu.remove_breakpoint(kStart);
+    cpu.set_reg(0, 0xE000'EDFC);
+    cpu.set_reg(1, 0x0100'0000);
+    cpu.set_reg(2, 0xE000'1000);
+    cpu.set_reg(3, 1);
+    cpu.set_reg(6, 0x2401'7000);
+    cpu.set_reg(7, at | 1);
+    cpu.set_reg(9, 0xE000'1004);
+    const Addr end = at + static_cast<Addr>(code.size() * 2) - 4;
+    cpu.add_breakpoint(end);
+    StopReason stopped = StopReason::Limit;
+    for (unsigned n = 0; n < 1000 && stopped != StopReason::Stopped; ++n) {
+      stopped = board.system().run(board.system().now() + slice);
+    }
+    EXPECT_EQ(stopped, StopReason::Stopped);
+    EXPECT_EQ(cpu.reg(15), end);
+    return cpu.reg(5) - cpu.reg(4);
+  }
+};
+
+const std::vector<std::uint16_t> kNop{0xBF00};
+const std::vector<std::uint16_t> kAdds{0x3201};              // ADDS R2, #1
+const std::vector<std::uint16_t> kAddW{0xF102, 0x0201};      // ADD.W R2, R2, #1
+const std::vector<std::uint16_t> kMrs{0xF3EF, 0x8205};       // MRS R2, IPSR
+const std::vector<std::uint16_t> kLoad{0xF8D6, 0x3000};      // LDR.W R3, [R6]
+const std::vector<std::uint16_t> kStore{0xF8C6, 0x3000};     // STR.W R3, [R6]
+const std::vector<std::uint16_t> kLoadBack{0xF8D6, 0x5000};  // LDR.W R5, [R6]
+const std::vector<std::uint16_t> kLoadFar{0xF8D6, 0x5400};   // LDR.W R5, [R6, #1024]
+
+// MRS, MSR, CPS and barriers wait for what is before them, and nothing overlaps them.
+TEST_F(M7Cycles, SpecialInstructionsStandAlone) {
+  for (const Addr at : {kItcm, kAxi}) {
+    EXPECT_EQ(measure(at, {}), 1U);
+    EXPECT_EQ(measure(at, kMrs), 6U);
+    EXPECT_EQ(measure(at, repeat(kMrs, 2)), 10U);
+    EXPECT_EQ(measure(at, repeat(kMrs, 3)), 14U);
+    EXPECT_EQ(measure(at, repeat(kNop, 6, kMrs)), 9U);
+    EXPECT_EQ(measure(at, {0xF3BF, 0x8F5F}), 6U);  // DMB
+  }
+}
+
+// A load from AXI SRAM blocks. Two words of one doubleword are read at once, if both loads
+// issue together.
+TEST_F(M7Cycles, AxiLoads) {
+  const auto then = [](Code a, const Code& b) { return join(std::move(a), b); };
+  EXPECT_EQ(measure(kItcm, kLoad), 7U);
+  EXPECT_EQ(measure(kItcm, repeat(kNop, 12, kLoad)), 12U);
+  EXPECT_EQ(measure(kItcm, then(kLoad, {0xF8D6, 0x5004})), 7U);
+  EXPECT_EQ(measure(kItcm, then(kLoad, {0xF8D6, 0x500C})), 10U);
+  EXPECT_EQ(measure(kItcm, then(kLoad, {0xF8D6, 0x5008})), 13U);
+  EXPECT_EQ(measure(kItcm, {0xF8D6, 0x2002}), 13U);  // Not aligned.
+  EXPECT_EQ(measure(kItcm, {0xE9D6, 0x2300}), 7U);   // LDRD
+  EXPECT_EQ(measure(kItcm, {0xE9D6, 0x2301}), 10U);  // From two doublewords.
+}
+
+// The store buffer keeps what was stored last, and gives it to a load.
+TEST_F(M7Cycles, AxiStores) {
+  EXPECT_EQ(measure(kItcm, join(repeat(kAdds, 1, kStore), kLoadBack)), 4U);
+  EXPECT_EQ(measure(kItcm, join(repeat(kAdds, 16, kStore), kLoadBack)), 17U);
+  EXPECT_EQ(measure(kItcm, join(kStore, kLoadFar)), 7U);
+  EXPECT_EQ(measure(kItcm, repeat(kStore, 16)), 18U);
+}
+
+// Where a run ends and the next begins does not matter.
+TEST_F(M7Cycles, InSlices) {
+  for (const Addr at : {kItcm, kAxi}) {
+    for (const Code& body : {repeat(kAdds, 20), repeat(kNop, 40), repeat(kStore, 10),
+                             repeat(kLoad, 6), repeat(kMrs, 3)}) {
+      const std::uint32_t whole = measure(at, body);
+      for (const Cycle slice : {Cycle{5}, Cycle{7}, Cycle{13}})
+        EXPECT_EQ(measure(at, body, slice), whole) << slice;
+    }
+  }
+}
+
+// AXI SRAM gives code 32 bytes at a time: a line in every 8 cycles, or 9 in some.
+TEST_F(M7Cycles, AxiCode) {
+  EXPECT_EQ(measure(kItcm, repeat(kNop, 48)), 24U);
+  EXPECT_EQ(measure(kAxi, repeat(kNop, 13)), 8U);
+  EXPECT_EQ(measure(kAxi, repeat(kNop, 24)), 13U);
+  EXPECT_EQ(measure(kAxi, repeat(kNop, 31)), 17U);
+  EXPECT_EQ(measure(kAxi, repeat(kNop, 48)), 26U);
+  // A load waits for the line being read, and the next line for the load.
+  EXPECT_EQ(measure(kAxi, join(repeat(kAddW, 8), kLoad)), 19U);
+  EXPECT_EQ(measure(kAxi, join(repeat(kAddW, 15), kLoad)), 27U);
+  EXPECT_EQ(measure(kAxi, join(repeat(kAddW, 24), kLoad)), 35U);
+}
+
 // M14 is in progress. Require every verified probe to remain exact across
 // all five passes. The host runner reports all differences with --compare.
 TEST(Firmware, Stm32h723Pipeline) {
   replay_m7("pipeline", {},
-            {"empty", "eor_dep", "eor_pair", "logic_pair", "shift_dep", "crc_unrolled",
-             "cmp_pair", "mov_pair", "mla_dep", "dsp_pair", "ldr_pair", "ldr_same",
-             "ldr_use", "ldr_other", "ldr_cmp", "ldrh_pair", "str_pair", "ldr_opposite",
-             "ldr_same_bank"});
+            {"empty", "eor_dep", "eor_pair", "logic_pair", "shift_dep", "crc_unrolled", "cmp_pair",
+             "mov_pair", "mla_dep", "dsp_pair", "ldr_pair", "ldr_same", "ldr_use", "ldr_other",
+             "ldr_cmp", "ldrh_pair", "str_pair", "ldr_opposite", "ldr_same_bank"});
 }
 
 TEST(Firmware, Stm32h723Flow) {
@@ -172,7 +299,7 @@ TEST(Firmware, Stm32h723Integer) { replay_m7("integer", {}); }
 // The core timing profiles buffer results in DTCM. Every sample in every
 // sweep must agree, including both kinds of extended exception frame.
 TEST(Firmware, Stm32h723BatchDtcm) { replay_m7("batch_dtcm", {}); }
-TEST(Firmware, Stm32h723SplitDtcm) { replay_m7("split_dtcm", {}); }
+TEST(Firmware, Stm32h723SplitDtcm) { replay_m7("split_dtcm", {{"mul7", 12}}); }
 TEST(Firmware, Stm32h723ItcmDtcm) { replay_m7("itcm_dtcm", {}); }
 TEST(Firmware, Stm32h723FramesDtcm) { replay_m7("frames_dtcm", {}); }
 
@@ -188,7 +315,7 @@ TEST(Firmware, Stm32h723Batch) {
 }
 
 TEST(Firmware, Stm32h723Split) {
-  replay_m7("split", {{"entry_off6", 27}, {"entry_off12", 27}, {"return_off12", 18}});
+  replay_m7("split", {{"entry_off6", 27}, {"entry_off12", 27}, {"return_off12", 18}, {"mul7", 12}});
 }
 
 TEST(Firmware, Stm32h723Frames) {

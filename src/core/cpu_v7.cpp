@@ -66,6 +66,7 @@ constexpr Addr kStir = 0xE000'EF00;
 constexpr Addr kDwtControl = 0xE000'1000;
 constexpr Addr kDwtCycles = 0xE000'1004;
 constexpr Addr kCpacr = 0xE000'ED88;
+constexpr Addr kBpiall = 0xE000'EF78;  // Has no effect, as measured on an STM32H723.
 constexpr Addr kFpccr = 0xE000'EF34;
 constexpr Addr kFpcar = 0xE000'EF38;
 constexpr Addr kFpdscr = 0xE000'EF3C;
@@ -438,18 +439,6 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
     return;
   }
   if (direct(addr, size, write, data)) {
-    if (!M4 && config_.type == CoreType::CortexM7) {
-      // Aligned DTCM loads to opposite word banks can use both load
-      // ports. Only consecutive direct loads can share a transfer cycle.
-      const bool banked = instruction_ < 0x10000 && addr - 0x2000'0000 < 0x20000 &&
-                          aligned && !write && overlappable;
-      const bool pair = banked && m7_.bank_available_at == m4_access_end_ &&
-                        t_ == m4_access_end_ + 1 &&
-                        ((m7_.last_load ^ addr) & 4) != 0;
-      if (pair) --t_;
-      m7_.bank_available_at = banked && !pair ? t_ : kNever;
-      m7_.last_load = addr;
-    }
     // Made as aligned pieces: two halfwords, or a byte, a halfword and a byte, for a word;
     // two bytes for a halfword.
     if (!aligned) {
@@ -868,7 +857,11 @@ void Cpu::execute_v7(const Op& op) {
           break;
         }
         regs_[op.a] = 0;
-        if (!v8_) ++t_;
+        if (m7_pipeline_ != nullptr) {
+          t_ += op.kind == OpKind::Sdiv ? 3 : 2;
+        } else if (!v8_) {
+          ++t_;
+        }
         break;
       }
       std::uint32_t result = 0;
@@ -892,6 +885,13 @@ void Cpu::execute_v7(const Op& op) {
       const auto magnitude = [&](std::uint32_t v) {
         return sign && static_cast<std::int32_t>(v) < 0 ? 0 - v : v;
       };
+      if (m7_pipeline_ != nullptr) {
+        // As measured on an STM32H723: two bits of the quotient in a cycle. Zero is divided
+        // as if it had eight.
+        const int bits = std::bit_width(magnitude(m)) - (n == 0 ? 8 : std::bit_width(magnitude(n)));
+        t_ += (bits > 0 ? 2U : 3U + static_cast<unsigned>(-bits) / 2) + (sign ? 1U : 0U);
+        break;
+      }
       const int longer = std::countl_zero(magnitude(m)) - std::countl_zero(magnitude(n));
       t_ += n == 0 ? 1 : longer < 0 ? 2 : 4 + static_cast<Cycle>(longer) / 4;
       break;
@@ -1616,6 +1616,7 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
                  (v8_ && addr >= kIdRegisters && addr < kIdRegistersEnd);
       break;
   }
+  if (addr == kBpiall && m7_pipeline_ != nullptr) modelled = true;
   if (addr == kCpacr && (config_.fpu || config_.coprocessors != 0)) {
     // Coprocessors 10 and 11 for the FPU, and the coprocessor interface's.
     std::uint32_t writable = config_.fpu ? 0x00F0'0000 : 0;

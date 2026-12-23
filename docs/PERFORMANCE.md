@@ -171,12 +171,13 @@ the revised timing reference. Counts and checksum were unchanged from
 the first comparison. Compared with the extrapolated 500 MHz time, the
 final host run is about 10.4 times longer.
 
-The local GDB comparison reports 117,225,200 cycles. An otherwise
-identical standalone run with one-million-cycle calls to `System::run`
-reports 117,225,199. The uninterrupted benchmark driver reports
-117,225,193. Direct memory accesses close to the scheduler horizon can
-fall back to the bus path, which can affect pipeline timing. The small
-slice-dependent difference remains an accuracy gap.
+On 2026-12-23 the measured [pipeline model](AS-BUILT.md#cortex-m7-pipeline-work)
+replaced that timing. The benchmark now takes 114,447,391 cycles, 0.00085%
+more than the board's, and as many under GDB as in the benchmark driver.
+It costs host time. Three alternating runs on CPU 3 gave a median of 4.86
+seconds, against 2.20 for the build before it (c32516a). This is slower
+than M13, so M14's performance criterion is not met until the model is
+optimised.
 
 The separately instrumented mixed image reports the following accumulated
 phase timings. The board column is the median of five captures. The

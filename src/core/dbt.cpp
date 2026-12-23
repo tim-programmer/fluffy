@@ -3,9 +3,8 @@
 
 #include <algorithm>
 #include <bit>
-#include <utility>
-
 #include <optional>
+#include <utility>
 #ifdef FLUFFY_DBT_PROFILE
 #include <cstdio>
 #endif
@@ -96,7 +95,8 @@ std::optional<Several> several(const Op& op) {
     Several s{{}, 0, base, store, 0, 0};
     const std::uint32_t size = 4 * static_cast<std::uint32_t>(std::popcount(list));
     if (size == 0 || size > 4 * s.registers.size()) return {};
-    for (; list != 0; list &= list - 1)
+    // The second condition always holds. Without it, GCC warns of an overflow on Windows.
+    for (; list != 0 && s.words < s.registers.size(); list &= list - 1)
       s.registers[s.words++] = static_cast<std::uint8_t>(std::countr_zero(list));
     if (down) s.offset = 0U - size;
     if (changes) s.change = down ? 0U - size : size;
@@ -493,8 +493,8 @@ std::optional<Operation> lower(const Op& op) {
     case K::Uxtb: {
       const bool sign = op.kind == K::Sxth || op.kind == K::Sxtb;
       const std::uint32_t width = op.kind == K::Sxth || op.kind == K::Uxth ? 16 : 8;
-      return Operation{sign ? Kind::ExtractSigned : Kind::Extract, Flags::Keep, a, c, kNone,
-                       width << 8};
+      return Operation{
+          sign ? Kind::ExtractSigned : Kind::Extract, Flags::Keep, a, c, kNone, width << 8};
     }
     case K::AndShift:
     case K::BicShift:
@@ -539,8 +539,10 @@ std::optional<Operation> lower(const Op& op) {
       // LSL #0 is a move that keeps C. LSR and ASR #32 shift everything out.
       if (imm == 0 && op.kind == K::LslImm) return Operation{Kind::Move, Flags::NZ, a, kNone, b, 0};
       if (imm == 0 || imm >= 32) return {};
-      return Operation{Kind::Shift, Flags::NZC, a, kNone, b,
-                       (op.kind == K::LslImm ? 0U : op.kind == K::LsrImm ? 1U : 2U) | imm << 8};
+      return Operation{
+          Kind::Shift, Flags::NZC,
+          a,           kNone,
+          b,           (op.kind == K::LslImm ? 0U : op.kind == K::LsrImm ? 1U : 2U) | imm << 8};
     case K::TstImm:
       if (c & kCarry) return {};
       return Operation{Kind::And, Flags::NZ, kNone, b, kNone, imm};
@@ -555,8 +557,14 @@ std::optional<Operation> lower(const Op& op) {
       const auto flags = (c & kS) ? Flags::NZ : Flags::Keep;
       if (op.kind == K::MovImmW || op.kind == K::MvnImm)
         return Operation{Kind::Move, flags, a, kNone, kNone, op.kind == K::MvnImm ? ~imm : imm};
-      return Operation{op.kind == K::OrrImm ? Kind::Or : op.kind == K::EorImm ? Kind::Xor : Kind::And,
-                       flags, a, b, kNone, op.kind == K::BicImm ? ~imm : imm};
+      return Operation{op.kind == K::OrrImm   ? Kind::Or
+                       : op.kind == K::EorImm ? Kind::Xor
+                                              : Kind::And,
+                       flags,
+                       a,
+                       b,
+                       kNone,
+                       op.kind == K::BicImm ? ~imm : imm};
     }
     case K::MulW:
       return Operation{Kind::Multiply, Flags::Keep, a, b, c, 0};
@@ -566,14 +574,22 @@ std::optional<Operation> lower(const Op& op) {
       const auto kind = static_cast<DspKind>(imm >> 8 & 255);
       const bool adds = (imm & 255) != 15;
       if (kind == DspKind::Smuad || kind == DspKind::Smusd) {
-        return Operation{Kind::Multiply, Flags::Keep, a, b, c,
+        return Operation{Kind::Multiply,
+                         Flags::Keep,
+                         a,
+                         b,
+                         c,
                          kMultiplyDual | (kind == DspKind::Smusd ? kMultiplySubtracts : 0) |
                              ((imm >> 16 & 1) ? kMultiplyExchange : 0),
                          adds ? static_cast<std::uint8_t>(imm & 255) : kNone};
       }
       // SMULxy and SMLAxy. The other forms stay in the interpreter.
       if (kind != DspKind::SmulXY) return {};
-      return Operation{Kind::Multiply, Flags::Keep, a, b, c,
+      return Operation{Kind::Multiply,
+                       Flags::Keep,
+                       a,
+                       b,
+                       c,
                        kMultiplyHalves | (imm >> 16 & 3) | (adds ? kMultiplySaturates : 0),
                        adds ? static_cast<std::uint8_t>(imm & 255) : kNone};
     }
@@ -797,8 +813,8 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
     } else if (op.kind == OpKind::AddSpImm && valid(op.a)) {
       item = Operation{Kind::Add, Flags::Keep, op.a, 13, kNone, op.imm};
     } else if (op.kind == OpKind::Adr && code_ != nullptr && valid(op.a)) {
-      item = Operation{Kind::Move, Flags::Keep, op.a, kNone, kNone,
-                       address_ + ((here + 4) & ~3U) + op.imm};
+      item = Operation{Kind::Move, Flags::Keep, op.a,
+                       kNone,      kNone,       address_ + ((here + 4) & ~3U) + op.imm};
     } else if (op.kind == OpKind::LdrLiteral && code_ != nullptr && valid(op.a)) {
       // From this page, whose translations go when it changes.
       const std::uint32_t at = ((here + 4) & ~3U) + op.imm;
@@ -813,8 +829,8 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
                             op.kind == OpKind::SubImmW || op.kind == OpKind::AddWide ||
                             op.kind == OpKind::SubWide;
       const auto readable = [&](unsigned r) { return valid(r) || (reads_sp && r == 13); };
-      if (item && (!valid(item->dst) || !readable(item->lhs) || !readable(item->rhs) ||
-                   !valid(item->acc)))
+      if (item &&
+          (!valid(item->dst) || !readable(item->lhs) || !readable(item->rhs) || !valid(item->acc)))
         break;
     }
     const auto many = several(op);
@@ -1156,8 +1172,8 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
       access.word.index = origin.reg == kNone ? kNone : scaled.reg;
       access.word.offset = word.offset + origin.add + (scaled.add << word.shift);
       if (access.store) block.stores = true;
-      const std::uint32_t slot = block.words | std::uint32_t{access.size} << 8 |
-                                 (s->sign ? kSignedLoad : 0);
+      const std::uint32_t slot =
+          block.words | std::uint32_t{access.size} << 8 | (s->sign ? kSignedLoad : 0);
       const Operation adjust{Kind::Add, Flags::Keep, word.base, word.base, kNone, s->delta};
       if (access.store) {
         ir[size++] = {Kind::Store, Flags::Keep, kNone, access.loaded, kNone, slot};
@@ -1447,7 +1463,8 @@ void Page::connect(const Ops& ops, Block& block, bool taken, const Block& to) {
   if (!near) {
     // The other page may come to hold other code, so on the Cortex-M4 only where what is
     // there makes no difference to the cycles between.
-    const bool fixed = core_ == Core::M0Plus || (taken ? (to.index & 1) == 0 : !block.last_accesses);
+    const bool fixed =
+        core_ == Core::M0Plus || (taken ? (to.index & 1) == 0 : !block.last_accesses);
     if (origin_.dispatch != nullptr && fixed)
       link_far(block, exit, taken, to.address | 1, delta, memory_);
     return;

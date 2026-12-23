@@ -9,8 +9,10 @@ for reproducible measurements and [as-built status](docs/AS-BUILT.md) for
 hardware comparisons, release checks and known timing gaps.
 
 Fluffy 1.0 includes experimental [Cortex-M7 support](hw/stm32h723/README.md).
-Use `--core cortex-m7` for generic firmware. All 192 timing probes match
-the STM32H723 with samples buffered in DTCM and both caches off.
+Use `--core cortex-m7` for generic firmware. With samples buffered in DTCM
+and both caches off, 191 of 192 timing probes match the STM32H723, the
+last to within a cycle, and a mixed benchmark takes the board's cycles to
+within 0.001%.
 [Shared AXI SRAM timing](docs/AS-BUILT.md#hardware-comparison) still differs.
 
 ## Aims

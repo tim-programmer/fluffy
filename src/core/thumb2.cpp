@@ -322,10 +322,18 @@ Op load_store_single(std::uint32_t hw1, std::uint32_t hw2) {
   const std::uint8_t flags = u8(size | (sign ? kSigned : 0));
 
   // Hints: a byte or halfword load to the PC is PLD, PLI or nothing.
-  const auto hint_or = [&](Op op) {
+  const auto hint_or = [&](Op op) -> Op {
     if (load && rt == 15 && size != 4) {
       const bool writes_back = (op.c & kWriteback) != 0 || (op.c & kUser) != 0;
-      return writes_back ? undefined() : Op{.kind = K::Hint};
+      if (writes_back) return undefined();
+      if (size != 1 || sign) return Op{.kind = K::Hint};
+      // PLD keeps its address, which the Cortex-M7 looks up like a load's.
+      if (op.kind == K::LoadRegW)
+        return {.kind = K::Hint, .a = kPreloadReg, .b = op.b, .imm = op.imm};
+      return {.kind = K::Hint,
+              .a = kPreload,
+              .b = op.b,
+              .imm = (op.c & kAdd) != 0 ? op.imm : 0U - op.imm};
     }
     return op;
   };

@@ -1,0 +1,992 @@
+// SPDX-License-Identifier: Apache-2.0
+// The Cortex-M7's pipeline for code in ITCM, as measured on an STM32H723 with random programs:
+// see hw/stm32h723/lab. It gives the cycle in which each instruction issues.
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <string>
+#include <bit>
+#include <cstdint>
+
+#include "core/m33_timing.hpp"
+#include "core/thumb.hpp"
+
+namespace fluffy::m7 {
+
+enum class Class : std::uint8_t {
+  Other,     // Issues alone, once every result is ready, and takes what executing it takes.
+  Nop,       // Also IT, hints and branches: needs a slot only.
+  Alu,       // Gives its result late, after two cycles.
+  Early,     // ADD, SUB and moves of a constant: after one, if it issues first and is ready.
+  Shift,     // A move of a shifted register: after one, if the shifter is free.
+  Shifted,   // Data processing with a shifted register.
+  Field,     // Bit fields, which use the shifter too.
+  Media,     // Extends, CLZ, SEL and parallel instructions.
+  Reverse,
+  Multiply,
+  Load,
+  Store,
+  Dual,      // LDRD and STRD, and LDM, STM, PUSH and POP: issue alone.
+};
+
+// What the pipeline needs to know of an instruction, decoded once.
+struct Info {
+  Class kind = Class::Other;
+  std::uint8_t dest = kNone;
+  // Up to four sources, and how many cycles after issue each is read.
+  std::array<std::uint8_t, 4> source{kNone, kNone, kNone, kNone};
+  std::array<std::uint8_t, 4> need{};
+  std::uint8_t latency = 2;
+  bool wide = false;
+  bool sets_flags = false;
+  bool branch = false;
+  bool conditional = false;  // A branch that reads the flags.
+  bool in_it = false;
+  bool late_target = false;  // MOV PC.
+  bool memory = false;       // Its address is needed: a load or store of any size.
+
+  static constexpr std::uint8_t kNone = 16;  // Always ready.
+
+  // In an IT block. The flags decide what the result is, so it is later.
+  constexpr void make_conditional() {
+    if (kind == Class::Early || kind == Class::Shift) kind = Class::Alu;
+    if (kind == Class::Alu) latency = 3;
+    in_it = true;
+  }
+
+  constexpr void read(unsigned reg, unsigned when) {
+    if (reg >= 15) return;
+    for (unsigned i = 0; i < source.size(); ++i) {
+      if (source[i] == reg && need[i] <= when) return;
+      if (source[i] == kNone) {
+        source[i] = static_cast<std::uint8_t>(reg);
+        need[i] = static_cast<std::uint8_t>(when);
+        return;
+      }
+    }
+  }
+};
+
+constexpr bool shifter(Class c) {
+  return c == Class::Shifted || c == Class::Field || c == Class::Reverse;
+}
+
+constexpr Info info(const Op& op) {
+  using K = OpKind;
+  Info i;
+  i.wide = is_wide_kind(op);
+  const auto to = [&](unsigned reg) { i.dest = static_cast<std::uint8_t>(reg); };
+  const auto data = [&](Class c, unsigned need = 1) {
+    i.kind = c;
+    to(op.a);
+    for (auto mask = m33::reads(op); mask != 0; mask &= static_cast<std::uint16_t>(mask - 1)) {
+      i.read(static_cast<unsigned>(std::countr_zero(mask)), need);
+    }
+  };
+  const auto shifted = [&](bool writes, bool first) {
+    const unsigned amount = op.imm >> 16;
+    const unsigned type = (op.imm >> 8) & 0xFF;
+    i.kind = amount == 0 && type == 0 ? Class::Alu : Class::Shifted;
+    if (writes) to(op.a);
+    i.read(op.imm & 15, i.kind == Class::Shifted ? 0 : 1);
+    if (first) i.read(op.b, 1);
+    i.sets_flags = !writes || (op.c & kS) != 0;
+  };
+  const auto access = [&](Class c, unsigned size) {
+    i.kind = c;
+    i.memory = true;
+    if (c == Class::Load) {
+      to(op.a);
+      i.latency = size == 4 ? 2 : 3;
+    } else {
+      i.read(op.a, 3);
+    }
+  };
+  switch (op.kind) {
+    case K::Nop:
+      if (op.imm != 0) break;
+      [[fallthrough]];
+    case K::Hint:
+      if (op.a != 0) {  // PLD takes a load's place.
+        access(Class::Load, 4);
+        i.dest = Info::kNone;
+        i.read(op.b, 0);
+        if (op.a == kPreloadReg) i.read(op.imm & 15, 0);
+        break;
+      }
+      [[fallthrough]];
+    case K::It:
+      i.kind = Class::Nop;
+      break;
+    case K::B:
+    case K::BCond:
+    case K::BW:
+    case K::BCondW:
+    case K::Bl:
+      i.kind = Class::Nop;
+      i.branch = true;
+      i.conditional = op.kind == K::BCond || op.kind == K::BCondW;
+      break;
+    case K::Cbz:
+      i.kind = Class::Nop;
+      i.branch = true;
+      i.read(op.a, 1);
+      break;
+    case K::Bx:
+    case K::Blx:
+    case K::MovToPc:
+      i.kind = Class::Nop;
+      i.branch = true;
+      i.late_target = op.kind == K::MovToPc;
+      i.read(op.c, 1);
+      break;
+    case K::LslImm:
+    case K::LsrImm:
+    case K::AsrImm:
+      data(op.imm == 0 && op.kind == K::LslImm ? Class::Alu : Class::Shift);
+      i.sets_flags = true;
+      break;
+    case K::LslReg:
+    case K::LsrReg:
+    case K::AsrReg:
+    case K::RorReg:
+      data(Class::Shift);
+      i.sets_flags = true;
+      break;
+    case K::ShiftRegW:
+      i.kind = Class::Shift;
+      to(op.a);
+      i.read(op.b, 1);
+      i.read(op.imm & 15, 1);
+      i.sets_flags = (op.c & kS) != 0;
+      break;
+    case K::MovShift:
+      shifted(true, false);
+      if (i.kind == Class::Shifted) {
+        i.kind = Class::Shift;
+        i.need[0] = 1;
+      } else {
+        i.kind = Class::Early;
+      }
+      break;
+    case K::AddImm:
+    case K::SubImm:
+    case K::AddReg:
+    case K::SubReg:
+    case K::MovImm:
+      data(Class::Early);
+      i.sets_flags = true;
+      break;
+    case K::AddHigh:
+    case K::AddSpImm:
+    case K::AddWide:
+    case K::SubWide:
+    case K::Movw:
+      data(Class::Early);
+      break;
+    case K::Adr:
+      i.kind = Class::Early;
+      to(op.a);
+      break;
+    case K::AdjustSp:
+      i.kind = Class::Early;
+      to(13);
+      i.read(13, 1);
+      break;
+    case K::AddImmW:
+    case K::SubImmW:
+    case K::MovImmW:
+      data(Class::Early);
+      i.sets_flags = (op.c & kS) != 0;
+      break;
+    case K::And:
+    case K::Eor:
+    case K::Orr:
+    case K::Bic:
+    case K::Mvn:
+    case K::Adc:
+    case K::Sbc:
+    case K::Rsb:
+      data(Class::Alu);
+      i.sets_flags = true;
+      break;
+    case K::MovHigh:
+      data(Class::Early);
+      break;
+    case K::Movt:
+      data(Class::Alu);
+      i.read(op.a, 1);
+      break;
+    case K::AndImm:
+    case K::BicImm:
+    case K::OrrImm:
+    case K::OrnImm:
+    case K::EorImm:
+    case K::AdcImm:
+    case K::SbcImm:
+    case K::RsbImm:
+    case K::MvnImm:
+      data(op.imm > 255 ? Class::Shifted : Class::Alu);  // The shifter makes the constant.
+      i.sets_flags = (op.c & kS) != 0;
+      break;
+    case K::Tst:
+    case K::CmpReg:
+    case K::CmpImm:
+    case K::Cmn:
+      data(Class::Alu);
+      i.dest = Info::kNone;
+      i.sets_flags = true;
+      break;
+    case K::TstImm:
+    case K::TeqImm:
+    case K::CmnImmW:
+    case K::CmpImmW:
+      data(op.imm > 255 ? Class::Shifted : Class::Alu);
+      i.dest = Info::kNone;
+      i.sets_flags = true;
+      break;
+    case K::AddShift:
+    case K::SubShift:
+      shifted(true, true);
+      if (i.kind == Class::Alu) i.kind = Class::Early;
+      break;
+    case K::AndShift:
+    case K::BicShift:
+    case K::OrrShift:
+    case K::OrnShift:
+    case K::EorShift:
+    case K::AdcShift:
+    case K::SbcShift:
+    case K::RsbShift:
+      shifted(true, true);
+      break;
+    case K::MvnShift:
+      shifted(true, false);
+      break;
+    case K::TstShift:
+    case K::TeqShift:
+    case K::CmnShift:
+    case K::CmpShift:
+      shifted(false, true);
+      break;
+    case K::Sbfx:
+    case K::Ubfx:
+      data(Class::Field, 0);
+      break;
+    case K::Bfi:
+      i.kind = Class::Field;
+      to(op.a);
+      i.read(op.b, 0);
+      i.read(op.a, 1);
+      break;
+    case K::Extend:
+      i.kind = Class::Media;
+      to(op.a);
+      i.read(op.b, 1);
+      i.read(op.c, 1);
+      break;
+    case K::Sxth:
+    case K::Sxtb:
+    case K::Uxth:
+    case K::Uxtb:
+    case K::Clz:
+    case K::Rbit:
+    case K::Sel:
+    case K::Saturating:
+    case K::Parallel:
+    case K::Ssat:
+    case K::Usat:
+    case K::Ssat16:
+    case K::Usat16:
+    case K::Pkh:
+      data(Class::Media);
+      break;
+    case K::Rev:
+    case K::Rev16:
+    case K::Revsh:
+    case K::RevW:
+    case K::Rev16W:
+    case K::RevshW:
+      data(Class::Reverse, 0);
+      break;
+    case K::Mul:
+    case K::MulW:
+      data(Class::Multiply);
+      i.latency = 3;
+      i.sets_flags = op.kind == K::Mul;
+      break;
+    case K::Mla:
+    case K::Mls:
+    case K::DspMul:
+      data(Class::Multiply);
+      i.latency = 3;
+      i.read(op.imm & 15, 2);
+      break;
+    case K::LdrLiteral:
+      access(Class::Load, 4);
+      break;
+    case K::LoadImm:
+    case K::LoadReg:
+    case K::LoadSignedReg:
+    case K::LoadW:
+    case K::LoadRegW:
+      access(Class::Load, op.c & 7);
+      i.read(op.b, 0);
+      if (op.kind == K::LoadReg || op.kind == K::LoadSignedReg || op.kind == K::LoadRegW) {
+        i.read(op.imm & 15, 0);
+      }
+      break;
+    case K::StoreImm:
+    case K::StoreReg:
+    case K::StoreW:
+    case K::StoreRegW:
+      access(Class::Store, op.c & 7);
+      i.read(op.b, 0);
+      if (op.kind == K::StoreReg || op.kind == K::StoreRegW) i.read(op.imm & 15, 0);
+      break;
+    case K::LoadDual:
+      i.kind = Class::Dual;
+      i.memory = true;
+      to(op.a);
+      i.read(op.b, 0);
+      break;
+    case K::StoreDual:
+      i.kind = Class::Dual;
+      i.memory = true;
+      i.read(op.b, 0);
+      i.read(op.a, 3);
+      i.read((op.imm >> 16) & 15, 3);
+      break;
+    case K::Push:
+    case K::Pop:
+    case K::PopPc:
+      i.kind = Class::Dual;
+      i.memory = true;
+      i.branch = op.kind == K::PopPc;
+      i.read(13, 0);
+      break;
+    case K::Stm:
+    case K::Ldm:
+    case K::StmW:
+    case K::LdmW:
+      i.kind = Class::Dual;
+      i.memory = true;
+      i.branch = op.kind == K::LdmW && (op.imm >> 15) != 0;
+      i.read(op.b, 0);
+      break;
+    default:
+      break;
+  }
+  // Loads of PC and SP, and other writes to them, are not measured.
+  if (i.dest == 15 || (i.dest == 13 && i.kind != Class::Early)) {
+    i = {};
+    i.wide = is_wide_kind(op);
+  }
+  return i;
+}
+
+// Which memory an access is to go to is taken from its base register.
+enum class Place : std::uint8_t { Itcm, Dtcm, Private, Shared };
+constexpr Place place_of(Addr addr) {
+  if (addr < 0x10000) return Place::Itcm;
+  if (addr - 0x2000'0000 < 0x20000) return Place::Dtcm;
+  return (addr >> 20) == 0xE00 ? Place::Private : Place::Shared;
+}
+
+// A load, store or transfer of several registers.
+struct Access {
+  // How many cycles it takes. A store writes an aligned doubleword in each, and a load reads
+  // any two words of DTCM.
+  [[nodiscard]] constexpr Cycle cycles() const {
+    if (size < 8) return !write && (addr & (size - 1)) != 0 ? 2 : 1;
+    return ((write || place_of(addr) == Place::Itcm ? addr & 7 : 0) + size + 7) / 8;
+  }
+  // The private peripheral bus, which holds the system registers.
+  [[nodiscard]] constexpr bool is_private() const { return (addr >> 20) == 0xE00; }
+  // An odd number of loads ends with one word, but asks for the next as well.
+  [[nodiscard]] constexpr bool overruns() const {
+    return !write && size > 8 && size % 8 != 0 && place_of(addr) != place_of(addr + size);
+  }
+
+  Addr addr = 0;
+  std::uint32_t size = 0;       // In bytes.
+  std::uint16_t loaded = 0;     // Registers a dual or multiple load writes.
+  std::uint8_t writeback = Info::kNone;
+  bool write = false;
+  bool multiple = false;  // PUSH, POP, LDM or STM.
+  bool elsewhere = false;  // Not in the memory the base register is in.
+};
+
+struct Fit {
+  // 0 D and 1 entries of a sequential read, 2 port, 3 D and 4 entries of a target,
+  // 5 halfwords back and 6 D of the queue's halfword limit (sequential), 7 the same D for targets
+  // 8 D and 9 how many units back; 10 units of a wide (narrow 2); 11 a spanning one counts already; 12 units of a taken branch, less
+  int v[19];  // 17 pop, 18 bx: when the target can be fetched  // 16: restarting after a full queue  // 13: 1 a clash reads twice, 2 its second load is alone
+  Fit() {
+    const char* e = std::getenv("M7FIT");
+    std::string x = e ? e : "2,4,2,2,4,17,0,0,0,1,2,0,0,2,0,4,0,0,0";
+    int n = 0;
+    std::size_t at = 0;
+    while (n < 19) { v[n++] = std::atoi(x.c_str() + at); at = x.find(',', at); if (at == x.npos) break; ++at; }
+  }
+};
+inline const Fit fit{};
+class Pipeline {
+ public:
+  // Starts again at `now`, as after an exception.
+  void restart(Cycle now, Addr pc) {
+    if (now < cycle_) {
+      readable_ = 0;  // Time was set back.
+      halves_ = {};
+      land(kNever);
+      for (Entry& entry : entries_) entry.again = kNever;
+    }
+    cycle_ = now;
+    slots_ = 0;
+    refetch(now, pc);
+  }
+
+  [[nodiscard]] Cycle cycle() const { return cycle_; }
+
+  // The cycle in which the instruction at `pc` issues.
+  Cycle issue(const Info& i, Addr pc, const Access& access, Cycle earliest) {
+    if (redirect_ != kNever) {
+      refetch(redirect_, pc);
+      redirect_ = kNever;
+    }
+    Cycle available = supply(pc);
+    if (i.wide && (pc & 7) == 6) { half_ = true; available = supply(pc + 2); half_ = false; }
+    if (slots_ == 1 && i.kind == Class::Shifted && first_.kind == Class::Shift && first_early_) {
+      // A shift in the first slot gives up its early result to the shifted operand after it.
+      first_early_ = false;
+      ready_[first_.dest] = cycle_ + 2;
+    }
+    Cycle t = std::max({cycle_, available, earliest, operands(i)});
+    if (i.kind == Class::Load && t == replayed_) ++t;
+    if (i.in_it) t = std::max(t, late_flags_);
+    if (i.kind == Class::Other) t = std::max(t, drain_ == 0 ? 0 : drain_ - 1);
+    bool alone = false;
+    if (slots_ != 0 && t == cycle_ && !pairs(i, access, t)) {
+      ++t;
+      if (first_slow_shift_ && slots_ == 1 && (i.kind == Class::Shift || i.kind == Class::Field)) ++t;
+      // The load was already on its way, and has to start again.
+      if (slots_ == 1 && i.kind == Class::Load &&
+          access.is_private() && first_.kind == Class::Store) {
+        ++t;
+      }
+      if (slots_ == 1 && i.kind == Class::Load && itcm_clash(access)) {
+        if (fit.v[13] & 1) read_itcm(access, t);
+        if (t - available_ < static_cast<Cycle>(fit.v[14])) ++t;
+        alone = (fit.v[13] & 2) != 0;
+      }
+    }
+    if (t != cycle_) slots_ = 0;
+    if (i.memory) {
+      // If it waits for the store buffer, so does what issued with it.
+      Cycle ready = after_stores(access, t);
+      if (i.kind == Class::Load && i.dest == Info::kNone) ready = std::min(ready, t + 2);  // PLD
+      if (ready != t) {
+        cycle_ = t = ready;
+        if (i.kind != Class::Dual) replayed_ = t + 1;
+      } else if (access.elsewhere) [[unlikely]] {
+        cycle_ = ++t;  // It starts again.
+      }
+      if (access.overruns()) [[unlikely]] cycle_ = ++t;
+    }
+    record(i, access, t);
+    if (alone) slots_ = 2;
+    leave(i, pc, t);
+    return t;
+  }
+
+  // After a load on the private bus, with the instruction at `pc` that follows it. A store that
+  // would issue with it makes it start again.
+  Cycle followed(const Info& i, Addr pc) {
+    if (slots_ != 1 || i.kind != Class::Store || operands(i) > cycle_) return cycle_;
+    const Cycle available = (pc + (i.wide ? 2 : 0)) >> 3 == word_ ? available_ : arrival();
+    if (available > cycle_) return cycle_;
+    ++cycle_;
+    if (first_.dest != Info::kNone) ++ready_[first_.dest];
+    return cycle_;
+  }
+
+  // After an instruction that took `cycles` beyond its issue and let nothing issue with it.
+  void busy(Cycle until) {
+    cycle_ = until;
+    slots_ = 0;
+  }
+
+  // After a branch at `pc`, which went to `next`. It may be taken to the next instruction.
+  void branched(const Info& i, Addr pc, Addr next, Addr target_if_direct, bool taken) {
+    const bool indirect = target_if_direct == kIndirect;
+    Cycle resolved = cycle_ + kMissEarly;
+    if (i.conditional && cycle_ < flags_ + kFlagsEarly) resolved = cycle_ + kMissLate;
+    const bool tests = !i.conditional && !indirect && i.source[0] != Info::kNone;  // CBZ
+    if (tests) resolved = cycle_ + kMissLate;
+    // A register that BX goes to is read early too. What is loaded comes later.
+    if (indirect && (i.memory || i.late_target || writer_[i.source[0]] == Class::Load)) {
+      resolved = cycle_ + kMissLate;
+    }
+    wrong_ = pc + (i.wide ? 4 : 2);
+    if (pending_ != 0) [[unlikely]] land(available_);
+    const Addr last = pc + (i.wide ? 2 : 0);  // A branch is known by its last halfword.
+    Entry* entry = find(last);
+    if (entry == nullptr) {
+      // By the sign of the offset, which counts from the second halfword after it.
+      const bool back = i.conditional && target_if_direct < pc + 4;
+      if (taken) {
+        redirect_ = !indirect && (back || (!i.conditional && !tests)) ? cycle_ + kMissEarly : resolved;
+      } else if (back && resolved != cycle_ + kMissEarly) {
+        redirect_ = resolved;
+        wrong_ = kNowhere;  // Not fetched in time.
+      }
+      allocate(last, taken ? next : target_if_direct, taken);
+    } else {
+      if (entry->again != kNever) [[unlikely]] {
+        if (available_ >= entry->settled) {
+          entry->again = kNever;
+        } else if (available_ >= entry->again) {
+          entry->state = 1;
+          entry->again = kNever;
+        } else if (entry->settled == kNever) {
+          entry->settled = cycle_ + kUpdate;
+        }
+      }
+      const std::uint8_t state = entry->state;
+      const bool predicted = state >= 2;
+      if (predicted != taken || (taken && entry->target != next)) {
+        redirect_ = resolved;
+        if (predicted) wrong_ = entry->target;
+      }
+      entry->state = kNext[state][taken ? 1 : 0];
+      if (taken) entry->target = next;
+    }
+    if (taken && redirect_ == kNever) {
+      leave_taken(i, pc);  // The target is in the next fetch.
+      // With a branch taken in each cycle, fetching falls behind once.
+      run_ = cycle_ == last_taken_ + 1 ? run_ + 1 : 1;
+      last_taken_ = cycle_;
+      if (run_ == fit.v[15]) available_ = std::max(available_, cycle_);
+      if (indirect) available_ = std::max(available_, cycle_ + static_cast<Cycle>(fit.v[i.memory ? 17 : 18]) - 8);
+    }
+  }
+
+  // After a branch that went another way than expected, a load may have issued with it that
+  // should not have. If it has to wait for the store buffer, going the right way waits too.
+  [[nodiscard]] bool misled() const {
+    return redirect_ != kNever && slots_ == 1 && readable_ > cycle_ + 1;
+  }
+  [[nodiscard]] Addr wrong_way() const { return wrong_; }
+  void misled(const Info& i, const Access& access) {
+    if (supply(wrong_) > cycle_ || (i.wide && (wrong_ & 7) == 6 && supply(wrong_ + 2) > cycle_)) return;
+    if (operands(i) > cycle_ || !pairs(i, access, cycle_)) return;
+    const Cycle ready = after_stores(access, cycle_);
+    if (ready != cycle_) redirect_ = std::max(redirect_, ready + kMissLate);
+  }
+
+  static constexpr Addr kIndirect = ~Addr{0};
+
+ private:
+  static constexpr Addr kNowhere = ~Addr{0};
+  static constexpr Cycle kFlagsEarly = 3;
+  static constexpr Cycle kMissEarly = 4;
+  static constexpr Cycle kMissLate = 6;
+  // The second miss in a row goes to the strong state of the other direction.
+  static constexpr std::array<std::array<std::uint8_t, 2>, 4> kNext{
+      {{0, 1}, {0, 3}, {0, 3}, {2, 3}}};
+  // How far back the halfword is that has to have left the queue before a read can start. Only
+  // those that run count, not what a jump leaves out.
+  static constexpr Cycle kUpdate = 7;  // From a branch to a fetch that knows of it.
+  static constexpr std::size_t kSets = 4;
+  static constexpr std::size_t kWays = 16;
+
+  struct Entry {
+    Addr pc = kNowhere;
+    Addr target = 0;
+    Cycle again = kNever;  // From when on fetching finds the twin instead,
+    Cycle settled = 0;     // and until when.
+    std::uint8_t state = 0;
+    bool twin = false;  // Of a branch that ran again before its entry was there.
+  };
+  // An entry on its way.
+  struct Pending {
+    Cycle when = 0;
+    Entry entry;
+  };
+  // What is still to be written to one half of the memory, the words whose address has bit 2
+  // clear or set. Each half has a buffer of its own.
+  struct Stored {
+    Addr addr = 0;  // Of all the instruction stores,
+    std::uint32_t size = 0;
+    Cycle done = 0;      // when this part of it has been written,
+    Cycle readable = 0;  // and when a load may read any of it.
+    Cycle room = 0;      // When the fourth store after it may issue.
+    Cycle next = 0;      // When the instruction after it could issue.
+    bool narrow = false;
+    bool multiple = false;
+  };
+  struct Half {
+    std::array<Stored, 16> stores{};
+    std::size_t next = 0;
+    Cycle done = 0;
+
+    // The one that was `back` before the next.
+    [[nodiscard]] const Stored& last(std::size_t back) const {
+      return stores[(next - back) % stores.size()];
+    }
+  };
+
+  void refetch(Cycle now, Addr pc) {
+    word_ = pc >> 3;
+    available_ = now;
+    queued_ += 4 - (pc >> 1 & 3);
+    left_.fill(0);
+    ++entry_;
+    entry_left_.fill(0);
+    ileft_.fill(0);
+    jumped_ = false;
+  }
+
+  // ITCM is read eight aligned bytes at a time, one read a cycle, when the queue has room. A
+  // load from ITCM takes the place of a fetch.
+  Cycle supply(Addr pc) {
+    if (word_ != pc >> 3) {
+      available_ = arrival();
+      ++entry_;
+      queued_ += jumped_ ? 4 - (pc >> 1 & 3) : 4;
+      jumped_ = false;
+      word_ = pc >> 3;
+    }
+    return available_;
+  }
+  // When the next eight bytes can be used.
+  [[nodiscard]] Cycle arrival() const {
+    const int o = jumped_ ? 3 : 0;
+    Cycle room = std::max({Cycle{0}, entry_left_[(entry_ + 1U - static_cast<unsigned>(fit.v[o + 1])) & 15] + static_cast<Cycle>(fit.v[o]),
+                           left_[(queued_ - static_cast<unsigned>(fit.v[5])) % left_.size()] + static_cast<Cycle>(fit.v[jumped_ ? 7 : 6]),
+                           ileft_[(icount_ + (half_ && fit.v[11] ? static_cast<unsigned>(fit.v[10]) : 0U) - static_cast<unsigned>(fit.v[9])) & 127] + static_cast<Cycle>(fit.v[8])});
+    Cycle read = room > available_ + 1 ? room + static_cast<Cycle>(fit.v[16]) : available_ + 1;
+    if (read <= data_until_ + static_cast<Cycle>(fit.v[2])) [[unlikely]] {
+      for (std::size_t n = data_.size(); n != 0; --n) {
+        if (data_[(next_data_ - n) % data_.size()] + static_cast<Cycle>(fit.v[2]) == read) ++read;
+      }
+    }
+    return read;
+  }
+  // The instruction at `pc` leaves the queue.
+  unsigned entry_ = 0;
+  std::array<Cycle, 16> entry_left_{};
+  unsigned icount_ = 0;
+  Cycle last_taken_ = 0;
+  int run_ = 0;
+  std::array<Cycle, 128> ileft_{};
+  bool half_ = false;
+  void leave(const Info& i, Addr pc, Cycle t) {
+    for (int n = i.wide ? fit.v[10] : 2; n > 0; --n) ileft_[icount_++ & 127] = t;
+    if (i.wide && (pc & 7) == 6) entry_left_[(entry_ - 1) & 15] = t;
+    entry_left_[entry_ & 15] = t;
+    const std::size_t end = queued_ - 4 + ((pc >> 1) + (i.wide ? 1 : 0)) % 4;
+    left_[end % left_.size()] = t;
+    if (i.wide) left_[(end - 1) % left_.size()] = t;
+  }
+  // So does a branch, with what follows it there.
+  void leave_taken(const Info& i, Addr pc) {
+    icount_ -= static_cast<unsigned>(fit.v[12]);
+    queued_ -= 3 - ((pc >> 1) + (i.wide ? 1 : 0)) % 4;
+    jumped_ = true;
+    for (std::size_t n = 1; n <= 3; ++n) left_[(queued_ - n) % left_.size()] = cycle_;
+    word_ = kNowhere;
+  }
+  void read_itcm(const Access& access, Cycle t) {
+    data_until_ = std::max(data_until_, t);
+    for (Cycle n = access.cycles(); n != 0; --n) {
+      data_[next_data_++ % data_.size()] = data_until_++;
+    }
+  }
+
+  [[nodiscard]] Cycle operands(const Info& i) const {
+    Cycle t = 0;
+    for (unsigned n = 0; n < i.source.size() && i.source[n] != Info::kNone; ++n) {
+      const unsigned reg = i.source[n];
+      unsigned need = i.need[n];
+      const Class from = writer_[reg];
+      Cycle ready = ready_[reg];
+      if (from == Class::Load) {
+        // Loads do not forward to the multiplier's or the shifter's early inputs.
+        if ((i.kind == Class::Multiply || i.kind == Class::Field) && !load_narrow_[reg] &&
+            need != 0) {
+          --need;
+        }
+        if (i.kind == Class::Shifted && !load_narrow_[reg]) need = 0;
+      } else if (conditional_[reg]) {
+        if (i.in_it) --ready;  // Within the block it is no later than others.
+        if (i.kind == Class::Shifted) need = 0;
+        if (need == 3) need = 2;
+      } else if (from == Class::Reverse && need == 0) {
+        ++ready;
+      }
+      t = std::max(t, ready > need ? ready - need : 0);
+    }
+    return t;
+  }
+
+  [[nodiscard]] bool pairs(const Info& i, const Access& access, Cycle t) const {
+    if (slots_ >= 2) return false;
+    const Info& f = first_;
+    const Class a = f.kind;
+    const Class b = i.kind;
+    if (a == Class::Other || b == Class::Other || a == Class::Dual || b == Class::Dual) return false;
+    if (b == Class::Field || b == Class::Media || b == Class::Reverse) return false;
+    if (b == Class::Shifted && (shifter(a) || a == Class::Shift)) return false;
+    if (b == Class::Shift && a == Class::Shift && !first_early_) return false;
+    if (f.branch && i.branch) return false;
+    if (a == Class::Multiply && (b == Class::Multiply || b == Class::Store)) return false;
+    if (a == Class::Store && (b == Class::Multiply || b == Class::Store)) return false;
+    if ((a == Class::Store && b == Class::Load && access.is_private()) ||
+        (a == Class::Load && b == Class::Store && first_private_)) {
+      return false;
+    }
+    if (a == Class::Load && b == Class::Load) {
+      if (access.is_private() || first_private_ || ((access.addr ^ first_addr_) & 4) == 0 ||
+          itcm_clash(access)) {
+        return false;
+      }
+      if (fresh_base(i, t) || fresh_base(f, t)) return false;
+    }
+    if (first_rewrites_) {
+      for (const auto reg : i.source) {
+        if (reg == f.dest && reg != Info::kNone) return false;
+      }
+    }
+    return true;
+  }
+
+  // ITCM is one memory, which reads an aligned doubleword at a time, in order.
+  [[nodiscard]] bool itcm_clash(const Access& access) const {
+    return first_.kind == Class::Load && access.addr < 0x10000 && first_addr_ < 0x10000 &&
+           ((access.addr ^ first_addr_) & 4) != 0 &&
+           ((first_addr_ & 4) != 0 || access.addr != first_addr_ + 4);
+  }
+
+  // Whether an address uses a register loaded just in time.
+  [[nodiscard]] bool fresh_base(const Info& i, Cycle t) const {
+    for (unsigned n = 0; n < i.source.size() && i.source[n] != Info::kNone; ++n) {
+      const unsigned reg = i.source[n];
+      if (i.need[n] == 0 && writer_[reg] == Class::Load && ready_[reg] == t) return true;
+    }
+    return false;
+  }
+
+  void record(const Info& i, const Access& access, Cycle t) {
+    bool operands_ready = true;
+    for (const auto reg : i.source) operands_ready &= ready_[reg] <= t;
+    const bool second = slots_ == 1;
+    const bool shifter_busy =
+        second && (shifter(first_.kind) || first_.kind == Class::Shift);
+    const bool early = operands_ready && ((i.kind == Class::Shift && !shifter_busy) ||
+                                          (i.kind == Class::Early && !second) ||
+                                          i.kind == Class::Reverse);
+    // With what a load has only just read, a shift keeps another from issuing after it.
+    bool slow_shift = false;
+    if (i.kind == Class::Shift && !operands_ready) {
+      for (const auto reg : i.source) {
+        if (writer_[reg] == Class::Load && !load_narrow_[reg] && ready_[reg] == t + 1) {
+          slow_shift = true;
+        }
+      }
+    }
+    const bool rewrites =
+        i.dest != Info::kNone && i.kind != Class::Load && ready_[i.dest] > t + 1;
+    if (i.dest != Info::kNone) {
+      // The private bus answers a cycle later than the memories.
+      const bool slow = i.kind == Class::Load && access.is_private();
+      set_ready(i.dest, t + (early ? 1U : i.latency), i);
+      if (slow) ++ready_[i.dest];
+      conditional_[i.dest] = i.in_it && i.kind == Class::Alu;
+    }
+    if (i.memory) {
+      for (unsigned mask = access.loaded; mask != 0; mask &= mask - 1) {
+        set_ready(static_cast<unsigned>(std::countr_zero(mask)), t + access.cycles() + 1, i);
+      }
+      if (access.writeback != Info::kNone) {
+        ready_[access.writeback] = t + (access.multiple ? access.cycles() : 1);
+        writer_[access.writeback] = Class::Alu;
+      }
+      if (access.write) store(access, t);
+      if (!access.write && access.addr < 0x10000) [[unlikely]] read_itcm(access, t);
+    }
+    if (i.sets_flags) {
+      flags_ = t;
+      if (i.kind == Class::Multiply) late_flags_ = t + 2;
+    }
+    if (!second) {
+      first_ = i;
+      first_early_ = early;
+      first_rewrites_ = rewrites;
+      first_slow_shift_ = slow_shift;
+      first_addr_ = access.addr;
+      first_private_ = access.is_private();
+    }
+    cycle_ = t;
+    ++slots_;
+    if (i.kind == Class::Load && access.cycles() > 1) {
+      cycle_ += access.cycles() - 1;
+      slots_ = 2;
+    }
+  }
+
+  void set_ready(unsigned reg, Cycle when, const Info& i) {
+    ready_[reg] = when;
+    writer_[reg] = i.kind == Class::Dual ? Class::Load : i.kind;
+    conditional_[reg] = false;
+    load_narrow_[reg] = i.latency == 3;
+    drain_ = std::max(drain_, when);
+  }
+
+  // A byte or halfword has to be read, changed and written back.
+  void store(const Access& access, Cycle t) {
+    const bool narrow = access.size < 4;
+    const Cycle next = t + access.cycles();
+    std::array<Stored*, 16> parts{};
+    std::size_t count = 0;
+    Cycle done = 0;
+    for (Addr word = access.addr & ~Addr{3}; word < access.addr + access.size; word += 4) {
+      Half& half = halves_[word >> 2 & 1];
+      const Cycle start = std::max(t + 3 + ((word >> 3) - (access.addr >> 3)), half.done);
+      half.done = start + (narrow ? 4 : 1);
+      done = std::max(done, half.done);
+      Stored& s = half.stores[half.next++ % half.stores.size()];
+      s = {access.addr, access.size, half.done, 0, narrow ? start + 1 : start - 1, next, narrow,
+           access.multiple};
+      if (count < parts.size()) parts[count++] = &s;
+    }
+    for (std::size_t n = 0; n < count; ++n) parts[n]->readable = done + 1;
+    readable_ = std::max(readable_, done + 1);
+  }
+
+  // A load of what is still to be written starts again once it has been, and a store waits
+  // for room.
+  [[nodiscard]] Cycle after_stores(const Access& access, Cycle t) const {
+    if (t >= readable_ || access.is_private()) return t;
+    const bool both = access.size > 4 || (access.addr & 7) + access.size > 8 ||
+                      (access.addr & 3) + access.size > 4;
+    const std::size_t from = access.addr >> 2 & 1;
+    Cycle until = t;
+    for (std::size_t n = 0; n < (both ? 2U : 1U); ++n) {
+      const Half& half = halves_[from ^ n];
+      if (access.write) {
+        until = std::max(until, half.last(4).room);
+        continue;
+      }
+      if (half.done < t) continue;
+      std::size_t back = 1;
+      while (back < half.stores.size() && half.last(back + 1).done >= t) ++back;
+      for (; back != 0; --back) {
+        const Stored& s = half.last(back);
+        if (s.readable > until + 1 && access.addr < s.addr + s.size &&
+            s.addr < access.addr + access.size) {
+          until = s.readable;
+          if (s.multiple && access.multiple) {
+            // Longer by how many more words it reads from the lower half, unless it came late.
+            const Cycle lower = (1 - access.addr / 4 % 2 + access.size / 4) / 2;
+            if (lower > 1 && until > t + 2) until += std::min<Cycle>(lower - 1, until - t - 2);
+          }
+        } else if (s.narrow && s.done == until + 1) {
+          ++until;  // The changed word is being written.
+        }
+      }
+    }
+    return until;
+  }
+
+  static constexpr std::size_t set_of(Addr pc) { return (pc >> 1) % kSets * kWays; }
+
+  Entry* find(Addr pc) {
+    std::uint8_t& hint = hints_[(pc >> 1) % hints_.size()];
+    if (entries_[hint].pc == pc) return &entries_[hint];
+    const std::size_t set = set_of(pc);
+    Entry* found = nullptr;
+    for (std::size_t n = set; n < set + kWays; ++n) {
+      if (entries_[n].pc != pc) continue;
+      found = &entries_[n];
+      if (found->twin) continue;
+      hint = static_cast<std::uint8_t>(n);
+      break;
+    }
+    return found;
+  }
+
+  // Any branch without an entry gets one, taken or not.
+  void allocate(Addr pc, Addr target, bool taken) {
+    bool twin = false;
+    for (std::size_t n = 0; n < pending_; ++n) {
+      Entry& first = arriving_[n].entry;
+      if (first.pc != pc) continue;
+      twin = true;
+      if (taken) first.state = 3;
+      first.again = cycle_ + kUpdate;
+      first.settled = kNever;
+    }
+    if (pending_ == arriving_.size()) land(arriving_[0].when);
+    const auto state = static_cast<std::uint8_t>(taken && !twin ? 2 : 1);
+    arriving_[pending_++] = {cycle_ + kUpdate, {pc, target, kNever, 0, state, twin}};
+  }
+
+  // Entries that are there by `now` replace the oldest of their sets, however often used.
+  void land(Cycle now) {
+    std::size_t n = 0;
+    for (; n < pending_ && arriving_[n].when <= now; ++n) {
+      const Entry& entry = arriving_[n].entry;
+      const std::size_t set = set_of(entry.pc);
+      std::uint8_t& oldest = oldest_[set / kWays];
+      entries_[set + oldest] = entry;
+      if (!entry.twin) {
+        hints_[(entry.pc >> 1) % hints_.size()] = static_cast<std::uint8_t>(set + oldest);
+      }
+      oldest = (oldest + 1) % kWays;
+    }
+    std::copy(arriving_.begin() + n, arriving_.begin() + pending_, arriving_.begin());
+    pending_ -= n;
+  }
+
+  Cycle cycle_ = 0;  // Of the last issue.
+  unsigned slots_ = 0;
+  Info first_{};  // What issued first in it.
+  bool first_early_ = false;
+  bool first_rewrites_ = false;
+  bool first_slow_shift_ = false;
+  Addr first_addr_ = 0;
+  bool first_private_ = false;
+  std::array<Cycle, 17> ready_{};
+  std::array<Class, 17> writer_{};
+  std::array<bool, 17> load_narrow_{};
+  std::array<bool, 17> conditional_{};
+  Cycle drain_ = 0;
+  Cycle flags_ = 0;
+  Cycle late_flags_ = 0;    // When an IT block may read what a multiplication set.
+  Cycle replayed_ = 0;  // Straight after a load that waited for the store buffer.
+
+  Addr word_ = kNowhere;
+  Cycle available_ = 0;
+  Cycle redirect_ = kNever;
+  Addr wrong_ = 0;  // Where it seemed to go before.
+  std::array<Cycle, 32> left_{};  // When each halfword of the queue was used.
+  std::uint32_t queued_ = 0;      // Halfwords.
+  bool jumped_ = false;
+  std::array<Cycle, 8> data_{};  // When ITCM was read as data instead.
+  std::size_t next_data_ = 0;
+  Cycle data_until_ = 0;
+
+  std::array<Entry, kSets * kWays> entries_{};
+  std::array<std::uint8_t, 256> hints_{};
+  std::array<std::uint8_t, kSets> oldest_{};
+  std::array<Pending, 4> arriving_{};
+  std::size_t pending_ = 0;
+
+  std::array<Half, 2> halves_{};
+  Cycle readable_ = 0;  // When all may be read.
+};
+
+}  // namespace fluffy::m7

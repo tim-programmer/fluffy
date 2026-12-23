@@ -23,7 +23,7 @@ Last updated: 2026-12-23
 | M11 Firmware testing | Done. All seven cases in `examples/firmware-tests` passed locally and in [CI](https://github.com/tim-programmer/fluffy/actions/runs/50443953109). See [TESTING.md](TESTING.md) |
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
-| M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. Mixed benchmark now reproducible on silicon and in Fluffy. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
+| M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. A pipeline model measured on the STM32H723 takes the board's cycles for the mixed benchmark to within 0.001%. Some probes that share AXI SRAM still differ, and the model has to become faster. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
 | M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | Done, and [measured](PERFORMANCE.md#m16-exit). It is off unless built with `FLUFFY_DBT`. The x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
 
@@ -555,47 +555,65 @@ unverified. The H723 profile models RAM and the core, without vendor peripherals
 
 ### Cortex-M7 pipeline work
 
-The experimental M14 model extends ITCM dual issue to logical operations,
-flag-setting comparisons, shifts, bit extraction and multiply variants.
-It records register readiness, including the earlier operand needed by
-shifts. Aligned direct DTCM loads can issue to opposite word banks, and
-fixed-base multiple transfers can use both banks. Direct branches in
-ITCM use a 256-entry two-bit direction predictor and an estimated
-four-cycle redirect penalty. These predictor parameters are modelling
-choices. The hardware's exact predictor organisation and fetch behaviour
-remain unverified.
+`src/core/m7_pipeline.hpp` models the Cortex-M7's pipeline for all its
+code. Every rule and number in it was measured on an STM32H723 (r1p2)
+with its caches off, by the scripts in
+[hw/stm32h723/lab](../hw/stm32h723/lab/README.md). The core decodes and
+runs an instruction as before, and the pipeline says in which cycle it
+issued:
 
-The mixed firmware now has a RAM-only DFU image with ITCM code, DTCM data
-and stack, and a checksum. Five separate board runs produced 114,446,418
-DWT cycles, exit zero and checksum 0x75076540. The reference capture
-identifies the exact image by SHA-256. The host runner checks the same
-result and stops before the firmware returns to USB DFU.
+- Two instructions issue at once, in order, if their classes, operands
+  and memories allow it. Each result has a latency, and each operand a
+  time at which it is read.
+- The branch target cache has four sets of 16 ways, replaced in order. A
+  wrong prediction costs 4 cycles, or 6 if it was found out late.
+- DTCM is written through two store buffers, one for each word of a
+  doubleword. A load of what is still in them starts again.
+- ITCM has one port. A load from it takes the place of a fetch, and two
+  that clash follow each other.
+- AXI SRAM gives code in lines of 32 bytes, a doubleword a cycle, with 5
+  cycles between one line's last and the next one's first. The next line
+  is asked for when there is room for it, so a stream of 16-bit
+  instructions gets one in 8 or 9 cycles.
+- A load from AXI SRAM takes 5 cycles more than one from DTCM and blocks
+  what follows. The store buffer keeps the last stores until others push
+  them out, and a load of the same bytes takes them from there.
+- `MRS`, `MSR`, `CPS`, `DSB` and `DMB` wait for what is before them and
+  take 4 cycles by themselves.
 
-Two additional 48-probe captures cover execution units, forwarding,
-branch alignment and multiple transfers. The strict comparison currently
-matches 19/48 pipeline probes and 16/48 flow probes across all five
-sweeps. All original M13 DTCM comparisons still match. The CTest replays
-require the verified new probes to remain exact and report the other
-differences. The unresolved branch first-use and alignment effects,
-stack transfer turnaround, and AXI timing differences prevent M14 from
-meeting its accuracy exit criterion. The strict scripts report them as
-failures.
+Code in other memories was not measured. Its register instructions use the
+same pipeline, but its loads and stores take the time that the bus gives
+them. Wherever a run of the emulator stops and starts again, the cycles
+are the same, which `M7Cycles.InSlices` tests.
 
-The host performance model caches four bytes of timing metadata per
-decoded halfword in M7 code pages. The interpreter uses metadata obtained
-during fetch, and decodes temporary operations from breakpoints, code
-hooks and uncached paths as needed. The optimization avoids redundant
-lookups without changing the modeled cycles. See the measured rates in
+The mixed firmware has a RAM-only DFU image with ITCM code, DTCM data and
+stack, and a checksum. Five board runs each took 114,446,418 cycles. The
+model takes 114,447,391, which is 0.00085% more, within the 0.001% that
+M14 allows. The reference capture identifies the image by its SHA-256.
+Of the [image that times each phase](../hw/captures/stm32h723-mixed-phases.csv),
+generating values is exact and the others are within 0.003%.
+
+Probes that match the board in all five sweeps, of 48:
+
+| Probes | Results and stack in AXI SRAM | In DTCM |
+|---|---:|---:|
+| Batch | 43 | 48 |
+| Split entry and return | 44 | 47 |
+| Exception frames | 37 | 48 |
+| Code in ITCM | 43 | 48 |
+| Context, integer | 48, 48 | |
+| Pipeline, flow | | 46, 46 |
+
+Most that differ do so by 1 cycle. The largest differences are 5 cycles in
+`addw16` and 4 in `entry_off6`, both where data and code share AXI SRAM.
+M14 asks for all of M13's to match, so they are open. The CTest replays
+hold each to its known value and fail on any other difference. Also not
+modelled: a return with `LDR PC`, wrong by up to 7 cycles, how fast the
+store buffer empties into AXI SRAM when it is full, which is approximate,
+and the time of loads from memories other than TCM and AXI SRAM.
+
+The model costs host time: see
 [PERFORMANCE.md](PERFORMANCE.md#m14-cortex-m7-throughput).
-
-A separate [instrumented mixed image](../hw/captures/stm32h723-mixed-phases.csv)
-isolates the timing error by phase. Five board runs showed cycle totals
-between 112,980,673 and 112,980,699. Fluffy's local GDB replay took
-117,255,422 cycles with the same checksum. Generating values and sorting
-are currently too slow in the model, while matrix multiplication is too
-fast. CRC and string processing agree to within 0.44%. The phase image
-uses additional DWT reads and stores, so its cycle totals are compared
-only against runs of that same image.
 
 ### MPU performance
 

@@ -7,12 +7,14 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "core/bus.hpp"
 #include "core/config.hpp"
 #include "core/coprocessor.hpp"
 #include "core/debug.hpp"
+#include "core/m7_pipeline.hpp"
 #include "core/mpu.hpp"
 #include "core/nvic.hpp"
 #include "core/systick.hpp"
@@ -24,11 +26,12 @@ namespace dbt {
 enum class Core : std::uint8_t;
 struct Block;
 struct Dispatch;
-}
+}  // namespace dbt
 
 namespace m7 {
 struct Issue;
-}
+struct Timing;
+}  // namespace m7
 
 // A CPU core with its private peripherals: a Cortex-M0+ (Armv6-M), a Cortex-M4 (Armv7E-M,
 // with or without its single-precision FPU) or a Cortex-M33 (Armv8-M Mainline, with or
@@ -289,14 +292,15 @@ class Cpu final : public Master {
   static constexpr std::uint32_t kFpccrBfrdy = 64U;
   static constexpr std::uint32_t kFpccrSfrdy = 128U;  // The Security extension.
   static constexpr std::uint32_t kFpccrMonrdy = 256U;
-  static constexpr std::uint32_t kFpccrSplimviol = 1U << 9;  // Armv8-M: the state is below the limit.
-  static constexpr std::uint32_t kFpccrUfrdy = 1U << 10;     // Armv8-M
-  static constexpr std::uint32_t kFpccrTs = 1U << 26;         // Secure frames hold S16 to S31.
+  static constexpr std::uint32_t kFpccrSplimviol = 1U
+                                                   << 9;  // Armv8-M: the state is below the limit.
+  static constexpr std::uint32_t kFpccrUfrdy = 1U << 10;  // Armv8-M
+  static constexpr std::uint32_t kFpccrTs = 1U << 26;     // Secure frames hold S16 to S31.
   static constexpr std::uint32_t kFpccrClronrets = 1U << 27;  // CLRONRET is Secure's only.
   static constexpr std::uint32_t kFpccrClronret = 1U << 28;   // Clear S0 to S15 on return.
   static constexpr std::uint32_t kFpccrLspens = 1U << 29;     // LSPEN is Secure's only.
-  static constexpr std::uint32_t kFpccrLspen = 1U << 30;  // Save late.
-  static constexpr std::uint32_t kFpccrAspen = 1U << 31;  // Set CONTROL.FPCA automatically.
+  static constexpr std::uint32_t kFpccrLspen = 1U << 30;      // Save late.
+  static constexpr std::uint32_t kFpccrAspen = 1U << 31;      // Set CONTROL.FPCA automatically.
   static constexpr std::uint32_t kFpccrWritable = 0xC000'017BU;
   // With the Security extension, each state has its own of these, as on the MCXN947.
   static constexpr std::uint32_t kFpccrBanked = kFpccrAspen | kFpccrLspact | kFpccrUser |
@@ -305,7 +309,7 @@ class Cpu final : public Master {
   static constexpr std::uint32_t kFpscrModes = 0x07C0'0000U;  // AHP, DN, FZ and RMode.
   static constexpr std::uint32_t kFpscrWritable = 0xF7C0'009FU;
   static constexpr std::uint32_t kReturnBasicFrame = 0x10U;  // EXC_RETURN without FP state.
-  static constexpr std::uint32_t kRetpsrSfpa = 1U << 20;  // Armv8-M: CONTROL.SFPA, in a frame.
+  static constexpr std::uint32_t kRetpsrSfpa = 1U << 20;     // Armv8-M: CONTROL.SFPA, in a frame.
   // FNC_RETURN, what LR holds in Non-secure code that Secure code called, as the MCXN947 gives
   // it.
   static constexpr std::uint32_t kFunctionReturn = 0xFEFF'FFFF;
@@ -366,7 +370,7 @@ class Cpu final : public Master {
   template <bool Careful, bool V7, bool Secure, bool M33, bool M7 = false>
   Action run(Cycle horizon);
   template <bool Secure, bool M7>
-  const Op* fetch(const m7::Issue*& timing);
+  const Op* fetch(const m7::Info*& timing);
   template <bool Secure>
   const Op* fetch_miss();
   const Op* at_breakpoint();
@@ -472,8 +476,15 @@ class Cpu final : public Master {
   // Cortex-M4 timing, as measured on an nRF52840: see "Cortex-M4 timing" in docs/AS-BUILT.md.
   // Before each instruction, applies what the instruction before it allows, if anything.
   void m4_before(const Op& op);
-  void m7_before(const Op& op, const m7::Issue* cached);
-  void m7_frontend(const Op& op, bool consecutive);
+  // For code in ITCM: moves the time to when the instruction issues, and past it once it ran.
+  void m7_issue(const Op& op, const m7::Info& info);
+  void m7_issued(const Op& op, const m7::Info& info);
+  void m7_transferred();
+  void m7_wrong_way();
+  void m7_private_load(const m7::Info& info);
+  [[nodiscard]] std::optional<Op> m7_peek(Addr at);
+  [[nodiscard]] std::uint8_t m7_rest(Addr pc, const m7::Info& info);
+  m7::Access m7_access(const Op& op, const m7::Info& info, Addr pc);
   // Whether this load or store's address phase may be in the last one's data phase.
   bool m4_pipelines(Addr addr) {
     if ((m4_pending_ & kM4Pipelining) == 0) return false;
@@ -647,7 +658,9 @@ class Cpu final : public Master {
   bool security_write(Addr addr, std::uint32_t data, std::uint32_t lanes);
   void lazy_store(Addr addr);
   void lazy_load(Addr addr);
-  [[nodiscard]] SysTick& current_systick() { return secure_ || !security_ ? systick_ : systick_ns_; }
+  [[nodiscard]] SysTick& current_systick() {
+    return secure_ || !security_ ? systick_ : systick_ns_;
+  }
 
   // Registers.
   [[nodiscard]] bool handler_mode() const { return ipsr_ != 0; }
@@ -682,9 +695,9 @@ class Cpu final : public Master {
   bool flag_v_ = false;
   bool thumb_ = true;
   bool v7_ = false;
-  bool v8_ = false;      // Armv8-M Mainline.
-  bool secure_ = false;  // In Secure state, which is all there is with the Security extension.
-  std::uint8_t itstate_ = 0;         // IT block state, as in EPSR.
+  bool v8_ = false;           // Armv8-M Mainline.
+  bool secure_ = false;       // In Secure state, which is all there is with the Security extension.
+  std::uint8_t itstate_ = 0;  // IT block state, as in EPSR.
   std::uint8_t instruction_it_ = 0;  // The same at the start of the current instruction.
   bool flag_q_ = false;
   std::uint8_t flag_ge_ = 0;
@@ -710,25 +723,12 @@ class Cpu final : public Master {
   Cycle m4_previous_end_ = kNever;
   OpKind m4_previous_kind_ = OpKind::It;  // A previous operation inside IT cannot fold into IT.
   Cycle m4_previous_cycles_ = 0;          // What the instruction before took.
-  // M7 integer issue and forwarding. A pair can leave a result in flight.
-  struct M7Pipeline {
-    // Two-bit direction counters for direct ITCM branches, initially weakly untaken.
-    std::array<std::uint8_t, 256> directions{};
-    Addr last_load = 0;
-    Cycle bank_available_at = kNever;
-    Cycle next = kNever;
-    Cycle drain = 0;
-    std::array<Cycle, 17> ready{};
-    Cycle store_end = kNever;
-    unsigned window = 0;
-    Addr stream_start = 0;
-    Cycle stream_cycle = 0;
-    unsigned hint_bytes = 0;
-    bool odd_hints = false;
-    bool second_load = false;
-    bool returning = false;
-    bool pair = false;
-  } m7_;
+  std::unique_ptr<m7::Pipeline> m7_pipeline_;  // M7 only.
+  Cycle m7_end_ = kNever;                      // When the last instruction it timed was over.
+  Addr m7_address_ = 0;
+  m7::Access m7_access_;
+  m7::Info m7_info_;      // Of the instruction running. Here, it is copied as a whole.
+  m7::Info m7_multiple_;  // Of the transfer of several registers in progress, if any.
   // Cortex-M33 timing, with the Cortex-M4's state above.
   // What the instruction before was, as kM33* bits.
   static constexpr std::uint8_t kM33Alone = 1;      // 16-bit, issued alone, and no branch.
@@ -908,8 +908,8 @@ class Cpu final : public Master {
   FaultHook fault_hook_;
   SystemAccessHook system_hook_;
   SystemRegisterHook register_hook_;
-  bool peeking_ = false;  // In peek_system(), which asks no hook.
-  bool in_callback_ = false;  // In a fault, system access or lockup hook.
+  bool peeking_ = false;          // In peek_system(), which asks no hook.
+  bool in_callback_ = false;      // In a fault, system access or lockup hook.
   Cycle m33_pendsv_at_ = kNever;  // Recognition of a fresh ICSR write.
   bool m33_short_entry_ = false;
   InstructionTrace trace_;

@@ -238,6 +238,10 @@ inline constexpr std::uint8_t kWriteback = 64;
 inline constexpr std::uint8_t kAdd = 128;      // The offset is added, not subtracted.
 inline constexpr std::uint8_t kDecrement = 1;  // LdmW and StmW: decrement before.
 
+// Op::a of a Hint that is a PLD, with a base register and an offset or a shifted register.
+inline constexpr std::uint8_t kPreload = 1;
+inline constexpr std::uint8_t kPreloadReg = 2;
+
 // For FPv5 data processing only, Op::a carries precision above the S index.
 inline constexpr std::uint8_t kDouble = 0x80;
 
