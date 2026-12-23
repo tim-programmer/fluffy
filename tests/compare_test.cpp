@@ -11,13 +11,17 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "board/board.hpp"
+#include "core/m7_pipeline.hpp"
+#include "core/thumb.hpp"
 #include "host/elf.hpp"
 #include "host/semihosting.hpp"
 
@@ -247,6 +251,85 @@ TEST_F(M7Cycles, AxiStores) {
   EXPECT_EQ(measure(kItcm, join(repeat(kAdds, 16, kStore), kLoadBack)), 17U);
   EXPECT_EQ(measure(kItcm, join(kStore, kLoadFar)), 7U);
   EXPECT_EQ(measure(kItcm, repeat(kStore, 16)), 18U);
+}
+
+// Remembering what the pipeline did gives the same cycles as working all of it out. Loops of random
+// instructions, whose accesses move and whose branches change their mind, run through both.
+TEST(M7Pipeline, RemembersExactly) {
+  struct Line {
+    Op op;
+    m7::Info info;
+    m7::Access access;
+    Addr pc = 0;
+    std::uint32_t step = 0;  // How far the address moves each time round.
+  };
+  std::mt19937 random(1);
+  const auto below = [&](std::uint32_t n) { return static_cast<std::uint32_t>(random() % n); };
+  constexpr std::array<Addr, 5> kPlaces{0x4000, 0x2000'1000, 0x2400'9000, 0xE000'E100, 0x2000'1100};
+  for (unsigned round = 0; round < 100; ++round) {
+    m7::Pipeline remembers;
+    m7::Pipeline works_out(false);
+    const Addr base = round % 2 == 0 ? 0x1000 : 0x2400'8000;
+    std::vector<Line> body;
+    Addr pc = base + 2 * below(16);
+    while (body.size() < 24) {
+      Line line;
+      line.pc = pc;
+      const std::uint32_t half = below(0x10000);
+      line.op = decode_v7m(half, is_wide(half) ? below(0x10000) : 0, true, true, false, true);
+      line.info = m7::info(line.op);
+      if (below(8) == 0) line.info.make_conditional();
+      if (line.info.memory) {
+        const bool dual = line.info.kind == m7::Class::Dual;
+        m7::Access& x = line.access;
+        x.addr = kPlaces[below(kPlaces.size())] + below(16);
+        x.size = dual ? 4 + 4 * below(8) : 1U << below(3);
+        x.write = dual ? below(2) == 0 : line.info.kind == m7::Class::Store;
+        x.multiple = dual;
+        if (dual) x.addr &= ~3U;
+        if (dual && !x.write) x.loaded = static_cast<std::uint16_t>(below(0x2000));
+        if (below(4) == 0) x.writeback = static_cast<std::uint8_t>(below(8));
+        x.rest = static_cast<std::uint8_t>(below(4));
+        line.step = 4 * below(4);
+      }
+      pc += line.info.wide ? 4 : 2;
+      body.push_back(line);
+    }
+    for (unsigned times = 0; times < 400; ++times) {
+      for (std::size_t n = 0; n < body.size(); ++n) {
+        const Line& line = body[n];
+        m7::Access access = line.access;
+        access.addr += line.step * (times % 32);
+        const Cycle extra = below(4) == 0 ? below(100) : 3;
+        const bool taken = !line.info.conditional || below(16) < 14;
+        const Addr after = line.pc + (line.info.wide ? 4 : 2);
+        const Addr next = n + 1 == body.size() ? body[0].pc : body[n + 1].pc;
+        const auto run = [&](m7::Pipeline& p) {
+          Cycle t = 0;
+          if (line.info.memory) {
+            t = p.issue(line.op, line.info, line.pc, access, 0);
+          } else {
+            t = p.issue(line.op, line.info, line.pc, 0);
+          }
+          if (line.info.kind == m7::Class::Other) p.busy(t + extra);
+          if (line.info.memory && access.is_private()) p.followed(body[0].info, after);
+          if (line.info.branch && !p.went(line.info, line.pc, next, taken)) {
+            p.branched(line.info, line.pc, next, after, taken);
+            if (p.misled() && body[0].info.kind == m7::Class::Load) {
+              p.misled(body[0].info, body[0].access);
+            }
+          }
+          return std::pair{t, p.cycle()};
+        };
+        ASSERT_EQ(run(remembers), run(works_out)) << round << ' ' << times << ' ' << n;
+      }
+      if (below(50) == 0) {
+        const Cycle now = remembers.cycle() + below(30);
+        remembers.restart(now, body[0].pc);
+        works_out.restart(now, body[0].pc);
+      }
+    }
+  }
 }
 
 // Where a run ends and the next begins does not matter.

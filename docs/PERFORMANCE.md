@@ -174,10 +174,20 @@ final host run is about 10.4 times longer.
 On 2026-12-23 the measured [pipeline model](AS-BUILT.md#cortex-m7-pipeline-work)
 replaced that timing. The benchmark now takes 114,447,391 cycles, 0.00085%
 more than the board's, and as many under GDB as in the benchmark driver.
-It costs host time. Three alternating runs on CPU 3 gave a median of 4.86
-seconds, against 2.20 for the build before it (c32516a). This is slower
-than M13, so M14's performance criterion is not met until the model is
-optimised.
+Working all of it out for each instruction made the emulator slower than
+M13, so it now remembers the steps that the pipeline makes from one state
+to the next. The benchmark needs only a few thousand different ones. Five
+alternating runs of each build on CPU 3 gave these medians:
+
+| Build | Wall seconds | Guest MIPS | Benchmark DWT cycles |
+|---|---:|---:|---:|
+| M13 (20e5ee1) | 2.934 | 44.6 | 168,123,163 |
+| Pipeline model (2e18afa) | 4.850 | 27.0 | 114,447,391 |
+| Pipeline model, remembering its steps | 2.694 | 48.6 | 114,447,391 |
+
+This takes 8.2% less time than M13, which meets M14's criterion. Code that
+hardly repeats gains nothing: the random programs of `compare_m7_*` take
+about 5% longer than with 2e18afa.
 
 The separately instrumented mixed image reports the following accumulated
 phase timings. The board column is the median of five captures. The

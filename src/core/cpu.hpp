@@ -479,6 +479,7 @@ class Cpu final : public Master {
   // For code in ITCM: moves the time to when the instruction issues, and past it once it ran.
   void m7_issue(const Op& op, const m7::Info& info);
   void m7_issued(const Op& op, const m7::Info& info);
+  void m7_branched(const Op& op, const m7::Info& info, bool taken);
   void m7_transferred();
   void m7_wrong_way();
   void m7_private_load(const m7::Info& info);

@@ -7,6 +7,12 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstring>
+#include <deque>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 #include "core/m33_timing.hpp"
 #include "core/thumb.hpp"
@@ -46,6 +52,9 @@ struct alignas(8) Info {
   bool memory : 1 = false;       // Its address is needed: a load or store of any size.
   bool barrier : 1 = false;      // DSB and DMB, which wait for stores too.
   bool special : 1 = false;      // MRS, MSR and CPS, which wait for what is before them.
+  bool plain : 1 = false;        // Does nothing but issue and give a result.
+  std::uint8_t unused : 6 = 0;   // No padding, as the model's state is compared as bytes.
+  std::array<std::uint8_t, 3> unused_too{};
 
   static constexpr std::uint8_t kNone = 16;  // Always ready.
 
@@ -396,6 +405,7 @@ constexpr Info info(const Op& op) {
     i = {};
     i.wide = is_wide_kind(op);
   }
+  i.plain = i.kind != Class::Other && !i.memory && !i.branch;
   return i;
 }
 
@@ -463,24 +473,251 @@ inline constexpr std::array<Needs, 6> kNeeds{needs(false, false, false), needs(t
                                              needs(false, true, false),  needs(false, false, true),
                                              needs(true, false, true),   needs(false, true, true)};
 
-class Pipeline {
+inline constexpr Addr kNowhere = ~Addr{0};
+inline constexpr Cycle kFlagsEarly = 3;
+inline constexpr Cycle kMissEarly = 4;
+inline constexpr Cycle kMissLate = 6;
+
+// How many cycles ago something fetched can still matter. A branch that went another way than
+// expected looks up to 18 back for when a line was there, and that can go by an instruction that
+// left 13 before it. While the branch target cache changes it is kLong, as that goes by when a
+// branch was fetched.
+inline constexpr unsigned kShort = 36;
+inline constexpr unsigned kLong = 60;
+// How long before a branch issued it can have been fetched, as far as that cache knows. What is
+// left out of a state makes fetching seem later by less than the difference to kLong.
+inline constexpr unsigned kFetched = 40;
+
+// How a branch went, as far as the instructions after it go.
+struct Way {
+  Cycle miss = 0;      // After how many cycles fetching goes the right way, if it did not before,
+  Addr wrong = 0;      // where it went until then,
+  bool loops = false;  // and whether it expected the branch to be taken.
+  bool taken = false;
+};
+
+// The branch target cache. Its times are the CPU's.
+class Branches {
  public:
+  static constexpr Addr kIndirect = ~Addr{0};
+
+  // A branch at `pc`, issued at `now`, went to `next`. It may be taken to the next instruction.
+  // What is fetched is `available`. `late` is whether what decides the branch comes late.
+  Way branched(const Info& i, Addr pc, Addr next, Addr target_if_direct, bool taken, Cycle now,
+               Cycle available, bool late) {
+    const bool indirect = target_if_direct == kIndirect;
+    const bool tests = !i.conditional && !indirect && i.source[0] != Info::kNone;  // CBZ
+    const Cycle resolved = late || tests ? kMissLate : kMissEarly;
+    Way way{.wrong = pc + (i.wide ? 4 : 2), .taken = taken};
+    if (pending_ != 0) [[unlikely]]
+      land(available);
+    const Addr last = pc + (i.wide ? 2 : 0);  // A branch is known by its last halfword.
+    Entry* entry = find(last);
+    if (entry == nullptr) {
+      // By the sign of the offset, which counts from the second halfword after it.
+      const bool back = i.conditional && target_if_direct < pc + 4;
+      if (taken) {
+        way.miss = !indirect && (back || (!i.conditional && !tests)) ? kMissEarly : resolved;
+      } else if (back && resolved != kMissEarly) {
+        way.miss = resolved;
+        way.wrong = kNowhere;  // Not fetched in time.
+      }
+      allocate(last, taken ? next : target_if_direct, taken, now);
+      return way;
+    }
+    if (entry->again != kNever) [[unlikely]] {
+      if (available >= entry->settled) {
+        entry->again = kNever;
+      } else if (available >= entry->again) {
+        entry->state = 1;
+        entry->again = kNever;
+      } else if (entry->settled == kNever) {
+        entry->settled = now + kUpdate;
+        until_ = now + kUpdate + kLong;
+      }
+    }
+    const std::uint8_t state = entry->state;
+    const bool predicted = state >= 2;
+    if (predicted != taken || (taken && entry->target != next)) {
+      way.miss = resolved;
+      if (predicted) way.wrong = entry->target;
+      way.loops = predicted;
+    }
+    entry->state = kNext[state][taken ? 1 : 0];
+    if (taken) entry->target = next;
+    return way;
+  }
+
+  // Whether a branch whose last halfword is at `pc` went as expected, which is noted. If this
+  // is not sure, or there is more to note, it is false and nothing has changed.
+  [[nodiscard]] bool expected(Addr pc, Addr next, bool taken) {
+    Entry& entry = entries_[hints_[(pc >> 1) % hints_.size()]];
+    if (entry.pc != pc || pending_ != 0 || entry.again != kNever) return false;
+    if (taken ? entry.state < 2 || entry.target != next : entry.state >= 2) return false;
+    entry.state = kNext[entry.state][taken ? 1 : 0];
+    return true;
+  }
+
+  // Whether what was fetched some time before `now` may still have to be known.
+  [[nodiscard]] bool changing(Cycle now) const { return now < until_; }
+
+  // Time was set back.
+  void settle() {
+    until_ = 0;
+    land(kNever);
+    for (Entry& entry : entries_) entry.again = kNever;
+  }
+
+ private:
+  // The second miss in a row goes to the strong state of the other direction.
+  static constexpr std::array<std::array<std::uint8_t, 2>, 4> kNext{
+      {{0, 1}, {0, 3}, {0, 3}, {2, 3}}};
+  static constexpr Cycle kUpdate = 7;  // From a branch to a fetch that knows of it.
+  static constexpr std::size_t kSets = 4;
+  static constexpr std::size_t kWays = 16;
+
+  struct Entry {
+    Addr pc = kNowhere;
+    Addr target = 0;
+    Cycle again = kNever;  // From when on fetching finds the twin instead,
+    Cycle settled = 0;     // and until when.
+    std::uint8_t state = 0;
+    bool twin = false;  // Of a branch that ran again before its entry was there.
+  };
+  // An entry on its way.
+  struct Pending {
+    Cycle when = 0;
+    Entry entry;
+  };
+
+  static constexpr std::size_t set_of(Addr pc) { return (pc >> 1) % kSets * kWays; }
+
+  Entry* find(Addr pc) {
+    std::uint8_t& hint = hints_[(pc >> 1) % hints_.size()];
+    if (entries_[hint].pc == pc) return &entries_[hint];
+    const std::size_t set = set_of(pc);
+    Entry* found = nullptr;
+    for (std::size_t n = set; n < set + kWays; ++n) {
+      if (entries_[n].pc != pc) continue;
+      found = &entries_[n];
+      if (found->twin) continue;
+      hint = static_cast<std::uint8_t>(n);
+      break;
+    }
+    return found;
+  }
+
+  // Any branch without an entry gets one, taken or not.
+  void allocate(Addr pc, Addr target, bool taken, Cycle now) {
+    until_ = now + kUpdate + kLong;
+    bool twin = false;
+    for (std::size_t n = 0; n < pending_; ++n) {
+      Entry& first = arriving_[n].entry;
+      if (first.pc != pc) continue;
+      twin = true;
+      if (taken) first.state = 3;
+      first.again = now + kUpdate;
+      first.settled = kNever;
+    }
+    if (pending_ == arriving_.size()) land(arriving_[0].when);
+    const auto state = static_cast<std::uint8_t>(taken && !twin ? 2 : 1);
+    arriving_[pending_++] = {now + kUpdate, {pc, target, kNever, 0, state, twin}};
+  }
+
+  // Entries that are there by `now` replace the oldest of their sets, however often used.
+  void land(Cycle now) {
+    std::size_t n = 0;
+    for (; n < pending_ && arriving_[n].when <= now; ++n) {
+      const Entry& entry = arriving_[n].entry;
+      const std::size_t set = set_of(entry.pc);
+      std::uint8_t& oldest = oldest_[set / kWays];
+      entries_[set + oldest] = entry;
+      if (!entry.twin) {
+        hints_[(entry.pc >> 1) % hints_.size()] = static_cast<std::uint8_t>(set + oldest);
+      }
+      oldest = (oldest + 1) % kWays;
+    }
+    std::copy(arriving_.begin() + n, arriving_.begin() + pending_, arriving_.begin());
+    pending_ -= n;
+  }
+
+  std::array<Entry, kSets * kWays> entries_{};
+  std::array<std::uint8_t, 256> hints_{};
+  std::array<std::uint8_t, kSets> oldest_{};
+  std::array<Pending, 4> arriving_{};
+  std::size_t pending_ = 0;
+  Cycle until_ = 0;  // Until when that matters.
+};
+
+// What was done with one instruction may depend on the ones before it, by the times that are
+// kept here. All are relative to each other, so the cycle that they count from is arbitrary.
+class Model {
+ public:
+  // The cycle of the last issue in an unpacked state.
+  static constexpr Cycle kNow = 64;
+
+  struct Bytes {
+    Addr addr = 0;
+    std::uint32_t size = 0;
+  };
+
+  // All that what comes next depends on, but for the addresses that unpack() asks for. A time
+  // long gone is as good as any other, so states that differ by one are the same.
+  using Packed = std::array<char, 1024>;
+  [[nodiscard]] std::string_view pack(Packed& out, unsigned back) const {
+    Writer writer{out.data(), cycle_, back};
+    const_cast<Model*>(this)->visit(writer);
+    return {out.data(), static_cast<std::size_t>(writer.out - out.data())};
+  }
+  // `last` is what was accessed last, `line` the line of AXI SRAM that was stored to last, and
+  // `store` gives the bytes stored so many stores ago.
+  template <class Store>
+  void unpack(const std::string& in, Addr last, Addr line, const Store& store) {
+    Reader reader{in.data()};
+    visit(reader);
+    if (slots_ == 1 && first_.memory) first_addr_ = last;
+    if (wrote_ != 0) writes_[wrote_ - 1].line = line;
+    for (Half& half : halves_) {
+      for (std::size_t n = 0; n < half.next; ++n) {
+        Stored& s = half.stores[n];
+        if (s.nth > stored_) continue;  // It has been written.
+        const Bytes bytes = store(stored_ - s.nth + 1);
+        s.addr = bytes.addr;
+        s.size = bytes.size;
+      }
+    }
+  }
   // Starts again at `now`, as after an exception.
   void restart(Cycle now, Addr pc) {
-    if (now < cycle_) {
-      readable_ = 0;  // Time was set back.
-      halves_ = {};
-      wrote_ = 0;
-      port_ = 0;
-      land(kNever);
-      for (Entry& entry : entries_) entry.again = kNever;
-    }
     cycle_ = now;
     slots_ = 0;
     refetch(now, pc);
   }
 
   [[nodiscard]] Cycle cycle() const { return cycle_; }
+
+  // What a step has to know of the state. See Pipeline::Node.
+  [[nodiscard]] std::uint32_t loaded() const {
+    std::uint32_t mask = 0;
+    for (unsigned reg = 0; reg < 16; ++reg) mask |= from_load(reg) ? 1U << reg : 0U;
+    return mask;
+  }
+  // When the last of what was fetched was there, counted from kNow, and not long before it.
+  [[nodiscard]] Cycle available() const {
+    return std::clamp<Cycle>(available_ + kNow, cycle_ + kNow - kFetched, cycle_ + 255) - cycle_;
+  }
+  [[nodiscard]] std::uint8_t stores() const {
+    std::uint32_t most = 0;
+    for (const Half& half : halves_) {
+      for (const Stored& s : half.stores) {
+        if (s.readable > cycle_) most = std::max(most, stored_ - s.nth + 1);
+      }
+    }
+    return static_cast<std::uint8_t>(most);
+  }
+  [[nodiscard]] bool flags_just_set() const { return cycle_ < flags_ + kFlagsEarly; }
+  [[nodiscard]] bool beside() const { return slots_ == 1 && first_.memory; }
+  [[nodiscard]] bool open() const { return wrote_ != 0; }
 
   // The cycle in which the instruction at `pc` issues.
   Cycle issue(const Info& i, Addr pc, const Access& access, Cycle earliest) {
@@ -563,56 +800,13 @@ class Pipeline {
     slots_ = 0;
   }
 
-  // After a branch at `pc`, which went to `next`. It may be taken to the next instruction.
-  void branched(const Info& i, Addr pc, Addr next, Addr target_if_direct, bool taken) {
-    const bool indirect = target_if_direct == kIndirect;
-    Cycle resolved = cycle_ + kMissEarly;
-    if (i.conditional && cycle_ < flags_ + kFlagsEarly) resolved = cycle_ + kMissLate;
-    const bool tests = !i.conditional && !indirect && i.source[0] != Info::kNone;  // CBZ
-    if (tests) resolved = cycle_ + kMissLate;
-    // A register that BX goes to is read early too. What is loaded comes later.
-    if (indirect && (i.memory || i.late_target || from_load(i.source[0]))) {
-      resolved = cycle_ + kMissLate;
-    }
-    wrong_ = pc + (i.wide ? 4 : 2);
-    loops_ = false;
-    if (pending_ != 0) [[unlikely]]
-      land(available_);
-    const Addr last = pc + (i.wide ? 2 : 0);  // A branch is known by its last halfword.
-    Entry* entry = find(last);
-    if (entry == nullptr) {
-      // By the sign of the offset, which counts from the second halfword after it.
-      const bool back = i.conditional && target_if_direct < pc + 4;
-      if (taken) {
-        redirect_ =
-            !indirect && (back || (!i.conditional && !tests)) ? cycle_ + kMissEarly : resolved;
-      } else if (back && resolved != cycle_ + kMissEarly) {
-        redirect_ = resolved;
-        wrong_ = kNowhere;  // Not fetched in time.
-      }
-      allocate(last, taken ? next : target_if_direct, taken);
-    } else {
-      if (entry->again != kNever) [[unlikely]] {
-        if (available_ >= entry->settled) {
-          entry->again = kNever;
-        } else if (available_ >= entry->again) {
-          entry->state = 1;
-          entry->again = kNever;
-        } else if (entry->settled == kNever) {
-          entry->settled = cycle_ + kUpdate;
-        }
-      }
-      const std::uint8_t state = entry->state;
-      const bool predicted = state >= 2;
-      if (predicted != taken || (taken && entry->target != next)) {
-        redirect_ = resolved;
-        if (predicted) wrong_ = entry->target;
-        loops_ = predicted;
-      }
-      entry->state = kNext[state][taken ? 1 : 0];
-      if (taken) entry->target = next;
-    }
-    if (taken && redirect_ == kNever) {
+  // After a branch.
+  void branched(const Way& way) {
+    if (way.miss != 0) {
+      redirect_ = cycle_ + way.miss;
+      wrong_ = way.wrong;
+      loops_ = way.loops;
+    } else if (way.taken) {
       word_ = kNowhere;  // The target is in the next fetch.
       // With a branch taken in each cycle, fetching falls behind once.
       run_ = cycle_ == last_taken_ + 1 ? run_ + 1 : 1;
@@ -635,16 +829,7 @@ class Pipeline {
     if (ready != cycle_) redirect_ = std::max(redirect_, ready + kMissLate);
   }
 
-  static constexpr Addr kIndirect = ~Addr{0};
-
  private:
-  static constexpr Addr kNowhere = ~Addr{0};
-  static constexpr Cycle kFlagsEarly = 3;
-  static constexpr Cycle kMissEarly = 4;
-  static constexpr Cycle kMissLate = 6;
-  // The second miss in a row goes to the strong state of the other direction.
-  static constexpr std::array<std::array<std::uint8_t, 2>, 4> kNext{
-      {{0, 1}, {0, 3}, {0, 3}, {2, 3}}};
   // From an instruction leaving the queue to the first cycle that what is then read can issue.
   static constexpr Cycle kFetch = 4;
   // The queue holds instructions of either size: how far back the one is that has to have left.
@@ -671,32 +856,16 @@ class Pipeline {
   // its first bytes come within `kAsked` cycles.
   static constexpr unsigned kSeen = 0;
   static constexpr Cycle kAsked = 2;
-  static constexpr Cycle kUpdate = 7;  // From a branch to a fetch that knows of it.
-  static constexpr std::size_t kSets = 4;
-  static constexpr std::size_t kWays = 16;
 
-  struct Entry {
-    Addr pc = kNowhere;
-    Addr target = 0;
-    Cycle again = kNever;  // From when on fetching finds the twin instead,
-    Cycle settled = 0;     // and until when.
-    std::uint8_t state = 0;
-    bool twin = false;  // Of a branch that ran again before its entry was there.
-  };
-  // An entry on its way.
-  struct Pending {
-    Cycle when = 0;
-    Entry entry;
-  };
   // What is still to be written to one half of the memory, the words whose address has bit 2
   // clear or set. Each half has a buffer of its own.
   struct Stored {
-    Addr addr = 0;  // Of all the instruction stores,
+    std::uint32_t nth = 0;  // Which store it is part of.
+    Addr addr = 0;          // Of all the instruction stores,
     std::uint32_t size = 0;
     Cycle done = 0;      // when this part of it has been written,
     Cycle readable = 0;  // and when a load may read any of it.
     Cycle room = 0;      // When the fourth store after it may issue.
-    Cycle next = 0;      // When the instruction after it could issue.
     bool narrow = false;
     bool multiple = false;
   };
@@ -779,14 +948,18 @@ class Pipeline {
     ahead_ = at;
     last_ = at + 3;
   }
+  // How many instructions ago one was the last, as far as left_ goes back.
+  [[nodiscard]] std::uint32_t since(std::uint32_t begun) const {
+    return std::min<std::uint32_t>(count_ - begun, 31 - kDecoded);
+  }
   // When the next eight bytes can be used.
   [[nodiscard]] Cycle arrival(Addr pc) const {
     if (in_lines(pc)) {
       // AXI SRAM is read to the end of an aligned 32 bytes, eight bytes a cycle, and the next
       // read follows that.
       // Seven instructions wait to issue, and three doublewords before them.
-      const Cycle room =
-          left_[(begun_[(entry_ + 2 - kBuffer) % begun_.size()] - 1 - kDecoded) % left_.size()];
+      const std::uint32_t begun = begun_[(entry_ + 2 - kBuffer) % begun_.size()];
+      const Cycle room = left_[(count_ - 1 - kDecoded - since(begun)) % left_.size()];
       if ((pc >> 5) == held_) return std::max(available_ + 1, room + kSame);
       if (ahead_ != kNever && pc >> 5 == held_ + 1 && (pc & 31) < 8) return ahead_;
       return std::max({last_ + kLine, port_, left_[(count_ - 1 - kLeft) % left_.size()] + kRoom,
@@ -957,7 +1130,7 @@ class Pipeline {
   // A byte or halfword has to be read, changed and written back.
   void store(const Access& access, Cycle t) {
     const bool narrow = access.size < 4;
-    const Cycle next = t + access.cycles();
+    ++stored_;
     std::array<Stored*, 16> parts{};
     std::size_t count = 0;
     Cycle done = 0;
@@ -967,8 +1140,8 @@ class Pipeline {
       half.done = start + (narrow ? 4 : 1);
       done = std::max(done, half.done);
       Stored& s = half.stores[half.next++ % half.stores.size()];
-      s = {access.addr, access.size, half.done,      0, narrow ? start + 1 : start - 1,
-           next,        narrow,      access.multiple};
+      s = {stored_, access.addr,    access.size, half.done, 0, narrow ? start + 1 : start - 1,
+           narrow,  access.multiple};
       if (count < parts.size()) parts[count++] = &s;
     }
     for (std::size_t n = 0; n < count; ++n) parts[n]->readable = done + 1;
@@ -1080,54 +1253,173 @@ class Pipeline {
     return done;
   }
 
-  static constexpr std::size_t set_of(Addr pc) { return (pc >> 1) % kSets * kWays; }
-
-  Entry* find(Addr pc) {
-    std::uint8_t& hint = hints_[(pc >> 1) % hints_.size()];
-    if (entries_[hint].pc == pc) return &entries_[hint];
-    const std::size_t set = set_of(pc);
-    Entry* found = nullptr;
-    for (std::size_t n = set; n < set + kWays; ++n) {
-      if (entries_[n].pc != pc) continue;
-      found = &entries_[n];
-      if (found->twin) continue;
-      hint = static_cast<std::uint8_t>(n);
-      break;
+  // Times are relative to kNow. Those more than `back` before it no longer matter.
+  struct Writer {
+    static constexpr bool kReads = false;
+    void time(Cycle t, unsigned back) {
+      const auto since = static_cast<std::int64_t>(t - now);
+      const std::int64_t kept = std::clamp<std::int64_t>(since, -std::int64_t{back}, 0xFF00);
+      raw(static_cast<std::uint16_t>(t == kNever ? 0xFFFF
+                                                 : static_cast<std::int64_t>(kNow) + kept));
     }
-    return found;
-  }
-
-  // Any branch without an entry gets one, taken or not.
-  void allocate(Addr pc, Addr target, bool taken) {
-    bool twin = false;
-    for (std::size_t n = 0; n < pending_; ++n) {
-      Entry& first = arriving_[n].entry;
-      if (first.pc != pc) continue;
-      twin = true;
-      if (taken) first.state = 3;
-      first.again = cycle_ + kUpdate;
-      first.settled = kNever;
+    template <class T>
+    void raw(const T& v) {
+      std::memcpy(out, &v, sizeof v);
+      out += sizeof v;
     }
-    if (pending_ == arriving_.size()) land(arriving_[0].when);
-    const auto state = static_cast<std::uint8_t>(taken && !twin ? 2 : 1);
-    arriving_[pending_++] = {cycle_ + kUpdate, {pc, target, kNever, 0, state, twin}};
-  }
+    char* out;
+    Cycle now;
+    unsigned fetched;
+  };
+  struct Reader {
+    static constexpr bool kReads = true;
+    void time(Cycle& t, unsigned) {
+      std::uint16_t v = 0;
+      raw(v);
+      t = v == 0xFFFF ? kNever : v;
+    }
+    template <class T>
+    void raw(T& v) {
+      std::memcpy(&v, in, sizeof v);
+      in += sizeof v;
+    }
+    const char* in;
+    unsigned fetched = 0;  // Not used.
+  };
 
-  // Entries that are there by `now` replace the oldest of their sets, however often used.
-  void land(Cycle now) {
-    std::size_t n = 0;
-    for (; n < pending_ && arriving_[n].when <= now; ++n) {
-      const Entry& entry = arriving_[n].entry;
-      const std::size_t set = set_of(entry.pc);
-      std::uint8_t& oldest = oldest_[set / kWays];
-      entries_[set + oldest] = entry;
-      if (!entry.twin) {
-        hints_[(entry.pc >> 1) % hints_.size()] = static_cast<std::uint8_t>(set + oldest);
+  // Reads or writes the state. What it leaves out has no effect any more.
+  template <class S>
+  void visit(S& s) {
+    const auto small = [&](auto& v) {
+      auto byte = static_cast<std::uint8_t>(v);
+      s.raw(byte);
+      if constexpr (S::kReads) v = static_cast<std::remove_reference_t<decltype(v)>>(byte);
+    };
+    if constexpr (S::kReads) cycle_ = kNow;
+    small(slots_);
+    if (slots_ == 1) {
+      s.raw(first_);
+      small(first_early_);
+      small(first_rewrites_);
+      small(first_slow_shift_);
+      small(first_private_);
+      unsigned where = (first_addr_ < 0x10000   ? 0U
+                        : in_lines(first_addr_) ? 8U
+                                                : 16U) |
+                       (first_addr_ & 7);
+      small(where);
+    }
+    for (std::size_t reg = 0; reg < 16; ++reg) {
+      From from = from_[reg];
+      if constexpr (!S::kReads) {
+        // Whether it was loaded always matters to a branch, and whether it was conditional to a
+        // transfer that writes its base back.
+        if (ready_[reg] < cycle_ && from != From::Conditional) {
+          from = from_load(static_cast<unsigned>(reg)) ? From::Word : From::Plain;
+        }
       }
-      oldest = (oldest + 1) % kWays;
+      small(from);
+      from_[reg] = from;
+      s.time(ready_[reg], 1);
     }
-    std::copy(arriving_.begin() + n, arriving_.begin() + pending_, arriving_.begin());
-    pending_ -= n;
+    s.time(issued_, 2);
+    s.time(drain_, 0);
+    s.time(flags_, kFlagsEarly);
+    s.time(late_flags_, 0);
+    s.time(replayed_, 1);
+
+    s.raw(word_);
+    s.raw(held_);
+    s.time(available_, s.fetched);
+    s.time(redirect_, 8);
+    if (redirect_ != kNever) {
+      s.raw(wrong_);
+      small(loops_);
+    }
+    const bool lines = in_lines(held_ << 5);
+    const std::uint32_t queue = lines ? 32 : kQueue;
+    if constexpr (S::kReads) {
+      count_ = 32;
+      entry_ = 3;
+      left_.fill(kNow - kLong);
+    }
+    for (std::uint32_t n = 1; n <= queue; ++n) {
+      s.time(left_[(count_ - n) % left_.size()], s.fetched);
+    }
+    for (std::uint32_t n = 0; n < 2; ++n) {
+      std::uint32_t& begun = begun_[(entry_ - n) % begun_.size()];
+      std::uint32_t back = since(begun);
+      small(back);
+      if constexpr (S::kReads) begun = count_ - back;
+    }
+    // How many branches were taken in a row.
+    unsigned run = last_taken_ + 1 >= cycle_ ? std::min(run_, 5U) : 0;
+    small(run);
+    if constexpr (S::kReads) run_ = run;
+    s.time(last_taken_, 2);
+    s.time(last_, kLong);  // Up to two lines are read before a branch is known to go elsewhere.
+    s.time(port_, s.fetched);
+    s.time(ahead_, s.fetched);
+    if constexpr (S::kReads) next_data_ = 0;
+    s.time(data_until_, s.fetched);
+    bool reads = data_until_ + kLong > cycle_;
+    small(reads);
+    if (reads) {
+      for (std::size_t n = 1; n <= data_.size(); ++n) {
+        s.time(data_[(next_data_ - n) % data_.size()], s.fetched);
+      }
+    }
+
+    if constexpr (S::kReads) stored_ = 256;
+    s.time(readable_, 0);
+    for (Half& half : halves_) {
+      std::size_t live = 0;
+      if constexpr (!S::kReads) {
+        for (std::size_t back = 1; back < half.stores.size(); ++back) {
+          const Stored& x = half.last(back);
+          if (x.done >= cycle_ || x.readable > cycle_ || x.room > cycle_) live = back;
+        }
+      }
+      small(live);
+      if constexpr (S::kReads) half.next = live;
+      s.time(half.done, 1);
+      for (std::size_t back = live; back != 0; --back) {
+        Stored& x = half.stores[(half.next - back) % half.stores.size()];
+        // Which store it was, if its address matters.
+        std::uint32_t since = x.readable > cycle_ ? stored_ - x.nth + 1 : 0;
+        small(since);
+        if constexpr (S::kReads) x.nth = stored_ + 1 - since;
+        s.time(x.done, 1);
+        s.time(x.readable, 0);
+        s.time(x.room, 0);
+        small(x.narrow);
+        small(x.multiple);
+      }
+    }
+
+    // The lines still to be written, the newest last. Of the others only how much matters.
+    std::size_t lines_left = 0;
+    if constexpr (!S::kReads) {
+      while (
+          lines_left < std::min(wrote_, writes_.size()) &&
+          (lines_left == 0 || writes_[(wrote_ - 1 - lines_left) % writes_.size()].done > cycle_)) {
+        ++lines_left;
+      }
+    }
+    small(lines_left);
+    if constexpr (S::kReads) wrote_ = lines_left;
+    for (std::size_t back = lines_left; back != 0; --back) {
+      Written& w = writes_[(wrote_ - back) % writes_.size()];
+      std::uint32_t mask = w.mask;
+      if (back != 1) {
+        mask = 0;
+        for (unsigned at = 0; at < 32; at += 8) mask |= (w.mask >> at & 0xFF) != 0 ? 1U << at : 0U;
+      }
+      s.raw(mask);
+      if constexpr (S::kReads) w.mask = mask;
+      s.time(w.last, back == 1 ? 2 : 0);
+      s.time(w.done, 0);
+    }
   }
 
   Cycle cycle_ = 0;  // Of the last issue.
@@ -1167,14 +1459,365 @@ class Pipeline {
   std::size_t next_data_ = 0;
   Cycle data_until_ = 0;
 
-  std::array<Entry, kSets * kWays> entries_{};
-  std::array<std::uint8_t, 256> hints_{};
-  std::array<std::uint8_t, kSets> oldest_{};
-  std::array<Pending, 4> arriving_{};
-  std::size_t pending_ = 0;
-
   std::array<Half, 2> halves_{};
-  Cycle readable_ = 0;  // When all may be read.
+  Cycle readable_ = 0;        // When all may be read.
+  std::uint32_t stored_ = 0;  // Stores.
+};
+
+// The model, but remembering what it did. Programs repeat the same few thousand steps, so nearly
+// every instruction is a step from one known state to another, which takes no more than finding
+// it. A step depends only on the state and on what `Edge` holds. What changes from one time
+// round a loop to the next is not in the state: addresses, and the branch target cache.
+class Pipeline {
+ public:
+  static constexpr Addr kIndirect = Branches::kIndirect;
+
+  // With `remember` false, each step is the model's. The cycles are the same.
+  explicit Pipeline(bool remember = true) : remember_(remember) {
+    model_.busy(kNow);
+    model_at_ = kNow;
+    settle();
+  }
+  Pipeline(const Pipeline&) = delete;
+  Pipeline& operator=(const Pipeline&) = delete;
+
+  // Starts again at `now`, as after an exception.
+  void restart(Cycle now, Addr pc) {
+    if (now < cycle_) {
+      branches_.settle();  // Time was set back.
+      model_ = {};
+      model_.busy(kNow);
+      cycle_ = now;
+      model_at_ = kNow;
+      node_ = &lone_;
+      alone_ = 1;
+    } else {
+      load();
+    }
+    model_.restart(relative(now), pc);
+    settle();
+  }
+
+  [[nodiscard]] Cycle cycle() const { return cycle_; }
+
+  // The cycle in which `op`, at `pc`, issues, not before `earliest`.
+  [[gnu::always_inline]] Cycle issue(const Op& op, const Info& i, Addr pc, Cycle earliest) {
+    const std::uint32_t kind = kIssue | changing() | std::uint32_t{i.in_it} << 3;
+    return issue({std::bit_cast<std::uint64_t>(op), pc, kind}, i, nullptr, earliest);
+  }
+  // A load, store or transfer.
+  [[gnu::always_inline]] Cycle issue(const Op& op, const Info& i, Addr pc, const Access& access,
+                                     Cycle earliest) {
+    std::uint32_t kind = kIssue | changing() | std::uint32_t{i.in_it} << 3 | kind_of(access);
+    if (!access.write && node_->seen.stores != 0 && overlaps(access)) [[unlikely]]
+      kind = kUnknown;
+    const Cycle t = issue({std::bit_cast<std::uint64_t>(op), pc, kind}, i, &access, earliest);
+    note(access);
+    return t;
+  }
+
+  // After a load on the private bus, with the instruction at `pc` that follows it.
+  Cycle followed(const Info& i, Addr pc) {
+    load();
+    model_.followed(i, pc);
+    settle();
+    return cycle_;
+  }
+
+  // After an instruction that took until `until` and let nothing issue with it.
+  void busy(Cycle until) {
+    const Cycle cycles = until - cycle_;
+    const Step step{cycles, 0, cycles < 0x100 ? kBusy | changing() : kUnknown};
+    if (const Edge* edge = find(step)) {
+      follow(*edge);
+      return;
+    }
+    load();
+    model_.busy(relative(until));
+    settle(step);
+  }
+
+  // After a branch at `pc`, which went to `next`. It may be taken to the next instruction. If
+  // this is false, branched() has to be called instead, which needs to know more.
+  [[nodiscard]] bool went(const Info& i, Addr pc, Addr next, bool taken) {
+    if (!branches_.expected(pc + (i.wide ? 2 : 0), next, taken)) return false;
+    after({.taken = taken});
+    return true;
+  }
+  void branched(const Info& i, Addr pc, Addr next, Addr target_if_direct, bool taken) {
+    const Seen& seen = node_->seen;
+    // A register that BX goes to is read early. What is loaded comes later.
+    const bool late =
+        i.conditional ? seen.flags
+                      : target_if_direct == kIndirect &&
+                            (i.memory || i.late_target || (seen.loaded >> i.source[0] & 1) != 0);
+    after(branches_.branched(i, pc, next, target_if_direct, taken, cycle_,
+                             cycle_ + seen.available - kNow, late));
+  }
+
+  // Whether a load may have issued with a branch that went another way than expected, and have
+  // to wait. If so, wrong_way() is where it would be.
+  [[nodiscard]] bool misled() const { return node_->seen.misled; }
+  [[nodiscard]] Addr wrong_way() const { return node_->seen.wrong; }
+  void misled(const Info& i, const Access& access) {
+    load();
+    model_.misled(i, access);
+    settle();
+  }
+
+ private:
+  static constexpr Cycle kNow = Model::kNow;
+
+  // What a step has to know of the state it starts from.
+  struct Seen {
+    Seen() = default;
+    explicit Seen(const Model& m)
+        : wrong(m.wrong_way()),
+          loaded(static_cast<std::uint16_t>(m.loaded())),
+          available(static_cast<std::uint8_t>(m.available())),
+          stores(m.stores()),
+          flags(m.flags_just_set()),
+          misled(m.misled()),
+          beside(m.beside()),
+          open(m.open()) {}
+
+    Addr wrong = 0;
+    std::uint16_t loaded = 0;  // Registers with something loaded.
+    std::uint8_t available = 0;
+    std::uint8_t stores = 0;  // How many stores back one may still have to be written.
+    bool flags : 1 = false;   // They were set just now.
+    bool misled : 1 = false;  // See misled().
+    bool beside : 1 = false;  // An access can issue with the one before,
+    bool open : 1 = false;    // or go to the same line of AXI SRAM as the last store.
+  };
+  // What a step depends on besides the state: an instruction, or how long or which way one took.
+  struct Step {
+    std::uint64_t op = 0;
+    Addr pc = 0;
+    std::uint32_t kind = 0;  // Zero is none, and no step has kUnknown.
+
+    bool operator==(const Step&) const = default;
+  };
+  struct Edge {
+    Step step;
+    std::uint8_t issued = 0;  // How many cycles after the state's the instruction issues,
+    std::uint8_t cycles = 0;  // and how many the state is moved on by.
+    std::uint16_t next = 0;   // In nodes_.
+    std::uint16_t more = 0;   // Another from the same state, in edges_.
+  };
+  // A state. Programs go through thousands of them, so what most steps need is kept in one
+  // line of the host's cache.
+  struct alignas(64) Node {
+    // By bit 2 of an address, or whether a branch was taken.
+    static std::size_t slot(const Step& step) { return step.kind >> 4 & 1; }
+
+    std::array<Edge, 2> edges{};
+    Seen seen;
+    std::uint16_t number = 0;
+  };
+  static_assert(sizeof(Node) == 64);
+
+  [[nodiscard]] const Edge* find(const Step& step) const {
+    const Edge* edge = &node_->edges[Node::slot(step)];
+    while (edge->step != step) {
+      if (edge->more == 0) return nullptr;
+      edge = &edges_[edge->more];
+    }
+    return edge;
+  }
+
+  static constexpr std::uint32_t kUnknown = ~0U;
+  static constexpr std::uint32_t kIssue = 1;
+  static constexpr std::uint32_t kBusy = 2;
+  static constexpr std::uint32_t kBranched = 3;
+  static constexpr std::uint32_t kChanging = 4;
+  static constexpr std::size_t kNodes = 1 << 15;
+  static constexpr std::size_t kEdges = 1 << 15;
+  // A step that is not known takes about as long as `kCost` that are. Where too many are not,
+  // the model runs by itself, for kAlone steps at first and longer each time that did not help.
+  static constexpr int kCost = 40;
+  static constexpr int kCredit = 20'000;
+  static constexpr std::uint32_t kAlone = 1 << 12;
+  static constexpr std::uint32_t kLongest = 1 << 18;
+
+  // What the model can tell of an access besides the instruction, other than whether it
+  // overlaps a store. Bits 0 to 3 are the kind of step.
+  [[nodiscard]] std::uint32_t kind_of(const Access& x) const {
+    // Bits 2 to 4 of the address, with its lowest two after them.
+    std::uint32_t kind = (x.addr >> 2 & 1) << 4 | (x.addr & 3) << 7 |
+                         std::uint32_t{x.elsewhere} << 11 | std::uint32_t{x.overruns()} << 12;
+    if (node_->seen.beside && (x.addr ^ last_) >> 3 == 0) kind |= 1U << 13;
+    if (x.addr - 0x2000'0000 < 0x20000) return kind;
+    if (in_lines(x.addr)) {
+      kind |= (x.addr >> 2 & 7) << 4 | 1U << 9 | std::uint32_t{x.rest} << 15;
+      if (node_->seen.open && x.addr >> 5 == line_) kind |= 1U << 14;
+      return kind;
+    }
+    return kind | (x.addr < 0x10000 ? 2U : x.is_private() ? 3U : 0U) << 9;
+  }
+  [[nodiscard]] bool overlaps(const Access& x) const {
+    for (std::uint32_t back = 1; back <= node_->seen.stores; ++back) {
+      const Model::Bytes& s = stores_[(stored_ - back) % stores_.size()];
+      if (x.addr < s.addr + s.size && s.addr < x.addr + x.size) return true;
+    }
+    return false;
+  }
+  // The addresses that the next steps may need.
+  void note(const Access& x) {
+    last_ = x.addr;
+    if (!x.write) return;
+    if (in_lines(x.addr)) {
+      line_ = (x.addr + x.size - 1) >> 5;
+    } else {
+      stores_[stored_++ % stores_.size()] = {x.addr, x.size};
+    }
+  }
+  // Part of each step, as it decides how much of the state is kept.
+  // It is up to date after each branch, which is often enough.
+  [[nodiscard]] std::uint32_t changing() const { return changing_; }
+  void follow(const Edge& edge) {
+    cycle_ += edge.cycles;
+    node_ = &nodes_[edge.next];
+  }
+
+  void after(const Way& way) {
+    changing_ = branches_.changing(cycle_) ? kChanging : 0;
+    Step step{0, 0, kBranched | changing() | std::uint32_t{way.taken} << 4};
+    if (way.miss != 0) {
+      step.op = way.miss << 1 | std::uint64_t{way.loops};
+      step.pc = way.wrong;
+    }
+    if (const Edge* edge = find(step)) [[likely]] {
+      follow(*edge);
+      return;
+    }
+    load();
+    model_.branched(way);
+    settle(step);
+  }
+  [[gnu::always_inline]] Cycle issue(Step step, const Info& i, const Access* access,
+                                     Cycle earliest) {
+    if (earliest > cycle_) [[unlikely]] {
+      const Cycle wait = earliest - cycle_;
+      step.kind = step.kind == kUnknown || wait >= 64
+                      ? kUnknown
+                      : step.kind | static_cast<std::uint32_t>(wait) << 26;
+    }
+    if (const Edge* edge = find(step)) [[likely]] {
+      const Cycle t = cycle_ + edge->issued;
+      follow(*edge);
+      return t;
+    }
+    return issue_slowly(step, i, access, earliest);
+  }
+  [[gnu::noinline]] Cycle issue_slowly(Step step, const Info& i, const Access* access,
+                                       Cycle earliest) {
+    load();
+    const Cycle issued = model_.issue(i, step.pc, access != nullptr ? *access : Access{},
+                                      earliest > cycle_ ? relative(earliest) : 0) -
+                         model_at_;
+    const Cycle t = cycle_ + issued;
+    if (issued >= 0x100) step.kind = kUnknown;
+    settle(step, static_cast<std::uint8_t>(issued));
+    return t;
+  }
+
+  // A time as the model has it.
+  [[nodiscard]] Cycle relative(Cycle t) const { return t - cycle_ + model_at_; }
+
+  // Has the model go on from the state.
+  void load() {
+    if (node_ == &lone_) return;
+    model_ = {};
+    model_.unpack(states_[node_->number], last_, line_, [this](std::uint32_t back) {
+      return stores_[(stored_ - back) % stores_.size()];
+    });
+    model_at_ = kNow;
+  }
+  // The model was moved on, by a step that gets remembered if it can be.
+  void settle() { settle({.kind = kUnknown}); }
+  [[gnu::noinline]] void settle(const Step& step, std::uint8_t issued = 0) {
+    const unsigned back = changing() != 0 ? kLong : kShort;
+    const Cycle cycles = model_.cycle() - model_at_;  // Below zero, if time was set back.
+    cycle_ += cycles;
+    model_at_ = model_.cycle();
+    if (node_ == &lone_ && (!remember_ || --alone_ != 0)) {
+      lone_.seen = Seen(model_);
+      return;
+    }
+    remember({.step = step, .issued = issued}, cycles, back);
+  }
+  void remember(Edge edge, Cycle cycles, unsigned back) {
+    // Steps since the last that was not known have paid for some of this one.
+    const bool alone = node_ == &lone_;
+    if (alone) {
+      credit_ = kCredit;
+      since_ = cycle_;
+    } else {
+      credit_ = static_cast<int>(
+          std::min<std::int64_t>(credit_ + static_cast<std::int64_t>(cycle_ - since_), kCredit));
+      since_ = cycle_;
+      credit_ -= kCost;
+      if (credit_ < 0) {
+        alone_ = again_;
+        again_ = std::min(again_ * 2, kLongest);
+        node_ = &lone_;
+        lone_.seen = Seen(model_);
+        return;
+      }
+      if (credit_ == kCredit - kCost) again_ = kAlone;
+    }
+    const std::size_t from = alone ? 0 : node_->number;
+    const std::string_view state = model_.pack(packed_, back);
+    auto found = known_.find(state);
+    if (found == known_.end()) {
+      if (nodes_.size() >= kNodes || edges_.size() >= kEdges) {
+        known_.clear();
+        nodes_.clear();
+        states_.clear();
+        edges_.resize(1);
+        edge.step.kind = kUnknown;  // What it would start from is gone.
+      }
+      Node& node = nodes_.emplace_back();
+      node.seen = Seen(model_);
+      node.number = static_cast<std::uint16_t>(nodes_.size() - 1);
+      found = known_.emplace(states_.emplace_back(state), node.number).first;
+    }
+    node_ = &nodes_[found->second];
+    if (edge.step.kind == kUnknown || alone || cycles >= 0x100) return;
+    edge.cycles = static_cast<std::uint8_t>(cycles);
+    edge.next = node_->number;
+    Edge& first = nodes_[from].edges[Node::slot(edge.step)];
+    if (first.step.kind != 0) {
+      edge.more = static_cast<std::uint16_t>(edges_.size());
+      edges_.push_back(first);
+    }
+    first = edge;
+  }
+
+  Node lone_;  // Without steps. Where to be while the model runs by itself.
+  const Node* node_ = &lone_;
+  Cycle cycle_ = 0;  // Of the last issue.
+  Addr last_ = 0;    // What was accessed last,
+  Addr line_ = 0;    // and the line of AXI SRAM that was stored to last.
+  std::uint32_t stored_ = 0;
+  std::array<Model::Bytes, 64> stores_{};
+  Branches branches_;
+  std::uint32_t changing_ = 0;
+
+  Model model_;
+  Cycle model_at_ = 0;  // The model's cycle().
+  std::uint32_t alone_ = 1;
+  std::uint32_t again_ = kAlone;
+  int credit_ = kCredit;
+  Cycle since_ = 0;
+
+  bool remember_;
+  std::vector<Node> nodes_;
+  std::vector<Edge> edges_ = std::vector<Edge>(1);  // The first is none.
+  std::deque<std::string> states_;                  // The nodes', packed. They do not move.
+  std::unordered_map<std::string_view, std::uint16_t> known_;
+  Model::Packed packed_{};
 };
 
 }  // namespace fluffy::m7

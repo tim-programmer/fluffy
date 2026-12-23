@@ -23,7 +23,7 @@ Last updated: 2026-12-23
 | M11 Firmware testing | Done. All seven cases in `examples/firmware-tests` passed locally and in [CI](https://github.com/tim-programmer/fluffy/actions/runs/50443953109). See [TESTING.md](TESTING.md) |
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
-| M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. A pipeline model measured on the STM32H723 takes the board's cycles for the mixed benchmark to within 0.001%. Some probes that share AXI SRAM still differ, and the model has to become faster. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
+| M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. A pipeline model measured on the STM32H723 takes the board's cycles for the mixed benchmark to within 0.001%. The benchmark takes 8.2% less host time than with M13. Some probes that share AXI SRAM still differ. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
 | M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | Done, and [measured](PERFORMANCE.md#m16-exit). It is off unless built with `FLUFFY_DBT`. The x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
 
@@ -612,8 +612,13 @@ modelled: a return with `LDR PC`, wrong by up to 7 cycles, how fast the
 store buffer empties into AXI SRAM when it is full, which is approximate,
 and the time of loads from memories other than TCM and AXI SRAM.
 
-The model costs host time: see
-[PERFORMANCE.md](PERFORMANCE.md#m14-cortex-m7-throughput).
+The model is too slow to run for each instruction. `m7::Pipeline` packs its
+state, relative to the current cycle and without what no longer matters, and
+remembers which state each step led to. Addresses and the branch target cache
+are kept apart, as they change each time round a loop. Where too little
+repeats, the model runs by itself. The cycles are the same either way, which
+`M7Pipeline.RemembersExactly` tests with random loops. See
+[throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput).
 
 ### MPU performance
 

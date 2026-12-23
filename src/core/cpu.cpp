@@ -1990,24 +1990,33 @@ static constexpr std::uint32_t bytes_of(std::uint32_t registers) {
 
 [[gnu::always_inline]] inline void Cpu::m7_issue(const Op& op, const m7::Info& info) {
   if (t_ != m7_end_) m7_pipeline_->restart(t_, pc_);
-  m4_pending_ = 0;
   m7_address_ = pc_;
   m7_multiple_.kind = m7::Class::Other;
-  m7_access_ = m7_access(op, info, pc_);
-  // The bus takes one access at a time, so elsewhere none issues before it can start.
-  const bool waits = info.memory && !m7::measured(pc_);
-  t_ = m7_pipeline_->issue(info, pc_, m7_access_, t_ == m7_end_ && !waits ? 0 : t_);
-  if (op.kind == OpKind::Svc) ++t_;
-  if (info.special) t_ += kM7Special - 1;
-  if (op.kind == OpKind::Barrier && op.imm == kIsb) t_ += pc_ < 0x10000 ? 5 : 12;
-  if (info.dest != m7::Info::kNone && m7_access_.is_private()) [[unlikely]]
-    m7_private_load(info);
+  if (info.memory) {
+    m7_access_ = m7_access(op, info, pc_);
+    // The bus takes one access at a time, so elsewhere none issues before it can start.
+    t_ =
+        m7_pipeline_->issue(op, info, pc_, m7_access_, t_ == m7_end_ && m7::measured(pc_) ? 0 : t_);
+    if (m7_access_.is_private() && info.dest != m7::Info::kNone) [[unlikely]]
+      m7_private_load(info);
+    return;
+  }
+  t_ = m7_pipeline_->issue(op, info, pc_, t_ == m7_end_ ? 0 : t_);
+  if (info.kind == m7::Class::Other) [[unlikely]] {
+    if (op.kind == OpKind::Svc) ++t_;
+    if (info.special) t_ += kM7Special - 1;
+    if (op.kind == OpKind::Barrier && op.imm == kIsb) t_ += pc_ < 0x10000 ? 5 : 12;
+  }
 }
 
 // The instruction has run, and `t_` is where the Cortex-M4's timing left it.
 [[gnu::always_inline]] inline void Cpu::m7_issued(const Op& op, const m7::Info& info) {
   using m7::Class;
   using K = OpKind;
+  if (info.plain) {
+    t_ = m7_end_ = m7_pipeline_->cycle() + 1;
+    return;
+  }
   if (info.memory && phase_ == Phase::Transferring) {
     m7_multiple_ = info;  // finish_transfer() has the time.
     return;
@@ -2036,29 +2045,34 @@ static constexpr std::uint32_t bytes_of(std::uint32_t registers) {
     m7_pipeline_->busy(t_);
   }
   if (info.branch) {
-    Addr target = m7::Pipeline::kIndirect;
-    switch (op.kind) {
-      case K::B:
-      case K::BW:
-      case K::BCond:
-      case K::BCondW:
-      case K::Bl:
-      case K::Cbz:
-        target = m7_address_ + 4 + op.imm;
-        break;
-      default:
-        break;
-    }
-    bool taken = pc_ != next || !info.conditional;
-    if (op.kind == K::Cbz) {
-      taken = pc_ != next;
-    } else if (!taken && target == next) {
+    // CBZ and CBNZ are not `conditional`, as they read no flags.
+    bool taken = pc_ != next || (!info.conditional && op.kind != K::Cbz);
+    if (!taken && info.conditional && m7_address_ + 4 + op.imm == next) [[unlikely]] {
       taken = branch_condition(op.a);
     }
-    m7_pipeline_->branched(info, m7_address_, pc_, target, taken);
-    if (m7_pipeline_->misled()) m7_wrong_way();
+    if (!m7_pipeline_->went(info, m7_address_, pc_, taken)) m7_branched(op, info, taken);
   }
   m7_end_ = t_;
+}
+
+// After a branch that may have gone another way than expected.
+[[gnu::noinline]] void Cpu::m7_branched(const Op& op, const m7::Info& info, bool taken) {
+  using K = OpKind;
+  Addr target = m7::Pipeline::kIndirect;
+  switch (op.kind) {
+    case K::B:
+    case K::BW:
+    case K::BCond:
+    case K::BCondW:
+    case K::Bl:
+    case K::Cbz:
+      target = m7_address_ + 4 + op.imm;
+      break;
+    default:
+      break;
+  }
+  m7_pipeline_->branched(info, m7_address_, pc_, target, taken);
+  if (m7_pipeline_->misled()) m7_wrong_way();
 }
 
 // How many instructions follow one within its 32 bytes.
@@ -2943,7 +2957,7 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
         // An IT after a 16-bit instruction that took a cycle of its own, outside an IT
         // block, takes none, as measured on an nRF52840. MULS is the exception.
         m4_previous_cycles_ = t_ - start;
-        if constexpr (!M33) {
+        if constexpr (!M33 && !M7) {
           m4_previous_end_ = t_;
           m4_previous_kind_ = instruction_it_ == 0 ? op->kind : OpKind::It;
         }
