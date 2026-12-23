@@ -654,7 +654,7 @@ class Branches {
 class Model {
  public:
   // The cycle of the last issue in an unpacked state.
-  static constexpr Cycle kNow = 64;
+  static constexpr Cycle kNow = 256;
 
   struct Bytes {
     Addr addr = 0;
@@ -717,10 +717,18 @@ class Model {
   }
   [[nodiscard]] bool flags_just_set() const { return cycle_ < flags_ + kFlagsEarly; }
   [[nodiscard]] bool beside() const { return slots_ == 1 && first_.memory; }
-  [[nodiscard]] bool open() const { return wrote_ != 0; }
+  // Whether it matters that something goes to the line that was stored to last.
+  [[nodiscard]] bool last_line_counts() const {
+    return open() ||
+           (wrote_ != 0 && writes_[(wrote_ - 1) % writes_.size()].ready + kForwards > cycle_);
+  }
+  [[nodiscard]] bool open() const {
+    return wrote_ != 0 && !writes_[(wrote_ - 1) % writes_.size()].gone;
+  }
 
   // The cycle in which the instruction at `pc` issues.
   Cycle issue(const Info& i, Addr pc, const Access& access, Cycle earliest) {
+    if (wrote_ != 0 || waiting_ != 0) start_writes(std::max(cycle_, kSettled) - kSettled);
     if (redirect_ != kNever) {
       redirected(redirect_, pc);
       redirect_ = kNever;
@@ -851,10 +859,25 @@ class Model {
   static constexpr Cycle kRoom = 2;
   static constexpr std::uint32_t kDepth = 17;
   static constexpr Cycle kTwo = 10;
-  static constexpr Cycle kData = 3;    // From a load's read to the fetch whose place it takes.
-  static constexpr Cycle kAhead = 4;   // How long before it issues an instruction is there.
-  static constexpr Cycle kShared = 5;  // What a load takes longer from AXI SRAM than from DTCM.
-  static constexpr Cycle kTurn = 2;    // From a line's last bytes to a load.
+  static constexpr Cycle kData = 3;   // From a load's read to the fetch whose place it takes.
+  static constexpr Cycle kAhead = 4;  // How long before it issues an instruction is there.
+  // Lines to be written to AXI SRAM wait for the second tick of a timer, which starts with the
+  // first store when none wait. The memory is busy with them `kDrain` later. There is room for
+  // four doublewords, and a store that finds none makes the oldest line go, `kFull` later.
+  static constexpr Cycle kTick = 64;
+  static constexpr Cycle kDrain = 4;
+  static constexpr Cycle kFull = 4;
+  static constexpr Cycle kMerges = 2;     // How long a store has a place of its own.
+  static constexpr Cycle kForwards = 16;  // How long a load can still take what was made to go.
+  static constexpr Cycle kLoad = 2;       // From the issue of a load to its read,
+  static constexpr Cycle kAsk = 8;        // and from the read of a line of code to its arrival.
+  static constexpr Cycle kThere = 20;     // How long after that it no longer matters when.
+  static constexpr Cycle kOverdue = 50;   // Less than how far back the state goes.
+  static constexpr Cycle kLineReads = 5;  // How long a read keeps the memory.
+  static constexpr Cycle kTurned = 8;     // How long after a write a line of code is late.
+  static constexpr Cycle kSettled = 40;   // No read is asked for that long before an issue.
+  static constexpr Cycle kShared = 5;     // What a load takes longer from AXI SRAM than from DTCM.
+  static constexpr Cycle kTurn = 2;       // From a line's last bytes to a load.
   // The next line goes before a load with at most `kSeen` instructions after it in its line, if
   // its first bytes come within `kAsked` cycles.
   static constexpr unsigned kSeen = 0;
@@ -881,8 +904,20 @@ class Model {
     }
     Addr line = 0;
     std::uint32_t mask = 0;
-    Cycle last = 0;  // When the last store to it issued.
+    Cycle ready = 0;  // When it can be written,
+    Cycle last = 0;   // and when the last store to it issued.
     Cycle done = 0;
+    bool due = false;   // It is written before its time, as the room is needed.
+    bool gone = false;  // It is being written, and takes no more stores.
+  };
+  // Such a write, to come: from when on it can be, and for how long it keeps the memory. A
+  // doubleword takes a cycle, or two if only some of it is new, as the memory corrects errors.
+  struct Write {
+    Cycle ready = 0;
+    std::uint8_t cycles = 0;
+    std::uint8_t beats = 0;
+    bool partly = false;  // The last doubleword.
+    bool due = false;     // It goes before its time, as the room is needed.
   };
   struct Half {
     std::array<Stored, 16> stores{};
@@ -930,7 +965,7 @@ class Model {
         last_ = last;
         return;
       }
-      now = known + 3 <= last_ ? last_ + kLine : known + kMissEarly + kLine;
+      now = reads_line(known + 3 <= last_ ? last_ + kLine : known + kMissEarly + kLine);
     }
     refetch(now, pc);
   }
@@ -941,6 +976,7 @@ class Model {
     if (word_ != pc >> 3) {
       available_ = arrival(pc);
       if ((pc >> 5) != held_) {
+        if (in_lines(pc) && ahead_ == kNever) available_ = reads_line(available_);
         held_ = pc >> 5;
         last_ = std::max(ahead_ == kNever ? 0 : last_, available_ + 3 - (pc >> 3 & 3));
         walked_ = 0;
@@ -963,8 +999,8 @@ class Model {
     const Cycle room = parts_[(parts_out_ - 1 - kLeft) % parts_.size()];
     const Cycle at = std::max({std::max(last_, walked_) + kLine, port_, room + kRoom});
     if (at > now + kAsked) return;
-    ahead_ = at;
-    last_ = at + 3;
+    ahead_ = reads_line(at);
+    last_ = ahead_ + 3;
   }
   // How many instructions ago one was the last, as far as left_ goes back.
   [[nodiscard]] std::uint32_t since(std::uint32_t begun) const {
@@ -1120,6 +1156,8 @@ class Model {
           write_shared(access, t);
         } else {
           store(access, t);
+          // Even this needs a place among those that wait for AXI SRAM.
+          if (any_waits(t) && room_left(t) == 0) push_out(t);
         }
       }
       if (!access.write && access.addr < 0x10000) [[unlikely]]
@@ -1219,7 +1257,7 @@ class Model {
       const Written& open = writes_[(wrote_ - 1) % writes_.size()];
       const std::uint64_t bytes = ((std::uint64_t{1} << access.size) - 1) << (access.addr & 31);
       if (access.size <= 8 && open.line == access.addr >> 5 &&
-          (bytes & ~std::uint64_t{open.mask}) == 0)
+          t < open.ready + (open.due ? kForwards : 0) && (bytes & ~std::uint64_t{open.mask}) == 0)
         return std::max(t, open.last + 2);
     }
     // A read of a line of code that has begun goes first.
@@ -1229,6 +1267,9 @@ class Model {
       const Cycle last = std::max(last_, walked_);
       if (free > last - kLine - kTurn) free = std::max(free, last + kTurn);
     }
+    const bool beside =
+        slots_ == 1 && first_.kind == Class::Load && in_lines(first_addr_) && t == cycle_;
+    if (!beside) free = reads(free + kLoad, true) - kLoad;
     Cycle end = free + kShared;
     if (slots_ == 1 && first_.kind == Class::Load && in_lines(first_addr_) && t == cycle_) {
       if ((first_addr_ ^ access.addr) >> 3 == 0) return t;
@@ -1247,7 +1288,7 @@ class Model {
     for (std::size_t back = 1; back <= writes_.size() && back <= wrote_; ++back) {
       const Written& w = writes_[(wrote_ - back) % writes_.size()];
       if (back == 1) {
-        if (w.line == access.addr >> 5) return t;
+        if (!w.gone && w.line == access.addr >> 5) return t;
       } else if (w.done <= t) {
         break;
       }
@@ -1256,21 +1297,152 @@ class Model {
     }
     return t;
   }
-  // Stores to the same 32 bytes are written together, once one to others follows.
+  // Stores to the same 32 bytes are written together, some time after the first of them.
   void write_shared(const Access& access, Cycle t) {
+    if (wrote_ != 0) {
+      const Written& w = writes_[(wrote_ - 1) % writes_.size()];
+      if (w.line == access.addr >> 5 && w.line == (access.addr + access.size - 1) >> 5 &&
+          t >= w.ready && t < written_by(to_write(w)))
+        return;
+    }
     for (Addr at = access.addr; at < access.addr + access.size; ++at) {
-      if (wrote_ == 0 || writes_[(wrote_ - 1) % writes_.size()].line != at >> 5) {
+      const Written* const open = wrote_ == 0 ? nullptr : &writes_[(wrote_ - 1) % writes_.size()];
+      if (open == nullptr || open->line != at >> 5 || open->gone || t >= open->ready) {
         if (wrote_ != 0) {
           Written& w = writes_[(wrote_ - 1) % writes_.size()];
           const Cycle before = wrote_ < 2 ? 0 : writes_[(wrote_ - 2) % writes_.size()].done;
           w.done = std::max(before, t) + 3 + 2 * w.beats();
+          write(w);
         }
-        writes_[wrote_++ % writes_.size()] = {at >> 5, 0, t, kNever};
+        writes_[wrote_++ % writes_.size()] = {at >> 5, 0, second_tick(t), t, kNever};
       }
       Written& w = writes_[(wrote_ - 1) % writes_.size()];
+      if (at == access.addr) {
+        if (room_left(t) == 0) push_out(t);
+        if ((w.mask >> (at & 24) & 0xFF) != 0) {
+          merged_[1] = merged_[0];
+          merged_[0] = t;
+        }
+      }
       w.mask |= 1U << (at & 31);
       w.last = t;
     }
+  }
+  // How many doublewords more can wait. A store that has just issued has a place of its own, even
+  // if it goes to one that is there.
+  [[nodiscard]] unsigned room_left(Cycle t) const {
+    unsigned beats = 0;
+    for (const Cycle at : merged_) beats += at + kMerges >= t ? 1U : 0U;
+    if (open() && !writes_[(wrote_ - 1) % writes_.size()].due) {
+      beats += writes_[(wrote_ - 1) % writes_.size()].beats();
+    }
+    for (std::size_t n = 0; n < waiting_; ++n)
+      beats += waits_[n].due || waits_[n].ready <= t ? 0U : waits_[n].beats;
+    return beats < 4 ? 4 - beats : 0;
+  }
+  // Makes the oldest line go now.
+  void push_out(Cycle t) {
+    for (std::size_t n = 0; n < waiting_; ++n) {
+      if (!waits_[n].due && waits_[n].ready > t) {
+        waits_[n].due = true;
+        waits_[n].ready = t + kFull;
+        return;
+      }
+    }
+    Written& w = writes_[(wrote_ - 1) % writes_.size()];
+    if (w.due) return;
+    w.due = true;
+    w.ready = t + kFull;
+  }
+  // When a line that is first stored to at `t` can be written.
+  Cycle second_tick(Cycle t) {
+    if (!any_waits(t)) tick_ = t;
+    return tick_ + ((t - tick_) / kTick + 2) * kTick + kDrain;
+  }
+  [[nodiscard]] bool any_waits(Cycle t) const {
+    if (open() && writes_[(wrote_ - 1) % writes_.size()].ready > t) return true;
+    for (std::size_t n = 0; n < waiting_; ++n) {
+      if (waits_[n].ready > t) return true;
+    }
+    return false;
+  }
+  // It will be written, and takes no more stores.
+  void write(Written& w) {
+    if (w.gone) return;
+    w.gone = true;
+    if (waiting_ == waits_.size()) start(0);
+    waits_[waiting_++] = to_write(w);
+  }
+  [[nodiscard]] static Write to_write(const Written& w) {
+    Write x{w.ready, 1, static_cast<std::uint8_t>(w.beats()), false, w.due};
+    for (unsigned at = 0; at < 32; at += 8) {
+      const unsigned bytes = w.mask >> at & 0xFF;
+      if (bytes == 0) continue;
+      x.partly = bytes != 0xFF;
+      x.cycles = static_cast<std::uint8_t>(x.cycles + (x.partly ? 2 : 1));
+    }
+    return x;
+  }
+  // When a write is over if nothing is in its way. Until then it takes in what is stored there.
+  [[nodiscard]] static Cycle written_by(const Write& w) {
+    return w.ready + (w.due ? 0 : w.beats - 1) + w.cycles + 2;
+  }
+  // When a write that waits can start: not while the memory is busy.
+  [[nodiscard]] Cycle starts(const Write& w) const {
+    return std::max(w.ready + (w.due ? 0 : w.beats - 1), busy_ + (turned_ ? 2 : 0));
+  }
+  void start(std::size_t n) {
+    const Write w = waits_[n];
+    const Cycle at = starts(w);
+    busy_ = at + w.cycles;
+    turned_ = true;
+    partly_ = w.partly;
+    std::copy(waits_.begin() + static_cast<std::ptrdiff_t>(n) + 1,
+              waits_.begin() + static_cast<std::ptrdiff_t>(waiting_),
+              waits_.begin() + static_cast<std::ptrdiff_t>(n));
+    --waiting_;
+  }
+  // The writes that start by `now`.
+  void start_writes(Cycle now) {
+    if (wrote_ != 0) {
+      Written& open = writes_[(wrote_ - 1) % writes_.size()];
+      if (!open.gone && to_write(open).ready <= now) write(open);
+    }
+    while (waiting_ != 0) {
+      // The fullest first of those that are due together. Long ago is all the same.
+      const auto due = [&](const Write& w) { return std::max(w.ready + kOverdue, cycle_); };
+      std::size_t next = 0;
+      for (std::size_t n = 1; n < waiting_; ++n) {
+        const Cycle a = due(waits_[n]), b = due(waits_[next]);
+        if (a < b || (a == b && waits_[n].beats > waits_[next].beats)) next = n;
+      }
+      if (starts(waits_[next]) > now) return;
+      start(next);
+    }
+  }
+  // When a read of AXI SRAM at `at` really is: it waits for a write that has started. The first
+  // line of code after one is a cycle late even then.
+  [[nodiscard]] Cycle reads(Cycle at, bool load = false) {
+    if (wrote_ == 0 && waiting_ == 0 && !turned_) return at;
+    start_writes(at);
+    if (turned_) {
+      if (load ? at < busy_ : at + 1 < busy_) {
+        at = busy_;
+      } else if (load) {
+        at += partly_ && at == busy_ ? 1 : 0;
+      } else if (at < busy_ + kTurned) {
+        at += partly_ && at + 1 == busy_ ? 2 : 1;
+      }
+      turned_ = false;
+    }
+    busy_ = at + kLineReads;
+    return at;
+  }
+  // The same for a line of code, which was asked for well before it is there.
+  [[nodiscard]] Cycle reads_line(Cycle at) {
+    // Nothing waits for one that has been there for long, and when that was is not kept exactly.
+    if (at < kAsk || at + kThere < cycle_) return at;
+    return reads(at - kAsk) + kAsk;
   }
   // When everything has been.
   [[nodiscard]] Cycle written(Cycle t) {
@@ -1278,6 +1450,8 @@ class Model {
     const Cycle before = wrote_ < 2 ? 0 : writes_[(wrote_ - 2) % writes_.size()].done;
     const Cycle done = std::max(before, t) + 4 + 3 * w.beats();
     wrote_ = 0;
+    waiting_ = 0;
+    turned_ = false;
     return done;
   }
 
@@ -1456,9 +1630,32 @@ class Model {
       }
       s.raw(mask);
       if constexpr (S::kReads) w.mask = mask;
+      if (back == 1) {
+        small(w.gone);
+        s.time(w.ready, 60);
+        small(w.due);
+      }
       s.time(w.last, back == 1 ? 2 : 0);
       s.time(w.done, 0);
     }
+    // Only where in its period the timer is, if it runs.
+    if constexpr (!S::kReads) {
+      if (!any_waits(cycle_)) tick_ = cycle_;
+      if (tick_ < cycle_) tick_ += (cycle_ - tick_) / kTick * kTick;
+    }
+    s.time(tick_, kTick);
+    for (Cycle& at : merged_) s.time(at, kMerges + 1);
+    small(waiting_);
+    for (std::size_t n = 0; n < waiting_; ++n) {
+      s.time(waits_[n].ready, 60);
+      small(waits_[n].cycles);
+      small(waits_[n].beats);
+      small(waits_[n].partly);
+      small(waits_[n].due);
+    }
+    s.time(busy_, 60);
+    small(turned_);
+    small(partly_);
   }
 
   Cycle cycle_ = 0;  // Of the last issue.
@@ -1474,6 +1671,13 @@ class Model {
   Cycle issued_ = 0;  // The instruction before.
   std::array<Written, 8> writes_{};
   std::size_t wrote_ = 0;
+  std::array<Write, 8> waits_{};
+  std::size_t waiting_ = 0;
+  std::array<Cycle, 2> merged_{};  // The last stores to a doubleword that was there already.
+  Cycle tick_ = 0;                 // One of the timer's.
+  Cycle busy_ = 0;                 // Until when AXI SRAM is.
+  bool turned_ = false;            // It was written to since it was read,
+  bool partly_ = false;            // and the last doubleword only in part.
   Cycle ahead_ = kNever;  // When the next line's first bytes are there, if it was asked for.
   Cycle port_ = 0;        // When the data side of AXI SRAM is free.
   Cycle drain_ = 0;
@@ -1624,7 +1828,7 @@ class Pipeline {
           flags(m.flags_just_set()),
           misled(m.misled()),
           beside(m.beside()),
-          open(m.open()) {}
+          open(m.last_line_counts()) {}
 
     Addr wrong = 0;
     std::uint16_t loaded = 0;  // Registers with something loaded.

@@ -197,3 +197,20 @@ CPU sleeps.
 
 **Exit:** the same pair of images gives the same results on both cores of the chip and of Fluffy,
 including a wake of each by the other and a shared counter kept with atomic instructions.
+
+## M18: Cortex-M7 caches
+
+After M14. Firmware for these parts often turns on the instruction and data caches, and the M7's timing is
+measured with both off. What a miss costs builds on M14's model of AXI SRAM.
+
+- Find out what Fluffy does today when firmware reads the cache size registers, maintains the caches
+  and turns them on. Then model those registers and operations.
+- Measure hits, misses, replacement, write-back, write-through and the MPU's memory attributes on
+  the STM32H723, from RAM and without writing its flash.
+- Decide how flash wait states can be measured, as the board only runs what its flash already holds.
+- Consider reproducing or reporting stale data, where firmware does not maintain the data cache
+  around another bus master. That needs a board model with DMA.
+
+**Exit:** the timing probes and the mixed benchmark, with their code and data in AXI SRAM and both
+caches on, take the board's cycles within a tolerance set once the board has been measured. Firmware
+that leaves the caches off keeps its cycles and its speed.

@@ -266,7 +266,7 @@ TEST(M7Pipeline, RemembersExactly) {
   std::mt19937 random(1);
   const auto below = [&](std::uint32_t n) { return static_cast<std::uint32_t>(random() % n); };
   constexpr std::array<Addr, 5> kPlaces{0x4000, 0x2000'1000, 0x2400'9000, 0xE000'E100, 0x2000'1100};
-  for (unsigned round = 0; round < 100; ++round) {
+  for (unsigned round = 0; round < 600; ++round) {
     m7::Pipeline remembers;
     m7::Pipeline works_out(false);
     const Addr base = round % 2 == 0 ? 0x1000 : 0x2400'8000;
@@ -364,6 +364,32 @@ TEST_F(M7Cycles, AxiLinesOfBothSizes) {
   EXPECT_EQ(cycles(30, 16), 33U);
 }
 
+// What is stored to AXI SRAM is written there later, and code that is read meanwhile waits. When
+// that is depends on a timer and on how much waits. All as measured on an STM32H723.
+TEST_F(M7Cycles, AxiStoresAreWrittenLater) {
+  const Code wide{0xF3AF, 0x8000};  // NOP.W
+  // Stores R2 to words of the line at R6, `every` instructions from one to the next.
+  const auto cycles = [&](std::initializer_list<unsigned> words, unsigned every, unsigned then) {
+    Code body;
+    for (const unsigned word : words) {
+      body = join(body, {0xF8C6, static_cast<std::uint16_t>(0x2000 | (word * 4))});
+      body = repeat(wide, every - 1, body);
+    }
+    return measure(kAxi, repeat(wide, then, body));
+  };
+  EXPECT_EQ(cycles({0}, 5, 135), 137U);
+  EXPECT_EQ(cycles({0, 1, 2, 3}, 5, 120), 137U);
+  EXPECT_EQ(cycles({0, 1, 2, 3, 4, 5}, 5, 110), 137U);
+  // Half a doubleword costs more.
+  EXPECT_EQ(cycles({0, 1, 2, 3, 4, 5, 6}, 5, 105), 142U);
+  // Close together they need more room, and the line goes at once.
+  EXPECT_EQ(cycles({0, 1, 2, 3, 4, 5, 6}, 3, 119), 140U);
+  // Two lines, on the same tick of the timer and on different ones.
+  EXPECT_EQ(cycles({0, 8}, 60, 40), 162U);
+  EXPECT_EQ(cycles({0, 8}, 70, 20), 161U);
+  EXPECT_EQ(cycles({0, 8}, 70, 80), 220U);
+}
+
 // When a loop ends, the line it is in is still there. A branch from it to another line does not
 // wait for the rest of it. All as measured on an STM32H723.
 TEST_F(M7Cycles, AxiLoopEnds) {
@@ -438,8 +464,7 @@ TEST(Firmware, Stm32h723Itcm) {
 }
 
 TEST(Firmware, Stm32h723Batch) {
-  replay_m7("batch",
-            {{"addw16", 16}, {"nop32", 17}, {"svc_off4", 48}, {"svc4", 189}, {"svc8", 377}});
+  replay_m7("batch", {{"nop16", 8}, {"nop32", 18}, {"svc_off4", 48}, {"svc4", 189}, {"svc8", 377}});
 }
 
 TEST(Firmware, Stm32h723Split) {

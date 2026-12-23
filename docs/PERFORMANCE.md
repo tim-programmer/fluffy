@@ -189,6 +189,13 @@ This takes 8.2% less time than M13, which meets M14's criterion. Code that
 hardly repeats gains nothing: the random programs of `compare_m7_*` take
 about 5% longer than with 2e18afa.
 
+On 2026-12-24 the model got rules for when stores reach AXI SRAM, which the
+mixed benchmark does not use. It runs 0.1% more host instructions, but the
+default GCC build took 5.1% and 7.6% more time in two comparisons. That is where
+the code ends up: with `-falign-functions=64` the new version takes 2.6% less
+time than the old one, and with `-falign-loops=32` as well 2.0% less. Medians of
+three alternating runs, five for the 7.6%.
+
 The separately instrumented mixed image reports the following accumulated
 phase timings. The board column is the median of five captures. The
 instrumentation alters both code layout and instruction count, so this

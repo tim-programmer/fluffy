@@ -579,9 +579,14 @@ issued:
   the line is still there: a branch to another line waits only for the
   doubleword that the branch ends in, not for the rest of the line.
 - A load from AXI SRAM takes 5 cycles more than one from DTCM and blocks
-  what follows. The model's store buffer keeps the last stores until others
-  push them out, and a load of the same bytes takes them from there. The
-  chip writes them after about 130 cycles, see below.
+  what follows. A load of bytes that were just stored takes them from the
+  store buffer.
+- Stores to AXI SRAM wait, those to one line together. A timer that starts
+  with the first of them ticks every 64 cycles, and a line is written on
+  the second tick after its first store. Four doublewords can wait. A store
+  that finds no room, even one to DTCM, makes the oldest line go at once,
+  and for two cycles each store takes a place of its own. The memory is busy
+  for a cycle for each doubleword, or two if only part of it was stored.
 - `MRS`, `MSR`, `CPS`, `DSB` and `DMB` wait for what is before them and
   take 4 cycles by themselves.
 
@@ -608,21 +613,32 @@ Probes that match the board in all five sweeps, of 48:
 | Context, integer | 48, 48 | |
 | Pipeline, flow | | 46, 46 |
 
-Most that differ do so by 1 cycle. The largest differences are 5 cycles in
-`addw16` and 4 in `entry_off6`, both where data and code share AXI SRAM.
+Most that differ do so by 1 cycle. The largest difference is 4 cycles in
+`entry_off6`, where data and code share AXI SRAM.
 M14 asks for all of M13's to match, so they are open. The CTest replays
 hold each to its known value and fail on any other difference. Also not
 modelled: a return with `LDR PC`, wrong by up to 7 cycles, how fast the
 store buffer empties into AXI SRAM when it is full, which is approximate,
 and the time of loads from memories other than TCM and AXI SRAM.
 
-`addw16` and `nop32` differ because of the store of the result before them.
-The chip writes such a store about 130 cycles later, or within a few cycles
-once stores have reached three or four doublewords of a line, and code that
-is read from AXI SRAM meanwhile waits for it. A doubleword that is stored only
-in part costs more: AXI SRAM has error correction for each 64 bits, so it is
-read, changed and written, and the last incomplete one is held until the next
-write (ST's AN5342). With the results in DTCM both match. Loops that run
+`nop16` and `nop32` differ, by 1 and 2 cycles, because of the results stored
+before them. Code that is read from AXI SRAM while such a store is written
+waits for it, and how the two meet is not exact yet. With the results in DTCM
+both match. A doubleword that is stored only in part costs more: AXI SRAM has
+error correction for each 64 bits, so it is read, changed and written (ST's
+AN5342). When the stores themselves were timed, with code in ITCM and up to two
+lines waiting, the model wrote nearly every line in the board's cycle. One case
+with three lines differed, and one with a store within a few cycles of a line
+that had just gone. A store to an older line that still waits starts a new one
+in the model, and joins it on the chip.
+
+300 random mixes with stores to AXI SRAM, measured after the rules were chosen,
+ran once more with the stores in DTCM. What AXI SRAM adds is 828 cycles on the
+board in all. The model is off by 252 of them, and 171 mixes are exact. Before
+it had these rules it added nothing. The mixes themselves are less exact, off by
+616 cycles even with DTCM.
+
+Loops that run
 twice can be up to 10 cycles off, loops that lie across two doublewords up to
 2, and the first pass through code after the branch target cache is cleared
 up to 28.
