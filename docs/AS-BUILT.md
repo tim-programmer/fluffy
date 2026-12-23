@@ -573,8 +573,9 @@ issued:
   that clash follow each other.
 - AXI SRAM gives code in lines of 32 bytes, a doubleword a cycle, with 5
   cycles between one line's last and the next one's first. The next line
-  is asked for when there is room for it, so a stream of 16-bit
-  instructions gets one in 8 or 9 cycles. When a loop within a line ends,
+  is asked for when there is room for it, which goes by the bytes and by
+  the instructions that wait, so a stream of 16-bit instructions gets one
+  in 8 or 9 cycles. When a loop within a line ends,
   the line is still there: a branch to another line waits only for the
   doubleword that the branch ends in, not for the rest of the line.
 - A load from AXI SRAM takes 5 cycles more than one from DTCM and blocks
@@ -625,6 +626,11 @@ write (ST's AN5342). With the results in DTCM both match. Loops that run
 twice can be up to 10 cycles off, loops that lie across two doublewords up to
 2, and the first pass through code after the branch target cache is cleared
 up to 28.
+
+When the next line is asked for is a rule that fits, not one that is known.
+Of 300 random mixes of 12 instructions, measured after the rule was chosen,
+196 take exactly the board's cycles. The rule before it got 102. Most of the
+others are off by a cycle or two, and the worst by 9.
 
 None of the errata that apply to this core (r1p2) explains a difference in
 time: not ST's ES0491 rev 9, nor Arm's SDEN-1068427 version 8. One is not

@@ -726,7 +726,7 @@ class Model {
       redirect_ = kNever;
     }
     Cycle available = supply(pc);
-    if (i.wide && (pc & 7) == 6) available = supply(pc + 2);
+    if (i.wide && (pc & 7) == 6) available = supply(pc + 2, true);
     if (slots_ == 1 && i.kind == Class::Shifted && first_.kind == Class::Shift && first_early_) {
       // A shift in the first slot gives up its early result to the shifted operand after it.
       first_early_ = false;
@@ -777,7 +777,7 @@ class Model {
     }
     record(i, access, t, latest <= t);
     if (alone) slots_ = 2;
-    leave(t + (i.kind == Class::Load && access.is_private() ? 1 : 0));
+    leave(t, i.wide);
     issued_ = t;
     return t;
   }
@@ -842,9 +842,12 @@ class Model {
   static constexpr std::uint32_t kDecoded = 7;
   static constexpr std::uint32_t kBuffer = 3;
   static constexpr Cycle kSame = 5;
-  // A new line has two such limits: from the issue of the instruction `kLeft` before the last
-  // one, and of the one `kDepth` back. Fitted to streams of many kinds.
-  static constexpr std::uint32_t kLeft = 2;
+  // A new line comes `kRoom` cycles after all but the last `kLeft` halfwords before it, a
+  // doubleword, have issued, and `kTwo` cycles after the instruction `kDepth` back, and after
+  // everything before the line that precedes it. There is room for two lines, so the last of
+  // these is only for lines that follow each other without a branch. Fitted to streams of many
+  // kinds.
+  static constexpr std::uint32_t kLeft = 4;
   static constexpr Cycle kRoom = 2;
   static constexpr std::uint32_t kDepth = 17;
   static constexpr Cycle kTwo = 10;
@@ -901,6 +904,8 @@ class Model {
     held_ = pc >> 5;
     ahead_ = kNever;
     left_.fill(0);
+    parts_.fill(0);
+    entered_ = 0;
   }
   // After a branch that went another way than expected. A read of a line cannot be stopped, and
   // the next line's may have started too.
@@ -932,7 +937,7 @@ class Model {
 
   // ITCM is read eight aligned bytes at a time, one read a cycle, when the queue has room. A
   // load from ITCM takes the place of a fetch.
-  Cycle supply(Addr pc) {
+  Cycle supply(Addr pc, bool across = false) {
     if (word_ != pc >> 3) {
       available_ = arrival(pc);
       if ((pc >> 5) != held_) {
@@ -940,6 +945,10 @@ class Model {
         last_ = std::max(ahead_ == kNever ? 0 : last_, available_ + 3 - (pc >> 3 & 3));
         walked_ = 0;
         kept_ = false;
+        // A branch taken to it left nothing before it. A whole 32-bit instruction makes room a
+        // cycle sooner than one that this line has the second half of.
+        entered_ = word_ == kNowhere ? 0 : left_[(count_ - 1) % left_.size()];
+        if (wide_ && !across && entered_ != 0) --entered_;
         ahead_ = kNever;
       }
       word_ = pc >> 3;
@@ -951,7 +960,7 @@ class Model {
   // instructions of this one follow the current one.
   void read_ahead(Cycle now, unsigned rest) {
     if (rest > kSeen || ahead_ != kNever) return;
-    const Cycle room = rest == kLeft ? now : left_[(count_ + rest - kLeft) % left_.size()];
+    const Cycle room = parts_[(parts_out_ - 1 - kLeft) % parts_.size()];
     const Cycle at = std::max({std::max(last_, walked_) + kLine, port_, room + kRoom});
     if (at > now + kAsked) return;
     ahead_ = at;
@@ -975,8 +984,9 @@ class Model {
       // it does not wait for that.
       const Cycle walked = pc >> 5 == held_ + 1 ? walked_ : kept_ ? available_ : 0;
       return std::max({std::max(last_, walked) + kLine, port_,
-                       left_[(count_ - 1 - kLeft) % left_.size()] + kRoom,
-                       left_[(count_ - kDepth) % left_.size()] + kTwo});
+                       parts_[(parts_out_ - 1 - kLeft) % parts_.size()] + kRoom,
+                       left_[(count_ - kDepth) % left_.size()] + kTwo,
+                       word_ == kNowhere ? 0 : entered_ + kTwo});
     }
     Cycle read = std::max(available_ + 1, left_[(count_ - kQueue) % left_.size()] + kFetch);
     if (read <= data_until_ + kData) [[unlikely]] {
@@ -987,7 +997,11 @@ class Model {
     return read;
   }
   // An instruction leaves the queue.
-  void leave(Cycle t) { left_[count_++ % left_.size()] = t; }
+  void leave(Cycle t, bool wide) {
+    wide_ = wide;
+    left_[count_++ % left_.size()] = t;
+    for (unsigned n = wide ? 2 : 1; n != 0; --n) parts_[parts_out_++ % parts_.size()] = t;
+  }
   void read_itcm(const Access& access, Cycle t) {
     data_until_ = std::max(data_until_, t);
     for (Cycle n = access.cycles(); n != 0; --n) {
@@ -1356,9 +1370,16 @@ class Model {
       count_ = 32;
       entry_ = 3;
       left_.fill(kNow - kLong);
+      parts_.fill(kNow - kLong);
+      parts_out_ = 8;
     }
     for (std::uint32_t n = 1; n <= queue; ++n) {
       s.time(left_[(count_ - n) % left_.size()], s.fetched);
+    }
+    if (lines) {
+      for (std::uint32_t n = 1; n <= kLeft + 1; ++n) {
+        s.time(parts_[(parts_out_ - n) % parts_.size()], s.fetched);
+      }
     }
     for (std::uint32_t n = 0; n < 2; ++n) {
       std::uint32_t& begun = begun_[(entry_ - n) % begun_.size()];
@@ -1372,6 +1393,8 @@ class Model {
     if constexpr (S::kReads) run_ = run;
     s.time(last_taken_, 2);
     s.time(walked_, kLong);
+    s.time(entered_, s.fetched);
+    small(wide_);
     small(kept_);
     s.time(last_, kLong);  // Up to two lines are read before a branch is known to go elsewhere.
     s.time(port_, s.fetched);
@@ -1461,13 +1484,17 @@ class Model {
   Addr word_ = kNowhere;
   Cycle available_ = 0;
   Cycle redirect_ = kNever;
-  Addr wrong_ = 0;                        // Where it seemed to go before.
-  std::array<Cycle, 32> left_{};          // When each instruction left the queue.
+  Addr wrong_ = 0;                // Where it seemed to go before.
+  std::array<Cycle, 32> left_{};  // When each instruction left the queue,
+  bool wide_ = false;             // Whether the last one was of 32 bits.
+  std::array<Cycle, 8> parts_{};  // and each halfword.
+  std::uint32_t parts_out_ = 0;
   std::uint32_t count_ = 0;               // Instructions.
   std::array<std::uint32_t, 4> begun_{};  // Which instruction was the first of each doubleword.
   std::uint32_t entry_ = 0;
   Cycle last_taken_ = 0;
   Cycle last_ = 0;      // When the line's last bytes are there.
+  Cycle entered_ = 0;   // When the last instruction before the line issued.
   Cycle walked_ = 0;    // When they are taken, of a line that was there already,
   bool kept_ = false;   // as this one was.
   bool loops_ = false;  // Whether the branch was expected to be taken.

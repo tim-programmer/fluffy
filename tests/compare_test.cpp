@@ -344,6 +344,26 @@ TEST_F(M7Cycles, InSlices) {
   }
 }
 
+// The next line of AXI SRAM is read once the queue has room for it, which goes by the bytes and
+// by the instructions in it. All as measured on an STM32H723.
+TEST_F(M7Cycles, AxiLinesOfBothSizes) {
+  const Code wide{0xF3AF, 0x8000};  // NOP.W
+  const auto cycles = [&](unsigned narrow, unsigned wides) {
+    return measure(kAxi, repeat(wide, wides, repeat(kNop, narrow)));
+  };
+  EXPECT_EQ(cycles(16, 4), 11U);
+  EXPECT_EQ(cycles(14, 8), 17U);
+  EXPECT_EQ(cycles(14, 12), 19U);
+  EXPECT_EQ(cycles(16, 8), 17U);
+  EXPECT_EQ(cycles(16, 12), 19U);
+  EXPECT_EQ(cycles(16, 16), 25U);
+  EXPECT_EQ(cycles(20, 8), 18U);
+  EXPECT_EQ(cycles(20, 16), 26U);
+  EXPECT_EQ(cycles(24, 4), 17U);
+  EXPECT_EQ(cycles(24, 12), 25U);
+  EXPECT_EQ(cycles(30, 16), 33U);
+}
+
 // When a loop ends, the line it is in is still there. A branch from it to another line does not
 // wait for the rest of it. All as measured on an STM32H723.
 TEST_F(M7Cycles, AxiLoopEnds) {
