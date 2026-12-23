@@ -344,6 +344,31 @@ TEST_F(M7Cycles, InSlices) {
   }
 }
 
+// When a loop ends, the line it is in is still there. A branch from it to another line does not
+// wait for the rest of it. All as measured on an STM32H723.
+TEST_F(M7Cycles, AxiLoopEnds) {
+  // One more pass of a loop around a loop of `count` passes, `pad` halfwords into its line.
+  const auto pass = [](std::uint16_t count, unsigned pad) {
+    const auto body = [&](std::uint16_t passes) {
+      Code code = repeat(kNop, 13, {static_cast<std::uint16_t>(0x2300 | passes)});  // MOVS R3
+      code.push_back(static_cast<std::uint16_t>(0x2500 | count));                   // MOVS R5
+      code = repeat(kNop, pad, code);
+      code = join(code, {0x3D01, 0xD1FD});  // SUBS R5, #1; BNE to it
+      code = join(code, {0xF000, static_cast<std::uint16_t>(0xB800 | (43 - pad))});  // B.W
+      code = repeat(kNop, 43 - pad, code);
+      return join(code, {0x3B01, 0xD1CD});  // SUBS R3, #1; BNE to the MOVS R5
+    };
+    return measure(kAxi, body(6)) - measure(kAxi, body(5));
+  };
+  const std::pair<unsigned, std::uint32_t> known[] = {{0, 32}, {1, 31}, {2, 42}, {3, 32},
+                                                      {4, 34}, {5, 33}, {8, 36}, {11, 36}};
+  for (const auto& [pad, cycles] : known) {
+    EXPECT_EQ(pass(12, pad), cycles) << pad;
+    // A pass is one cycle, or two where the loop is in two doublewords.
+    EXPECT_EQ(pass(40, pad), cycles + (pad == 2 ? 56U : 28U)) << pad;
+  }
+}
+
 // AXI SRAM gives code 32 bytes at a time: a line in every 8 cycles, or 9 in some.
 TEST_F(M7Cycles, AxiCode) {
   EXPECT_EQ(measure(kItcm, repeat(kNop, 48)), 24U);

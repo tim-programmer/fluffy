@@ -896,6 +896,8 @@ class Model {
     word_ = pc >> 3;
     available_ = now;
     last_ = std::max(last, now + 3 - (pc >> 3 & 3));
+    walked_ = 0;
+    kept_ = false;
     held_ = pc >> 5;
     ahead_ = kNever;
     left_.fill(0);
@@ -915,7 +917,12 @@ class Model {
         next = (held_ + 1) << 5;
       }
       if ((pc >> 5) == held_) {
+        // What is there already is not read again.
+        const Cycle last = last_;
         refetch(std::max(now, last_ + (pc >> 3 & 3) - 3), pc, last_);
+        walked_ = last_;
+        kept_ = true;
+        last_ = last;
         return;
       }
       now = known + 3 <= last_ ? last_ + kLine : known + kMissEarly + kLine;
@@ -931,6 +938,8 @@ class Model {
       if ((pc >> 5) != held_) {
         held_ = pc >> 5;
         last_ = std::max(ahead_ == kNever ? 0 : last_, available_ + 3 - (pc >> 3 & 3));
+        walked_ = 0;
+        kept_ = false;
         ahead_ = kNever;
       }
       word_ = pc >> 3;
@@ -943,7 +952,7 @@ class Model {
   void read_ahead(Cycle now, unsigned rest) {
     if (rest > kSeen || ahead_ != kNever) return;
     const Cycle room = rest == kLeft ? now : left_[(count_ + rest - kLeft) % left_.size()];
-    const Cycle at = std::max({last_ + kLine, port_, room + kRoom});
+    const Cycle at = std::max({std::max(last_, walked_) + kLine, port_, room + kRoom});
     if (at > now + kAsked) return;
     ahead_ = at;
     last_ = at + 3;
@@ -962,7 +971,11 @@ class Model {
       const Cycle room = left_[(count_ - 1 - kDecoded - since(begun)) % left_.size()];
       if ((pc >> 5) == held_) return std::max(available_ + 1, room + kSame);
       if (ahead_ != kNever && pc >> 5 == held_ + 1 && (pc & 31) < 8) return ahead_;
-      return std::max({last_ + kLine, port_, left_[(count_ - 1 - kLeft) % left_.size()] + kRoom,
+      // A line that was there already is gone through before the next is read, but a branch from
+      // it does not wait for that.
+      const Cycle walked = pc >> 5 == held_ + 1 ? walked_ : kept_ ? available_ : 0;
+      return std::max({std::max(last_, walked) + kLine, port_,
+                       left_[(count_ - 1 - kLeft) % left_.size()] + kRoom,
                        left_[(count_ - kDepth) % left_.size()] + kTwo});
     }
     Cycle read = std::max(available_ + 1, left_[(count_ - kQueue) % left_.size()] + kFetch);
@@ -1199,7 +1212,8 @@ class Model {
     Cycle free = std::max(t, port_ == 0 ? 0 : port_ + 1);
     if (in_lines(held_ << 5) && held_ == word_ >> 2) {
       read_ahead(free, access.rest);
-      if (free > last_ - kLine - kTurn) free = std::max(free, last_ + kTurn);
+      const Cycle last = std::max(last_, walked_);
+      if (free > last - kLine - kTurn) free = std::max(free, last + kTurn);
     }
     Cycle end = free + kShared;
     if (slots_ == 1 && first_.kind == Class::Load && in_lines(first_addr_) && t == cycle_) {
@@ -1357,6 +1371,8 @@ class Model {
     small(run);
     if constexpr (S::kReads) run_ = run;
     s.time(last_taken_, 2);
+    s.time(walked_, kLong);
+    small(kept_);
     s.time(last_, kLong);  // Up to two lines are read before a branch is known to go elsewhere.
     s.time(port_, s.fetched);
     s.time(ahead_, s.fetched);
@@ -1452,6 +1468,8 @@ class Model {
   std::uint32_t entry_ = 0;
   Cycle last_taken_ = 0;
   Cycle last_ = 0;      // When the line's last bytes are there.
+  Cycle walked_ = 0;    // When they are taken, of a line that was there already,
+  bool kept_ = false;   // as this one was.
   bool loops_ = false;  // Whether the branch was expected to be taken.
   Addr held_ = 0;       // The line, by its number.
   unsigned run_ = 0;

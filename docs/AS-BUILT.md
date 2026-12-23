@@ -574,10 +574,13 @@ issued:
 - AXI SRAM gives code in lines of 32 bytes, a doubleword a cycle, with 5
   cycles between one line's last and the next one's first. The next line
   is asked for when there is room for it, so a stream of 16-bit
-  instructions gets one in 8 or 9 cycles.
+  instructions gets one in 8 or 9 cycles. When a loop within a line ends,
+  the line is still there: a branch to another line waits only for the
+  doubleword that the branch ends in, not for the rest of the line.
 - A load from AXI SRAM takes 5 cycles more than one from DTCM and blocks
-  what follows. The store buffer keeps the last stores until others push
-  them out, and a load of the same bytes takes them from there.
+  what follows. The model's store buffer keeps the last stores until others
+  push them out, and a load of the same bytes takes them from there. The
+  chip writes them after about 130 cycles, see below.
 - `MRS`, `MSR`, `CPS`, `DSB` and `DMB` wait for what is before them and
   take 4 cycles by themselves.
 
@@ -611,6 +614,22 @@ hold each to its known value and fail on any other difference. Also not
 modelled: a return with `LDR PC`, wrong by up to 7 cycles, how fast the
 store buffer empties into AXI SRAM when it is full, which is approximate,
 and the time of loads from memories other than TCM and AXI SRAM.
+
+`addw16` and `nop32` differ because of the store of the result before them.
+The chip writes such a store about 130 cycles later, or within a few cycles
+once stores have reached three or four doublewords of a line, and code that
+is read from AXI SRAM meanwhile waits for it. A doubleword that is stored only
+in part costs more: AXI SRAM has error correction for each 64 bits, so it is
+read, changed and written, and the last incomplete one is held until the next
+write (ST's AN5342). With the results in DTCM both match. Loops that run
+twice can be up to 10 cycles off, loops that lie across two doublewords up to
+2, and the first pass through code after the branch target cache is cleared
+up to 28.
+
+None of the errata that apply to this core (r1p2) explains a difference in
+time: not ST's ES0491 rev 9, nor Arm's SDEN-1068427 version 8. One is not
+modelled, 1315869: a load just after a `STREX` can return an older store to
+the same address, one that came between the `LDREX` and the `STREX`.
 
 The model is too slow to run for each instruction. `m7::Pipeline` packs its
 state, relative to the current cycle and without what no longer matters, and
