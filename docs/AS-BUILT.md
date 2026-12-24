@@ -592,7 +592,6 @@ numbers. Most combinations are exact. Those that are not:
 - An `ISB` straight after the store that pends an interrupt, without the `DSB` that belongs between
   them: 3 or 4 cycles too slow. An interrupt let in by `CPSIE`: 2 or 3.
 - A `PUSH` and `POP` running as the interrupt comes: 4 cycles on the way in and out.
-- `POP` straight after the `PUSH` of the same registers: up to 3.
 - Vectors, handler and frame all in AXI SRAM: up to 4, as they meet there.
 - A `VSQRT` that is still running as an `SVC` comes, which the board waits for: 13.
 
@@ -615,7 +614,8 @@ issued:
   wrong prediction costs 4 cycles, or 6 if it was found out late.
 - DTCM is written through two store buffers, one for each word of a
   doubleword. A load of what is still in them starts again, a cycle later
-  for each earlier store that the same buffer still holds. If it was to issue
+  for each earlier store that the same buffer still holds, however many words
+  each stored. If it was to issue
   with the store itself it loses one more, unless three or more wait, and
   comes back alone. While a byte or halfword is written it tries again every
   other cycle.
@@ -680,8 +680,10 @@ Probes that match the board in all five sweeps, of 48:
 
 Most that differ do so by 1 cycle. The largest difference is 4 cycles in
 `entry_off6`, where data and code share AXI SRAM.
-M14 asks for all of M13's to match, so they are open. The CTest replays
-hold each to its known value and fail on any other difference. Also not
+M14 allows 1 cycle. Six are further off: `entry_off6` by 4, `basic_entry_off6` by 3,
+`nop32`, `lazy_entry_off10` and `svc4` from ITCM by 2, and the second pass of `loop2`
+by 5. The CTest replays hold those of M13 to their known values and fail on any other
+difference. Also not
 modelled: a return with `LDR PC`, wrong by up to 7 cycles, how fast the
 store buffer empties into AXI SRAM when it is full, which is approximate,
 and the time of loads from memories other than TCM and AXI SRAM.

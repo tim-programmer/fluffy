@@ -1395,7 +1395,9 @@ class Model {
         const Stored& s = half.last(back);
         std::size_t first = live;
         while (half.last(first).done <= t) --first;
-        const std::size_t count = first - back + 1;
+        // The words of one store count once.
+        std::size_t count = 1;
+        for (std::size_t n2 = back + 1; n2 <= first; ++n2) count += half.last(n2).nth != s.nth;
         Cycle ready = s.readable + count - 1;
         // The load was on its way with the store, and has to start again.
         if (s.at == t) {

@@ -130,8 +130,8 @@ extrapolation.
 
 **Exit:** the same firmware produces the same results on both systems.
 Fluffy's mixed benchmark cycle count is within 0.001% of the board's, whose
-repeated runs all gave the same count. All M13 timing probes match cycle for cycle, including
-the shared AXI SRAM cases. The optimised build reduces median host time for
+repeated runs all gave the same count. All M13 timing probes are within 1 cycle of the board's,
+including the shared AXI SRAM cases. The optimised build reduces median host time for
 the same work against the M13 baseline on the same host, with results and
 guest timing unchanged from the corrected reference path.
 

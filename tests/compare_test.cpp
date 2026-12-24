@@ -659,6 +659,7 @@ TEST(Firmware, Stm32h723Flow) {
   for (unsigned count = 1; count <= 8; ++count) {
     verified.insert("load" + std::to_string(count));
     verified.insert("store" + std::to_string(count));
+    verified.insert("stack" + std::to_string(count));
   }
   replay_m7("flow", {}, verified);
 }
