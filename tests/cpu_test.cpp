@@ -16,6 +16,7 @@
 #include "core/nvic.hpp"
 #include "core/systick.hpp"
 #include "host/semihosting.hpp"
+#include "system/callback_device.hpp"
 #include "system/system.hpp"
 
 namespace fluffy {
@@ -458,6 +459,59 @@ TEST(Cpu, InterruptIsTakenBeforeLeavingSleep) {
   };
   for (const auto path : {Cpu::Direct::None, Cpu::Direct::Code, Cpu::Direct::CodeAndData}) {
     EXPECT_EQ(interrupt_at(200, code, path).second, 0U);
+  }
+}
+
+// A core that gives up restoring registers for an interrupt goes on from where it is, even if
+// the interrupt was ready long before the word that it was loading arrived.
+TEST(Cpu, InterruptDuringASlowExceptionReturnDoesNotTurnTimeBack) {
+  constexpr Addr kVectors = 0x4000'0000, kStack = 0x2010'0000;
+  constexpr std::uint32_t kWaits = 12;
+  const std::array<std::uint16_t, 10> code{
+      0x2003, 0x4901, 0x6008, 0xE7FE,  // movs r0, #3; ldr r1, ISER; str r0, [r1]; b .
+      0xE100, 0xE000, 0x4770, 0xBF00,  // The handler: bx lr
+  };
+  for (Cycle after = 1; after < 400; ++after) {
+    SCOPED_TRACE(after);
+    Cpu cpu({.type = CoreType::CortexM0Plus, .vector_table = kVectors});
+    System system;
+    const PortId port = system.add_master(cpu);
+    system.map(port, kRam, 0x1000, system.add_device<Memory>(0x1000));
+    std::array<std::uint32_t, 0x400> stack{};
+    Cycle stacked = 0;  // When the last access to the stack ends.
+    system.map(port, kStack, sizeof stack,
+               system.add_device<CallbackDevice>(
+                   [&](std::uint64_t offset, unsigned) {
+                     stacked = system.now() + 1 + kWaits;
+                     return stack[offset / 4];
+                   },
+                   [&](std::uint64_t offset, unsigned, std::uint64_t value) {
+                     stacked = system.now() + 1 + kWaits;
+                     stack[offset / 4] = static_cast<std::uint32_t>(value);
+                   },
+                   kWaits));
+    unsigned vectors = 0;
+    system.map(
+        port, kVectors, 0x100,
+        system.add_device<CallbackDevice>(
+            [&](std::uint64_t offset, unsigned) -> std::uint64_t {
+              ++vectors;
+              EXPECT_GE(system.now(), stacked);
+              return offset == 0 ? kStack + sizeof stack : offset == 4 ? kRam + 1 : kRam + 13;
+            },
+            nullptr));
+    std::vector<std::uint8_t> image(sizeof code);
+    std::memcpy(image.data(), code.data(), sizeof code);
+    ASSERT_TRUE(system.debug_write(port, kRam, image));
+    const auto pulse = [&](unsigned irq) {
+      cpu.set_irq(irq, true, system.now());
+      cpu.set_irq(irq, false, system.now());
+    };
+    Event first([&] { pulse(0); }), second([&] { pulse(1); });
+    system.schedule(first, 100);
+    system.schedule(second, 100 + after);
+    system.run(2000);
+    EXPECT_EQ(vectors, 4U);  // Two at reset.
   }
 }
 

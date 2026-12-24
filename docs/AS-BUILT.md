@@ -1149,6 +1149,8 @@ in bytes from the store, shifting the same sequences by a halfword to test align
 - Entry stores 8 words, chooses the vector, then refills. A more urgent exception can take
   over until the vector has been fetched.
 - A return can be abandoned for a tail-chain until the registers have been restored.
+  On every core the next handler starts no earlier than the word that has just arrived,
+  however slow the stack: before, the system's clock could go back.
 - With `SLEEPONEXIT` the core sleeps with the registers still stacked.
 - Writes to SysTick take effect a cycle after other system registers.
 

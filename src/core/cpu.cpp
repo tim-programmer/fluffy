@@ -1664,7 +1664,8 @@ bool Cpu::abandon_return(Cycle by) {
     return false;
   }
   attention_ = true;
-  tail_chain(number, transfer_.registers, ready + kLateTailChainDelay);
+  // Not before the word that has just arrived, if that was slow.
+  tail_chain(number, transfer_.registers, std::max(ready + kLateTailChainDelay, now));
   return true;
 }
 
