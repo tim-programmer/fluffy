@@ -40,9 +40,9 @@ each instruction takes its own cycles, a load or store two, and nothing
 overlaps the instruction after it, so a link between two blocks adds no
 cycles. Its blocks load and store through any direct window below
 0xe0000000, since it has no bit-band alias and times every region
-alike: a Kinetis has RAM from 0x1ffff000. The M4's stay in
-0x20000000–0x21ffffff, and the M33's in 0x20000000–0x3fffffff, where its
-Secure SRAM may be. The M33 uses it too, with or without the Security extension,
+alike: a Kinetis has RAM from 0x1ffff000. The M4's stay below
+0x22000000, where its bit-band alias is, and the M33's below 0x40000000,
+where its Secure SRAM may be. The M33 uses it too, with or without the Security extension,
 for the same instructions as the M4. A block follows
 the M33's timing: a wait for a late result, what may overlap a load or
 store of one or several words, and what a 16-bit instruction issued alone
@@ -200,9 +200,10 @@ block as `B<cond>` does, on the register and not the flags. Taken they are
 the M33.
 
 At entry the CPU resolves every address using the current registers.
-Only aligned transfers that all fall in one direct data window inside
-0x20000000–0x21ffffff, with appropriate permissions, a free bank at
-their data phase and zero wait states, can run natively. A Cortex-M4 or M33
+Only aligned transfers in direct data windows below 0x22000000, or on the
+M33 0x40000000, with appropriate permissions, a free bank at
+their data phase and zero wait states, can run natively. Each may be in
+another window, so a block can load from code memory and store to SRAM. A Cortex-M4 or M33
 block whose first load or store is pipelined with the one before the
 block starts a cycle early, as `m4_pipelines` has it. Watchpoints and
 failed checks use the interpreter for the whole block. The emitter receives checked pointers for this

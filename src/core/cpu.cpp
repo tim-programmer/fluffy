@@ -2305,12 +2305,11 @@ template <dbt::Core C, bool Guarded>
                 dbt::kM33OddTarget == kM33OddTarget);
   // Where a block's loads and stores may be. The Cortex-M0+ has no bit-band alias and
   // times every region alike, so any direct window below the core's own registers will
-  // do: a Kinetis has RAM from 0x1fff'f000. The Cortex-M4's stay in SRAM below the alias. The
-  // Cortex-M33 has none, and may have its Secure SRAM from 0x3000'0000.
+  // do: a Kinetis has RAM from 0x1fff'f000. The Cortex-M4's stay in SRAM below the alias, or
+  // code memory. The Cortex-M33 has no alias, and may have its Secure SRAM from 0x3000'0000.
   const auto native_data = [](const DirectWindow& window) {
     const std::uint64_t end = std::uint64_t{window.base} + window.size;
-    if constexpr (C == dbt::Core::M0Plus) return end <= 0xe000'0000U;
-    return window.base >= 0x2000'0000U && end <= (M33 ? 0x4000'0000U : 0x2200'0000U);
+    return end <= (C == dbt::Core::M0Plus ? 0xe000'0000U : M33 ? 0x4000'0000U : 0x2200'0000U);
   };
   // The block starts with a load or store whose address phase may be in the data phase of
   // the one before the block, as m4_before found: a cycle earlier if both use the same bus,
@@ -2376,7 +2375,9 @@ template <dbt::Core C, bool Guarded>
   // On the Cortex-M33 the blocks linked to this one are on its page.
   const bool floating = (M4 || (M33 && page_->native->floats())) && fp_native();
   if (block.fp && !floating) return false;
-  std::array<std::uint32_t, dbt::Block::kAccesses> offsets;
+  // Of each access.
+  std::array<Arbiter*, dbt::Block::kAccesses> arbiters;
+  std::array<std::uint32_t*, dbt::Block::kAccesses> versions;  // Of a store's page.
   // Whether the page's literals can be read, by this block or one linked to it, with nothing
   // pending for access_v7 to pipeline. On the Cortex-M33, what the current state may run from
   // its own memory it may read, too: links stay in the page.
@@ -2391,26 +2392,33 @@ template <dbt::Core C, bool Guarded>
     return false;
   }
   std::array<std::uint8_t*, dbt::Block::kAccesses> host;
-  const DirectWindow* w = nullptr;
+  std::size_t data_port = 0;
+  // An address in the memory that linked blocks may use: the first here of memory that may be
+  // written, or the stack's.
+  Addr near = regs_[13];
   bool linkable = true;
   if (block.words) {
     // Let access_v7 handle a load or store pipelined with the one before the
     // block, watchpoints, wait states, faults and unaligned addresses. Native
-    // accesses are aligned and in one window that native_data allows.
+    // accesses are aligned and in windows that native_data allows.
     bool ok = direct_data_ && !watching_ && m4_pending_ == 0;
     // An access is not to memory that a block may use, which no later entry is likely to
     // change: the block is split before it after kRefusals of these running.
     bool elsewhere = false;
     unsigned at_fault = 0;
-    if (ok) {
-      w = window(block.accesses[0].word.address(regs_.data()));
-      ok = w && !w->wait_states && native_data(*w) && (w->readable || !block.loads) &&
-           (w->writable || !block.stores);
-      elsewhere = !ok;
-    }
+    const DirectWindow* w = nullptr;
+    bool found = false;  // `near`.
     for (unsigned i = 0; ok && i < block.words; ++i) {
       const auto& access = block.accesses[i];
       const Addr addr = access.word.address(regs_.data());
+      at_fault = i;
+      if (w == nullptr || addr - w->base >= w->size) w = window(addr);
+      if (w == nullptr || w->wait_states != 0 || !native_data(*w) ||
+          !(access.store ? w->writable : w->readable)) {
+        ok = false;
+        elsewhere = true;
+        break;
+      }
       const std::uint32_t offset = addr - w->base;
       // No other master can intervene before the horizon.
       const bool running =
@@ -2432,11 +2440,16 @@ template <dbt::Core C, bool Guarded>
             mpu_.span(addr, access.store ? Mpu::Access::Write : Mpu::Access::Read, privileged_now);
         ok = span.allowed && span.holds(addr + bytes - 1);
       }
-      at_fault = i;
       // After a store to the code being run, nothing more of it may run.
       linkable = linkable && !running;
-      offsets[i] = offset;
+      arbiters[i] = &w->arbiter(offset);
+      if (access.store) versions[i] = &w->versions[offset / DirectWindow::kPageSize];
       host[i] = w->data + offset;
+      data_port = w->port;
+      if (w->writable && !found) {
+        found = true;
+        near = addr;
+      }
     }
     if (!ok) {
       FLUFFY_DBT_COUNT(rejected_memory);
@@ -2474,9 +2487,8 @@ template <dbt::Core C, bool Guarded>
   // bank's arbiter before the horizon.
   flags.budget =
       linkable ? static_cast<std::int32_t>(std::min<Cycle>(deadline - t_, 1U << 30)) - 4 : -1;
-  // Around the block's first access, or the stack if it has none.
-  const Addr near = w != nullptr ? w->base + offsets[0] : regs_[13];
-  const DirectWindow& sram = windows_[(M33 ? near : Addr{0x2000'0000}) >> kWindowShift];
+  constexpr Addr kSram = 0x2000'0000;
+  const DirectWindow& sram = windows_[(M33 ? near : kSram) >> kWindowShift];
   if (direct_data_ && !watching_ && sram.data != nullptr && native_data(sram) && sram.size >= 4 &&
       sram.wait_states == 0 && sram.readable && sram.writable && sram.bank_mask == 0 &&
       sram.arbiters[0].free_at <= t_) {
@@ -2488,7 +2500,7 @@ template <dbt::Core C, bool Guarded>
     if (guarded || divided) {
       // Only the part that the current state may use, and that may be both read and written:
       // from the start of a page, for its versions.
-      const Addr at = &sram == w || M33 ? near : regs_[13];
+      const Addr at = M33 || near >> kWindowShift == kSram >> kWindowShift ? near : regs_[13];
       Addr first = sram.base;
       std::uint64_t end = std::uint64_t{sram.base} + sram.size;
       bool allowed = true;
@@ -2528,8 +2540,8 @@ template <dbt::Core C, bool Guarded>
   // What the block stores changes its pages' versions first, for blocks linked to it that
   // are on them.
   for (unsigned i = 0; i < block.words; ++i) {
-    w->arbiter(offsets[i]).last_granted = w->port;
-    if (block.accesses[i].store) ++w->versions[offsets[i] / DirectWindow::kPageSize];
+    arbiters[i]->last_granted = data_port;
+    if (block.accesses[i].store) ++*versions[i];
   }
   flags.last = &block;
   if (floating) {
@@ -2567,8 +2579,8 @@ template <dbt::Core C, bool Guarded>
     instructions_ += flags.count;
     translated_ += flags.count;
     translated_words_ += flags.words;
-    // Those of `block` itself may be in another window, and this one not be there.
-    if (flags.limit != 0 && flags.words + last->words != 0)
+    // Those of `block` itself may be in another window, and have been seen to.
+    if (flags.limit != 0 && flags.words - block.words + last->words != 0)
       sram.arbiters[0].last_granted = sram.port;
   }
   if ((M4 || M33) && last->fp) {

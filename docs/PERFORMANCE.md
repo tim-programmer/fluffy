@@ -1998,6 +1998,39 @@ and code replaced. The random programs of `tests/dbt_test.cpp` agree with
 the interpreter at scheduler and interrupt boundaries, with the MPU, the
 FPU and the Security extension.
 
+### What a Cortex-M33 firmware still interpreted
+
+The mixed workload has few of the instructions that a large firmware for a
+Cortex-M33 with the Security extension spent its time around. It ran 86.5%
+translated, but left generated code 4.0 million times in each second of its
+own time, 2.9 million of them because the next instruction was not
+translated. Four groups were 47% of what the interpreter ran: `ADC` and `SBC`
+of a shifted register, `LDR.W` and `STR.W` of SP and an offset, long
+multiplies, and loads from code memory. Blocks now hold all four, on the M4 too.
+
+Host cycles and instructions for each second of that firmware's time, means
+of two or three runs whose cycles are within 3% of each other, on a Core
+i7-11850H:
+
+| Build | Host cycles | Host instructions |
+|---|---:|---:|
+| Before | 3.30B | 9.72B |
+| With the shifted carry | 3.20B | 9.33B |
+| With SP and an offset | 3.10B | 8.96B |
+| With long multiplies | 2.96B | 8.45B |
+| With loads from code memory | 2.75B | 7.86B |
+
+That is 16.6% fewer cycles. The first version of the last step let a block
+use one window only, and gained nothing: a block that loads from code
+memory often stores to SRAM, as in `memcpy`, so it was refused, and split
+before its first access. Each access now has its own window. One lookup
+still does for those that follow each other in the same one, and the mixed
+workload's host cycles stay within 1.5% of what they were on the M0+, M4 and
+M33, with the MPU or without. Guest instructions and cycles are the same.
+
+A loop that loads from code memory is still entered from the CPU each time
+around, as linked blocks have one window for their loads and stores.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661
@@ -2013,7 +2046,7 @@ for M16.
    and `POP {pc}` are done, and so are "The Cortex-M33's integer code,
    again" and "Cortex-M4 blocks of one instruction". Candidates are loads,
    stores and compares in IT blocks, `MRS` and `MSR`, `SEL` with the
-   parallel arithmetic, divides, long multiplies and shifts by a register.
+   parallel arithmetic, divides and shifts by a register.
    Byte and halfword transfers and the halfword DSP multiplies are
    done. Other saturating DSP forms need Q and GE tests against the
    interpreter.

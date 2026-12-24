@@ -411,6 +411,52 @@ TEST(Dbt, LoopWithDeviceRegisterMatchesTracedInterpreterAtEveryLimit) {
   }
 }
 
+// A loop that copies a table from memory that may only be read, and looks up in it what it made.
+TEST(Dbt, TablesInCodeMemoryMatchTracedInterpreterAtEveryLimit) {
+  constexpr Addr ram = 0x2000'0000;
+  constexpr std::array<std::uint32_t, 2> vectors{ram + 4096, 257};
+  // MOVS r3,#0; LDR r5,=ram; LDR r6,=table; MOVS r1,#40
+  // loop: LDRB r2,[r6,r1]; STRB r2,[r5,r1]; EORS r3,r2; UXTB r4,r3; LDRB r4,[r6,r4];
+  // ADDS r3,r3,r4; SUBS r1,#1; BNE loop; WFI
+  constexpr std::array<std::uint16_t, 14> code{0x2300, 0x4d06, 0x4e06, 0x2128, 0x5c72,
+                                               0x546a, 0x4053, 0xb2dc, 0x5d34, 0x191b,
+                                               0x3901, 0xd1f7, 0xbf30, 0xbf00};
+  constexpr std::array<std::uint32_t, 2> literals{ram, 0x400};
+  std::vector<std::uint8_t> image(4096);
+  std::mt19937 random(3);
+  for (auto& byte : image) byte = static_cast<std::uint8_t>(random());
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 256, code.data(), sizeof code);
+  std::memcpy(image.data() + 256 + sizeof code, literals.data(), sizeof literals);
+  for (const CoreType type : {CoreType::CortexM0Plus, CoreType::CortexM4, CoreType::CortexM33}) {
+    std::uint64_t translated = 0;
+    const auto run = [&](bool trace, Cycle limit) {
+      Cpu cpu({.type = type, .dsp = type != CoreType::CortexM0Plus});
+      System system;
+      const auto port = system.add_master(cpu);
+      system.map(port, 0, 4096, system.add_device<Memory>(4096), 0, kPermitRead | kPermitExecute);
+      system.map(port, ram, 4096, system.add_device<Memory>(4096));
+      EXPECT_TRUE(system.debug_write(port, 0, image));
+      cpu.use_direct_memory(system.direct_memory(port));
+      if (trace) cpu.trace_instructions([](Cycle, Addr) {});
+      const StopReason reason = system.run(limit);
+      std::array<std::uint32_t, 16> regs{};
+      for (unsigned r = 0; r < regs.size(); ++r) regs[r] = cpu.reg(r);
+      std::vector<std::uint8_t> data(64);
+      EXPECT_TRUE(system.debug_read(port, ram, data));
+      translated = cpu.translated_instructions();
+      return std::tuple(reason, cpu.cycle(), cpu.xpsr(), cpu.instructions(), regs, data);
+    };
+    const auto whole = run(true, 100000);
+    ASSERT_EQ(std::get<0>(whole), StopReason::Asleep);
+    EXPECT_EQ(translated, 0u);
+    ASSERT_TRUE(run(false, 100000) == whole);
+    EXPECT_GT(translated, 250u);  // Of 325, 60 of them in the turns before there are blocks.
+    for (Cycle limit = 1; limit < std::get<1>(whole); ++limit)
+      ASSERT_TRUE(run(false, limit) == run(true, limit)) << limit;
+  }
+}
+
 // More hot loops than the budget of translations: once it is spent every page's blocks are
 // released, so the later loops are translated too, and the run is the interpreter's.
 TEST(Dbt, MoreLoopsThanTheBudgetMatchTracedInterpreter) {
@@ -1207,6 +1253,12 @@ class RandomProgram {
     const unsigned t = low();
     if (wide_ && pick(6) == 0) {
       wide_stack();
+      return;
+    }
+    if (wide_ && pick(6) == 0) {  // Of the vectors and the code after them.
+      put(0x2600 | pick(64) * 4);                       // MOVS r6,#n
+      put(0x6800 | pick(32) << 6 | 6 << 3 | t);         // LDR t,[r6,#n]
+      if (pick(2)) put(0x6038 | pick(32) << 6 | t);     // STR t,[r7,#n]
       return;
     }
     if (v7_ && pick(5) == 0) {
