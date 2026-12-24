@@ -832,7 +832,7 @@ class Model {
     return static_cast<std::uint8_t>(most);
   }
   // How many stores to AXI SRAM back one may be that a load has to know of.
-  [[nodiscard]] std::uint8_t near() const {
+  [[nodiscard]] std::uint8_t nearby() const {
     std::uint32_t most = stored_at_ + 2 > cycle_ && shared_ != 0 ? 1 : 0;
     const auto count = [&](std::uint32_t nth) { most = std::max(most, shared_ - nth + 1); };
     if (open()) count(writes_[(wrote_ - 1) % writes_.size()].nth);
@@ -975,12 +975,12 @@ class Model {
   // An exception return at `t` reads it back. Returns how long that has to wait, and in `read`
   // whether it has to read AXI SRAM for the code to return to. A store buffer that is full, seen
   // from a handler in ITCM, is emptied for that.
-  Cycle unstacks(const Access& frame, Cycle t, bool near, bool& read) {
+  Cycle unstacks(const Access& frame, Cycle t, bool nearby, bool& read) {
     t = std::max(t, cycle_);
     start_writes(t);
     unsigned beats = open() ? writes_[(wrote_ - 1) % writes_.size()].beats() : 0;
     for (std::size_t n = 0; n < waiting_; ++n) beats += waits_[n].beats;
-    const bool full = near && beats >= 4 && waiting(t) != 0;
+    const bool full = nearby && beats >= 4 && waiting(t) != 0;
     if (full) push_out(t, true);
     t += kUnstacks;
     start_writes(t);
@@ -2448,7 +2448,7 @@ class Pipeline {
                        in_lines(access.addr) && goes_back(access);
     if (older) [[unlikely]]
       kind = kUnknown;
-    if (!access.write && node_->seen.near != 0 && in_lines(access.addr) && kind != kUnknown) {
+    if (!access.write && node_->seen.nearby != 0 && in_lines(access.addr) && kind != kUnknown) {
       const std::uint32_t recent = recent_stores(access);
       kind = recent == kUnknown ? kUnknown : kind | recent << 20;
     }
@@ -2482,9 +2482,9 @@ class Pipeline {
     settle();
     return wait;
   }
-  [[nodiscard]] Cycle unstacks(const Access& frame, Cycle t, bool near, bool& read) {
+  [[nodiscard]] Cycle unstacks(const Access& frame, Cycle t, bool nearby, bool& read) {
     load();
-    const Cycle wait = model_.unstacks(frame, relative(t), near, read);
+    const Cycle wait = model_.unstacks(frame, relative(t), nearby, read);
     settle();
     return wait;
   }
@@ -2542,7 +2542,7 @@ class Pipeline {
           available(static_cast<std::uint8_t>(m.available())),
           stores(m.stores()),
           shares(m.shares()),
-          near(m.near()),
+          nearby(m.nearby()),
           flags(m.flags_just_set()),
           misled(m.misled()),
           beside(m.beside()),
@@ -2553,7 +2553,7 @@ class Pipeline {
     std::uint8_t available = 0;
     std::uint8_t stores = 0;  // How many stores back one may still have to be written,
     std::uint8_t shares = 0;  // and one to a line of AXI SRAM that takes more,
-    std::uint8_t near = 0;    // or that a load has to know of.
+    std::uint8_t nearby = 0;  // or that a load has to know of.
     bool flags : 1 = false;   // They were set just now.
     bool misled : 1 = false;  // See misled().
     bool beside : 1 = false;  // An access can issue with the one before,
@@ -2634,12 +2634,12 @@ class Pipeline {
   }
   // Which of the last stores to AXI SRAM went to the lines that a load reads, in 3 bits each.
   [[nodiscard]] std::uint32_t recent_stores(const Access& x) const {
-    const std::uint32_t near = node_->seen.near;
-    if (near >= shares_.size()) return kUnknown;
+    const std::uint32_t nearby = node_->seen.nearby;
+    if (nearby >= shares_.size()) return kUnknown;
     std::uint32_t kind = 0;
     const Addr first = x.addr >> 5;
     for (Addr line = first; line <= (x.addr + x.size - 1) >> 5; ++line) {
-      for (std::uint32_t back = 1; back <= near; ++back) {
+      for (std::uint32_t back = 1; back <= nearby; ++back) {
         const Model::Bytes& s = shares_[(shared_ - back) % shares_.size()];
         if (line < s.addr >> 5 || line > (s.addr + s.size - 1) >> 5) continue;
         const std::uint32_t which = 2 * (back - 1) + (line - (s.addr >> 5)) + 1;
