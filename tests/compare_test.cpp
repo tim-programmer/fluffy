@@ -364,7 +364,7 @@ TEST_F(M7Cycles, AxiLinesLeaveInOrder) {
   code = join(code, strd(28));
   code = join(code, {0xF8C6, 0x1038, 0xE946, 0x120A});    // STR R1, [R6, #56]; STRD [R6, #-40]
   code = join(repeat(kNop, 12, code), {0xE946, 0x1208});  // STRD R1, R2, [R6, #-32]
-  EXPECT_EQ(measure(kItcm, join(code, {0xE8B6, 0x0D8F})), 55U);  // LDM R6!, eight registers
+  EXPECT_EQ(measure(kItcm, join(code, {0xE8B6, 0x0D8F})), 54U);  // LDM R6!, eight registers
 }
 
 // Loads and stores of floating-point registers take what others do. As measured on an STM32H723.
@@ -882,8 +882,7 @@ TEST(Firmware, Stm32h723Itcm) {
 }
 
 TEST(Firmware, Stm32h723Batch) {
-  const std::map<std::string, unsigned> pending{
-      {"nop16", 8}, {"nop32", 18}, {"svc_off8", 49}, {"svc2", 96}};
+  const std::map<std::string, unsigned> pending{{"svc_off8", 49}, {"svc2", 96}};
   replay_m7("batch", pending);
 }
 

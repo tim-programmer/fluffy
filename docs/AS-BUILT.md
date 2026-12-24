@@ -659,7 +659,8 @@ issued:
   come while they wait for the result. After a divide that waited for
   another divide they do not. The second doubleword of a line also waits until the
   second of the line before is nearly through the queue, so it is a cycle
-  late if the first 16 bytes of that line hold seven instructions or more.
+  late if the first 16 bytes of that line hold seven instructions or more. If a write
+  delays the line, that cycle comes on top.
   All 256 ways to fill a line with `NOP` and `NOP.W` take the board's cycles.
   When a loop within a line ends,
   the line is still there: a branch to another line waits only for the
@@ -681,12 +682,13 @@ issued:
 - Stores to AXI SRAM wait, those to one line together. A timer that starts
   with the first of them ticks every 64 cycles, and a line is written on
   the second tick after its first store. Four doublewords can wait. A store
-  that finds no room, even one to DTCM, makes the oldest line go at once,
+  that finds no room, even one to DTCM, makes the oldest line go, a cycle later for each
+  doubleword it has and at least 4 cycles after the last store to it,
   and for two cycles each store takes a place of its own. `STRD`, `PUSH` and `STM` store a
   doubleword a cycle, and make a line go when they take the fourth place, not
   when they need a fifth. A store can join
   any line that still waits. One to a line that was made to go follows it at once
-  until 1 cycle after that line is written, or 2 if it has four doublewords. A store that
+  until 2 cycles after that line is written, which is when a load could read it. A store that
   waits a cycle, as it cannot issue with a read of the cycle counter, has asked for its
   place before that. The memory is busy
   for a cycle for each doubleword, or two if only part of it was stored.
@@ -723,7 +725,7 @@ Probes that match the board in all five sweeps, of 48:
 
 | Probes | Results and stack in AXI SRAM | In DTCM |
 |---|---:|---:|
-| Batch | 44 | 48 |
+| Batch | 46 | 48 |
 | Split entry and return | 44 | 46 |
 | Exception frames | 41 | 48 |
 | Code in ITCM | 44 | 48 |
@@ -732,7 +734,7 @@ Probes that match the board in all five sweeps, of 48:
 
 Most that differ do so by 1 cycle. The largest difference is 4 cycles in
 `entry_off6`, where data and code share AXI SRAM.
-M14 allows 1 cycle. Three are further off: `entry_off6` by 4, `nop32` by 2, and the second
+M14 allows 1 cycle. Two are further off: `entry_off6` by 4, and the second
 pass of `loop2` by 5. A copy of the probe that has
 `entry_off6`, run from the lab, is exact, so what differs in the probe itself is
 not known. The CTest replays hold those of M13 to their known values and fail on any other
@@ -740,10 +742,8 @@ difference. Also not
 modelled: a return with `LDR PC`, wrong by up to 7 cycles,
 and the time of loads from memories other than TCM and AXI SRAM.
 
-`nop16` and `nop32` differ, by 1 and 2 cycles, because of the results stored
-before them. Code that is read from AXI SRAM while such a store is written
-waits for it, and how the two meet is not exact yet. With the results in DTCM
-both match. A doubleword that is stored only in part costs more: AXI SRAM has
+Code that is read from AXI SRAM while a store is written there waits for it, and
+how the two meet is not exact yet. A doubleword that is stored only in part costs more: AXI SRAM has
 error correction for each 64 bits, so it is read, changed and written (ST's
 AN5342). When the stores themselves were timed, with code in ITCM and up to two
 lines waiting, the model wrote nearly every line in the board's cycle. One case
@@ -751,7 +751,7 @@ with three lines differed, and one with a store within a few cycles of a line
 that had just gone.
 
 300 random orders of 3 to 14 stores to one, two or three lines
-are off by 418 cycles and 118 are exact. They were measured after the
+were off by 418 cycles and 118 were exact. They were measured after the
 rules for joining a line that waits and for following one that goes, which took them
 from 631 and 98 to 467 and 121. The rules for transfers of several registers did the rest.
 Three lines or stores in consecutive instructions are often off by 1 to 3 cycles.
@@ -772,12 +772,19 @@ The rules for how loads meet lines of code came later, and were judged by 300 ne
 sequences in AXI SRAM: 87 are exact and 172 within a cycle, off by 692 cycles in
 all, and 21 at most. Without those rules it is 77, 144, 797 and 20.
 
+How soon a line goes that a store makes go was measured by what it costs the code around it
+(`c5.py` to `c7.py`), which made `nop16` and `nop32` of the batch exact. On random sequences
+measured after that, it changes little: 88 of 300 are exact in AXI SRAM and 189 in ITCM,
+where it was 86 and 188, and with an exception (`holdx.py`) 479 of 600 as before, and 525
+where it was 524. Transfers in AXI SRAM as patterns of stores (`m6.py`) got worse, 168 of 603
+instead of 180.
+
 Single loads and pairs of them at each place in a line, among `NOP`s (`c1.py`), are exact in
 934 of 1,344 cases and off by 662 cycles in all, where it was 543 and 2,355. After
 streams that issue in other ways (`c2.py`) it is 666 of 768 and 197 cycles, where it was
 525 and 822. These two sets were used to find the rules. `M7Cycles.AxiCodeAndLoads` holds
 numbers from another placement, measured afterwards, of which 70 of 72 are exact.
-One set got worse, pairs of transfers (`m2.py`) from AXI SRAM: off by 741 cycles instead of 697.
+One set got worse, pairs of transfers (`m2.py`) from AXI SRAM: off by 725 cycles instead of 697.
 
 What is left is mostly in long runs of `PUSH`, and in code that shares AXI SRAM with
 its data. After a store, a load among lines of code is still off by a cycle or two for most.

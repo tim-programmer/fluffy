@@ -64,7 +64,8 @@ the stack or the data in AXI SRAM. `fastrun.py` runs both, many images at once i
 `m1.py` to `m8.py` (transfers alone, in sequences, as patterns of stores, and of floating-point registers),
 `h1.py`, `h2.py` and `h2x.py` (handlers and their returns), `h3.py` to `h7.py` (exceptions while a
 write comes due, or that make a line go), `c1.py` to `c3.py` (loads that meet lines of code, with
-`LABAXI=1`), `c4.py` (which stores follow a line that was made to go), and `hold.py` and `holdx.py`
+`LABAXI=1`), `c4.py` (which stores follow a line that was made to go), `c5.py` and `c6.py`
+(the samples of `batch.S` as they stand there), `c7.py` (what such a line costs the code after it), and `hold.py` and `holdx.py`
 (random sequences, without and with an exception, to judge a rule by; change the seed once it has been
 used to find one):
 
@@ -76,6 +77,9 @@ python3 hw/stm32h723/lab/m1.py         # compare Fluffy with what was saved
 
 `ex.case()` leaves the cycle counter in r12 after each pass, and r1 has the start time. A sequence that
 needs an address of its own can keep it in r7 or r11.
+
+Do not stop a script while the board runs. A transfer that was cut off leaves the board in the middle of a
+download, and `dfu` reports "DFU device is not idle" until it gets a `DFU_ABORT` request or a reset.
 
 - `LDM` and `POP` take 5 or 6 cycles for each line of 32 bytes they go on in. `STM` and `PUSH`
   store a doubleword a cycle.
@@ -89,6 +93,8 @@ needs an address of its own can keep it in r7 or r11.
   which makes the next line 5 cycles later (`c1.py`, `c2.py`).
 - The vector and the handler's first line wait for a write that has started, and the first line read
   after a store takes a cycle more (`h3.py`, `h4.py`, `h5.py`).
+- A line that a store makes go is written a cycle later for each doubleword it has, and at least 4
+  cycles after the last store to it (`c6.py`, `c7.py`).
 - A store to a line that was made to go follows it until just after it is written (`c4.py`). An
   exception frame in DTCM makes a line go when four doublewords wait (`h6.py`, `h7.py`).
 

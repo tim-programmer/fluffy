@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # held out: random stores to AXI SRAM and DTCM, loads and reads of the cycle counter, then an SVC. Measured after the rules were chosen
 import ex,sys,fastrun,random
-R=random.Random(888001); C=[]; PL=(('axi','itcm'),('dtcm','axi'),('axi','axi'),('dtcm','itcm'))
+R=random.Random(888002); C=[]; PL=(('axi','itcm'),('dtcm','axi'),('axi','axi'),('dtcm','itcm'))
 def mk():
     o=[]
     for _ in range(R.randint(3,11)):

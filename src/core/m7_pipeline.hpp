@@ -774,7 +774,7 @@ class Model {
       w.line = known(w.nth) ? (share(shared_ - w.nth + 1).addr >> 5) + w.part : kNowhere;
     }
     for (Sent& w : sent_) {
-      const bool live = std::max(w.until, w.follows) > cycle_ && known(w.nth);
+      const bool live = w.until > cycle_ && known(w.nth);
       w.line = live ? (share(shared_ - w.nth + 1).addr >> 5) + w.part : kNowhere;
     }
     if (stored_at_ + 2 > cycle_) {
@@ -826,7 +826,7 @@ class Model {
       most = std::max(most, shared_ - waits_[n].nth + 1);
     }
     for (const Sent& w : sent_) {
-      if (std::max(w.until, w.follows) > cycle_) most = std::max(most, shared_ - w.nth + 1);
+      if (w.until > cycle_) most = std::max(most, shared_ - w.nth + 1);
     }
     most = std::min(most, 255U);
     return static_cast<std::uint8_t>(most);
@@ -856,9 +856,8 @@ class Model {
     const auto same = [&](const auto& w) { return w.line == last.line; };
     return std::any_of(waits_.begin(), waits_.begin() + static_cast<std::ptrdiff_t>(waiting_),
                        same) ||
-           std::any_of(sent_.begin(), sent_.end(), [&](const Sent& w) {
-             return same(w) && std::max(w.until, w.follows) > cycle_;
-           });
+           std::any_of(sent_.begin(), sent_.end(),
+                       [&](const Sent& w) { return same(w) && w.until > cycle_; });
   }
   [[nodiscard]] bool open() const {
     return wrote_ != 0 && !writes_[(wrote_ - 1) % writes_.size()].gone;
@@ -1081,7 +1080,8 @@ class Model {
   static constexpr Cycle kAhead = 4;  // How long before it issues an instruction is there.
   // Lines to be written to AXI SRAM wait for the second tick of a timer, which starts with the
   // first store when none wait. The memory is busy with them `kDrain` later. There is room for
-  // four doublewords, and a store that finds none makes the oldest line go, `kFull` later.
+  // four doublewords, and a store that finds none makes the oldest line go, a cycle later for each
+  // doubleword it has. If more is stored to that line, it is `kFull` after the last of it.
   static constexpr Cycle kTick = 64;
   static constexpr Cycle kDrain = 4;
   static constexpr Cycle kFull = 4;
@@ -1199,10 +1199,10 @@ class Model {
   // A line that was written, until a load may read it.
   struct Sent {
     Cycle until = 0;
-    Cycle follows = 0;  // What is stored to it before this goes at once.
     std::uint32_t nth = 0;
     std::uint8_t part = 0;
     std::uint8_t held = 0;  // Which of its doublewords.
+    bool due = false;       // It was made to go, and what is stored to it until then follows it.
     Addr line = 0;
   };
   // What gives up its place in the store buffer. Two lines overlap, but not many.
@@ -1272,8 +1272,13 @@ class Model {
       available_ = arrival(pc, &read);
       if ((pc >> 5) != held_) {
         // It is read when the memory is free, and waits for room.
-        if (in_lines(pc) && ahead_ == kNever)
-          available_ = std::max(available_, reads_line(std::min(read, available_)));
+        late_ = 0;
+        if (in_lines(pc) && ahead_ == kNever) {
+          const Cycle got = std::max(available_, reads_line(std::min(read, available_)));
+          if (row_ == kRow)
+            late_ = static_cast<std::uint8_t>(std::min<Cycle>(got - available_, kThere));
+          available_ = got;
+        }
         held_ = pc >> 5;
         last_ = std::max(ahead_ == kNever ? 0 : last_, available_ + 3 - (pc >> 3 & 3));
         walked_ = 0;
@@ -1324,7 +1329,8 @@ class Model {
         Cycle ready = std::max(available_ + 1, room + kSame);
         if (waits_for_second(pc)) {
           const std::uint32_t back = since_third();
-          ready = std::max(ready, left_[(count_ - back - (kDecoded - 1)) % left_.size()] + kSecond);
+          ready = std::max(
+              ready, left_[(count_ - back - (kDecoded - 1)) % left_.size()] + kSecond + late_);
         }
         return ready;
       }
@@ -1787,7 +1793,10 @@ class Model {
       open->last = t;
       open->nth = shared_;
       open->part = part;
-      if (open->due) leave_again(*open);
+      if (open->due) {
+        open->ready = std::max(open->ready, t + kFull);
+        leave_again(*open);
+      }
     } else if (older != nullptr) {
       if (!there) older->order.add(at, older->beats);
       older->mask |= mask;
@@ -1803,7 +1812,7 @@ class Model {
         const Write& w = waits_[n];
         follows |= w.line == line && known(w.nth) && w.due && t < followed_until(w);
       }
-      for (const Sent& w : sent_) follows |= w.line == line && known(w.nth) && t < w.follows;
+      for (const Sent& w : sent_) follows |= w.line == line && known(w.nth) && w.due && t < w.until;
       Written next{line, mask, second_tick(t), t, kNever, shared_, part};
       next.order.lower = before != nullptr && line < before->line;
       next.order.add(at, 0);
@@ -1882,12 +1891,12 @@ class Model {
   void crowded(Cycle t) {
     if (any_waits(t) && room_left(t) == 0) push_out(t, false);
   }
-  // Makes the oldest line go now. One that a store of two words needs room for is quicker.
+  // Makes the oldest line go now. One that a store of two words needs room for is slower.
   void push_out(Cycle t, bool wide) {
     if (!any_waits(t)) tick_ = t;
     const auto due = [&](auto& w, unsigned beats) {
       w.due = true;
-      w.ready = t + (wide ? beats + 1 : kFull);
+      w.ready = t + beats + (wide ? 1 : 0);
       leave(w, t);
     };
     for (std::size_t n = 0; n < waiting_; ++n) {
@@ -1979,17 +1988,16 @@ class Model {
   }
   // Until when a line that was made to go is followed by what is stored to it.
   [[nodiscard]] Cycle followed_until(const Write& w) const {
-    return starts(w) + w.cycles + (w.beats == 4 ? 2 : 1);
+    return starts(w) + w.cycles + kWritten;
   }
   void start(std::size_t n) {
     const Write w = waits_[n];
-    const Cycle follows = followed_until(w);
     const Cycle at = starts(w);
     busy_ = at + w.cycles;
     turned_ = true;
     partly_ = w.partly;
     std::copy_backward(sent_.begin(), sent_.end() - 1, sent_.end());
-    sent_[0] = {busy_ + kWritten, w.due ? follows : 0, w.nth, w.part, held(w.mask), w.line};
+    sent_[0] = {busy_ + kWritten, w.nth, w.part, held(w.mask), w.due, w.line};
     std::copy(waits_.begin() + static_cast<std::ptrdiff_t>(n) + 1,
               waits_.begin() + static_cast<std::ptrdiff_t>(waiting_),
               waits_.begin() + static_cast<std::ptrdiff_t>(n));
@@ -2197,6 +2205,7 @@ class Model {
     small(held_up_);
     small(dry_);
     small(unread_);
+    small(late_);
     s.time(ahead_, s.fetched);
     if constexpr (S::kReads) next_data_ = 0;
     s.time(data_until_, s.fetched);
@@ -2297,13 +2306,13 @@ class Model {
     }
     for (Sent& w : sent_) {
       s.time(w.until, 0);
-      s.time(w.follows, 0);
-      if (std::max(w.until, w.follows) <= cycle_) continue;
+      if (w.until <= cycle_) continue;
       std::uint32_t since = std::min(shared_ - w.nth, kShares);
       small(since);
       if constexpr (S::kReads) w.nth = shared_ - since;
       small(w.part);
       small(w.held);
+      small(w.due);
     }
     small(stores_first_);
     s.time(stored_at_, 2);
@@ -2395,12 +2404,13 @@ class Model {
   unsigned row_ = 0;  // How many doublewords before the current one were run through.
   std::uint32_t entry_ = 0;
   Cycle last_taken_ = 0;
-  Cycle last_ = 0;      // When the line's last bytes are there.
-  Cycle entered_ = 0;   // When the last instruction before the line issued.
-  Cycle walked_ = 0;    // When they are taken, of a line that was there already,
-  bool kept_ = false;   // as this one was.
-  bool loops_ = false;  // Whether the branch was expected to be taken.
-  Addr held_ = 0;       // The line, by its number.
+  Cycle last_ = 0;         // When the line's last bytes are there.
+  Cycle entered_ = 0;      // When the last instruction before the line issued.
+  Cycle walked_ = 0;       // When they are taken, of a line that was there already,
+  bool kept_ = false;      // as this one was.
+  bool loops_ = false;     // Whether the branch was expected to be taken.
+  std::uint8_t late_ = 0;  // How much later than it could a write let it be read.
+  Addr held_ = 0;          // The line, by its number.
   unsigned run_ = 0;
   std::array<Cycle, 8> data_{};  // When ITCM was read as data instead.
   std::size_t next_data_ = 0;
