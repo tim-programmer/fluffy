@@ -279,6 +279,7 @@ TEST(M7Pipeline, RemembersExactly) {
       const std::uint32_t half = below(0x10000);
       line.op = decode_v7m(half, is_wide(half) ? below(0x10000) : 0, true, true, false, true);
       if (below(16) == 0) line.op = decode_v7m(0xFBB2, 0xF2F3, true, true, false, true);  // UDIV
+      if (below(16) == 0) line.op = decode_v7m(0x435A, 0, true, true, false, true);       // MULS
       line.info = m7::info(line.op);
       if (below(8) == 0) line.info.make_conditional();
       if (line.info.memory) {
@@ -444,6 +445,43 @@ TEST_F(M7Cycles, AxiLineDuringDivide) {
   EXPECT_EQ(cycles(6, 2, 14), 52U);
   EXPECT_EQ(cycles(7, 2, 14), 47U);
   EXPECT_EQ(cycles(8, 2, 14), 49U);
+}
+
+// A branch waits for the flags of a MULS, even if they were set again since. What reads C does not
+// issue with what sets it. In an IT block 16-bit instructions leave the flags alone. All as
+// measured on an STM32H723.
+TEST_F(M7Cycles, FlagsFromTheInstructionBefore) {
+  constexpr std::uint16_t nop = 0xBF00;
+  constexpr std::uint16_t muls = 0x435A;   // MULS R2, R3, R2
+  constexpr std::uint16_t cmp = 0x2B03;    // CMP R3, #3
+  constexpr std::uint16_t beq = 0xD000;    // Forward, and not taken.
+  constexpr std::uint16_t adcs = 0x415A;   // ADCS R2, R3
+  constexpr std::uint16_t adds = 0x3201;   // ADDS R2, #1
+  constexpr std::uint16_t movs = 0x2201;   // MOVS R2, #1
+  constexpr std::uint16_t ands = 0x401A;   // ANDS R2, R3
+  constexpr std::uint16_t lsls = 0x005A;   // LSLS R2, R3, #1
+  constexpr std::uint16_t moved = 0x001A;  // MOVS R2, R3
+  constexpr std::uint16_t it = 0xBF08;     // IT EQ
+  const auto cycles = [](const Code& code) { return measure(kItcm, repeat(code, 8)); };
+  EXPECT_EQ(cycles({muls, beq, nop}), 24U);
+  EXPECT_EQ(cycles({muls, nop, beq, nop, nop}), 24U);
+  EXPECT_EQ(cycles({muls, nop, nop, beq, nop}), 24U);
+  EXPECT_EQ(cycles({muls, cmp, beq}), 16U);
+  EXPECT_EQ(cycles({muls, muls, beq, nop}), 40U);
+  EXPECT_EQ(cycles({muls, cmp, nop, beq}), 16U);
+  EXPECT_EQ(cycles({cmp, adcs, nop}), 16U);
+  EXPECT_EQ(cycles({adds, adcs, nop}), 16U);
+  EXPECT_EQ(cycles({lsls, adcs, nop}), 16U);
+  EXPECT_EQ(cycles({cmp, 0xEA4F, 0x0233, nop}), 16U);  // RRX R2, R3
+  EXPECT_EQ(cycles({cmp, nop, adcs}), 12U);
+  // These do not set C.
+  EXPECT_EQ(cycles({moved, adcs, nop}), 12U);
+  EXPECT_EQ(cycles({ands, adcs, nop}), 16U);
+  EXPECT_EQ(cycles({movs, adcs, nop}), 12U);
+  EXPECT_EQ(cycles({muls, adcs, nop}), 24U);
+  EXPECT_EQ(cycles({it, muls, it, movs}), 16U);
+  EXPECT_EQ(cycles({cmp, it, muls, it, movs, nop}), 24U);
+  EXPECT_EQ(cycles({it, muls, nop, beq}), 16U);
 }
 
 // A load of what was only just stored waits, for longer the more is still to be written to that

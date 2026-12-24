@@ -54,7 +54,9 @@ struct alignas(8) Info {
   bool special : 1 = false;      // MRS, MSR and CPS, which wait for what is before them.
   bool plain : 1 = false;        // Does nothing but issue and give a result.
   bool divide : 1 = false;       // UDIV and SDIV.
-  std::uint8_t unused : 5 = 0;   // No padding, as the model's state is compared as bytes.
+  bool carries : 1 = false;      // Reads C: ADC, SBC and RRX.
+  bool sets_carry : 1 = false;
+  std::uint8_t unused : 3 = 0;  // No padding, as the model's state is compared as bytes.
   std::array<std::uint8_t, 3> unused_too{};
 
   static constexpr std::uint8_t kNone = 16;  // Always ready.
@@ -63,6 +65,8 @@ struct alignas(8) Info {
   constexpr void make_conditional() {
     if (kind == Class::Early || kind == Class::Shift) kind = Class::Alu;
     if (kind == Class::Alu) latency = 3;
+    // There the 16-bit ones that give a result leave the flags alone.
+    if (!wide && dest != kNone) sets_flags = sets_carry = false;
     in_it = true;
   }
 
@@ -85,6 +89,46 @@ constexpr bool shifter(Class c) {
   return c == Class::Shifted || c == Class::Field || c == Class::Reverse;
 }
 
+// Whether an instruction that sets flags leaves C as it was.
+constexpr bool keeps_carry(const Op& op) {
+  using K = OpKind;
+  switch (op.kind) {
+    case K::MovImm:
+    case K::And:
+    case K::Eor:
+    case K::Orr:
+    case K::Bic:
+    case K::Mvn:
+    case K::Tst:
+    case K::Mul:
+      return true;
+    case K::LslImm:
+      return op.imm == 0;
+    case K::MovImmW:
+    case K::AndImm:
+    case K::BicImm:
+    case K::OrrImm:
+    case K::OrnImm:
+    case K::EorImm:
+    case K::MvnImm:
+    case K::TstImm:
+    case K::TeqImm:
+      return (op.c & kCarry) == 0;
+    case K::MovShift:
+    case K::AndShift:
+    case K::BicShift:
+    case K::OrrShift:
+    case K::OrnShift:
+    case K::EorShift:
+    case K::MvnShift:
+    case K::TstShift:
+    case K::TeqShift:
+      return op.imm >> 8 == 0;  // Not shifted.
+    default:
+      return false;
+  }
+}
+
 constexpr Info info(const Op& op) {
   using K = OpKind;
   Info i;
@@ -105,6 +149,7 @@ constexpr Info info(const Op& op) {
     i.read(op.imm & 15, i.kind == Class::Shifted ? 0 : 1);
     if (first) i.read(op.b, 1);
     i.sets_flags = !writes || (op.c & kS) != 0;
+    i.carries = type == 4;  // RRX.
   };
   const auto access = [&](Class c, unsigned size) {
     i.kind = c;
@@ -167,7 +212,7 @@ constexpr Info info(const Op& op) {
     case K::LslImm:
     case K::LsrImm:
     case K::AsrImm:
-      data(op.imm == 0 && op.kind == K::LslImm ? Class::Alu : Class::Shift);
+      data(op.imm == 0 && op.kind == K::LslImm ? Class::Early : Class::Shift);
       i.sets_flags = true;
       break;
     case K::LslReg:
@@ -406,6 +451,9 @@ constexpr Info info(const Op& op) {
     i = {};
     i.wide = is_wide_kind(op);
   }
+  i.carries = i.carries || op.kind == K::Adc || op.kind == K::Sbc || op.kind == K::AdcImm ||
+              op.kind == K::SbcImm || op.kind == K::AdcShift || op.kind == K::SbcShift;
+  i.sets_carry = i.sets_flags && !keeps_carry(op);
   i.divide = op.kind == OpKind::Udiv || op.kind == OpKind::Sdiv;
   i.plain = i.kind != Class::Other && !i.memory && !i.branch;
   return i;
@@ -764,7 +812,7 @@ class Model {
     }
     Cycle latest = 0;
     Cycle t = std::max({cycle_, available, earliest, operands(i, latest)});
-    if (i.in_it) t = std::max(t, late_flags_);
+    if (i.in_it || i.conditional) t = std::max(t, late_flags_);
     if (i.kind == Class::Other) [[unlikely]] {
       t = std::max(t, drain_ == 0 ? 0 : drain_ - 1);
       if (i.special) t = std::max(t, issued_ + 2);
@@ -1174,6 +1222,7 @@ class Model {
     if (b == Class::Shifted && (shifter(a) || a == Class::Shift)) return false;
     if (b == Class::Shift && a == Class::Shift && !first_early_) return false;
     if (f.branch && i.branch) return false;
+    if (f.sets_carry && i.carries) return false;
     if (a == Class::Multiply && (b == Class::Multiply || b == Class::Store)) return false;
     if (a == Class::Store && (b == Class::Multiply || b == Class::Store)) return false;
     if ((a == Class::Store && b == Class::Load && access.is_private()) ||
@@ -1852,7 +1901,7 @@ class Model {
   Cycle port_ = 0;        // When the data side of AXI SRAM is free.
   Cycle drain_ = 0;
   Cycle flags_ = 0;
-  Cycle late_flags_ = 0;  // When an IT block may read what a multiplication set.
+  Cycle late_flags_ = 0;  // When an IT block or a branch may issue after a multiplication set some.
 
   Addr word_ = kNowhere;
   Cycle available_ = 0;

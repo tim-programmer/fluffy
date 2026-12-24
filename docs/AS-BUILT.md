@@ -603,6 +603,11 @@ issued:
   any line that still waits. One to a line that was made to go in the last 16
   cycles or so follows it at once, and so does the next. The memory is busy
   for a cycle for each doubleword, or two if only part of it was stored.
+- A conditional branch or an `IT` block issues at least 2 cycles after a `MULS`,
+  even if another instruction has set the flags since. `ADC`, `SBC` and `RRX` do
+  not issue with an instruction that sets C. 16-bit instructions in an `IT` block,
+  other than comparisons, set no flags.
+- A 16-bit `MOVS` from a register gives its result early, as `MOV.W` does.
 - `MRS`, `MSR`, `CPS`, `DSB` and `DMB` wait for what is before them and
   take 4 cycles by themselves.
 
@@ -657,7 +662,20 @@ After 16-bit instructions in ITCM, or an instruction that waited for a divide, a
 run of 32-bit ones can lose a cycle, once, that the model does not. It depends on
 where the run starts: one that starts 4 bytes into a doubleword lost none. The
 queue there holds four doublewords (Arm's DDI 0489F), and the model counts 12
-instructions instead.
+instructions instead. A rule like that for AXI SRAM, with room for another
+doubleword once the fourth before it is among the next four instructions to issue,
+explains most of these runs: 770 patterns of 16-bit and 32-bit code were off by 80
+cycles instead of 230. It is not in the model, as it did not help other code. 300
+new random mixes were off by 49 cycles with and without it, and 300 with a loop and
+a forward branch by 342 instead of 332, before the rules for flags.
+
+Most of what the model was off by in loops was a branch just after a `MULS`. 300 new
+random loops, with more kinds of instructions, are off by 140 cycles since the rules
+for flags, and 255 are exact. Before them it was 358 and 205. Of what is left in ITCM,
+the board is up to 3 cycles slower in the first passes of a loop of 32-bit
+instructions, and a branch after an `IT` block with a 16-bit `MUL` can take a cycle
+more. Fetching at most a cycle ahead over a taken branch explains about half of the
+former, but made random loops worse, so it is not in the model.
 
 300 random mixes of code in AXI SRAM, 200 of them with divides, measured after the
 rule for when there is room for the next line, are off by 88 cycles and 223 are
