@@ -127,10 +127,11 @@ apply.
 
 An IT instruction joins a block with every instruction it governs, or
 not at all. On the M33 none may read a result that comes late, since it
-waits for that only if its condition holds. The governed instructions must be register operations that
-write a register. Each computes its result, then keeps the register's
-old value if its condition fails, so it takes its cycle either way as on
-the core. Narrow instructions inside the block leave the flags alone.
+waits for that only if its condition holds. The governed instructions must be register operations. One that
+writes a register computes its result, then keeps the register's
+old value if its condition fails. A comparison is jumped over. Each takes
+its cycle either way as on the core. Narrow instructions inside the block
+leave the flags alone, but for comparisons.
 
 Within each block, the emitter assigns repeated input values and
 intermediate results to R8D through R11D. A slot becomes available

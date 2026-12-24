@@ -521,11 +521,21 @@ class Writer {
       put({0x0f, static_cast<std::uint8_t>(0x90 | how), 0xc0, 0x0f, 0xb6,
            0xc0});  // setcc al; movzx eax,al
     };
+    // Points a jump, whose displacement ends at `from`, to here.
+    const auto here = [&](std::size_t from) {
+      bytes[from - 1] = static_cast<std::uint8_t>(bytes.size() - from);
+    };
+    std::size_t skipped = 0;
     if (op.cond != kNone) {
       // Nothing between here and the choice below changes ECX.
       condition(op.cond);
-      put({0x89, 0xc1});  // mov ecx,eax
       cached = kNone;
+      if (op.dst == kNone) {         // A comparison, which is skipped.
+        put({0x85, 0xc0, 0x74, 0});  // test eax,eax; jz
+        skipped = bytes.size();
+      } else {
+        put({0x89, 0xc1});  // mov ecx,eax
+      }
     }
     switch (op.kind) {
       case Kind::Load: {
@@ -827,9 +837,6 @@ class Writer {
           put({opcode, 0});
           return bytes.size();
         };
-        const auto here = [&](std::size_t from) {
-          bytes[from - 1] = static_cast<std::uint8_t>(bytes.size() - from);
-        };
         // By zero: all ones, or the dividend.
         put({0x85, 0xc9});                                    // test ecx,ecx
         const std::size_t divides = jump(0x75);               // jnz
@@ -867,7 +874,7 @@ class Writer {
         put({0x83, 0xe0, 0xfe, 0x89, 0x46, 0x54});  // and eax,~1; mov [rsi+84],eax
         return;
     }
-    if (op.cond != kNone) {
+    if (op.cond != kNone && op.dst != kNone) {
       // Keep the old value unless the condition held.
       put({0x85, 0xc9});  // test ecx,ecx
       bool slot = false;
@@ -892,6 +899,7 @@ class Writer {
       put({0x89, 0xc1, 0x48, 0xc1, 0xe1, 0x20});  // mov ecx,eax; shl rcx,32
       put({0x48, 0x09, 0xc1, 0x48, 0x89, 0x0e});  // or rcx,rax; mov [rsi],rcx
     }
+    if (skipped != 0) here(skipped);
   }
 };
 }  // namespace

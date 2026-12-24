@@ -952,6 +952,21 @@ TEST(Dbt, CortexM4BarriersMatchTracedInterpreterAtEveryLimit) {
   EXPECT_GT(m4_matches_traced_interpreter(code, 40).first, 400u);
 }
 
+// Comparisons in IT blocks, run and skipped, and what then reads the flags: the rest of the
+// IT block, another, a branch and an addition with carry.
+TEST(Dbt, CortexM4ComparisonsInItBlocksMatchTracedInterpreterAtEveryLimit) {
+  // LDR r5,=data; MOVS r0,#0; MOVS r4,#0; MOVS r2,#20
+  // loop: ADDS r0,#1; MOVS r3,#3; ANDS r3,r0; ITT EQ; CMPEQ r2,r0; ADDEQ r4,#1; ADCS r4,r0;
+  // CMP r3,#1; ITET NE; CMPNE r3,#2; TSTEQ r0,r2; ADDNE r4,#5; BHI over; ADDS r4,#1
+  // over: CMP r0,r2; IT CS; CMP.W CS r4,r2,LSL #2; IT CC; ADDCC r4,#1; CMP r0,#40; BNE loop; WFI
+  constexpr std::array<std::uint16_t, 30> code{
+      0x4d0d, 0x2000, 0x2400, 0x2214, 0x3001, 0x2303, 0x4003, 0xbf04, 0x4282, 0x3401,
+      0x4144, 0x2b01, 0xbf16, 0x2b02, 0x4210, 0x3405, 0xd800, 0x3401, 0x4290, 0xbf28,
+      0xebb4, 0x0f82, 0xbf38, 0x3401, 0x2828, 0xd1e9, 0xbf30, 0x46c0, 0x0000, 0x0000};
+  // 605, and 365 with them untranslated.
+  EXPECT_GT(m4_matches_traced_interpreter(code, 40).first, 500u);
+}
+
 // Random programs of 16-bit instructions with loads and stores of one register and several,
 // stack frames, calls, returns, conditional branches and a device's register, over several
 // pages, with an interrupt now and then and SysTick's at an odd period, which comes inside

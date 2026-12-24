@@ -1046,13 +1046,14 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
           body[length++] = select;
           continue;
         }
-        // Narrow instructions leave the flags alone in an IT block. The rest
-        // must do so anyway, and must write a register.
-        ok = inner && cond != 15 && conditional(inner->kind) && inner->dst != kNone &&
-             valid(inner->dst) && valid(inner->lhs) && valid(inner->rhs) &&
-             (inner->flags == Flags::Keep || !is_wide_kind(ops[at]));
+        // Narrow instructions leave the flags alone in an IT block, but for comparisons.
+        // The rest must do so anyway, or write no register.
+        const bool compares = inner && inner->dst == kNone;
+        ok = inner && cond != 15 && conditional(inner->kind) && valid(inner->dst) &&
+             valid(inner->lhs) && valid(inner->rhs) &&
+             (compares || inner->flags == Flags::Keep || !is_wide_kind(ops[at]));
         if (!ok) break;
-        inner->flags = Flags::Keep;
+        if (!compares) inner->flags = Flags::Keep;
         if (cond != 14) {
           inner->cond = static_cast<std::uint8_t>(cond);
           inner->acc = inner->dst;
@@ -1067,7 +1068,9 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
           cycles += own;
           pending = Before::Other;
           late = m33::late(ops[at]);
-          state = is_wide_kind(ops[at]) ? 0 : kM33Alone;
+          state = is_wide_kind(ops[at])
+                      ? std::uint8_t{0}
+                      : static_cast<std::uint8_t>(kM33Alone | (compares ? kM33Flags : 0));
         } else {
           ++cycles;  // One each, run or skipped.
         }
