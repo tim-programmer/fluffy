@@ -99,9 +99,10 @@ and MVN of an immediate, MOVW, MOVT, CLZ, the extensions of a rotated
 register, MUL, MLA, the
 signed halfword multiplies (`SMULxy`, `SMLAxy`) and the dual ones
 (`SMUAD`, `SMUSD`, `SMLAD`, `SMLSD` and their X forms), which can set Q,
+and `SMULL`, `UMULL`, `SMLAL`, `UMLAL` and `SMLALxy`,
 to register operations. A shift by a register, `RRX`, `MVN` and `ORN` of a
-shifted one, divides, long multiplies, `BFI` and extensions that add stay
-in the interpreter. A B
+shifted one, divides, the other long multiplies, `BFI` and extensions that
+add stay in the interpreter. A B
 or a conditional branch on any of the 14 conditions, 16-bit or 32-bit, can
 finish a block. The emitter in `src/core/dbt_x64.cpp` produces a native
 function that updates the register file and returns flags and a branch

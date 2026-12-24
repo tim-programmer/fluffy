@@ -344,8 +344,9 @@ class Writer {
   bool forwarded(const Operation& op, std::uint8_t r) const {
     // Multiply reads its operands from their slots or the register file, and
     // so does a conditional operation its old result.
-    if (op.kind == Kind::Multiply || op.kind == Kind::ShiftBy || op.kind == Kind::MultiplyHigh ||
-        op.kind == Kind::Divide || op.cond != kNone)
+    if (op.kind == Kind::Multiply || op.kind == Kind::MultiplyLong || op.kind == Kind::TopHalf ||
+        op.kind == Kind::ShiftBy || op.kind == Kind::MultiplyHigh || op.kind == Kind::Divide ||
+        op.cond != kNone)
       return false;
     if ((op.kind >= Kind::XorShift && op.kind <= Kind::Shift) || op.kind == Kind::AndNot)
       return op.rhs == r && op.lhs != r;
@@ -485,14 +486,28 @@ class Writer {
         operand(reg, op.rhs);
       }
     };
-    // The second factor, or an amount, goes to ECX before EAX changes.
-    const auto second = [&] {
+    const auto to_ecx = [&](unsigned r) {
       for (unsigned i = 0; i < live.size(); ++i) {
-        if (live[i].guest != op.rhs) continue;
+        if (live[i].guest != r) continue;
         put({0x44, 0x89, static_cast<std::uint8_t>(0xc1 + 8 * i)});  // mov ecx,r8d+i
         return;
       }
-      put({0x8b, 0x4f, offset(op.rhs)});  // mov ecx,[rdi+disp8]
+      put({0x8b, 0x4f, offset(r)});  // mov ecx,[rdi+disp8]
+    };
+    // The second factor, or an amount, goes to ECX before EAX changes.
+    const auto second = [&] { to_ecx(op.rhs); };
+    // sar eax,16 or movsx eax,ax, then the same for ECX.
+    const auto halves = [&] {
+      if (op.imm & kMultiplyTopLhs) {
+        put({0xc1, 0xf8, 0x10});
+      } else {
+        put({0x0f, 0xbf, 0xc0});
+      }
+      if (op.imm & kMultiplyTopRhs) {
+        put({0xc1, 0xf9, 0x10});
+      } else {
+        put({0x0f, 0xbf, 0xc9});
+      }
     };
     // Leaves whether EAX compares with the right operand in this way in EAX.
     const auto compare = [&](std::uint32_t how) {
@@ -661,24 +676,32 @@ class Writer {
           put({0x89, 0xc0});                                // mov eax,eax: later code needs RAX's top clear
           break;
         }
-        if (op.imm & kMultiplyHalves) {
-          // sar eax,16 or movsx eax,ax, then the same for ECX.
-          if (op.imm & kMultiplyTopLhs) {
-            put({0xc1, 0xf8, 0x10});
-          } else {
-            put({0x0f, 0xbf, 0xc0});
-          }
-          if (op.imm & kMultiplyTopRhs) {
-            put({0xc1, 0xf9, 0x10});
-          } else {
-            put({0x0f, 0xbf, 0xc9});
-          }
-        }
+        if (op.imm & kMultiplyHalves) halves();
         put({0x0f, 0xaf, 0xc1});  // imul eax,ecx
         if (op.acc != kNone) operand(0x03, op.acc);
         if (op.imm & kMultiplySaturates) put({0x0f, 0x90, 0xc1, 0x08, 0x4e, 0x0a});  // seto cl; or [rsi+10],cl
         break;
       }
+      case Kind::MultiplyLong:
+        // 32-bit operations leave the top halves clear.
+        second();
+        load(op.lhs);
+        if (op.imm & kMultiplyHalves) halves();
+        if ((op.imm & kMultiplyUnsigned) == 0)
+          put({0x48, 0x63, 0xc0, 0x48, 0x63, 0xc9});  // movsxd rax,eax; movsxd rcx,ecx
+        put({0x48, 0x0f, 0xaf, 0xc1});                // imul rax,rcx
+        if (op.acc != kNone) {
+          to_ecx(op.acc);
+          put({0x48, 0x01, 0xc8});  // add rax,rcx
+        }
+        // The high half stays in ECX for the next operation.
+        put({0x48, 0x89, 0xc1, 0x48, 0xc1, 0xe9, 0x20});  // mov rcx,rax; shr rcx,32
+        put({0x89, 0xc0});                                // mov eax,eax
+        break;
+      case Kind::TopHalf:
+        put({0x89, 0xc8});  // mov eax,ecx
+        if (op.lhs != kNone) operand(0x03, op.lhs);
+        break;
       case Kind::Extract:
       case Kind::ExtractSigned: {
         load(op.lhs);

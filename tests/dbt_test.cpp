@@ -1061,6 +1061,15 @@ class RandomProgram {
       wide_too(d, n, m);
       return;
     }
+    if (wide_ && pick(4) == 0) {  // SMULL, UMULL, SMLAL, UMLAL, SMLALxy and UMAAL
+      constexpr std::array<unsigned, 9> kFirst{0xfb80, 0xfba0, 0xfbc0, 0xfbe0, 0xfbc0,
+                                               0xfbc0, 0xfbc0, 0xfbc0, 0xfbe0};
+      constexpr std::array<unsigned, 9> kSecond{0, 0, 0, 0, 0x80, 0x90, 0xa0, 0xb0, 0x60};
+      const unsigned which = pick(9);
+      put(kFirst[which] | n);
+      put(d << 12 | (d + 1 + pick(5)) % 6 << 8 | kSecond[which] | m);
+      return;
+    }
     switch (pick(10)) {
       case 0:
       case 1:  // MUL.W
@@ -2812,6 +2821,84 @@ TEST(Dbt, CarryOfAShiftedRegisterMatchesScalarResults) {
       ASSERT_EQ(flags.n(), sets ? result : 1u);
       ASSERT_EQ(flags.z(), sets ? result : 1u);
       ASSERT_EQ(flags.overflow, sets ? ((n ^ result) & (added ^ result)) >> 31 : 1u);
+    }
+  }
+}
+
+TEST(Dbt, LongMultipliesMatchScalarResults) {
+  constexpr std::array<std::uint32_t, 6> edges{0,          1,          0x7fff8000,
+                                               0x80000000, 0x80008000, 0xffffffff};
+  // RdLo, RdHi, Rn and Rm: all different, and each way that they can be the same.
+  constexpr std::array<std::array<std::uint8_t, 4>, 8> registers{{{0, 1, 2, 3},
+                                                                       {2, 1, 2, 3},
+                                                                       {3, 1, 2, 3},
+                                                                       {0, 2, 2, 3},
+                                                                       {0, 3, 2, 3},
+                                                                       {3, 2, 2, 3},
+                                                                       {2, 3, 2, 3},
+                                                                       {0, 1, 2, 2}}};
+  std::mt19937 random(11);
+  const auto top = [](std::uint32_t value) {
+    return std::int64_t{static_cast<std::int16_t>(value >> 16)};
+  };
+  const auto low = [](std::uint32_t value) {
+    return std::int64_t{static_cast<std::int16_t>(value)};
+  };
+  const auto whole = [](std::uint32_t value) {
+    return std::int64_t{static_cast<std::int32_t>(value)};
+  };
+  for (unsigned variant = 0; variant < 8; ++variant) {
+    // SMULL, UMULL, SMLAL and UMLAL, then SMLALxy for each choice of halves.
+    const LongKind made = variant < 4 ? static_cast<LongKind>(variant) : LongKind::SmlalXY;
+    for (const auto [lo, hi, rn, rm] : registers) {
+      dbt::Page::Ops ops{};
+      ops[0] = {OpKind::LongMul, lo, rn, rm,
+                hi | static_cast<std::uint32_t>(made) << 8 | (variant & 3) << 16};
+      // The next two take both halves, and one the low half again.
+      ops[2] = {OpKind::EorShift, 4, lo, 0, hi};
+      ops[4] = {OpKind::AddWide, 5, lo, 0, 1};
+      unsigned budget = 1;
+      dbt::Page page(budget);
+      const dbt::Block* block = nullptr;
+      for (unsigned i = 0; i < 16; ++i) block = page.lookup(ops, 0);
+      ASSERT_NE(block, nullptr) << variant;
+      ASSERT_EQ(block->count, 3u);
+      for (unsigned i = 0; i < 400; ++i) {
+        std::array<std::uint32_t, 15> regs{};
+        for (unsigned r = 0; r < 6; ++r)
+          regs[r] = i < 200 ? edges[random() % 6] : static_cast<std::uint32_t>(random());
+        const std::uint32_t n = regs[rn], m = regs[rm];
+        const std::uint64_t before = std::uint64_t{regs[hi]} << 32 | regs[lo];
+        std::uint64_t result = 0;
+        switch (made) {
+          case LongKind::Smull:
+            result = static_cast<std::uint64_t>(whole(n) * whole(m));
+            break;
+          case LongKind::Umull:
+            result = std::uint64_t{n} * m;
+            break;
+          case LongKind::Smlal:
+            result = before + static_cast<std::uint64_t>(whole(n) * whole(m));
+            break;
+          case LongKind::Umlal:
+            result = before + std::uint64_t{n} * m;
+            break;
+          default:
+            result = before + static_cast<std::uint64_t>(((variant & 1) ? top(n) : low(n)) *
+                                                         ((variant & 2) ? top(m) : low(m)));
+        }
+        auto expected = regs;
+        expected[lo] = static_cast<std::uint32_t>(result);
+        expected[hi] = static_cast<std::uint32_t>(result >> 32);
+        expected[4] = expected[lo] ^ expected[hi];
+        expected[5] = expected[lo] + 1;
+        dbt::Results flags{dbt::Results::pack(1, 1), 1, 1, 0};
+        EXPECT_FALSE(block->run(regs.data(), flags, nullptr));
+        ASSERT_EQ(regs, expected) << variant << std::hex << ' ' << n << ' ' << m << ' ' << before;
+        ASSERT_EQ(flags.n(), 1u);
+        ASSERT_EQ(flags.carry, 1);
+        ASSERT_EQ(flags.q, 0);
+      }
     }
   }
 }

@@ -615,6 +615,39 @@ std::optional<Operation> lower(const Op& op) {
   }
 }
 
+// The long multiplies that give the low half, and then the high one. UMAAL and the dual ones stay
+// in the interpreter.
+std::optional<std::array<Operation, 2>> multiply_long(const Op& op) {
+  if (op.kind != OpKind::LongMul) return {};
+  const auto high = static_cast<std::uint8_t>(op.imm & 255);
+  std::uint32_t options = 0;
+  bool adds = false;
+  switch (static_cast<LongKind>(op.imm >> 8 & 255)) {
+    case LongKind::Smull:
+      break;
+    case LongKind::Umull:
+      options = kMultiplyUnsigned;
+      break;
+    case LongKind::Smlal:
+      adds = true;
+      break;
+    case LongKind::Umlal:
+      options = kMultiplyUnsigned;
+      adds = true;
+      break;
+    case LongKind::SmlalXY:
+      options = kMultiplyHalves | (op.imm >> 16 & 3);
+      adds = true;
+      break;
+    default:
+      return {};
+  }
+  // A carry out of the low half is in the high one of the sum with `acc`.
+  return std::array{Operation{Kind::MultiplyLong, Flags::Keep, op.a, op.b, op.c, options,
+                              adds ? op.a : kNone},
+                    Operation{Kind::TopHalf, Flags::Keep, high, adds ? high : kNone, kNone, 0}};
+}
+
 // What can run under a condition in an IT block: operations that leave the
 // host's ECX alone, which holds the condition.
 bool conditional(Kind kind) {
@@ -814,6 +847,10 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
         ir[size++] = {Kind::And, Flags::Keep, op.a, op.a, kNone, 0xFFFF};
         item = Operation{Kind::Or, Flags::Keep, op.a, op.a, kNone, op.imm << 16};
       }
+    } else if (const auto halves = multiply_long(op)) {
+      ir[size++] = halves->front();
+      follow(ir[size - 1]);
+      item = halves->back();
     } else if (op.kind == OpKind::AdjustSp) {
       item = Operation{Kind::Add, Flags::Keep, 13, 13, kNone, op.imm};
     } else if (op.kind == OpKind::AddSpImm && valid(op.a)) {

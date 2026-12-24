@@ -42,6 +42,8 @@ enum class Kind {
   Shift,          // `rhs` shifted alone.
   LeadingZeros,   // Of `lhs`.
   Multiply,       // `lhs` times `rhs` plus `acc`, with the kMultiply* options in `imm`.
+  MultiplyLong,   // The same in 64 bits, of which `dst` becomes the low half.
+  TopHalf,        // The high half of the MultiplyLong just before, plus `lhs`.
   Float,          // Single precision, on the S registers named in `imm`.
   FloatConstant,  // `s` becomes `imm`.
   FloatFromCore,  // `s` becomes `lhs`.
@@ -115,6 +117,9 @@ constexpr std::uint32_t kMultiplySaturates = 8;  // Sets Q if adding `acc` overf
 constexpr std::uint32_t kMultiplyDual = 16;
 constexpr std::uint32_t kMultiplySubtracts = 32;
 constexpr std::uint32_t kMultiplyExchange = 64;
+// For MultiplyLong, which has no other options than this and the first three: neither factor
+// has a sign, and nor does `acc`, which never has.
+constexpr std::uint32_t kMultiplyUnsigned = 128;
 // For Kind::Float, in `imm`: one of these, then Sd << 8, Sn << 16 and Sm << 24.
 constexpr std::uint32_t kFloatMultiply = 0, kFloatAdd = 1, kFloatSubtract = 2,
                         kFloatNegatedMultiply = 3,
