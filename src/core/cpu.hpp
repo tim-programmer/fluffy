@@ -483,6 +483,8 @@ class Cpu final : public Master {
   void m4_before(const Op& op);
   // For code in ITCM: moves the time to when the instruction issues, and past it once it ran.
   void m7_issue(const Op& op, const m7::Info& info);
+  // Whether the next instruction has issued already, and only waited for the system.
+  [[nodiscard]] bool m7_waited() const;
   void m7_issued(const Op& op, const m7::Info& info);
   void m7_branched(const Op& op, const m7::Info& info, bool taken);
   void m7_transferred();
@@ -744,6 +746,8 @@ class Cpu final : public Master {
   // When a load or store that overlaps the one before it starts, if it had to wait for the system.
   Cycle m4_repeats_at_ = kNever;
   std::unique_ptr<m7::Pipeline> m7_pipeline_;  // M7 only.
+  // Where the instruction at m7_address_ issued, if it has to wait for the system before it runs.
+  Cycle m7_waits_at_ = kNever;
   Cycle m7_end_ = kNever;                      // When the last instruction it timed was over.
   Addr m7_address_ = 0;
   m7::Access m7_access_;

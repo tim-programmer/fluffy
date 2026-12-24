@@ -145,6 +145,60 @@ TEST(SystemHook, DoesNotChangeTiming) {
   EXPECT_EQ(run(true, 1), run(false, 5000));
 }
 
+// The same on the Cortex-M7, whose pipeline has to know each instruction once however often it
+// waits, and with SysTick's interrupts coming at any point in it.
+TEST(SystemHook, DoesNotChangeCortexM7Timing) {
+  // Sets r5 to SCB, r4 to memory and r6 to SysTick, which gives an interrupt every 62 cycles, then
+  // loop: LDR r0,[r5,#16]; STR r3,[r4]; LDR r0,[r5,#16]; LDR r2,[r5,#16]; ADDS r2,#1; IT EQ;
+  // LDREQ r0,[r5,#16]; STR r3,[r5,#16]; LDR r0,[r4]; LDR r0,[r5,#16]; STR r0,[r4,#4];
+  // STR r0,[r4,#8]; SEV; LDR.W r2,[r5,#16]; STR.W r2,[r4,#12]; SUBS r1,#1; BNE loop; B .
+  // At 0x90, ADDS r7,#1; BX LR
+  constexpr std::array<std::uint16_t, 42> code{
+      0xf64e, 0x5500, 0xf2ce, 0x0500, 0xf240, 0x1400, 0xf2c2, 0x0400, 0xf24e, 0x0610, 0xf2ce,
+      0x0600, 0x2300, 0x2700, 0x203d, 0x6070, 0x60b0, 0x2007, 0x6030, 0x213c, 0x6928, 0x6023,
+      0x6928, 0x692a, 0x3201, 0xbf08, 0x6928, 0x612b, 0x6820, 0x6928, 0x6060, 0x60a0, 0xbf40,
+      0xf8d5, 0x2010, 0xf8c4, 0x200c, 0x3901, 0xd1ec, 0xe7fe, 0x3701, 0x4770};
+  struct Result {
+    std::uint64_t instructions;
+    Cycle cycle;
+    std::uint32_t passes_left, interrupts;
+    bool operator==(const Result&) const = default;
+  };
+  const auto run = [&](bool hooked, Cycle step) {
+    Cpu cpu({.type = CoreType::CortexM7, .dsp = true});
+    System system;
+    const auto port = system.add_master(cpu);
+    system.map(port, 0, 4096, system.add_device<Memory>(4096));
+    system.map(port, 0x2000'0000, 4096, system.add_device<Memory>(4096));
+    std::array<std::uint32_t, 16> vectors{0x2000'1000, 0x41};
+    vectors[15] = 0x91;
+    std::vector<std::uint8_t> image(0x40 + sizeof code);
+    std::memcpy(image.data(), vectors.data(), sizeof vectors);
+    std::memcpy(image.data() + 0x40, code.data(), sizeof code);
+    EXPECT_TRUE(system.debug_write(port, 0, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+    int calls = 0;
+    if (hooked) {
+      cpu.on_system_access(
+          [&](Addr, std::uint32_t, bool, std::uint32_t, bool, Addr, Cycle) { ++calls; });
+    }
+    for (Cycle until = step; until <= 6000; until += step) system.run(until);
+    EXPECT_EQ(calls != 0, hooked);
+    return Result{cpu.instructions(), cpu.cycle(), cpu.reg(1), cpu.reg(7)};
+  };
+  const Result plain = run(false, 6000);
+  EXPECT_EQ(plain.passes_left, 0U);
+  EXPECT_GT(plain.interrupts, 20U);
+  for (const bool hooked : {false, true}) {
+    for (const Cycle step : {Cycle{1}, Cycle{8}, Cycle{6000}}) {
+      const Result r = run(hooked, step);
+      EXPECT_EQ(r, plain) << hooked << " " << step << ": " << r.instructions << " "
+                          << plain.instructions << ", " << r.cycle << " " << plain.cycle << ", "
+                          << r.passes_left << ", " << r.interrupts << " " << plain.interrupts;
+    }
+  }
+}
+
 TEST_F(Hooks, SystemHookSeesItsRangeOnly) {
   // LDR r0,=SCB; LDR r1,[r0]; LDR r1,[r0,#8]; LDR r1,[r0,#12]; B .; then the word
   constexpr std::array<std::uint16_t, 8> code{0x4802, 0x6801, 0x6881, 0x68c1,

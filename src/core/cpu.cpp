@@ -267,7 +267,7 @@ void Cpu::reset(Cycle at) {
   fpca_ = sfpa_ = false;
   if (config_.type == CoreType::CortexM7) {
     m7_pipeline_ = std::make_unique<m7::Pipeline>();
-    m7_end_ = kNever;
+    m7_end_ = m7_waits_at_ = kNever;
   }
   m4_access_stored_ = m4_access_private_ = false;
   m4_pending_ = 0;
@@ -2112,7 +2112,10 @@ static constexpr std::uint32_t bytes_of(std::uint32_t registers) {
 }
 
 [[gnu::always_inline]] inline void Cpu::m7_issue(const Op& op, const m7::Info& info) {
-  if (t_ != m7_end_) m7_pipeline_->restart(t_, pc_);
+  if (t_ != m7_end_) {
+    if (m7_waited()) return;  // It has issued. What is left of it is to run.
+    m7_pipeline_->restart(t_, pc_);
+  }
   m7_address_ = pc_;
   m7_multiple_.kind = m7::Class::Other;
   if (info.memory) {
@@ -2220,6 +2223,11 @@ static constexpr std::uint32_t bytes_of(std::uint32_t registers) {
     at += is_wide(half) ? 4 : 2;
   }
   return n;
+}
+
+// Kept out of the loop that runs instructions, which only asks when it has something else to do.
+[[gnu::cold, gnu::noinline]] bool Cpu::m7_waited() const {
+  return t_ == m7_waits_at_ && pc_ == m7_address_;
 }
 
 // An instruction in ITCM or AXI SRAM that has not issued.
@@ -3006,7 +3014,8 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
         }
         update_next_interrupt();
       }
-      if (t_ >= next_interrupt_) {
+      // One that has issued on the Cortex-M7, and waits for the system, is not stopped any more.
+      if (t_ >= next_interrupt_ && (!M7 || !m7_waited())) {
         sync_systick();
         next_interrupt_ = kNever;
         attention_ = true;
@@ -3053,11 +3062,13 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
         }
       }
       if (t_ + (M7 ? kM7LongestDivide : kRecognitionDelay) > next_interrupt_) [[unlikely]] {
-        if (M7 && m7_abandons(*op)) {
+        const bool waited = M7 && m7_waited();
+        if (M7 && !waited && m7_abandons(*op)) {
           t_ = next_interrupt_;
           continue;
         }
-        if (M33 ? m33_interrupt_before(*op) : t_ + abandonable_cycles(*op) > next_interrupt_) {
+        if (M33 ? m33_interrupt_before(*op)
+                : !waited && t_ + abandonable_cycles(*op) > next_interrupt_) {
           t_ = next_interrupt_;
           continue;
         }
@@ -3142,6 +3153,11 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
         instruction_limit_ = kNever;
         stop_reason_ = HaltReason::InstructionLimit;
         stop_next_ = attention_ = true;
+      }
+      if (M7 && yield_ && !ran) [[unlikely]] {
+        // It runs again once the system is there, but issues only once.
+        m7_waits_at_ = t_;
+        m7_end_ = kNever;
       }
       if (!Careful && yield_) {
         yield_ = false;
@@ -3395,7 +3411,7 @@ void Cpu::branch_exchange(std::uint32_t target) {
 // be at this exact cycle first, so the instruction runs again if it is not.
 void Cpu::host_call(const Op& op) {
   yield_ = true;
-  if (t_ != advance_start_) {
+  if (t_ > advance_start_) {
     pc_ = instruction_;
     itstate_ = instruction_it_;
     return;

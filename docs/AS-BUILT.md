@@ -695,6 +695,11 @@ Probes that match the board in all five sweeps, of 48:
 |---|---:|---:|
 | Batch | 43 | 48 |
 | Split entry and return | 43 | 46 |
+An instruction that has to wait for the rest of the system, such as a system register access that a
+hook sees, a write to AIRCR or a `SEV`, issues once and goes on from there, so neither the wait nor a
+hook changes the cycles. `SystemHook.DoesNotChangeCortexM7Timing` tests it. One difference is left: a
+run that stops at every cycle can enter a handler a cycle later, with or without a hook.
+
 | Exception frames | 37 | 48 |
 | Code in ITCM | 43 | 48 |
 | Context, integer | 48, 48 | |

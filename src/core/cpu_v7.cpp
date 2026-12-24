@@ -657,7 +657,7 @@ void Cpu::execute_v7(const Op& op) {
       break;
     case OpKind::Coprocessor:
       yield_ = true;
-      if (t_ - 1 != advance_start_) {
+      if (t_ - 1 > advance_start_) {
         --t_;
         again();
         break;
@@ -1208,7 +1208,7 @@ void Cpu::execute_v7(const Op& op) {
     case OpKind::SevW:
       // Other cores must be at this exact cycle first.
       yield_ = true;
-      if (t_ - 1 != advance_start_) {
+      if (t_ - 1 > advance_start_) {
         --t_;
         again();
         break;
