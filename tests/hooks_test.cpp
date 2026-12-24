@@ -111,6 +111,40 @@ TEST_F(Hooks, AccessHookSeesEveryAccessWithoutChangingTiming) {
   }
 }
 
+// A private access waits for the system if there is a hook, and starts again. How long it took
+// decides whether an IT after it folds. The second run also stops where one overlaps another.
+TEST(SystemHook, DoesNotChangeTiming) {
+  // MOVW r5,#0xED00; MOVT r5,#0xE000; MOVS r1,#60; loop: LDR r0,[r5,#16]; LDR r0,[r5,#16];
+  // IT NE; ADDNE r2,#1; STR r3,[r5,#16]; LDR r0,[r5,#16]; BNE.N over; ADDS r2,#1;
+  // over: SUBS r1,#1; BNE loop; B .
+  constexpr std::array<std::uint16_t, 16> code{0xf64e, 0x5500, 0xf2ce, 0x0500, 0x213c, 0x6928,
+                                               0x6928, 0xbf18, 0x3201, 0x612b, 0x6928, 0xd100,
+                                               0x3201, 0x3901, 0xd1f5, 0xe7fe};
+  constexpr std::array<std::uint32_t, 2> vectors{0x2000'1000, 0x41};
+  const auto run = [&](bool hooked, Cycle step) {
+    Cpu cpu({.type = CoreType::CortexM4, .dsp = true});
+    System system;
+    const auto port = system.add_master(cpu);
+    system.map(port, 0, 4096, system.add_device<Memory>(4096));
+    system.map(port, 0x2000'0000, 4096, system.add_device<Memory>(4096));
+    std::vector<std::uint8_t> image(0x40 + sizeof code);
+    std::memcpy(image.data(), vectors.data(), sizeof vectors);
+    std::memcpy(image.data() + 0x40, code.data(), sizeof code);
+    EXPECT_TRUE(system.debug_write(port, 0, image));
+    cpu.use_direct_memory(system.direct_memory(port));
+    int calls = 0;
+    if (hooked) {
+      cpu.on_system_access(
+          [&](Addr, std::uint32_t, bool, std::uint32_t, bool, Addr, Cycle) { ++calls; });
+    }
+    for (Cycle until = step; until <= 5000; until += step) system.run(until);
+    EXPECT_EQ(calls, hooked ? 240 : 0);
+    return std::pair(cpu.instructions(), cpu.cycle());
+  };
+  EXPECT_EQ(run(true, 5000), run(false, 5000));
+  EXPECT_EQ(run(true, 1), run(false, 5000));
+}
+
 TEST_F(Hooks, HookElsewhereKeepsDirectAccess) {
   ASSERT_EQ(run_loop(), StopReason::Stopped);
   const std::uint64_t accesses = system().bus_accesses();

@@ -276,6 +276,7 @@ void Cpu::reset(Cycle at) {
   m4_previous_end_ = kNever;
   m4_previous_kind_ = OpKind::It;
   m4_previous_cycles_ = 0;
+  m4_repeats_at_ = kNever;
   m4_s_ready_at_.fill(0);
   m4_fp_latest_ = 0;
   m33_pendsv_at_ = kNever;
@@ -814,7 +815,7 @@ void Cpu::access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsig
   if (write) data = size == 4 ? regs_[reg] : regs_[reg] & ((1U << (size * 8)) - 1);
   if (is_private(addr)) {
     // This may reset the whole system or fire a system-space hook, so synchronize time first.
-    if (((write && addr == kAircr) || system_hook_) && t_ - 1 != advance_start_) {
+    if (((write && addr == kAircr) || system_hook_) && t_ - 1 > advance_start_) {
       --t_;
       again();
       yield_ = true;
@@ -946,7 +947,7 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
       const bool sync_needed =
           system_hook_ ||
           (x.write && ((addr & ~3U) == kAircr || (security_ && (addr & ~3U) == kAircr + 0x2'0000)));
-      if (sync_needed && t_ != advance_start_) {
+      if (sync_needed && t_ > advance_start_) {
         action = Action::yield(t_);
         return false;
       }
@@ -3114,6 +3115,7 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
         // block, takes none, as measured on an nRF52840. MULS is the exception.
         m4_previous_cycles_ = t_ - start;
         if constexpr (!M33 && !M7) {
+          if (start == m4_repeats_at_) --m4_previous_cycles_;  // The overlap is not its own.
           m4_previous_end_ = t_;
           m4_previous_kind_ = instruction_it_ == 0 ? op->kind : OpKind::It;
         }

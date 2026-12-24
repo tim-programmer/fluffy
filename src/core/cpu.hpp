@@ -732,6 +732,8 @@ class Cpu final : public Master {
   Cycle m4_previous_end_ = kNever;
   OpKind m4_previous_kind_ = OpKind::It;  // A previous operation inside IT cannot fold into IT.
   Cycle m4_previous_cycles_ = 0;          // What the instruction before took.
+  // When a load or store that overlaps the one before it starts, if it had to wait for the system.
+  Cycle m4_repeats_at_ = kNever;
   std::unique_ptr<m7::Pipeline> m7_pipeline_;  // M7 only.
   Cycle m7_end_ = kNever;                      // When the last instruction it timed was over.
   Addr m7_address_ = 0;

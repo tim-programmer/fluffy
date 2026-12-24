@@ -383,7 +383,8 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
     }
   }
   // Its address phase is in the data phase of the load or store before it.
-  if (m4_pipelines(addr)) --t_;
+  const bool overlaps = m4_pipelines(addr);
+  if (overlaps) --t_;
   // Whether the next load or store may overlap this one.
   const bool overlappable = write || (reg != 15 && (flags & kTable) == 0);
   const unsigned loaded_reg = write ? kNoRegister : reg;
@@ -395,8 +396,9 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
     // This may reset the whole system or fire a system-space hook, so synchronize time first.
     const bool aircr =
         write && ((addr & ~3U) == kAircr || (!M4 && security_ && (addr & ~3U) == kAircr + 0x2'0000));
-    if ((aircr || system_hook_) && t_ - 1 != advance_start_) {
+    if ((aircr || system_hook_) && t_ - 1 > advance_start_) {
       --t_;
+      if (overlaps) m4_repeats_at_ = t_;
       again();
       yield_ = true;
       return;
