@@ -1719,8 +1719,8 @@ either would wipe the bootloader.
   one, but no longer exactly: see Performance.
 - GDB cannot read peripheral registers, nor can `fluffy_mem_read`. GDB and
   `fluffy_sysreg_read` read the system registers a word at a time; `fluffy_mem_read` cannot.
-- A hook on the system registers (`FLUFFY_ACCESS_SYSTEM`) makes every system register access
-  of every core wait until the system reaches its cycle, not only those it covers.
+- Hooks on the system registers (`FLUFFY_ACCESS_SYSTEM`) make every core's access to a register
+  from the first to the last that they cover wait until the system reaches its cycle.
 - The M0+ runs about 5% slower than before C interface version 3, from how the run loop is
   laid out. See Performance.
 - The exception hook is called at the core's cycle, which may be ahead of the system's.

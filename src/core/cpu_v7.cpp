@@ -396,7 +396,8 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
     // This may reset the whole system or fire a system-space hook, so synchronize time first.
     const bool aircr =
         write && ((addr & ~3U) == kAircr || (!M4 && security_ && (addr & ~3U) == kAircr + 0x2'0000));
-    if ((aircr || system_hook_) && t_ - 1 > advance_start_) {
+    const bool hooked = system_hooked(addr, size);
+    if ((aircr || hooked) && t_ - 1 > advance_start_) {
       --t_;
       if (overlaps) m4_repeats_at_ = t_;
       again();
@@ -405,7 +406,7 @@ void Cpu::access_v7(Addr addr, std::uint32_t size, unsigned flags, unsigned reg,
     }
     const bool done = aligned && system_access_v7(addr, size, write, privileged_access, data);
     ++t_;
-    if (system_hook_) notify_system_access(addr, size, write, data, !done);
+    if (hooked) notify_system_access(addr, size, write, data, !done);
     if (!done) {
       raise(Fault::DataBus, addr);
       return;

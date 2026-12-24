@@ -2078,6 +2078,13 @@ step shows in the instructions only. A Cortex-M33 firmware's stayed within that.
 Guest state is the same. What is left there is mostly
 the cost of entering and leaving generated code around device registers.
 
+The program that runs it has a hook on the vector table's address, a register that is
+written once. For that every access to a system register waited for the system, which
+leaves the run loop and comes back, and that firmware makes many. Now only those that a
+hook covers wait: 1.74B host cycles for each second of that firmware's time against
+1.90B, and 3.59B instructions against 4.03B. A Cortex-M33 firmware's fall by 2%. Guest
+state is the same.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661

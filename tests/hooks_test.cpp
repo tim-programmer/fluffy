@@ -145,6 +145,25 @@ TEST(SystemHook, DoesNotChangeTiming) {
   EXPECT_EQ(run(true, 1), run(false, 5000));
 }
 
+TEST_F(Hooks, SystemHookSeesItsRangeOnly) {
+  // LDR r0,=SCB; LDR r1,[r0]; LDR r1,[r0,#8]; LDR r1,[r0,#12]; B .; then the word
+  constexpr std::array<std::uint16_t, 8> code{0x4802, 0x6801, 0x6881, 0x68c1,
+                                              0xe7fe, 0x0000, 0xed00, 0xe000};
+  std::vector<std::uint8_t> image = program();
+  std::memcpy(image.data() + 0x40, code.data(), sizeof code);
+  ASSERT_TRUE(system().debug_write(board_.port(), 0, image));
+  std::vector<Addr> seen;
+  cpu().on_system_access(
+      [&](Addr addr, std::uint32_t, bool, std::uint32_t, bool, Addr, Cycle at) {
+        EXPECT_EQ(at, system().now() + 2);  // Its end.
+        seen.push_back(addr);
+      },
+      0xE000'ED08, 0xE000'ED0C);
+  board_.reset();
+  EXPECT_EQ(system().run(system().now() + 100), StopReason::Limit);
+  EXPECT_EQ(seen, std::vector<Addr>{0xE000'ED08});
+}
+
 TEST_F(Hooks, HookElsewhereKeepsDirectAccess) {
   ASSERT_EQ(run_loop(), StopReason::Stopped);
   const std::uint64_t accesses = system().bus_accesses();

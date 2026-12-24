@@ -815,7 +815,8 @@ void Cpu::access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsig
   if (write) data = size == 4 ? regs_[reg] : regs_[reg] & ((1U << (size * 8)) - 1);
   if (is_private(addr)) {
     // This may reset the whole system or fire a system-space hook, so synchronize time first.
-    if (((write && addr == kAircr) || system_hook_) && t_ - 1 > advance_start_) {
+    const bool hooked = system_hooked(addr, size);
+    if (((write && addr == kAircr) || hooked) && t_ - 1 > advance_start_) {
       --t_;
       again();
       yield_ = true;
@@ -823,7 +824,7 @@ void Cpu::access_one(Addr addr, std::uint32_t size, bool write, bool sign, unsig
     }
     const bool ok = size == 4 && system_access(addr, write, data);
     ++t_;
-    if (system_hook_) notify_system_access(addr, size, write, data, !ok);
+    if (hooked) notify_system_access(addr, size, write, data, !ok);
     if (!ok) {
       raise(Fault::DataBus, addr);
       return;
@@ -944,8 +945,9 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
         return true;
       }
     } else if (is_private(addr) && x.after != After::Fetch) {
+      const bool hooked = system_hooked(addr, size);
       const bool sync_needed =
-          system_hook_ ||
+          hooked ||
           (x.write && ((addr & ~3U) == kAircr || (security_ && (addr & ~3U) == kAircr + 0x2'0000)));
       if (sync_needed && t_ > advance_start_) {
         action = Action::yield(t_);
@@ -953,7 +955,7 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
       }
       x.fault = v7_ ? !system_access_v7(addr, size, x.write, privileged_access, data)
                     : !system_access(addr, x.write, data);
-      if (system_hook_) notify_system_access(addr, size, x.write, data, x.fault);
+      if (hooked) notify_system_access(addr, size, x.write, data, x.fault);
       if (x.fault) {
         x.failure = Failure::Bus;
         x.fault_addr = addr;
@@ -1929,7 +1931,7 @@ void Cpu::notify_fault(Fault cause, Addr addr) {
 
 void Cpu::notify_system_access(Addr addr, std::uint32_t size, bool write, std::uint32_t value,
                                bool fault) {
-  if (!system_hook_) return;
+  if (!system_hook_) return;  // Taken away by another callback of this access.
   const bool prev = in_callback_;
   in_callback_ = true;
   system_hook_(addr, size, write, value, fault, instruction_, t_);

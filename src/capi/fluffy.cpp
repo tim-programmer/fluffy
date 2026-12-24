@@ -8,6 +8,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <new>
 #include <span>
@@ -324,16 +325,23 @@ struct fluffy_system {
   }
 
   void update_system_hooks() {
-    const bool any = std::any_of(hooks.begin(), hooks.end(), [](const Hook& h) {
-      return h.kind == HookKind::Access && !h.removed && h.access_fn != nullptr;
-    });
+    // From the first to the last register that a hook covers.
+    std::uint64_t begin = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t end = 0;
+    for (const Hook& h : hooks) {
+      if (h.kind != HookKind::Access || h.removed || h.access_fn == nullptr) continue;
+      begin = std::min<std::uint64_t>(begin, h.begin);
+      end = std::max(end, h.end);
+    }
     for (unsigned core = 0; core < board->cores(); ++core) {
-      if (any) {
+      if (end != 0) {
         board->cpu(core).on_system_access(
             [this, core](fluffy::Addr addr, std::uint32_t size, bool write, std::uint32_t value,
                          bool fault, fluffy::Addr pc, fluffy::Cycle at) {
               system_accessed(core, addr, size, write, value, fault, pc, at);
-            });
+            },
+            static_cast<fluffy::Addr>(begin),
+            static_cast<fluffy::Addr>(std::min<std::uint64_t>(end, 0xFFFF'FFFF)));
       } else {
         board->cpu(core).on_system_access(nullptr);
       }

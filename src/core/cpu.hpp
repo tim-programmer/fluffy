@@ -183,10 +183,15 @@ class Cpu final : public Master {
   // Calls `hook` when a fault is raised, before its exception is taken.
   using FaultHook = std::function<void(Fault cause, Addr addr, Addr pc, Cycle at)>;
   void on_fault(FaultHook hook) { fault_hook_ = std::move(hook); }
-  // Calls `hook` on reads/writes to the core's private system space (0xE0000000..0xE00FFFFF).
+  // Calls `hook` on reads/writes to [begin, end) in the core's private system space
+  // (0xE0000000..0xE00FFFFF), once the system has reached their cycle.
   using SystemAccessHook = std::function<void(Addr addr, std::uint32_t size, bool write,
                                               std::uint32_t value, bool fault, Addr pc, Cycle at)>;
-  void on_system_access(SystemAccessHook hook) { system_hook_ = std::move(hook); }
+  void on_system_access(SystemAccessHook hook, Addr begin = 0xE000'0000, Addr end = 0xE010'0000) {
+    system_hook_ = std::move(hook);
+    system_hook_begin_ = begin;
+    system_hook_end_ = system_hook_ ? end : begin;
+  }
   // Calls `hook` for a register in the private space that has no model here, which otherwise
   // reads as zero and ignores writes. A read asks for the whole word, in `value`; a write gives
   // its `size` bytes at `addr`.
@@ -596,6 +601,10 @@ class Cpu final : public Master {
   void escalate();
   void enter_lockup();
   void notify_fault(Fault cause, Addr addr);
+  // Whether the system access hook covers any of an access.
+  [[nodiscard]] bool system_hooked(Addr addr, std::uint32_t size) const {
+    return addr < system_hook_end_ && addr + size > system_hook_begin_;
+  }
   void notify_system_access(Addr addr, std::uint32_t size, bool write, std::uint32_t value,
                             bool fault);
   // Raises a fault for the current instruction. On the Cortex-M0+ that is a HardFault.
@@ -919,6 +928,8 @@ class Cpu final : public Master {
   // the M0+ and M33 several percent.
   FaultHook fault_hook_;
   SystemAccessHook system_hook_;
+  Addr system_hook_begin_ = 0;
+  Addr system_hook_end_ = 0;
   SystemRegisterHook register_hook_;
   bool peeking_ = false;          // In peek_system(), which asks no hook.
   bool in_callback_ = false;      // In a fault, system access or lockup hook.
