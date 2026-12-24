@@ -1182,8 +1182,24 @@ class RandomProgram {
     }
     in_it_ = false;
   }
+  // LDR.W, LDRSB.W and the like of SP, some of what is below it, and stores as memory() has them.
+  void wide_stack() {
+    const unsigned size = pick(3), t = pick(3) ? low() : 8 + pick(4);
+    if (pick(4) == 0) {
+      put(0xf81d | size << 5);
+      put(t << 12 | 0xc00 | (4 + pick(8)) * 4);
+    } else {
+      const bool stores = room_ && pick(2);
+      put(stores ? 0xf88d | size << 5 : 0xf89d | size << 5 | (size < 2 ? pick(2) << 8 : 0U));
+      put(t << 12 | pick(4) * 4);
+    }
+  }
   void memory() {
     const unsigned t = low();
+    if (wide_ && pick(6) == 0) {
+      wide_stack();
+      return;
+    }
     if (v7_ && pick(5) == 0) {
       wide_multiple();
       return;

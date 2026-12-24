@@ -33,7 +33,9 @@ std::optional<Single> single(const Op& op) {
   access.size = op.c & 7;
   // SP is as good a base as any for an offset: where a block adjusts it, the block knows
   // by how much.
-  const bool stack = op.b == 13 && (op.kind == K::StoreImm || op.kind == K::LoadImm);
+  const bool wide = op.kind == K::StoreW || op.kind == K::LoadW;
+  const bool stack = op.b == 13 && (op.kind == K::StoreImm || op.kind == K::LoadImm ||
+                                    (wide && (op.c & kWriteback) == 0));
   if ((access.size != 1 && access.size != 2 && access.size != 4) || !general(op.a) ||
       !(general(op.b) || stack))
     return {};
