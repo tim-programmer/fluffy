@@ -532,7 +532,6 @@ struct Access {
   bool write = false;
   bool multiple = false;   // PUSH, POP, LDM or STM, or those of floating-point registers.
   bool floating = false;   // The latter.
-  std::uint8_t rest = 0;   // Instructions after it in 32 bytes of AXI SRAM, if it reads that.
   bool elsewhere = false;  // Not in the memory the base register is in.
 };
 
@@ -952,6 +951,27 @@ class Model {
     static_cast<void>(store_shared(frame, t));
     stores_first_ = false;
   }
+  // Exception entry reads a vector or the handler's first line from AXI SRAM at `at`, and a return
+  // the line it goes to. Returns how much longer that takes: until a write that has started is
+  // over, and a cycle more if something was stored since a line was last read. If a handler's line
+  // follows its vector, that is only the case for the line. A write that would start with the read
+  // goes first, unless `code` was running from there.
+  Cycle fetches(Cycle at, bool last, bool code) {
+    start_writes(at - (code ? 1 : 0));
+    if (!turned_ && !unread_ && wrote_ == 0 && waiting_ == 0) return 0;
+    Cycle then = at;
+    if (turned_) {
+      then = std::max(at, busy_) + (partly_ && at == busy_ ? 1 : 0);
+      unread_ = true;
+    }
+    if (last && unread_) {
+      ++then;
+      unread_ = false;
+    }
+    turned_ = false;
+    busy_ = then + kFetches;
+    return then - at;
+  }
   // An exception return at `t` reads it back. Returns how long that has to wait, and in `read`
   // whether it has to read AXI SRAM for the code to return to. A store buffer that is full, seen
   // from a handler in ITCM, is emptied for that.
@@ -1074,10 +1094,17 @@ class Model {
   static constexpr Cycle kSettled = 40;   // No read is asked for that long before an issue.
   static constexpr Cycle kShared = 5;     // What a load takes longer from AXI SRAM than from DTCM.
   static constexpr Cycle kTurn = 2;       // From a line's last bytes to a load.
-  // The next line goes before a load with at most `kSeen` instructions after it in its line, if
-  // its first bytes come within `kAsked` cycles.
-  static constexpr unsigned kSeen = 0;
-  static constexpr Cycle kAsked = 2;
+  // A load waits for a line whose last bytes come less than `kSoon` cycles later, or `kSoonDry` if
+  // the line came at least `kDry` after the last instruction but `kDecoded` before it had issued:
+  // there was nothing left to issue. A line that a load held up is not waited for.
+  static constexpr Cycle kSoon = 3;
+  static constexpr Cycle kSoonDry = 4;
+  static constexpr Cycle kDry = 7;
+  // One that issues up to `kTakes` after a line's last bytes is read before the next line, whose
+  // first bytes then come `kTaken` after them.
+  static constexpr Cycle kTakes = 4;
+  static constexpr Cycle kTaken = 10;
+  static constexpr Cycle kFetches = 3;  // How long an exception's read keeps the memory.
 
   // What is still to be written to one half of the memory, the words whose address has bit 2
   // clear or set. Each half has a buffer of its own.
@@ -1234,13 +1261,20 @@ class Model {
   // load from ITCM takes the place of a fetch.
   Cycle supply(Addr pc, bool across = false) {
     if (word_ != pc >> 3) {
-      available_ = arrival(pc);
+      Cycle read = 0;
+      available_ = arrival(pc, &read);
       if ((pc >> 5) != held_) {
-        if (in_lines(pc) && ahead_ == kNever) available_ = reads_line(available_);
+        // It is read when the memory is free, and waits for room.
+        if (in_lines(pc) && ahead_ == kNever)
+          available_ = std::max(available_, reads_line(std::min(read, available_)));
         held_ = pc >> 5;
         last_ = std::max(ahead_ == kNever ? 0 : last_, available_ + 3 - (pc >> 3 & 3));
         walked_ = 0;
         kept_ = false;
+        // When a line came long ago is not kept exactly.
+        const bool lately = in_lines(pc) && available_ + kThere >= cycle_;
+        held_up_ = (held_up_ && ahead_ != kNever) || (lately && available_ == turn_);
+        dry_ = lately && available_ >= left_[(count_ - kDecoded) % left_.size()] + kDry;
         // A branch taken to it left nothing before it. A whole 32-bit instruction makes room a
         // cycle sooner than one that this line has the second half of.
         entered_ = word_ == kNowhere ? 0 : left_[(count_ - 1) % left_.size()];
@@ -1257,16 +1291,6 @@ class Model {
     }
     return available_;
   }
-  // Whether the next line was asked for by `now`, although nothing in it is needed yet. `rest`
-  // instructions of this one follow the current one.
-  void read_ahead(Cycle now, unsigned rest) {
-    if (rest > kSeen || ahead_ != kNever) return;
-    const Cycle room = parts_[(parts_out_ - 1 - kLeft) % parts_.size()];
-    const Cycle at = std::max({std::max(last_, walked_) + kLine, port_, room + kRoom});
-    if (at > now + kAsked) return;
-    ahead_ = reads_line(at);
-    last_ = ahead_ + 3;
-  }
   // How many instructions ago one was the last, as far as left_ goes back.
   [[nodiscard]] std::uint32_t since(std::uint32_t begun) const {
     return std::min<std::uint32_t>(count_ - begun, 31 - kDecoded);
@@ -1280,8 +1304,9 @@ class Model {
     return since(begun_[(entry_ - 2) % begun_.size()]) +
            (across_[(entry_ - 2) % across_.size()] ? 0U : 1U);
   }
-  // When the next eight bytes can be used.
-  [[nodiscard]] Cycle arrival(Addr pc) const {
+  // When the next eight bytes can be used. For a new line, `read` is when they would be there if
+  // there were room for them.
+  [[nodiscard]] Cycle arrival(Addr pc, Cycle* read_by = nullptr) const {
     if (in_lines(pc)) {
       // AXI SRAM is read to the end of an aligned 32 bytes, eight bytes a cycle, and the next
       // read follows that.
@@ -1305,8 +1330,9 @@ class Model {
         const std::uint32_t back = std::min(since_third() + kWaiting, 31U);
         passed = left_[(count_ - back) % left_.size()] + kTwo - (whole_ ? 1 : 0);
       }
-      return std::max({std::max(last_, walked) + kLine, port_,
-                       parts_[(parts_out_ - 1 - kLeft) % parts_.size()] + kRoom,
+      const Cycle read = std::max({std::max(last_, walked) + kLine, port_, turn_});
+      if (read_by != nullptr) *read_by = read;
+      return std::max({read, parts_[(parts_out_ - 1 - kLeft) % parts_.size()] + kRoom,
                        left_[(count_ - kDepth) % left_.size()] + kTwo, passed});
     }
     Cycle read = std::max(available_ + 1, left_[(count_ - kQueue) % left_.size()] + kFetch);
@@ -1651,12 +1677,23 @@ class Model {
       const bool last = last_stored_ == first || last_stored_ == second;
       return last ? std::max(t, stored_at_ + 2) : t;
     }
-    // A read of a line of code that has begun goes first.
     Cycle free = std::max(t, port_ == 0 ? 0 : port_ + 1);
     if (in_lines(held_ << 5) && held_ == word_ >> 2) {
-      read_ahead(free, access.rest);
-      const Cycle last = std::max(last_, walked_);
-      if (free > last - kLine - kTurn) free = std::max(free, last + kTurn);
+      if (ahead_ == kNever && turn_ > last_ && turn_ + 1 > free) {
+        // The line that the load before it was read ahead of is on its way.
+        ahead_ = turn_;
+        last_ = ahead_ + 3;
+        held_up_ = true;
+        free = ahead_ + 1;
+        turn_ = 0;
+      } else {
+        // The line that is being read goes first when it is nearly there.
+        const Cycle last = std::max(last_, walked_);
+        const Cycle soon = held_up_ ? 0 : dry_ ? kSoonDry : kSoon;
+        const bool close = free + soon > last;
+        if (close) free = std::max(free, last + kTurn);
+        if (close && ahead_ == kNever && free <= last + kTakes) turn_ = last + kTaken;
+      }
     }
     const bool beside =
         slots_ == 1 && first_.kind == Class::Load && in_lines(first_addr_) && t == cycle_;
@@ -1692,7 +1729,7 @@ class Model {
   // This is when the instruction would have issued to store the last one when it does.
   [[nodiscard]] Cycle store_shared(const Access& access, Cycle t) {
     ++shared_;
-    stores_first_ = true;
+    stores_first_ = unread_ = true;
     const Addr first = access.addr >> 3;
     const Addr last = (access.addr + access.size - 1) >> 3;
     for (Addr dw = first; dw <= last; ++dw) {
@@ -1987,6 +2024,7 @@ class Model {
   }
   // The same for a line of code, which was asked for well before it is there.
   [[nodiscard]] Cycle reads_line(Cycle at) {
+    unread_ = false;
     // Nothing waits for one that has been there for long, and when that was is not kept exactly.
     if (at < kAsk || at + kThere < cycle_) return at;
     return reads(at - kAsk) + kAsk;
@@ -2141,6 +2179,10 @@ class Model {
     small(kept_);
     s.time(last_, kLong);  // Up to two lines are read before a branch is known to go elsewhere.
     s.time(port_, s.fetched);
+    s.time(turn_, s.fetched);
+    small(held_up_);
+    small(dry_);
+    small(unread_);
     s.time(ahead_, s.fetched);
     if constexpr (S::kReads) next_data_ = 0;
     s.time(data_until_, s.fetched);
@@ -2316,6 +2358,10 @@ class Model {
   std::uint32_t behind_ = 0;       // How many of the next instructions have left the queue already,
   Cycle behind_at_ = 0;            // and when.
   Cycle ahead_ = kNever;  // When the next line's first bytes are there, if it was asked for.
+  Cycle turn_ = 0;        // The same, if a load was read before it. It is not asked for yet.
+  bool held_up_ = false;  // Whether the line that is held was, by a load.
+  bool dry_ = false;      // Whether nothing was left to issue when it came.
+  bool unread_ = false;   // Whether AXI SRAM was stored to since a line was last read.
   Cycle port_ = 0;        // When the data side of AXI SRAM is free.
   Cycle drain_ = 0;
   Cycle flags_ = 0;
@@ -2429,6 +2475,12 @@ class Pipeline {
     settle();
     note(frame);
     line_ = model_.newest();
+  }
+  [[nodiscard]] Cycle fetches(Cycle at, bool last, bool code) {
+    load();
+    const Cycle wait = model_.fetches(relative(at), last, code);
+    settle();
+    return wait;
   }
   [[nodiscard]] Cycle unstacks(const Access& frame, Cycle t, bool near, bool& read) {
     load();
@@ -2566,7 +2618,7 @@ class Pipeline {
     if (node_->seen.beside && (x.addr ^ last_) >> 3 == 0) kind |= 1U << 13;
     if (x.addr - 0x2000'0000 < 0x20000) return kind;
     if (in_lines(x.addr)) {
-      kind |= (x.addr >> 2 & 7) << 4 | 1U << 9 | std::uint32_t{x.rest} << 15;
+      kind |= (x.addr >> 2 & 7) << 4 | 1U << 9;
       if (node_->seen.open && x.addr >> 5 == line_) kind |= 1U << 14;
       if (x.write && x.addr >> 5 < line_) kind |= 1U << 19;
       return kind;

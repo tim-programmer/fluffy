@@ -72,7 +72,7 @@ hw/stm32h723/capture.py --local --split --compare > shared-axi.csv
 ```
 
 `--compare` exits 1 on any difference. The final example currently reports
-three shared-AXI timing differences. Raw board data goes to
+four shared-AXI timing differences. Raw board data goes to
 `build/dfu/PROFILE-hardware.bin`, with a `_dtcm` suffix on the profile when
 requested. Use `--dump FILE` with the same options to decode it again.
 After a complete test build, `ctest --preset gcc -R Stm32h723 -V` replays

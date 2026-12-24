@@ -492,7 +492,6 @@ class Cpu final : public Master {
   [[nodiscard]] Cycle m7_fp_stored(const Op& op) const;
   void m7_private_load(const m7::Info& info);
   [[nodiscard]] std::optional<Op> m7_peek(Addr at);
-  [[nodiscard]] std::uint8_t m7_rest(Addr pc, const m7::Info& info);
   m7::Access m7_access(const Op& op, const m7::Info& info, Addr pc);
   // Whether this load or store's address phase may be in the last one's data phase.
   bool m4_pipelines(Addr addr) {
@@ -746,9 +745,9 @@ class Cpu final : public Master {
   // When a load or store that overlaps the one before it starts, if it had to wait for the system.
   Cycle m4_repeats_at_ = kNever;
   std::unique_ptr<m7::Pipeline> m7_pipeline_;  // M7 only.
+  Cycle m7_end_ = kNever;                      // When the last instruction it timed was over.
   // Where the instruction at m7_address_ issued, if it has to wait for the system before it runs.
   Cycle m7_waits_at_ = kNever;
-  Cycle m7_end_ = kNever;                      // When the last instruction it timed was over.
   Addr m7_address_ = 0;
   m7::Access m7_access_;
   m7::Info m7_info_;      // Of the instruction running. Here, it is copied as a whole.

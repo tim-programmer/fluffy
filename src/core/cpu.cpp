@@ -123,6 +123,11 @@ constexpr Cycle kM7EntryDelay = 4;
 // What reading the vector and then the handler each add if not from tightly coupled memory. They
 // are read while the frame is written, so one with floating-point state hides both.
 constexpr Cycle kM7ReadExtra = 4;
+// How long before the end of entry or return, without those, the vector, the handler's first line
+// and the line returned to are read.
+constexpr Cycle kM7VectorRead = 5;
+constexpr Cycle kM7HandlerRead = 2;
+constexpr Cycle kM7ReturnRead = 6;
 constexpr Cycle kM7TailChainDelay = 8;
 // From when the handler could have started to when a return can read the frame.
 constexpr Cycle kM7FrameWritten = 4;
@@ -1372,6 +1377,11 @@ void Cpu::finish_transfer() {
           // A return that was loaded starts as the word arrives. Time cannot go back for that, so
           // the cycle comes off here.
           t_ += m7_loaded_return_ && cycles != 0 ? cycles - 1 : cycles;
+          // The line that it returns to. What a frame in AXI SRAM or a floating-point one takes was
+          // measured with this in it.
+          if (m7_pipeline_ != nullptr && x.count <= 8 && m7_tightly_coupled(x.addr) &&
+              !m7_tightly_coupled(pc_))
+            t_ += m7_pipeline_->fetches(t_ - kM7ReturnRead, true, false);
         }
         refill(kExceptionRefill);
         attention_ = true;
@@ -1738,7 +1748,17 @@ void Cpu::m7_entered() {
     }
   }
   if (m7_entry_ == M7Entry::Eager) return;
-  t_ += (far_vector ? kM7ReadExtra : 0) + (far_code ? kM7ReadExtra : 0);
+  const bool from_far_code = !m7_tightly_coupled(instruction_);
+  if (far_vector) {
+    if (m7_pipeline_ != nullptr)
+      t_ += m7_pipeline_->fetches(t_ - kM7VectorRead, !far_code, from_far_code);
+    t_ += kM7ReadExtra;
+  }
+  if (far_code) {
+    if (m7_pipeline_ != nullptr)
+      t_ += m7_pipeline_->fetches(t_ - kM7HandlerRead, true, from_far_code);
+    t_ += kM7ReadExtra;
+  }
   if (m7_entry_ == M7Entry::TailChain && far_vector && far_code) --t_;
 }
 
@@ -2106,7 +2126,6 @@ static constexpr std::uint32_t bytes_of(std::uint32_t registers) {
         break;
     }
     x.elsewhere = m7::place_of(base) != m7::place_of(x.addr);
-    if (m7::in_lines(x.addr) && !x.write && m7::in_lines(pc)) x.rest = m7_rest(pc, info);
   }
   return x;
 }
@@ -2209,20 +2228,6 @@ static constexpr std::uint32_t bytes_of(std::uint32_t registers) {
   }
   m7_pipeline_->branched(info, m7_address_, pc_, target, taken);
   if (m7_pipeline_->misled()) m7_wrong_way();
-}
-
-// How many instructions follow one within its 32 bytes.
-[[gnu::noinline]] std::uint8_t Cpu::m7_rest(Addr pc, const m7::Info& info) {
-  const DirectWindow* w = code_window(pc);
-  if (w == nullptr) return 0;
-  const Addr end = (pc | 31) + 1;
-  std::uint8_t n = 0;
-  for (Addr at = pc + (info.wide ? 4 : 2); at < end && at - w->base + 2 <= w->size; ++n) {
-    std::uint16_t half = 0;
-    std::memcpy(&half, w->data + (at - w->base), 2);
-    at += is_wide(half) ? 4 : 2;
-  }
-  return n;
 }
 
 // Kept out of the loop that runs instructions, which only asks when it has something else to do.

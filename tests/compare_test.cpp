@@ -429,7 +429,6 @@ TEST(M7Pipeline, RemembersExactly) {
         if (dual) x.addr &= ~3U;
         if (dual && !x.write) x.loaded = static_cast<std::uint16_t>(below(0x2000));
         if (below(4) == 0) x.writeback = static_cast<std::uint8_t>(below(8));
-        x.rest = static_cast<std::uint8_t>(below(4));
         line.step = 4 * below(4);
       }
       pc += line.info.wide ? 4 : 2;
@@ -471,6 +470,14 @@ TEST(M7Pipeline, RemembersExactly) {
         works_out.stacked(frame, now);
         remembers.restart(now + 10, body[0].pc);
         works_out.restart(now + 10, body[0].pc);
+      }
+      if (below(50) == 0) {  // An exception's read of a vector or a line of code.
+        const Cycle now = remembers.cycle() + below(30);
+        const bool last = below(2) == 0, code = below(2) == 0;
+        const Cycle wait = remembers.fetches(now, last, code);
+        ASSERT_EQ(wait, works_out.fetches(now, last, code));
+        remembers.restart(now + 10 + wait, body[0].pc);
+        works_out.restart(now + 10 + wait, body[0].pc);
       }
       if (below(50) == 0) {
         const m7::Access frame{.addr = 0x2400'9000 + 8 * below(16), .size = 32, .multiple = true};
@@ -772,6 +779,36 @@ TEST_F(M7Cycles, AxiCode) {
   EXPECT_EQ(measure(kAxi, join(repeat(kAddW, 24), kLoad)), 35U);
 }
 
+// Which of a load and a line of code AXI SRAM reads first depends on when the load issues. The
+// board's numbers, with the first read of the counter 20 bytes into a line.
+TEST_F(M7Cycles, AxiCodeAndLoads) {
+  const auto loads = [&](const Code& before, const std::vector<std::uint32_t>& board) {
+    for (unsigned n = 0; n < board.size(); ++n)
+      EXPECT_EQ(measure(kAxi + 20, join(repeat(before, n), kLoad)), board[n]) << n;
+  };
+  loads(kNop, {9, 11, 11, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 18, 19, 19, 20, 20});
+  loads(kAddW, {9,  11, 17, 17, 17, 17, 17, 17, 17, 19, 25, 25,
+                25, 25, 25, 25, 25, 27, 33, 33, 33, 33, 33, 33});
+}
+
+// An exception reads its vector and its handler from AXI SRAM after what is being written there.
+// The board's numbers for two lines stored to well before an SVC, less a cycle for every two NOPs.
+TEST_F(M7Cycles, ExceptionsMeetWrites) {
+  const Code stores{0xF8C6, 0x3000, 0xF8C6, 0x3020};  // STR.W R3, [R6] and [R6, #32]
+  const auto entries = [&](unsigned first, Handlers handlers, const std::vector<unsigned>& board) {
+    for (unsigned i = 0; i < board.size(); ++i) {
+      const unsigned nops = first + 2 * i;
+      const Code body = join(repeat(kNop, nops, stores), {0xDF00});  // SVC #0
+      EXPECT_EQ(interrupted(kItcm, body, handlers).first - nops / 2, board[i]) << nops;
+    }
+  };
+  entries(200, {}, {21, 21, 21, 21});
+  entries(232, {.vectors = kAxiVectors}, {26, 26, 29, 28, 27});
+  entries(246, {.vectors = kAxiVectors}, {29, 28, 27});
+  entries(226, {.at = kAxiHandler}, {26, 26, 29, 28, 27});
+  entries(240, {.at = kAxiHandler}, {29, 28, 27});
+}
+
 // M14 is in progress. Require every verified probe to remain exact across
 // all five passes. The host runner reports all differences with --compare.
 TEST(Firmware, Stm32h723Pipeline) {
@@ -804,26 +841,28 @@ TEST(Firmware, Stm32h723FramesDtcm) { replay_m7("frames_dtcm", {}); }
 
 // Keep the original shared-AXI captures as a separate contention check.
 TEST(Firmware, Stm32h723Itcm) {
-  replay_m7("itcm",
-            {{"svc", 45}, {"svc_off8", 45}, {"svc_off16", 45}, {"svc4", 177}, {"svc8", 353}});
+  const std::map<std::string, unsigned> pending{
+      {"svc_off2", 46}, {"svc_off4", 46}, {"svc2", 90}, {"svc8", 355}};
+  replay_m7("itcm", pending);
 }
 
 TEST(Firmware, Stm32h723Batch) {
-  replay_m7("batch", {{"nop16", 8}, {"nop32", 18}, {"svc_off4", 48}, {"svc4", 189}, {"svc8", 377}});
+  const std::map<std::string, unsigned> pending{{"nop16", 8},     {"nop32", 18},    {"svc", 51},
+                                                {"svc_off4", 48}, {"svc_off8", 51}, {"svc2", 96}};
+  replay_m7("batch", pending);
 }
 
 TEST(Firmware, Stm32h723Split) {
-  replay_m7(
-      "split",
-      {{"entry_off6", 27}, {"entry_off12", 27}, {"return_off12", 18}, {"pair6", 7}, {"mul7", 12}});
+  const std::map<std::string, unsigned> pending{
+      {"entry_off6", 27}, {"return_off6", 19}, {"pair6", 7}, {"mul7", 12}};
+  replay_m7("split", pending);
 }
 
 TEST(Firmware, Stm32h723Frames) {
-  const std::map<std::string, unsigned> pending{
-      {"basic_entry_off6", 27},  {"basic_entry_off12", 27}, {"basic_return_off12", 19},
-      {"lazy_entry_off2", 27},   {"lazy_entry_off10", 27},  {"lazy_return_off4", 18},
-      {"lazy_return_off12", 18}, {"eager_entry_off2", 28},  {"eager_entry_off4", 28},
-      {"eager_return_off2", 22}, {"eager_return_off4", 22}};
+  const std::map<std::string, unsigned> pending{{"basic_return_off0", 20}, {"basic_entry_off6", 31},
+                                                {"lazy_entry_off10", 30},  {"eager_entry_off2", 28},
+                                                {"eager_return_off2", 22}, {"eager_entry_off4", 28},
+                                                {"eager_return_off4", 22}};
   replay_m7("frames", pending);
 }
 

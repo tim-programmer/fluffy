@@ -589,10 +589,17 @@ handler returns. The cycles are from a read of `DWT_CYCCNT` just before to one j
   of a line of 32 bytes, 10 in the second, and as long as what is being written makes it wait. So what
   the handler stores decides how long its return takes. A store buffer that is full as a handler in
   ITCM returns is emptied first.
+- The vector and the first line of a handler in AXI SRAM, and the line that a return goes to, wait for
+  a write that has started there. The first line read after a store takes a cycle more. So a store
+  some 130 cycles before an exception, which is when it is written, can cost its entry 1 to 4 cycles.
 
-`M7Cycles.ExceptionEntryAndReturn`, `M7Cycles.InterruptsLetInstructionsFinish` and
-`M7Cycles.FramesInTheStoreBuffer` hold the board's numbers. Most combinations are exact. Those that
-are not:
+`M7Cycles.ExceptionEntryAndReturn`, `M7Cycles.InterruptsLetInstructionsFinish`,
+`M7Cycles.FramesInTheStoreBuffer` and `M7Cycles.ExceptionsMeetWrites` hold the board's numbers. Most
+combinations are exact. Of entries and returns with code in ITCM while a line of one or four
+doublewords is written (`h3.py`), 1,201 of 1,248 are, where it was 821. With two or three
+doublewords (`h4.py`) it is 719 of 780, where it was 438. Up to 16 `SVC`s in a row that each store
+their results as the timing probes do (`h5.py`) are exact in 744 of 748, where it was 395. Those
+that are not:
 
 - Handlers with their stack in AXI SRAM that push and pop. Most are within a cycle or two now, where
   they were up to 24 too quick. With seven to nine registers they can still be up to 15 cycles off.
@@ -647,7 +654,13 @@ issued:
   the line is still there: a branch to another line waits only for the
   doubleword that the branch ends in, not for the rest of the line.
 - A load from AXI SRAM takes 5 cycles more than one from DTCM and blocks
-  what follows, and the first after a store takes one more. A load of several
+  what follows, and the first after a store takes one more. When code comes from
+  there too, a load waits for the line that is being read if its last bytes come
+  less than 3 cycles later, or 4 if the line came when nothing was left to issue.
+  One that issues up to 4 cycles after them is read before the next line, whose first
+  bytes then come 10 cycles after them, and not 5. A second load does not hold that
+  line up again: it waits until a cycle after its first bytes. A line is read when
+  AXI SRAM is free, even if there is no room for it yet. A load of several
   registers takes 5 or 6 more for each further line of 32 bytes it goes on in,
   by whether it starts at an even word, but none for a line that comes from the store buffer.
 - A load of what the store buffer still holds, up to four doublewords, takes it from
@@ -682,6 +695,11 @@ same pipeline, but its loads and stores take the time that the bus gives
 them. Wherever a run of the emulator stops and starts again, the cycles
 are the same, which `M7Cycles.InSlices` tests.
 
+An instruction that has to wait for the rest of the system, such as a system register access that a
+hook sees, a write to AIRCR or a `SEV`, issues once and goes on from there, so neither the wait nor a
+hook changes the cycles. `SystemHook.DoesNotChangeCortexM7Timing` tests it. One difference is left: a
+run that stops at every cycle can enter a handler a cycle later, with or without a hook.
+
 The mixed firmware has a RAM-only DFU image with ITCM code, DTCM data and
 stack, and a checksum. Five board runs each took 114,446,418 cycles. The
 model takes 114,447,391, which is 0.00085% more, within the 0.001% that
@@ -693,23 +711,21 @@ Probes that match the board in all five sweeps, of 48:
 
 | Probes | Results and stack in AXI SRAM | In DTCM |
 |---|---:|---:|
-| Batch | 43 | 48 |
-| Split entry and return | 43 | 46 |
-An instruction that has to wait for the rest of the system, such as a system register access that a
-hook sees, a write to AIRCR or a `SEV`, issues once and goes on from there, so neither the wait nor a
-hook changes the cycles. `SystemHook.DoesNotChangeCortexM7Timing` tests it. One difference is left: a
-run that stops at every cycle can enter a handler a cycle later, with or without a hook.
-
-| Exception frames | 37 | 48 |
-| Code in ITCM | 43 | 48 |
+| Batch | 42 | 48 |
+| Split entry and return | 44 | 46 |
+| Exception frames | 41 | 48 |
+| Code in ITCM | 44 | 48 |
 | Context, integer | 48, 48 | |
 | Pipeline, flow | | 46, 46 |
 
 Most that differ do so by 1 cycle. The largest difference is 4 cycles in
 `entry_off6`, where data and code share AXI SRAM.
-M14 allows 1 cycle. Six are further off: `entry_off6` by 4, `basic_entry_off6` by 3,
-`nop32`, `lazy_entry_off10` and `svc4` from ITCM by 2, and the second pass of `loop2`
-by 5. The CTest replays hold those of M13 to their known values and fail on any other
+M14 allows 1 cycle. Five are further off: `entry_off6` by 4, `svc` and `svc_off8` of the
+batch by 3, `nop32` by 2, and the second pass of `loop2` by 5. The two `SVC`s were exact
+before the rules for exceptions that meet a write, which brought `basic_entry_off6`,
+`lazy_entry_off10` and `svc4` from ITCM within a cycle. A copy of the probe that has
+`entry_off6`, run from the lab, is exact, so what differs in the probe itself is
+not known. The CTest replays hold those of M13 to their known values and fail on any other
 difference. Also not
 modelled: a return with `LDR PC`, wrong by up to 7 cycles,
 and the time of loads from memories other than TCM and AXI SRAM.
@@ -740,10 +756,21 @@ others a cycle off. 300 random sequences of `PUSH`, `POP`, `LDR`, `LDRD`, `STR`,
 | In ITCM | 173 | 235 | 395 | 21 |
 | In ITCM, before the rules | 31 | 130 | 1,134 | 21 |
 | In AXI SRAM | 64 | 147 | 752 | 25 |
-| In AXI SRAM, before | 54 | 114 | 1,323 | 25 |
+| In AXI SRAM, before the rules | 54 | 114 | 1,323 | 25 |
+
+The rules for how loads meet lines of code came later, and were judged by 300 new
+sequences in AXI SRAM: 87 are exact and 172 within a cycle, off by 692 cycles in
+all, and 21 at most. Without those rules it is 77, 144, 797 and 20.
+
+Single loads and pairs of them at each place in a line, among `NOP`s (`c1.py`), are exact in
+934 of 1,344 cases and off by 662 cycles in all, where it was 543 and 2,355. After
+streams that issue in other ways (`c2.py`) it is 666 of 768 and 197 cycles, where it was
+525 and 822. These two sets were used to find the rules. `M7Cycles.AxiCodeAndLoads` holds
+numbers from another placement, measured afterwards, of which 70 of 72 are exact.
+One set got worse, pairs of transfers (`m2.py`) from AXI SRAM: off by 741 cycles instead of 697.
 
 What is left is mostly in long runs of `PUSH`, and in code that shares AXI SRAM with
-its data: how the reads of both meet is off by a cycle or two for most, and by up to 10.
+its data. After a store, a load among lines of code is still off by a cycle or two for most.
 
 After 16-bit instructions in ITCM, or an instruction that waited for a divide, a
 run of 32-bit ones can lose a cycle, once, that the model does not. It depends on
