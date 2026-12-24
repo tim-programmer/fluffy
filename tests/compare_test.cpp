@@ -473,7 +473,9 @@ TEST(M7Pipeline, RemembersExactly) {
       }
       if (below(50) == 0) {  // An exception's read of a vector or a line of code.
         const Cycle now = remembers.cycle() + below(30);
-        const bool last = below(2) == 0, code = below(2) == 0;
+        const bool last = below(2) == 0, code = below(2) == 0, near_frame = below(2) == 0;
+        remembers.entered(now, near_frame);
+        works_out.entered(now, near_frame);
         const Cycle wait = remembers.fetches(now, last, code);
         ASSERT_EQ(wait, works_out.fetches(now, last, code));
         remembers.restart(now + 10 + wait, body[0].pc);
@@ -809,6 +811,39 @@ TEST_F(M7Cycles, ExceptionsMeetWrites) {
   entries(240, {.at = kAxiHandler}, {29, 28, 27});
 }
 
+// A frame in DTCM needs a place in the store buffer too, so when four doublewords wait it makes
+// their line go, and the vector comes later. All as measured on an STM32H723.
+TEST_F(M7Cycles, FramesNeedRoom) {
+  const std::array<unsigned, 5> board{23, 0, 26, 27, 28};
+  for (const unsigned waiting : {0U, 2U, 3U, 4U}) {
+    Code stores;
+    for (unsigned n = 0; n < waiting; ++n)  // STR.W R3, [R6, #n * 8]
+      stores = join(stores, {0xF8C6, static_cast<std::uint16_t>(0x3000 | (n * 8))});
+    for (const unsigned nops : {2U, 4U, 8U, 20U, 60U}) {
+      const Code body = join(repeat(kNop, nops, stores), {0xDF00});  // SVC #0
+      EXPECT_EQ(interrupted(kItcm, body, {.vectors = kAxiVectors}).first - nops / 2, board[waiting])
+          << waiting << " wait, " << nops;
+    }
+  }
+}
+
+// What is stored to a line that a store to DTCM made to go follows it until it is written, which
+// takes longer for four doublewords than for three. All as measured on an STM32H723.
+TEST_F(M7Cycles, StoresFollowTheirLine) {
+  const auto cycles = [&](std::initializer_list<unsigned> offsets, unsigned nops) {
+    Code body;
+    for (const unsigned at : offsets)  // STR.W R3, [R6, #at]
+      body = join(body, {0xF8C6, static_cast<std::uint16_t>(0x3000 | at)});
+    body = repeat(kNop, nops, join(body, {0xF8CD, 0x3004}));  // STR.W R3, [SP, #4]
+    body = repeat(kNop, 30, join(body, {0xF8C6, 0x3004}));    // STR.W R3, [R6, #4]
+    return measure(kItcm, join(body, {0xF8D6, 0x3004})) - nops / 2;
+  };
+  for (const unsigned nops : {0U, 10U, 18U, 20U}) EXPECT_EQ(cycles({0, 8, 16, 20}, nops), 28U);
+  for (const unsigned nops : {22U, 24U, 30U}) EXPECT_EQ(cycles({0, 8, 16, 20}, nops), 22U);
+  for (const unsigned nops : {8U, 20U, 28U}) EXPECT_EQ(cycles({0, 8, 16, 24}, nops), 28U);
+  for (const unsigned nops : {30U, 32U, 40U}) EXPECT_EQ(cycles({0, 8, 16, 24}, nops), 22U);
+}
+
 // M14 is in progress. Require every verified probe to remain exact across
 // all five passes. The host runner reports all differences with --compare.
 TEST(Firmware, Stm32h723Pipeline) {
@@ -847,8 +882,8 @@ TEST(Firmware, Stm32h723Itcm) {
 }
 
 TEST(Firmware, Stm32h723Batch) {
-  const std::map<std::string, unsigned> pending{{"nop16", 8},     {"nop32", 18},    {"svc", 51},
-                                                {"svc_off4", 48}, {"svc_off8", 51}, {"svc2", 96}};
+  const std::map<std::string, unsigned> pending{
+      {"nop16", 8}, {"nop32", 18}, {"svc_off8", 49}, {"svc2", 96}};
   replay_m7("batch", pending);
 }
 

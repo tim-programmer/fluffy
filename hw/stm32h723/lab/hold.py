@@ -2,7 +2,7 @@
 # held out: random loads, stores and transfers of several registers, all to AXI SRAM, measured after the rules were chosen
 import random,sys,os
 from mt import *
-R=random.Random(777002); C=[]
+R=random.Random(777003); C=[]
 def mk(i):
     o=[]
     for _ in range(R.randint(3,9)):

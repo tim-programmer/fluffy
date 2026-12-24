@@ -951,6 +951,14 @@ class Model {
     static_cast<void>(store_shared(frame, t));
     stores_first_ = false;
   }
+  // An exception comes after the last instruction, and writes its frame at `t`, which
+  // is not in AXI SRAM if it is a `near_frame`.
+  void entered(Cycle t, bool near_frame) {
+    // The line after the one that was running has been read by then.
+    if (in_lines(held_ << 5) && held_ == word_ >> 2)
+      static_cast<void>(reads_line(std::max(last_, walked_) + kLine));
+    if (near_frame) crowded(t);
+  }
   // Exception entry reads a vector or the handler's first line from AXI SRAM at `at`, and a return
   // the line it goes to. Returns how much longer that takes: until a write that has started is
   // over, and a cycle more if something was stored since a line was last read. If a handler's line
@@ -996,6 +1004,7 @@ class Model {
     const Cycle available =
         (pc + (i.wide ? 2 : 0)) >> 3 == word_ ? available_ : arrival(pc + (i.wide ? 2 : 0));
     if (available > cycle_) return cycle_;
+    crowded(cycle_);  // It had asked for a place in the store buffer by then.
     ++cycle_;
     if (first_.dest != Info::kNone) ++ready_[first_.dest];
     return cycle_;
@@ -1076,10 +1085,8 @@ class Model {
   static constexpr Cycle kTick = 64;
   static constexpr Cycle kDrain = 4;
   static constexpr Cycle kFull = 4;
-  static constexpr Cycle kMerges = 2;       // How long a store has a place of its own.
-  static constexpr Cycle kCloses = 1;       // It takes no more stores from this long before.
-  static constexpr Cycle kFollowsSent = 6;  // The same if another line has been stored to since.
-  static constexpr Cycle kFollows = 16;     // How long after it stores to that line go at once.
+  static constexpr Cycle kMerges = 2;     // How long a store has a place of its own.
+  static constexpr Cycle kCloses = 1;     // It takes no more stores from this long before.
   static constexpr Cycle kForwards = 16;  // How long the line that was made to go can still matter.
   static constexpr Cycle kUnstacks = 6;  // From where an exception return starts to its first read.
   static constexpr Cycle kWritten = 2;   // From a write to a load of what it wrote.
@@ -1471,8 +1478,7 @@ class Model {
       if (access.write) {
         if (!in_lines(access.addr)) {  // Otherwise store_shared() has done it.
           store(access, t);
-          // Even this needs a place among those that wait for AXI SRAM.
-          if (any_waits(t) && room_left(t) == 0) push_out(t, false);
+          crowded(t);
         }
       }
       if (!access.write && access.addr < 0x10000) [[unlikely]]
@@ -1790,12 +1796,12 @@ class Model {
       older->measure();
     } else {
       Written* before = newest();
-      // What is stored to a line soon after it was made to go follows it at once.
-      bool follows =
-          before != nullptr && before->line == line && before->due && t < before->ready + kFollows;
+      // What is stored to a line that was made to go follows it at once, until that is written.
+      bool follows = before != nullptr && before->line == line && before->due && !before->gone &&
+                     t < followed_until(to_write(*before));
       for (std::size_t n = 0; n < waiting_; ++n) {
         const Write& w = waits_[n];
-        follows |= w.line == line && known(w.nth) && w.due && t < w.ready + kFollowsSent;
+        follows |= w.line == line && known(w.nth) && w.due && t < followed_until(w);
       }
       for (const Sent& w : sent_) follows |= w.line == line && known(w.nth) && t < w.follows;
       Written next{line, mask, second_tick(t), t, kNever, shared_, part};
@@ -1871,6 +1877,10 @@ class Model {
     unsigned beats = waiting(t);
     for (const Cycle at : merged_) beats += at + kMerges >= t ? 1U : 0U;
     return beats < 4 ? 4 - beats : 0;
+  }
+  // Even a store to other memory needs a place among those that wait for AXI SRAM.
+  void crowded(Cycle t) {
+    if (any_waits(t) && room_left(t) == 0) push_out(t, false);
   }
   // Makes the oldest line go now. One that a store of two words needs room for is quicker.
   void push_out(Cycle t, bool wide) {
@@ -1967,15 +1977,19 @@ class Model {
   [[nodiscard]] Cycle starts(const Write& w) const {
     return std::max(w.ready + (w.due ? 0 : w.beats - 1), busy_ + (turned_ ? 2 : 0));
   }
+  // Until when a line that was made to go is followed by what is stored to it.
+  [[nodiscard]] Cycle followed_until(const Write& w) const {
+    return starts(w) + w.cycles + (w.beats == 4 ? 2 : 1);
+  }
   void start(std::size_t n) {
     const Write w = waits_[n];
+    const Cycle follows = followed_until(w);
     const Cycle at = starts(w);
     busy_ = at + w.cycles;
     turned_ = true;
     partly_ = w.partly;
     std::copy_backward(sent_.begin(), sent_.end() - 1, sent_.end());
-    sent_[0] = {
-        busy_ + kWritten, w.due ? w.ready + kFollowsSent : 0, w.nth, w.part, held(w.mask), w.line};
+    sent_[0] = {busy_ + kWritten, w.due ? follows : 0, w.nth, w.part, held(w.mask), w.line};
     std::copy(waits_.begin() + static_cast<std::ptrdiff_t>(n) + 1,
               waits_.begin() + static_cast<std::ptrdiff_t>(waiting_),
               waits_.begin() + static_cast<std::ptrdiff_t>(n));
@@ -2475,6 +2489,11 @@ class Pipeline {
     settle();
     note(frame);
     line_ = model_.newest();
+  }
+  void entered(Cycle t, bool near_frame) {
+    load();
+    model_.entered(relative(t), near_frame);
+    settle();
   }
   [[nodiscard]] Cycle fetches(Cycle at, bool last, bool code) {
     load();

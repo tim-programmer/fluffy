@@ -1742,9 +1742,12 @@ void Cpu::m7_entered() {
   if (m7_entry_ != M7Entry::TailChain) {
     m7_frame_at_ = t_ + (m7_interrupt_ ? 0 : kExceptionRefill) + kM7FrameWritten;
     const Addr frame = regs_[kSp];
-    if (m7_entry_ == M7Entry::Basic && m7_pipeline_ != nullptr && m7::in_lines(frame)) {
-      m7_pipeline_->stacked({.addr = frame, .size = 32, .write = true, .multiple = true},
-                            m7_frame_at_ - kM7Stacked);
+    if (m7_pipeline_ != nullptr) {
+      const bool shared = m7::in_lines(frame);
+      m7_pipeline_->entered(m7_frame_at_ - kM7Stacked, !shared);
+      if (shared && m7_entry_ == M7Entry::Basic)
+        m7_pipeline_->stacked({.addr = frame, .size = 32, .write = true, .multiple = true},
+                              m7_frame_at_ - kM7Stacked);
     }
   }
   if (m7_entry_ == M7Entry::Eager) return;

@@ -596,14 +596,21 @@ handler returns. The cycles are from a read of `DWT_CYCCNT` just before to one j
 - The vector and the first line of a handler in AXI SRAM, and the line that a return goes to, wait for
   a write that has started there. The first line read after a store takes a cycle more. So a store
   some 130 cycles before an exception, which is when it is written, can cost its entry 1 to 4 cycles.
+- A frame in DTCM needs a place in the store buffer like any store there. If four doublewords wait for
+  AXI SRAM it makes the oldest line go, and the first read then waits for that. With code in AXI SRAM,
+  the line after the one that was running has been read by the time the frame is written.
 
 `M7Cycles.ExceptionEntryAndReturn`, `M7Cycles.InterruptsLetInstructionsFinish`,
-`M7Cycles.FramesInTheStoreBuffer` and `M7Cycles.ExceptionsMeetWrites` hold the board's numbers. Most
-combinations are exact. Of entries and returns with code in ITCM while a line of one or four
+`M7Cycles.FramesInTheStoreBuffer`, `M7Cycles.ExceptionsMeetWrites` and `M7Cycles.FramesNeedRoom` hold
+the board's numbers. Most combinations are exact. Of entries and returns with code in ITCM while a line of one or four
 doublewords is written (`h3.py`), 1,201 of 1,248 are, where it was 821. With two or three
 doublewords (`h4.py`) it is 719 of 780, where it was 438. Up to 16 `SVC`s in a row that each store
-their results as the timing probes do (`h5.py`) are exact in 744 of 748, where it was 395. Those
-that are not:
+their results as the timing probes do (`h5.py`) are exact in 680 of 748, where it was 395. It was 744
+before the line after an `SVC` was read ahead of the frame, which made `h3.py` with code in AXI SRAM
+exact in 1,154 where it was 1,042: one of the 16 is now a cycle early, and those after it with it. Of 600
+entries and returns after random stores, loads and reads of the counter, with code in AXI SRAM, which
+were measured once the rules were chosen (`holdx.py`), 459 are exact and 561 within a cycle. Those that
+are not:
 
 - Handlers with their stack in AXI SRAM that push and pop. Most are within a cycle or two now, where
   they were up to 24 too quick. With seven to nine registers they can still be up to 15 cycles off.
@@ -678,9 +685,10 @@ issued:
   and for two cycles each store takes a place of its own. `STRD`, `PUSH` and `STM` store a
   doubleword a cycle, and make a line go when they take the fourth place, not
   when they need a fifth. A store can join
-  any line that still waits. One to a line that was made to go in the last 16
-  cycles or so follows it at once, and so does the next. If another line was stored to
-  since, that is 6 cycles. The memory is busy
+  any line that still waits. One to a line that was made to go follows it at once
+  until 1 cycle after that line is written, or 2 if it has four doublewords. A store that
+  waits a cycle, as it cannot issue with a read of the cycle counter, has asked for its
+  place before that. The memory is busy
   for a cycle for each doubleword, or two if only part of it was stored.
 - `VLDR` and `VSTR` go through the same pipeline as `LDR` and `STR`, and `VLDM`, `VSTM`,
   `VPUSH` and `VPOP` as the multiples of core registers. What an instruction calculates
@@ -715,7 +723,7 @@ Probes that match the board in all five sweeps, of 48:
 
 | Probes | Results and stack in AXI SRAM | In DTCM |
 |---|---:|---:|
-| Batch | 42 | 48 |
+| Batch | 44 | 48 |
 | Split entry and return | 44 | 46 |
 | Exception frames | 41 | 48 |
 | Code in ITCM | 44 | 48 |
@@ -724,10 +732,8 @@ Probes that match the board in all five sweeps, of 48:
 
 Most that differ do so by 1 cycle. The largest difference is 4 cycles in
 `entry_off6`, where data and code share AXI SRAM.
-M14 allows 1 cycle. Five are further off: `entry_off6` by 4, `svc` and `svc_off8` of the
-batch by 3, `nop32` by 2, and the second pass of `loop2` by 5. The two `SVC`s were exact
-before the rules for exceptions that meet a write, which brought `basic_entry_off6`,
-`lazy_entry_off10` and `svc4` from ITCM within a cycle. A copy of the probe that has
+M14 allows 1 cycle. Three are further off: `entry_off6` by 4, `nop32` by 2, and the second
+pass of `loop2` by 5. A copy of the probe that has
 `entry_off6`, run from the lab, is exact, so what differs in the probe itself is
 not known. The CTest replays hold those of M13 to their known values and fail on any other
 difference. Also not
