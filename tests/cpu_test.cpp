@@ -3,9 +3,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <utility>
@@ -16,6 +18,7 @@
 #include "core/nvic.hpp"
 #include "core/systick.hpp"
 #include "host/semihosting.hpp"
+#include "system/callback_device.hpp"
 #include "system/system.hpp"
 
 namespace fluffy {
@@ -357,6 +360,215 @@ Outcome run_cores(unsigned seed, std::size_t count, bool direct, Cycle slice,
   return outcome;
 }
 
+// Direct memory with the requests a core makes while it runs counted, or refused, so that each
+// goes through System::run().
+class CountedRequests final : public DirectMemory {
+ public:
+  CountedRequests(DirectMemory& memory, bool refused) : memory_(memory), refused_(refused) {}
+  DirectWindow window(Addr addr) override { return memory_.window(addr); }
+  bool fetches_take_time(bool contended) override { return memory_.fetches_take_time(contended); }
+  std::optional<Cycle> request(const BusRequest& request, Cycle at) override {
+    if (refused_) return std::nullopt;
+    const std::optional<Cycle> next = memory_.request(request, at);
+    granted += next.has_value() ? 1U : 0U;
+    return next;
+  }
+  std::uint64_t granted = 0;
+
+ private:
+  DirectMemory& memory_;
+  bool refused_;
+};
+
+struct DeviceRun {
+  std::vector<std::uint64_t> log;  // What the device saw and when, where runs stopped, and results.
+  std::uint64_t accesses = 0, granted = 0;
+};
+
+// Cores running random code that uses a device whose callbacks do all that they may.
+DeviceRun run_with_device(unsigned seed, std::size_t count, CoreType type, Cycle slice,
+                          bool refused) {
+  constexpr std::uint32_t kSize = 8192;
+  constexpr Addr kDevice = 0x4000'0000;
+  std::mt19937 random(seed);
+  std::vector<std::uint8_t> image(kSize);
+  const auto put = [&](std::uint32_t at, const auto& words) {
+    std::memcpy(image.data() + at, words.data(), words.size() * sizeof words[0]);
+  };
+  DeviceRun result;
+  std::vector<std::unique_ptr<Cpu>> cpus;
+  std::vector<std::unique_ptr<CountedRequests>> memories;
+  System system;
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto base = static_cast<std::uint32_t>(i) * 2048;
+    std::array<std::uint32_t, 32> vectors{};
+    vectors.fill((kRam + base + 0x100) | 1);  // Every exception starts the code again.
+    vectors[0] = kRam + kSize - base;
+    put(base, vectors);
+    std::vector<std::uint16_t> ops{
+        0x4E03, 0x4D04,  // ldr r6, [pc, #12]; ldr r5, [pc, #16]
+        0x2301, 0x602B,  // movs r3, #1; str r3, [r5]: enables IRQ 0.
+        0x466F, 0xE005,  // mov r7, sp; b past the literals.
+        0xBF00, 0xBF00, 0x0000, 0x4000, 0xE100, 0xE000,
+    };
+    for (int n = 0; n < 60; ++n) {
+      const auto pick = static_cast<std::uint32_t>(random());
+      const std::uint32_t offset = pick >> 8 & 31;
+      const std::uint32_t reg = pick >> 16 & 3;
+      const std::array<std::uint32_t, 11> choices{
+          0x6030 | offset << 6 | reg,  // str reg, [r6, #offset]
+          0x6830 | offset << 6 | reg,  // ldr
+          0x7030 | offset << 6 | reg,  // strb
+          0x8830 | offset << 6 | reg,  // ldrh
+          0xCE0F,                      // ldmia r6!, {r0-r3}
+          0xC60F,                      // stmia r6!, {r0-r3}
+          pick % 3 == 0   ? 0xBF30U
+          : pick % 3 == 1 ? 0xBF40U
+                          : 0x9000 | reg << 8,           // wfi, sev or str reg, [sp]
+          0x1800 | reg << 6 | reg << 3 | (reg ^ 1),      // adds
+          0xD000 | (pick >> 20 & 1) << 8 | offset >> 2,  // beq or bne
+          0x3000 | reg << 8 | offset,                    // adds reg, #offset
+          0x4770,  // bx lr, which can return from an exception
+      };
+      ops.push_back(static_cast<std::uint16_t>(choices[pick % choices.size()]));
+    }
+    ops.push_back(static_cast<std::uint16_t>(0xE000 | ((0x800 - ops.size() - 2) & 0x7FF)));
+    put(base + 0x100, ops);
+    cpus.push_back(std::make_unique<Cpu>(CoreConfig{
+        .type = type, .dsp = type != CoreType::CortexM0Plus, .vector_table = kRam + base}));
+    const PortId port = system.add_master(*cpus.back());
+    cpus.back()->connect({.wake = [&system, port] { system.wake(port); },
+                          .breakpoint = {},
+                          .system_reset = {},
+                          .lockup = {},
+                          .send_event =
+                              [&cpus, &system, i] {
+                                for (std::size_t other = 0; other < cpus.size(); ++other) {
+                                  if (other != i) cpus[other]->receive_event(system.now());
+                                }
+                              }});
+    memories.push_back(std::make_unique<CountedRequests>(system.direct_memory(port), refused));
+    cpus.back()->use_direct_memory(*memories.back());
+  }
+  system.map_all(kRam, kSize, system.add_device<Memory>(kSize));
+
+  bool level = false;
+  const auto raise = [&](std::size_t core) {
+    level = !level;
+    result.log.push_back(system.now());
+    cpus[core]->set_irq(0, level, system.now());
+  };
+  struct Context {
+    const decltype(raise)& act;
+  } context{raise};
+  constexpr auto alarm = +[](void* of) { static_cast<Context*>(of)->act(0); };
+  Event later([&] { raise(0); });
+  // A hook acts before the instruction that it is on, which then runs all the same.
+  const auto hook = [&](Addr pc) {
+    result.log.insert(result.log.end(), {system.now(), pc});
+    const auto pick = static_cast<std::uint32_t>(random());
+    switch (pick % 16) {
+      case 0:
+        system.stop();
+        break;
+      case 1:
+        system.schedule(later, 1);
+        break;
+      case 2:
+        system.set_alarm(system.now(), alarm, &context);
+        break;
+      case 3:  // Until all are restarted.
+        system.hold(PortId{(pc - kRam) / 2048});
+        break;
+      default:
+        break;
+    }
+  };
+  for (std::size_t i = 0; i < count; ++i) {
+    const Addr begin = kRam + static_cast<Addr>(i * 2048 + 0x118 + random() % 50 * 2);
+    if (seed % 2 != 0) cpus[i]->add_code_hook(begin, begin + 20, hook);
+  }
+  const auto access = [&](const BusRequest& request) {
+    ++result.accesses;
+    result.log.insert(result.log.end(), {system.now(), request.addr, request.data, request.master,
+                                         cpus[request.master]->current_instruction()});
+    const auto pick = static_cast<std::uint32_t>(random());
+    const std::size_t core = (pick >> 8) % count;
+    const Cycle delay = 1 + (pick >> 12) % 30;
+    switch (pick % 32) {
+      case 0:
+      case 1:
+      case 2:
+        raise(core);
+        break;
+      case 3:
+      case 4:
+        system.schedule(later, delay);
+        break;
+      case 5:
+      case 6:
+        system.set_alarm(system.now() + delay, alarm, &context);
+        break;
+      case 7:
+        system.stop();
+        break;
+      case 8:
+        cpus[core]->halt();
+        break;
+      case 9: {  // Something for the next pass, or for the next instruction.
+        const std::array<std::uint8_t, 2> op{static_cast<std::uint8_t>(pick >> 20), 0x32};
+        const std::uint32_t offset = (request.master * 2048) + 0x118 + (pick >> 12) % 60 * 2;
+        EXPECT_TRUE(system.debug_write(PortId{0}, kRam + offset, op));
+        break;
+      }
+      case 10:
+        // Every core forgets what it knows of the map, and how long fetches take can change.
+        system.set_slice(pick >> 31 != 0 ? slice : 0);
+        break;
+      case 12:
+        cpus[core]->set_instruction_limit(cpus[core]->instructions() + delay);
+        break;
+      case 11:
+        if (pick >> 28 != 0) break;
+        system.hold(PortId{core});
+        system.release(PortId{core});
+        break;
+      default:
+        break;
+    }
+    return DeviceResponse{.data = static_cast<std::uint32_t>(random()),
+                          .fault = pick >> 20 == 0,
+                          .wait_states = pick >> 30 == 0 ? pick >> 24 & 15 : 0};
+  };
+  system.map_all(kDevice, 0x4000, system.add_device<CallbackDevice>(access));
+  system.set_slice(slice);
+  EXPECT_TRUE(system.debug_write(PortId{0}, kRam, image));
+  // The code can sleep for good, or lock up.
+  Event restart([&] {
+    for (std::size_t i = 0; i < count; ++i) {
+      system.hold(PortId{i});
+      system.release(PortId{i});
+    }
+    system.schedule(restart, 3000);
+  });
+  system.schedule(restart, 3000);
+  constexpr Cycle kEnd = 12'000;
+  while (system.now() < kEnd) {
+    const StopReason reason = system.run(kEnd);
+    result.log.insert(result.log.end(), {system.now(), static_cast<std::uint64_t>(reason)});
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    for (unsigned r = 0; r < 16; ++r) result.log.push_back(cpus[i]->reg(r));
+    result.log.insert(result.log.end(), {cpus[i]->xpsr(), cpus[i]->instructions()});
+    result.granted += memories[i]->granted;
+  }
+  std::vector<std::uint8_t> ram(kSize);
+  EXPECT_TRUE(system.debug_read(PortId{0}, kRam, ram));
+  result.log.insert(result.log.end(), ram.begin(), ram.end());
+  result.log.push_back(system.bus_accesses());
+  return result;
+}
+
 // An instruction fetched over the bus must be dropped if an interrupt is taken first. The
 // loop counts in r4 and r5, since returning from the handler would restore r0 to r3.
 TEST(Cpu, InterruptBetweenFetchAndExecution) {
@@ -458,6 +670,59 @@ TEST(Cpu, InterruptIsTakenBeforeLeavingSleep) {
   };
   for (const auto path : {Cpu::Direct::None, Cpu::Direct::Code, Cpu::Direct::CodeAndData}) {
     EXPECT_EQ(interrupt_at(200, code, path).second, 0U);
+  }
+}
+
+// A core that gives up restoring registers for an interrupt goes on from where it is, even if
+// the interrupt was ready long before the word that it was loading arrived.
+TEST(Cpu, InterruptDuringASlowExceptionReturnDoesNotTurnTimeBack) {
+  constexpr Addr kVectors = 0x4000'0000, kStack = 0x2010'0000;
+  constexpr std::uint32_t kWaits = 12;
+  const std::array<std::uint16_t, 10> code{
+      0x2003, 0x4901, 0x6008, 0xE7FE,  // movs r0, #3; ldr r1, ISER; str r0, [r1]; b .
+      0xE100, 0xE000, 0x4770, 0xBF00,  // The handler: bx lr
+  };
+  for (Cycle after = 1; after < 400; ++after) {
+    SCOPED_TRACE(after);
+    Cpu cpu({.type = CoreType::CortexM0Plus, .vector_table = kVectors});
+    System system;
+    const PortId port = system.add_master(cpu);
+    system.map(port, kRam, 0x1000, system.add_device<Memory>(0x1000));
+    std::array<std::uint32_t, 0x400> stack{};
+    Cycle stacked = 0;  // When the last access to the stack ends.
+    system.map(port, kStack, sizeof stack,
+               system.add_device<CallbackDevice>(
+                   [&](std::uint64_t offset, unsigned) {
+                     stacked = system.now() + 1 + kWaits;
+                     return stack[offset / 4];
+                   },
+                   [&](std::uint64_t offset, unsigned, std::uint64_t value) {
+                     stacked = system.now() + 1 + kWaits;
+                     stack[offset / 4] = static_cast<std::uint32_t>(value);
+                   },
+                   kWaits));
+    unsigned vectors = 0;
+    system.map(
+        port, kVectors, 0x100,
+        system.add_device<CallbackDevice>(
+            [&](std::uint64_t offset, unsigned) -> std::uint64_t {
+              ++vectors;
+              EXPECT_GE(system.now(), stacked);
+              return offset == 0 ? kStack + sizeof stack : offset == 4 ? kRam + 1 : kRam + 13;
+            },
+            nullptr));
+    std::vector<std::uint8_t> image(sizeof code);
+    std::memcpy(image.data(), code.data(), sizeof code);
+    ASSERT_TRUE(system.debug_write(port, kRam, image));
+    const auto pulse = [&](unsigned irq) {
+      cpu.set_irq(irq, true, system.now());
+      cpu.set_irq(irq, false, system.now());
+    };
+    Event first([&] { pulse(0); }), second([&] { pulse(1); });
+    system.schedule(first, 100);
+    system.schedule(second, 100 + after);
+    system.run(2000);
+    EXPECT_EQ(vectors, 4U);  // Two at reset.
   }
 }
 
@@ -691,6 +956,63 @@ TEST(Cpu, DirectMemoryGivesTheSameResultsAsTheBusOnThumb2Cores) {
       }
     }
   }
+}
+
+// A core makes a request itself if System::run() would do nothing else first.
+TEST(Cpu, RequestsMadeWhileRunningGiveTheSameResults) {
+  for (const auto type :
+       {CoreType::CortexM0Plus, CoreType::CortexM4, CoreType::CortexM33, CoreType::CortexM7}) {
+    std::uint64_t accesses = 0, granted = 0;
+    for (unsigned seed = 0; seed < 12; ++seed) {
+      for (const std::size_t cores : {1U, 2U, 3U}) {
+        for (const Cycle slice : {0U, 50U}) {
+          SCOPED_TRACE(testing::Message() << "type " << static_cast<int>(type) << " seed " << seed
+                                          << " cores " << cores << " slice " << slice);
+          const DeviceRun reference = run_with_device(seed, cores, type, slice, true);
+          const DeviceRun direct = run_with_device(seed, cores, type, slice, false);
+          const auto [r, d] = std::ranges::mismatch(reference.log, direct.log);
+          ASSERT_TRUE(r == reference.log.end() && d == direct.log.end())
+              << "from entry " << r - reference.log.begin() << " of " << reference.log.size();
+          accesses += direct.accesses;
+          granted += direct.granted;
+        }
+      }
+    }
+    EXPECT_GT(granted * 3, accesses);
+    RecordProperty("accesses", static_cast<int>(accesses));
+    RecordProperty("granted", static_cast<int>(granted));
+  }
+}
+
+// Whether a request is Secure is looked up again after the SAU changes.
+TEST(Cpu, RequestsFollowTheSauAsItChanges) {
+  const std::array<std::uint16_t, 20> code{
+      0x4806, 0x4D07, 0x4907,          // ldr r0, the device; ldr r5, SAU_CTRL; ldr r1, RLAR's value
+      0x6000,                          // str r0, [r0]: Secure without a region.
+      0x60E8, 0x6129, 0x2201, 0x602A,  // SAU_RBAR = r0; SAU_RLAR = r1; SAU_CTRL = 1
+      0x6000,                          // Non-secure.
+      0x2200, 0x602A,                  // SAU_CTRL = 0
+      0x6000, 0xE7FE, 0xBF00,          // Secure; b .
+      0x0000, 0x4000, 0xEDD0, 0xE000, 0x0FE1, 0x4000,
+  };
+  const std::array<std::uint32_t, 2> vectors{kRam + 0x1000, kRam + 0x101};
+  std::vector<std::uint8_t> image(0x1000);
+  std::memcpy(image.data(), vectors.data(), sizeof vectors);
+  std::memcpy(image.data() + 0x100, code.data(), sizeof code);
+  Cpu cpu({.type = CoreType::CortexM33, .dsp = true, .trustzone = true, .vector_table = kRam});
+  System system;
+  const PortId port = system.add_master(cpu);
+  cpu.use_direct_memory(system.direct_memory(port));
+  std::vector<bool> secure;
+  system.map(port, kRam, 0x1000, system.add_device<Memory>(0x1000));
+  system.map(port, 0x4000'0000, 0x1000,
+             system.add_device<CallbackDevice>([&](const BusRequest& request) {
+               secure.push_back(request.secure);
+               return DeviceResponse{};
+             }));
+  ASSERT_TRUE(system.debug_write(port, kRam, image));
+  system.run(200);
+  EXPECT_EQ(secure, (std::vector<bool>{true, false, true}));
 }
 
 TEST(Cpu, RejectsOutOfRangeDoubleAndPcThumb2Encodings) {

@@ -208,14 +208,30 @@ void System::changed() {
   }
 }
 
+void System::present(std::size_t index, const BusRequest& request) {
+  Port& p = ports_[index];
+  p.request = request;
+  p.addr = request.addr;
+  route(p);
+  p.request.master = static_cast<std::uint32_t>(index);
+  const auto size = static_cast<unsigned>(request.size);
+  if (size < 4) p.request.data &= (1U << (size * 8)) - 1;
+}
+
 void System::route(Port& p) {
   const auto size = static_cast<Addr>(p.request.size);
   p.device = nullptr;
   p.arbiter = nullptr;
   p.forbidden = false;
   p.request.addr = p.addr;
-  const Region* region = p.addr % size == 0 ? find(p, p.addr, size) : nullptr;
-  if (region == nullptr) return;
+  if (p.addr % size != 0) return;
+  // Accesses in a row are often to the same device. Regions do not overlap.
+  const Region* region = p.found < p.regions.size() ? &p.regions[p.found] : nullptr;
+  if (region == nullptr || p.addr - region->base + std::uint64_t{size} > region->size) {
+    region = find(p, p.addr, size);
+    if (region == nullptr) return;
+    p.found = static_cast<std::size_t>(region - p.regions.data());
+  }
   const std::uint8_t needed = p.request.instruction ? kPermitExecute
                               : p.request.write     ? kPermitWrite
                                                     : kPermitRead;
@@ -366,6 +382,7 @@ void System::set_alarm(Cycle cycle, Alarm alarm, void* user) {
 
 StopReason System::run(Cycle until) {
   stop_requested_ = false;
+  until_ = until;
   while (!stop_requested_) {
     Cycle next = events_.next();
     for (const Port& p : ports_) next = std::min(next, p.at);
@@ -396,53 +413,31 @@ StopReason System::run(Cycle until) {
       continue;
     }
 
-    // Nothing can reach this master before the next event, or before the cycle after
-    // any other master's next step (or the next slice boundary when sliced mode is enabled).
     const auto index = static_cast<std::size_t>(ready - ports_.begin());
-    Cycle horizon = std::min({until, events_.next(), alarm_at_});
-    if (slice_ == 0) {
-      // With two masters the only other deadline is known without a scan.
-      if (ports_.size() == 2) {
-        horizon = std::min(horizon, add_saturating(ports_[1 - index].at, 1));
-      } else {
-        for (std::size_t i = 0; i < ports_.size(); ++i) {
-          if (i != index) horizon = std::min(horizon, add_saturating(ports_[i].at, 1));
-        }
-      }
-    } else {
-      for (std::size_t i = 0; i < ports_.size(); ++i) {
-        if (i != index && ports_[i].at < horizon) {
-          const Cycle rem = slice_ - (now_ % slice_);
-          horizon = std::min(horizon, add_saturating(now_, rem));
-          break;
-        }
-      }
-    }
+    horizon_ = horizon(index);
     Port& p = *ready;
     const std::uint64_t holds = p.holds;
-    const Action action = p.master->advance(now_, horizon);
+    [[maybe_unused]] const Cycle began = now_;
+    const Action action = p.master->advance(now_, horizon_);
     if (p.holds != holds) continue;  // Held or reset during advance().
+    // A request granted during advance() may have moved now_, and may end after the horizon.
+    [[maybe_unused]] const Cycle latest = std::max(horizon_, p.at);
     p.at = action.at;
     switch (action.kind) {
       case Action::Kind::Yield:
-        assert(action.at > now_ && action.at <= horizon);
+        assert(action.at > began && action.at <= latest);
         break;
       case Action::Kind::Request: {
-        assert(action.at >= now_ && action.at < horizon);
+        assert(action.at >= now_ && action.at < horizon_);
         p.state = State::Requesting;
-        p.request = action.request;
-        p.addr = p.request.addr;
-        route(p);
-        p.request.master = static_cast<std::uint32_t>(index);
-        const auto size = static_cast<unsigned>(p.request.size);
-        if (size < 4) p.request.data &= (1U << (size * 8)) - 1;
+        present(index, action.request);
         break;
       }
       case Action::Kind::Halt:
         assert(action.at == now_);
         return StopReason::Stopped;
       case Action::Kind::Sleep:
-        assert(action.at >= now_ && action.at < horizon);
+        assert(action.at >= now_ && action.at < horizon_);
         // A wake the master had no chance to see must not be lost.
         if (p.wake_at > action.at) {
           p.at = p.wake_at;
@@ -538,6 +533,43 @@ DeviceResponse System::access_atomically(Port& p) {
           .fault = write.fault,
           .wait_states = read.wait_states + 1 + write.wait_states,
           .unmodelled = read.unmodelled || write.unmodelled};
+}
+
+// When the first master but `index` acts next.
+Cycle System::others_at(std::size_t index) const {
+  Cycle at = kNever;
+  for (std::size_t i = 0; i < ports_.size(); ++i) {
+    if (i != index) at = std::min(at, ports_[i].at);
+  }
+  return at;
+}
+
+// How long the master may run from now_: until something may happen to it, so until the cycle
+// after any other master's next step, or to the end of the slice.
+Cycle System::horizon(std::size_t index) const {
+  const Cycle limit = std::min({until_, events_.next(), alarm_at_});
+  const Cycle others = others_at(index);
+  if (slice_ == 0) return std::min(limit, add_saturating(others, 1));
+  if (others >= limit) return limit;
+  return std::min(limit, add_saturating(now_, slice_ - now_ % slice_));
+}
+
+// Grants a request of the master that is running, if run() would do nothing else before it.
+std::optional<Cycle> System::grant_now(std::size_t index, const BusRequest& request, Cycle at) {
+  Port& p = ports_[index];
+  // Whether anything else is due by `cycle`. Hooks may have changed it since advance() was called.
+  const auto due = [&](Cycle cycle) {
+    return std::min({until_, events_.next(), alarm_at_, others_at(index)}) <= cycle;
+  };
+  if (stop_requested_ || p.state == State::Held || due(at)) return std::nullopt;
+  present(index, request);
+  if (p.device == nullptr || p.arbiter->free_at > at) return std::nullopt;
+  now_ = p.at = at;
+  const std::uint64_t holds = p.holds;
+  grant(index);
+  if (stop_requested_ || p.holds != holds || due(p.at)) return 0;
+  now_ = p.at;  // As run() would before it called advance() again.
+  return horizon_ = horizon(index);
 }
 
 void System::grant(std::size_t index) {

@@ -544,6 +544,7 @@ class Cpu final : public Master {
   void forget_decoded();
   void begin(After after, Addr addr, unsigned count, bool write);
   bool transfer(Cycle horizon, Action& action);
+  [[nodiscard]] bool needs_care() const;
   void finish_word();
   void finish_transfer();
   void abandon_transfer();
@@ -614,7 +615,7 @@ class Cpu final : public Master {
   // Whether a data access by the current state may go ahead. Raises the fault if not.
   // Out of line and cold: kept out of the loop that runs instructions.
   [[gnu::noinline, gnu::cold]] bool data_allowed(Addr addr);
-  [[nodiscard]] bool data_secure(Addr addr) const;  // Whether a bus access is Secure.
+  [[nodiscard]] bool data_secure(Addr addr);  // Whether a bus access is Secure.
   // Whether the instruction at pc_ may run in the current state, perhaps after SG changes it.
   [[gnu::noinline, gnu::cold]] bool fetch_allowed(bool allow_sg = true);
   // Whether the current state may run code at the PC, as fetch_allowed, but quick when the
@@ -636,6 +637,7 @@ class Cpu final : public Master {
     fetch_high_ = security_ ? 0 : 0xFFFF'FFFF;
     data_low_ = security_ ? std::uint64_t{1} << 32 : 0;
     data_span_ = 0xFFFF'FFFF;
+    attributed_ = {.low = 1, .high = 0};
     page_ = nullptr;  // Kept only while the current state may run all of it.
   }
   void switch_state(bool secure);
@@ -817,6 +819,7 @@ class Cpu final : public Master {
   };
   Banked other_;
   SysTick systick_ns_;  // Non-secure state's.
+  Attribution attributed_{.low = 1, .high = 0};  // What data_secure() last looked up.
   std::uint32_t sau_ctrl_ = 0;
   std::uint32_t sau_rnr_ = 0;
   std::array<std::uint32_t, 8> sau_rbar_{};
