@@ -904,6 +904,26 @@ TEST(Esp32C6, DevicesKeepTimeWhenTheCpuClockChanges) {
 }
 
 // Bytes from the host can stop and start the transmitter, and form a command.
+TEST(Esp32C6, ClockRegistersOfOtherDevicesHoldWhatIsWritten) {
+  Board board(load_board(FLUFFY_SOURCE_DIR "/boards/esp32c6.toml"), {});
+  board.reset();
+  const std::array<std::uint32_t, 5> code{0x6009'60B7,   // lui x1, 0x60096
+                                          0x01C0'A103,   // lw x2, 0x1C(x1), of MSPI_CLK_CONF
+                                          0x0000'AE23,   // sw x0, 0x1C(x1)
+                                          0x01C0'A183,   // lw x3, 0x1C(x1)
+                                          0x0000'006F};  // j .
+  for (std::uint32_t i = 0; i < code.size(); ++i) {
+    std::array<std::uint8_t, 4> bytes{};
+    for (unsigned n = 0; n < 4; ++n) bytes[n] = static_cast<std::uint8_t>(code[i] >> (8 * n));
+    ASSERT_TRUE(board.system().debug_write(board.port(), 0x4080'0000 + 4 * i, bytes));
+  }
+  board.hart()->set_reg(3, 1);
+  board.hart()->set_pc(0x4080'0000);
+  board.system().run(200);
+  EXPECT_EQ(board.hart()->reg(2), 0x300U);
+  EXPECT_EQ(board.hart()->reg(3), 0U);
+}
+
 TEST(Esp32C6, UartObeysFlowControlFromTheHost) {
   std::string output;
   Board board(load_board(FLUFFY_SOURCE_DIR "/boards/esp32c6.toml"),
