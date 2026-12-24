@@ -482,6 +482,7 @@ class Cpu final : public Master {
   void m7_branched(const Op& op, const m7::Info& info, bool taken);
   void m7_transferred();
   void m7_wrong_way();
+  [[nodiscard]] Cycle m7_fp_stored(const Op& op) const;
   void m7_private_load(const m7::Info& info);
   [[nodiscard]] std::optional<Op> m7_peek(Addr at);
   [[nodiscard]] std::uint8_t m7_rest(Addr pc, const m7::Info& info);
@@ -926,6 +927,8 @@ class Cpu final : public Master {
   bool m7_loaded_return_ = false;  // POP or LDR gave the last address branched to.
   bool m7_interrupt_ = false;      // Being entered, and not made by an instruction.
   Cycle m7_frame_at_ = 0;          // When a return can read the frame that was written last.
+  std::array<Cycle, 32> m7_s_loaded_at_{};  // When a load of each S register issued.
+  Cycle m7_unstacking_ = 0;  // How much longer a return takes as its frame is in AXI SRAM.
   InstructionTrace trace_;
 };
 

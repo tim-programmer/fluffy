@@ -126,6 +126,8 @@ constexpr Cycle kM7ReadExtra = 4;
 constexpr Cycle kM7TailChainDelay = 8;
 // From when the handler could have started to when a return can read the frame.
 constexpr Cycle kM7FrameWritten = 4;
+// How long before that its last doubleword goes to the store buffer, if it is in AXI SRAM.
+constexpr Cycle kM7Stacked = 8;
 // From the last word of a frame that is not in DTCM to the first instruction, with and without
 // floating-point state to load. A frame that starts with a line of 32 bytes takes longer.
 constexpr Cycle kM7FrameExtra = 6;
@@ -279,6 +281,7 @@ void Cpu::reset(Cycle at) {
   m33_pendsv_at_ = kNever;
   m33_short_entry_ = false;
   m7_frame_at_ = 0;
+  m7_s_loaded_at_.fill(0);
   m7_interrupt_ = m7_loaded_return_ = false;
   m33_before_ = 0;
   m33_late_ = 0;
@@ -1725,6 +1728,11 @@ void Cpu::m7_entered() {
   const bool far_code = !m7_tightly_coupled(pc_);
   if (m7_entry_ != M7Entry::TailChain) {
     m7_frame_at_ = t_ + (m7_interrupt_ ? 0 : kExceptionRefill) + kM7FrameWritten;
+    const Addr frame = regs_[kSp];
+    if (m7_entry_ == M7Entry::Basic && m7_pipeline_ != nullptr && m7::in_lines(frame)) {
+      m7_pipeline_->stacked({.addr = frame, .size = 32, .write = true, .multiple = true},
+                            m7_frame_at_ - kM7Stacked);
+    }
   }
   if (m7_entry_ == M7Entry::Eager) return;
   t_ += (far_vector ? kM7ReadExtra : 0) + (far_code ? kM7ReadExtra : 0);
@@ -1741,7 +1749,8 @@ Cycle Cpu::m7_resuming(Addr frame, bool eager, bool fp_frame) const {
   }
   Cycle cycles = eager ? kM7FpFrameExtra : kM7FrameExtra;
   const unsigned at = (frame & 31) / 8;  // The doubleword of its line that the frame starts at.
-  if (at == 0) cycles += kM7WholeLineExtra;
+  if (eager && at == 0) cycles += kM7WholeLineExtra;
+  if (!eager) cycles += m7_unstacking_;
   if (far_code) cycles += (eager ? 3 : 4) + (at == 0 ? 2 : 3 - at);
   if (!eager && !m7_tightly_coupled(instruction_)) --cycles;  // The handler's last.
   return cycles;
@@ -1867,6 +1876,15 @@ void Cpu::restore(std::uint32_t value) {
     begin(After::UnstackExtra, sp, 10, false);
     transfer_.registers = value;
     return;
+  }
+  m7_unstacking_ = 0;
+  if (m7_pipeline_ != nullptr && !fp_state && m7::in_lines(sp)) {
+    // What still waits in the store buffer comes from there. If the code to return to does not,
+    // the frame is read, and that takes longer if it goes on in the next line early.
+    bool read = false;
+    const Cycle wait = m7_pipeline_->unstacks({.addr = sp, .size = 32, .multiple = true}, t_,
+                                              m7_tightly_coupled(instruction_), read);
+    if (read) m7_unstacking_ = kM7WholeLineExtra * ((sp & 31) < 16 ? 1 : 2) + wait;
   }
   begin(After::Unstack, sp, !fp_state ? 8 : fp_high_saved() ? 42 : 25, false);
   transfer_.registers = value;
@@ -2057,6 +2075,19 @@ static constexpr std::uint32_t bytes_of(std::uint32_t registers) {
         x.loaded = op.imm & 0x5FFF;
         x.writeback = kSp;
         break;
+      case K::VLdr:
+      case K::VStr:
+        x.size = op.c * 4U;
+        x.addr = base + op.imm;
+        break;
+      case K::VLdm:
+      case K::VStm:
+        x.size = op.imm * 4;
+        x.write = op.kind == K::VStm;
+        x.addr = (op.c & kDecrement) != 0 ? base - x.size : base;
+        x.floating = true;
+        if ((op.c & kWriteback) != 0) x.writeback = op.b;
+        break;
       default:  // Multiple loads and stores.
         x.size = bytes_of(op.imm & 0xFFFF);
         x.write = op.kind == K::Stm || op.kind == K::StmW;
@@ -2084,8 +2115,16 @@ static constexpr std::uint32_t bytes_of(std::uint32_t registers) {
   if (info.memory) {
     m7_access_ = m7_access(op, info, pc_);
     // The bus takes one access at a time, so elsewhere none issues before it can start.
-    t_ =
-        m7_pipeline_->issue(op, info, pc_, m7_access_, t_ == m7_end_ && m7::measured(pc_) ? 0 : t_);
+    Cycle earliest = t_ == m7_end_ && m7::measured(pc_) ? 0 : t_;
+    if (op.kind == OpKind::VStr || op.kind == OpKind::VStm) [[unlikely]]
+      earliest = std::max(earliest, m7_fp_stored(op));
+    t_ = m7_pipeline_->issue(op, info, pc_, m7_access_, earliest);
+    if (op.kind == OpKind::VLdr || op.kind == OpKind::VLdm) [[unlikely]] {
+      const unsigned count = op.kind == OpKind::VLdr ? op.c : op.imm;
+      for (unsigned i = 0; i < count && (op.a & 31) + i < 32; ++i) {
+        m7_s_loaded_at_[(op.a & 31) + i] = t_ + i / 2;
+      }
+    }
     if (m7_access_.is_private() && info.dest != m7::Info::kNone) [[unlikely]]
       m7_private_load(info);
     return;
@@ -2131,7 +2170,7 @@ static constexpr std::uint32_t bytes_of(std::uint32_t registers) {
     }
   }
   t_ = m7_pipeline_->cycle() + 1;
-  if (info.kind == Class::Dual) {
+  if (info.kind == Class::Dual || (info.both && info.kind == Class::Store)) {
     t_ += m7_access_.cycles() - 1;
     m7_pipeline_->busy(t_);
   }

@@ -145,8 +145,24 @@ FpSources fp_sources(const Op& op) {
 
 }  // namespace
 
+// When a store's data is there, as far as issuing it on the Cortex-M7 goes.
+Cycle Cpu::m7_fp_stored(const Op& op) const {
+  Cycle earliest = 0;
+  const unsigned first = op.a & 31;
+  const unsigned count = op.kind == OpKind::VStr ? op.c : op.kind == OpKind::VStm ? op.imm : 0;
+  for (unsigned i = 0; i < count && first + i < 32; ++i) {
+    // What an instruction calculates can be stored sooner than used, but not what was loaded.
+    const Cycle done = m4_s_ready_at_[first + i];
+    const Cycle loaded = m7_s_loaded_at_[first + i];
+    const Cycle ready = std::max(done > 2 ? done - 2 : 0, loaded == 0 ? 0 : loaded + 1);
+    if (ready > i / 2) earliest = std::max(earliest, ready - i / 2);
+  }
+  return earliest;
+}
+
 Cycle Cpu::m4_fp_issue(const Op& op) {
   const Cycle wanted = t_ - 1;
+  if (m7_pipeline_ != nullptr && m7_info_.memory) return wanted;  // The pipeline did it.
   Cycle start = std::max(wanted, m4_fpu_free_at_);
   const FpSources sources = fp_sources(op);
   Cycle data = 0;  // When the S registers it needs are ready.

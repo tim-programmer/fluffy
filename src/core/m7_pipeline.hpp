@@ -56,7 +56,9 @@ struct alignas(8) Info {
   bool divide : 1 = false;       // UDIV and SDIV.
   bool carries : 1 = false;      // Reads C: ADC, SBC and RRX.
   bool sets_carry : 1 = false;
-  std::uint8_t unused : 3 = 0;  // No padding, as the model's state is compared as bytes.
+  bool preload : 1 = false;  // PLD
+  bool both : 1 = false;     // VLDR and VSTR of a D register, which need both halves of a memory.
+  std::uint8_t unused : 1 = 0;  // No padding, as the model's state is compared as bytes.
   std::array<std::uint8_t, 3> unused_too{};
 
   static constexpr std::uint8_t kNone = 16;  // Always ready.
@@ -190,6 +192,7 @@ constexpr Info info(const Op& op) {
       if (op.a != 0) {  // PLD takes a load's place.
         access(Class::Load, 4);
         i.dest = Info::kNone;
+        i.preload = true;
         i.read(op.b, 0);
         if (op.a == kPreloadReg) i.read(op.imm & 15, 0);
         break;
@@ -454,6 +457,19 @@ constexpr Info info(const Op& op) {
       i.branch = op.kind == K::LdmW && (op.imm >> 15) != 0;
       i.read(op.b, 0);
       break;
+    case K::VLdr:
+    case K::VStr:
+      i.kind = op.kind == K::VLdr ? Class::Load : Class::Store;
+      i.memory = true;
+      i.both = op.c == 2;
+      i.read(op.b, 0);
+      break;
+    case K::VLdm:
+    case K::VStm:
+      i.kind = Class::Dual;
+      i.memory = true;
+      i.read(op.b, 0);
+      break;
     default:
       break;
   }
@@ -489,7 +505,18 @@ struct Access {
   // any two words of DTCM.
   [[nodiscard]] constexpr Cycle cycles() const {
     if (size < 8) return !write && (addr & (size - 1)) != 0 ? 2 : 1;
-    return ((write || place_of(addr) == Place::Itcm ? addr & 7 : 0) + size + 7) / 8;
+    const Cycle n = ((write || place_of(addr) == Place::Itcm ? addr & 7 : 0) + size + 7) / 8;
+    return size == 8 && floating ? std::max<Cycle>(n, 2) : n;
+  }
+  // How much longer than for the first doubleword alone it takes until several registers come from
+  // AXI SRAM: that reads a line at a time, and pairs of words that are not a doubleword cost more.
+  // It does not read `there` of the lines.
+  [[nodiscard]] constexpr Cycle across(unsigned there = 0) const {
+    const unsigned first = addr >> 2 & 7;
+    const unsigned more = (first + size / 4 - 1) / 8;  // How many it goes on into.
+    const unsigned lines = more - std::min(there, more);
+    if (first % 2 == 0) return 5 * lines;
+    return first == 7 && lines != 0 ? 3 + 6 * (lines - 1) : 1 + 6 * lines;
   }
   // The private peripheral bus, which holds the system registers.
   [[nodiscard]] constexpr bool is_private() const { return (addr >> 20) == 0xE00; }
@@ -503,7 +530,8 @@ struct Access {
   std::uint16_t loaded = 0;  // Registers a dual or multiple load writes.
   std::uint8_t writeback = Info::kNone;
   bool write = false;
-  bool multiple = false;   // PUSH, POP, LDM or STM.
+  bool multiple = false;   // PUSH, POP, LDM or STM, or those of floating-point registers.
+  bool floating = false;   // The latter.
   std::uint8_t rest = 0;   // Instructions after it in 32 bytes of AXI SRAM, if it reads that.
   bool elsewhere = false;  // Not in the memory the base register is in.
 };
@@ -744,7 +772,15 @@ class Model {
     if (wrote_ != 0) writes_[wrote_ - 1].line = line;
     for (std::size_t n = 0; n < waiting_; ++n) {
       Write& w = waits_[n];
-      w.line = w.mask == 0 ? kNowhere : (share(shared_ - w.nth + 1).addr >> 5) + w.part;
+      w.line = known(w.nth) ? (share(shared_ - w.nth + 1).addr >> 5) + w.part : kNowhere;
+    }
+    for (Sent& w : sent_) {
+      const bool live = std::max(w.until, w.follows) > cycle_ && known(w.nth);
+      w.line = live ? (share(shared_ - w.nth + 1).addr >> 5) + w.part : kNowhere;
+    }
+    if (stored_at_ + 2 > cycle_) {
+      const Bytes bytes = share(1);
+      last_stored_ = (bytes.addr + bytes.size - 1) >> 3;
     }
     for (Half& half : halves_) {
       for (std::size_t n = 0; n < half.next; ++n) {
@@ -788,9 +824,24 @@ class Model {
   [[nodiscard]] std::uint8_t shares() const {
     std::uint32_t most = 0;
     for (std::size_t n = 0; n < waiting_; ++n) {
-      if (takes(waits_[n], cycle_)) most = std::max(most, shared_ - waits_[n].nth + 1);
+      most = std::max(most, shared_ - waits_[n].nth + 1);
     }
+    for (const Sent& w : sent_) {
+      if (std::max(w.until, w.follows) > cycle_) most = std::max(most, shared_ - w.nth + 1);
+    }
+    most = std::min(most, 255U);
     return static_cast<std::uint8_t>(most);
+  }
+  // How many stores to AXI SRAM back one may be that a load has to know of.
+  [[nodiscard]] std::uint8_t near() const {
+    std::uint32_t most = stored_at_ + 2 > cycle_ && shared_ != 0 ? 1 : 0;
+    const auto count = [&](std::uint32_t nth) { most = std::max(most, shared_ - nth + 1); };
+    if (open()) count(writes_[(wrote_ - 1) % writes_.size()].nth);
+    for (std::size_t n = 0; n < waiting_; ++n) count(waits_[n].nth);
+    for (const Sent& w : sent_) {
+      if (w.until > cycle_) count(w.nth);
+    }
+    return static_cast<std::uint8_t>(std::min(most, 255U));
   }
   // The newest line of AXI SRAM.
   [[nodiscard]] Addr newest() const {
@@ -800,8 +851,15 @@ class Model {
   [[nodiscard]] bool beside() const { return slots_ == 1 && first_.memory; }
   // Whether it matters that something goes to the line that was stored to last.
   [[nodiscard]] bool last_line_counts() const {
-    return open() ||
-           (wrote_ != 0 && writes_[(wrote_ - 1) % writes_.size()].ready + kForwards > cycle_);
+    if (wrote_ == 0) return false;
+    const Written& last = writes_[(wrote_ - 1) % writes_.size()];
+    if (!last.gone || last.ready + kForwards > cycle_) return true;
+    const auto same = [&](const auto& w) { return w.line == last.line; };
+    return std::any_of(waits_.begin(), waits_.begin() + static_cast<std::ptrdiff_t>(waiting_),
+                       same) ||
+           std::any_of(sent_.begin(), sent_.end(), [&](const Sent& w) {
+             return same(w) && std::max(w.until, w.follows) > cycle_;
+           });
   }
   [[nodiscard]] bool open() const {
     return wrote_ != 0 && !writes_[(wrote_ - 1) % writes_.size()].gone;
@@ -809,7 +867,7 @@ class Model {
 
   // The cycle in which the instruction at `pc` issues.
   Cycle issue(const Info& i, Addr pc, const Access& access, Cycle earliest) {
-    if (wrote_ != 0 || waiting_ != 0) start_writes(std::max(cycle_, kSettled) - kSettled);
+    settle_writes();
     if (redirect_ != kNever) {
       redirected(redirect_, pc);
       redirect_ = kNever;
@@ -836,7 +894,7 @@ class Model {
         ++t;
       // The load was already on its way, and has to start again.
       if (slots_ == 1 && i.kind == Class::Load && access.is_private() &&
-          first_.kind == Class::Store) {
+          first_.kind == Class::Store && !first_.both) {
         ++t;
       }
       if (slots_ == 1 && i.kind == Class::Load && itcm_clash(access)) {
@@ -852,7 +910,7 @@ class Model {
       const bool shared = in_lines(access.addr);
       bool again = false;
       Cycle ready = shared ? after_shared(i, access, t) : after_stores(access, t, &again);
-      if (i.kind == Class::Load && i.dest == Info::kNone) ready = std::min(ready, t + 2);  // PLD
+      if (i.preload) ready = std::min(ready, t + 2);
       if (shared) {
         if (ready != t) cycle_ = t = ready;
       } else if (ready != t) {
@@ -879,6 +937,36 @@ class Model {
     }
     issued_ = t;
     return t;
+  }
+
+  // Starts the writes of long ago. Which goes first depends on when this is done, so it has to be
+  // after each step, whether that is remembered or not.
+  void settle_writes() {
+    if (wrote_ != 0 || waiting_ != 0) start_writes(std::max(cycle_, kSettled) - kSettled);
+  }
+
+  // Exception entry stores a frame in AXI SRAM, and is done with that at `t`.
+  void stacked(const Access& frame, Cycle t) {
+    t = std::max(t, cycle_);
+    start_writes(t);
+    static_cast<void>(store_shared(frame, t));
+    stores_first_ = false;
+  }
+  // An exception return at `t` reads it back. Returns how long that has to wait, and in `read`
+  // whether it has to read AXI SRAM for the code to return to. A store buffer that is full, seen
+  // from a handler in ITCM, is emptied for that.
+  Cycle unstacks(const Access& frame, Cycle t, bool near, bool& read) {
+    t = std::max(t, cycle_);
+    start_writes(t);
+    unsigned beats = open() ? writes_[(wrote_ - 1) % writes_.size()].beats() : 0;
+    for (std::size_t n = 0; n < waiting_; ++n) beats += waits_[n].beats;
+    const bool full = near && beats >= 4 && waiting(t) != 0;
+    if (full) push_out(t, true);
+    t += kUnstacks;
+    start_writes(t);
+    read = full || !forwards({.addr = frame.addr + 24, .size = 8}, t);
+    const Cycle ready = read ? reads(after_writing(frame, t) + kLoad, true) - kLoad : t;
+    return ready - t;
   }
 
   // After a load on the private bus, with the instruction at `pc` that follows it. A store that
@@ -968,10 +1056,15 @@ class Model {
   static constexpr Cycle kTick = 64;
   static constexpr Cycle kDrain = 4;
   static constexpr Cycle kFull = 4;
-  static constexpr Cycle kMerges = 2;     // How long a store has a place of its own.
-  static constexpr Cycle kCloses = 1;     // It takes no more stores from this long before.
-  static constexpr Cycle kFollows = 16;   // How long after it stores to that line go at once.
-  static constexpr Cycle kForwards = 16;  // How long a load can still take what was made to go.
+  static constexpr Cycle kMerges = 2;       // How long a store has a place of its own.
+  static constexpr Cycle kCloses = 1;       // It takes no more stores from this long before.
+  static constexpr Cycle kFollowsSent = 6;  // The same if another line has been stored to since.
+  static constexpr Cycle kFollows = 16;     // How long after it stores to that line go at once.
+  static constexpr Cycle kForwards = 16;  // How long the line that was made to go can still matter.
+  static constexpr Cycle kUnstacks = 6;  // From where an exception return starts to its first read.
+  static constexpr Cycle kWritten = 2;   // From a write to a load of what it wrote.
+  static constexpr unsigned kBehindBy = 1;  // See Leaving.
+  static constexpr unsigned kPartly = 4;
   static constexpr Cycle kLoad = 2;       // From the issue of a load to its read,
   static constexpr Cycle kAsk = 8;        // and from the read of a line of code to its arrival.
   static constexpr Cycle kThere = 20;     // How long after that it no longer matters when.
@@ -999,6 +1092,29 @@ class Model {
     bool narrow = false;
     bool multiple = false;
   };
+  // In which order a line's doublewords were stored.
+  struct Order {
+    std::uint8_t last = 0;
+    std::uint8_t runs = 0;   // Of doublewords that follow each other.
+    bool lower = false;      // Whether the line is below the one before.
+    std::uint8_t ranks = 0;  // How many were there before each, in 2 bits.
+
+    // One that comes after `before` others.
+    void add(unsigned doubleword, unsigned before) {
+      ranks = static_cast<std::uint8_t>(ranks | before << (2 * doubleword));
+      if (runs == 0 || doubleword != last + 1U) runs = static_cast<std::uint8_t>(runs + 1);
+      last = static_cast<std::uint8_t>(doubleword);
+    }
+    // All that a line's four can be: up to four runs.
+    [[nodiscard]] std::uint8_t packed() const {
+      return static_cast<std::uint8_t>(last | runs << 2 | (lower ? 0x20 : 0));
+    }
+    void unpack(std::uint8_t v) {
+      last = v & 3;
+      runs = v >> 2 & 7;
+      lower = (v & 0x20) != 0;
+    }
+  };
   // Up to 32 aligned bytes to be written to AXI SRAM.
   struct Written {
     [[nodiscard]] unsigned beats() const {
@@ -1015,6 +1131,8 @@ class Model {
     std::uint8_t part = 0;  // and which of the lines of that store it is.
     bool due = false;       // It is written before its time, as the room is needed.
     bool gone = false;      // It is being written, and takes no more stores.
+    Order order{};
+    Cycle leaves = 0;  // If it is due, when its first doubleword gives up its place.
   };
   // Such a write, to come: from when on it can be, and for how long it keeps the memory. A
   // doubleword takes a cycle, or two if only some of it is new, as the memory corrects errors.
@@ -1028,6 +1146,8 @@ class Model {
     std::uint32_t nth = 0;
     std::uint32_t mask = 0;
     Addr line = 0;
+    Order order{};
+    Cycle leaves = 0;
 
     // Finds the times that writing it takes.
     void measure() {
@@ -1041,6 +1161,21 @@ class Model {
         cycles = static_cast<std::uint8_t>(cycles + (partly ? 2 : 1));
       }
     }
+  };
+  // A line that was written, until a load may read it.
+  struct Sent {
+    Cycle until = 0;
+    Cycle follows = 0;  // What is stored to it before this goes at once.
+    std::uint32_t nth = 0;
+    std::uint8_t part = 0;
+    std::uint8_t held = 0;  // Which of its doublewords.
+    Addr line = 0;
+  };
+  // What gives up its place in the store buffer. Two lines overlap, but not many.
+  struct Leaving {
+    Cycle next = 0;           // When the next line can start.
+    std::uint8_t behind = 0;  // By how much the memory is behind,
+    std::uint8_t partly = 0;  // and by how much more for doublewords that were stored in part.
   };
   struct Half {
     std::array<Stored, 16> stores{};
@@ -1241,6 +1376,7 @@ class Model {
       return false;
     }
     if (a == Class::Load && b == Class::Load) {
+      if (f.both || i.both) return false;
       if (access.is_private() || first_private_ || ((access.addr ^ first_addr_) & 4) == 0 ||
           itcm_clash(access)) {
         return false;
@@ -1307,12 +1443,10 @@ class Model {
         if (from_[access.writeback] != From::Conditional) from_[access.writeback] = From::Plain;
       }
       if (access.write) {
-        if (in_lines(access.addr)) {
-          write_shared(access, t);
-        } else {
+        if (!in_lines(access.addr)) {  // Otherwise store_shared() has done it.
           store(access, t);
           // Even this needs a place among those that wait for AXI SRAM.
-          if (any_waits(t) && room_left(t) == 0) push_out(t);
+          if (any_waits(t) && room_left(t) == 0) push_out(t, false);
         }
       }
       if (!access.write && access.addr < 0x10000) [[unlikely]]
@@ -1423,17 +1557,99 @@ class Model {
     return until;
   }
 
+  // Which bytes of its doubleword `at / 8` an access is to.
+  [[nodiscard]] static std::uint32_t bytes_in(const Access& access, Addr doubleword) {
+    const Addr from = std::max(access.addr, doubleword << 3);
+    const Addr to = std::min(access.addr + access.size, (doubleword + 1) << 3);
+    return ((1U << (to - from)) - 1) << (from & 7);
+  }
+  // Which of a line's doublewords have something in them.
+  [[nodiscard]] static std::uint8_t held(std::uint32_t mask) {
+    unsigned v = 0;
+    for (unsigned n = 0; n < 4; ++n) v |= (mask >> (8 * n) & 0xFF) != 0 ? 1U << n : 0U;
+    return static_cast<std::uint8_t>(v);
+  }
+  // Whether the store buffer still gives a load these bytes of a line's doubleword `n`.
+  template <class Line>
+  [[nodiscard]] static bool gives(const Line& w, unsigned n, std::uint32_t bytes, Cycle t) {
+    if ((bytes & ~(w.mask >> (8 * n))) != 0) return false;
+    if (!w.due) return t < w.ready;
+    return t <= w.leaves + (w.order.ranks >> (2 * n) & 3U) ||
+           (std::has_single_bit(held(w.mask)) && t + 2 < w.ready);
+  }
+  [[nodiscard]] bool forwards(const Access& access, Cycle t) const {
+    if (((access.addr & 7) + access.size + 7) / 8 > 4) return false;  // It has no more places.
+    for (Addr dw = access.addr >> 3; dw <= (access.addr + access.size - 1) >> 3; ++dw) {
+      const std::uint32_t bytes = bytes_in(access, dw);
+      bool found = false;
+      if (wrote_ != 0) {
+        const Written& open = writes_[(wrote_ - 1) % writes_.size()];
+        found = !open.gone && open.line == dw >> 2 && gives(open, dw & 3, bytes, t);
+      }
+      for (std::size_t n = 0; n < waiting_ && !found; ++n) {
+        found =
+            waits_[n].line == dw >> 2 && known(waits_[n].nth) && gives(waits_[n], dw & 3, bytes, t);
+      }
+      if (!found) return false;
+    }
+    return true;
+  }
+  // Whether what a line is can still be told from the stores before: see unpack().
+  [[nodiscard]] bool known(std::uint32_t nth) const { return shared_ - nth < kShares; }
+  // The last store goes to this line, whatever has become of what was stored there before.
+  void touch(Addr line, std::uint8_t part) {
+    const auto mark = [&](auto& w) {
+      if (w.line != line || !known(w.nth)) return;
+      w.nth = shared_;
+      w.part = part;
+    };
+    if (wrote_ != 0) mark(writes_[(wrote_ - 1) % writes_.size()]);
+    for (std::size_t n = 0; n < waiting_; ++n) mark(waits_[n]);
+    for (Sent& w : sent_) mark(w);
+  }
+  // When a load can read what is being written, if anything of it is.
+  [[nodiscard]] Cycle after_writing(const Access& access, Cycle t) {
+    if (wrote_ != 0) {
+      Written& open = writes_[(wrote_ - 1) % writes_.size()];
+      if (open.due && !open.gone && open.line >= access.addr >> 5 &&
+          open.line <= (access.addr + access.size - 1) >> 5) {
+        write(open);
+      }
+    }
+    for (Addr dw = access.addr >> 3; dw <= (access.addr + access.size - 1) >> 3; ++dw) {
+      const auto it = [&](std::uint32_t nth, Addr line, std::uint8_t has) {
+        return line == dw >> 2 && known(nth) && (has >> (dw & 3) & 1) != 0;
+      };
+      // Others may be written first.
+      for (std::size_t n = 0; n < waiting_;) {
+        const Write& w = waits_[n];
+        if (it(w.nth, w.line, held(w.mask)) && (w.due || w.ready <= t)) {
+          const Cycle busy = busy_;
+          start_writes(starts(w));
+          if (busy_ == busy) start(n);  // None went before it.
+          n = 0;
+        } else {
+          ++n;
+        }
+      }
+      for (const Sent& s : sent_) {
+        if (it(s.nth, s.line, s.held)) t = std::max(t, s.until);
+      }
+    }
+    return t;
+  }
+
   // AXI SRAM takes a load `kShared` cycles longer than DTCM, and nothing issues meanwhile. Two
   // words of one doubleword that issue together are read at once.
   [[nodiscard]] Cycle after_shared(const Info& i, const Access& access, Cycle t) {
-    if (access.write) return room_shared(access, t);
-    if (i.kind == Class::Load && i.dest == Info::kNone) return t;  // PLD
-    if (wrote_ != 0) {
-      const Written& open = writes_[(wrote_ - 1) % writes_.size()];
-      const std::uint64_t bytes = ((std::uint64_t{1} << access.size) - 1) << (access.addr & 31);
-      if (access.size <= 8 && open.line == access.addr >> 5 &&
-          t < open.ready + (open.due ? kForwards : 0) && (bytes & ~std::uint64_t{open.mask}) == 0)
-        return std::max(t, open.last + 2);
+    if (access.write) return store_shared(access, t);
+    if (i.preload) return t;
+    if (forwards(access, t)) {
+      // Each doubleword can be read two cycles after it was stored, and they come one by one.
+      const Addr first = access.addr >> 3;
+      const Addr second = (access.addr + std::min<std::uint32_t>(access.size, 8) - 1) >> 3;
+      const bool last = last_stored_ == first || last_stored_ == second;
+      return last ? std::max(t, stored_at_ + 2) : t;
     }
     // A read of a line of code that has begun goes first.
     Cycle free = std::max(t, port_ == 0 ? 0 : port_ + 1);
@@ -1444,11 +1660,25 @@ class Model {
     }
     const bool beside =
         slots_ == 1 && first_.kind == Class::Load && in_lines(first_addr_) && t == cycle_;
-    if (!beside) free = reads(free + kLoad, true) - kLoad;
+    unsigned there = 0;  // Lines that come from the store buffer.
+    if (access.multiple && !beside) {
+      const Addr end = access.addr + access.size;
+      for (Addr from = access.addr; from < end; from = (from | 31) + 1) {
+        const Addr to = std::min(end, (from | 31) + 1);
+        there += forwards({.addr = from, .size = to - from}, free) ? 1U : 0U;
+      }
+    }
+    if (!beside) {
+      free = reads(after_writing(access, free) + kLoad, true) - kLoad;
+      if (stores_first_) ++free;  // The first after a store.
+      stores_first_ = false;
+    }
     Cycle end = free + kShared;
-    if (slots_ == 1 && first_.kind == Class::Load && in_lines(first_addr_) && t == cycle_) {
+    if (beside) {
       if ((first_addr_ ^ access.addr) >> 3 == 0) return t;
       end = t + 3;
+    } else if (access.multiple && access.size >= 8) {
+      end += access.across(there);
     } else if (access.size <= 4 && (access.addr & (access.size - 1)) != 0) {
       end += kShared;
     } else if (access.size == 8 && (access.addr & 7) != 0) {
@@ -1457,22 +1687,126 @@ class Model {
     port_ = end;
     return end;
   }
-  // A store waits when too much is still to be written.
-  [[nodiscard]] Cycle room_shared(const Access& access, Cycle t) const {
-    unsigned beats = 0;
-    for (std::size_t back = 1; back <= writes_.size() && back <= wrote_; ++back) {
-      const Written& w = writes_[(wrote_ - back) % writes_.size()];
-      if (back == 1) {
-        if (!w.gone && w.line == access.addr >> 5) return t;
-      } else if (w.done <= t) {
-        break;
+  // Stores to the same 32 bytes are written together, some time after the first of them. Each
+  // doubleword of a longer one is stored in a cycle of its own, and may have to wait for a place.
+  // This is when the instruction would have issued to store the last one when it does.
+  [[nodiscard]] Cycle store_shared(const Access& access, Cycle t) {
+    ++shared_;
+    stores_first_ = true;
+    const Addr first = access.addr >> 3;
+    const Addr last = (access.addr + access.size - 1) >> 3;
+    for (Addr dw = first; dw <= last; ++dw) {
+      const auto part = static_cast<std::uint8_t>((dw >> 2) - (first >> 2));
+      if (dw != first && access.size > 4) ++t;
+      t = store_part(dw, bytes_in(access, dw) << 8 * (dw & 3), access.size > 4, part, t);
+    }
+    last_stored_ = last;
+    last_part_ = static_cast<std::uint8_t>((last >> 2) - (first >> 2));
+    stored_at_ = t;
+    return access.size > 4 ? t - (last - first) : t;
+  }
+  Cycle store_part(Addr doubleword, std::uint32_t mask, bool wide, std::uint8_t part, Cycle t) {
+    const Addr line = doubleword >> 2;
+    touch(line, part);
+    const unsigned at = doubleword & 3;
+    const auto newest = [&]() -> Written* {
+      return wrote_ == 0 ? nullptr : &writes_[(wrote_ - 1) % writes_.size()];
+    };
+    if (const Written* w = newest();
+        w != nullptr && w->line == line && t >= w->ready && t < written_by(to_write(*w)) && !w->due)
+      return t;
+    Written* open = nullptr;
+    Write* older = nullptr;
+    bool there = false;
+    while (true) {
+      open = newest();
+      if (open != nullptr &&
+          (open->line != line || open->gone || t + (open->due ? kCloses : 0) >= open->ready))
+        open = nullptr;
+      older = open == nullptr ? waits_for(line, t) : nullptr;
+      const std::uint32_t has = open != nullptr ? open->mask : older != nullptr ? older->mask : 0;
+      there = (has >> (8 * at) & 0xFF) != 0;
+      if (there || (open != nullptr && open->due)) break;
+      const Cycle free = place_free(t);
+      if (free == t) break;
+      t = free;
+    }
+    // One of two words needs more room, before the fourth place is taken.
+    const unsigned going = open != nullptr && open->due ? open->beats() : 0;
+    const bool full = room_left(t) <= going + (wide ? 1U : 0U);
+    if (there) {
+      merged_[1] = merged_[0];
+      merged_[0] = t;
+    }
+    if (open != nullptr) {
+      if (!there) open->order.add(at, open->beats());
+      open->mask |= mask;
+      open->last = t;
+      open->nth = shared_;
+      open->part = part;
+      if (open->due) leave_again(*open);
+    } else if (older != nullptr) {
+      if (!there) older->order.add(at, older->beats);
+      older->mask |= mask;
+      older->nth = shared_;
+      older->part = part;
+      older->measure();
+    } else {
+      Written* before = newest();
+      // What is stored to a line soon after it was made to go follows it at once.
+      bool follows =
+          before != nullptr && before->line == line && before->due && t < before->ready + kFollows;
+      for (std::size_t n = 0; n < waiting_; ++n) {
+        const Write& w = waits_[n];
+        follows |= w.line == line && known(w.nth) && w.due && t < w.ready + kFollowsSent;
       }
-      beats += w.beats();
-      if (beats > 8 || back == 6) return std::max(t, w.done);
+      for (const Sent& w : sent_) follows |= w.line == line && known(w.nth) && t < w.follows;
+      Written next{line, mask, second_tick(t), t, kNever, shared_, part};
+      next.order.lower = before != nullptr && line < before->line;
+      next.order.add(at, 0);
+      if (before != nullptr) {
+        const Cycle earlier = wrote_ < 2 ? 0 : writes_[(wrote_ - 2) % writes_.size()].done;
+        before->done = std::max(earlier, t) + 3 + 2 * before->beats();
+        write(*before);
+      }
+      if (follows) {
+        next.due = true;
+        next.ready = t + kFull;
+        leave(next, t);
+      }
+      writes_[wrote_++ % writes_.size()] = next;
+    }
+    if (full) {
+      push_out(t, wide);
+      // The second doubleword of a line that goes as it is stored stays for longer.
+      const auto stays = [&](auto& w, unsigned beats) {
+        if (w.due && beats == 2 && !there)
+          w.order.ranks |= static_cast<std::uint8_t>(3U << (2 * at));
+      };
+      if (open != nullptr && going == 0) stays(*open, open->beats());
+      if (older != nullptr) stays(*older, older->beats);
     }
     return t;
   }
-  // Stores to the same 32 bytes are written together, some time after the first of them.
+  // When there is a place for another doubleword.
+  [[nodiscard]] Cycle place_free(Cycle t) {
+    while (true) {
+      unsigned taken = 0;
+      Cycle next = kNever;
+      for (const Cycle at : places_) {
+        if (at <= t) continue;
+        ++taken;
+        next = std::min(next, at);
+      }
+      if (taken + waiting(t) < 4) return t;
+      if (next == kNever) {
+        push_out(t, false);
+        if (waiting(t) >= 4) return t;
+      } else {
+        t = next;
+      }
+    }
+  }
   // An older line that can still take what is stored to it.
   [[nodiscard]] Write* waits_for(Addr line, Cycle t) {
     for (std::size_t n = 0; n < waiting_; ++n) {
@@ -1483,85 +1817,86 @@ class Model {
   [[nodiscard]] bool takes(const Write& w, Cycle t) const {
     return !w.due && w.ready > t && shared_ - w.nth < kShares;
   }
-  // A store to a doubleword with these bytes needs room for a while, even if it was there already.
-  void takes_place(std::uint32_t mask, Addr at, Cycle t) {
-    if (room_left(t) == 0) push_out(t);
-    if ((mask >> (at & 24) & 0xFF) == 0) return;
-    merged_[1] = merged_[0];
-    merged_[0] = t;
-  }
-  void write_shared(const Access& access, Cycle t) {
-    ++shared_;
-    Write* older = nullptr;
-    if (wrote_ != 0) {
-      const Written& w = writes_[(wrote_ - 1) % writes_.size()];
-      if (w.line == access.addr >> 5 && w.line == (access.addr + access.size - 1) >> 5 &&
-          t >= w.ready && t < written_by(to_write(w)) && !w.due)
-        return;
-    }
-    for (Addr at = access.addr; at < access.addr + access.size; ++at) {
-      const auto part = static_cast<std::uint8_t>((at >> 5) - (access.addr >> 5));
-      const Written* const open = wrote_ == 0 ? nullptr : &writes_[(wrote_ - 1) % writes_.size()];
-      if (open == nullptr || open->line != at >> 5 || open->gone ||
-          t + (open->due ? kCloses : 0) >= open->ready) {
-        if (older == nullptr || older->line != at >> 5) older = waits_for(at >> 5, t);
-        if (older != nullptr) {
-          if (at == access.addr) takes_place(older->mask, at, t);
-          older->mask |= 1U << (at & 31);
-          older->nth = shared_;
-          older->part = part;
-          older->measure();
-          continue;
-        }
-        if (wrote_ != 0) {
-          Written& w = writes_[(wrote_ - 1) % writes_.size()];
-          const Cycle before = wrote_ < 2 ? 0 : writes_[(wrote_ - 2) % writes_.size()].done;
-          w.done = std::max(before, t) + 3 + 2 * w.beats();
-          write(w);
-        }
-        // What is stored to a line soon after it was made to go follows it at once.
-        const bool follows =
-            open != nullptr && open->line == at >> 5 && open->due && t < open->ready + kFollows;
-        writes_[wrote_++ % writes_.size()] = {at >> 5, 0, second_tick(t), t, kNever};
-        if (follows) {
-          Written& next = writes_[(wrote_ - 1) % writes_.size()];
-          next.ready = t + kFull;
-          next.due = true;
-        }
-      }
-      Written& w = writes_[(wrote_ - 1) % writes_.size()];
-      if (at == access.addr) takes_place(w.mask, at, t);
-      w.mask |= 1U << (at & 31);
-      w.last = t;
-      w.nth = shared_;
-      w.part = part;
-    }
-  }
-  // How many doublewords more can wait. A store that has just issued has a place of its own, even
-  // if it goes to one that is there.
-  [[nodiscard]] unsigned room_left(Cycle t) const {
+  // How many doublewords wait that nothing has made to go.
+  [[nodiscard]] unsigned waiting(Cycle t) const {
     unsigned beats = 0;
-    for (const Cycle at : merged_) beats += at + kMerges >= t ? 1U : 0U;
-    if (open() && !writes_[(wrote_ - 1) % writes_.size()].due) {
-      beats += writes_[(wrote_ - 1) % writes_.size()].beats();
+    if (open()) {
+      const Written& w = writes_[(wrote_ - 1) % writes_.size()];
+      beats += w.due || w.ready <= t ? 0U : w.beats();
     }
     for (std::size_t n = 0; n < waiting_; ++n)
       beats += waits_[n].due || waits_[n].ready <= t ? 0U : waits_[n].beats;
+    return beats;
+  }
+  // How many more can wait. A store that has just issued has a place of its own, even if it goes to
+  // one that is there.
+  [[nodiscard]] unsigned room_left(Cycle t) const {
+    unsigned beats = waiting(t);
+    for (const Cycle at : merged_) beats += at + kMerges >= t ? 1U : 0U;
     return beats < 4 ? 4 - beats : 0;
   }
-  // Makes the oldest line go now.
-  void push_out(Cycle t) {
+  // Makes the oldest line go now. One that a store of two words needs room for is quicker.
+  void push_out(Cycle t, bool wide) {
+    if (!any_waits(t)) tick_ = t;
+    const auto due = [&](auto& w, unsigned beats) {
+      w.due = true;
+      w.ready = t + (wide ? beats + 1 : kFull);
+      leave(w, t);
+    };
     for (std::size_t n = 0; n < waiting_; ++n) {
       if (!waits_[n].due && waits_[n].ready > t) {
-        waits_[n].due = true;
-        waits_[n].ready = t + kFull;
+        due(waits_[n], waits_[n].beats);
         return;
       }
     }
+    if (wrote_ == 0) return;
     Written& w = writes_[(wrote_ - 1) % writes_.size()];
-    if (w.due) return;
-    w.due = true;
-    w.ready = t + kFull;
+    if (!w.due) due(w, w.beats());
+  }
+  // The doublewords of a line that is made to go at `t` give up their places one by one. The next
+  // line can start a little sooner than the memory has written this one, but only once. All this
+  // was fitted to runs of up to 16 stores of all sizes.
+  template <class Line>
+  void leave(Line& w, Cycle t) {
+    std::array<Cycle, 4> still{};  // Of the lines before.
+    std::size_t n = 0;
+    for (const Cycle at : places_) {
+      if (at > t && n < still.size()) still[n++] = at;
+    }
+    std::copy(still.begin(), still.end(), places_.begin() + 4);
+    before_ = leaving_;
+    left_at_ = t;
+    take_leave(w);
+  }
+  // The same line has got more since.
+  void leave_again(Written& w) {
+    leaving_ = before_;
+    take_leave(w);
+  }
+  template <class Line>
+  void take_leave(Line& w) {
+    unsigned beats = 0;
+    unsigned partly = 0;
+    for (unsigned at = 0; at < 32; at += 8) {
+      const unsigned bytes = w.mask >> at & 0xFF;
+      beats += bytes != 0 ? 1U : 0U;
+      partly += bytes != 0 && bytes != 0xFF ? 1U : 0U;
+    }
+    const Cycle idle = left_at_ > leaving_.next ? left_at_ - leaving_.next : 0;
+    const auto less = [&](unsigned v) { return v > idle ? v - static_cast<unsigned>(idle) : 0U; };
+    unsigned behind = less(leaving_.behind) + (beats == 4 ? 2 : 1);
+    unsigned more = less(leaving_.partly) + partly;
+    w.leaves = std::max(left_at_, leaving_.next);
+    Cycle next = w.leaves + beats + ((w.mask & 0xFF) != 0 ? 1 : 0);
+    if (beats == 4 && w.order.runs == 2) next += 2;
+    if (beats != 4 && w.order.lower) ++next;
+    if (more > kPartly) next += more - kPartly;
+    if (behind > kBehindBy) next += behind - kBehindBy;
+    leaving_ = {next, static_cast<std::uint8_t>(std::min(behind, kBehindBy)),
+                static_cast<std::uint8_t>(std::min(more, kPartly))};
+    for (unsigned n = 0; n < 4; ++n) {
+      places_[n] = n < beats ? w.leaves + n + (n == 3 ? 1 : 0) : 0;
+    }
   }
   // When a line that is first stored to at `t` can be written.
   Cycle second_tick(Cycle t) {
@@ -1579,11 +1914,11 @@ class Model {
   void write(Written& w) {
     if (w.gone) return;
     w.gone = true;
-    if (waiting_ == waits_.size()) start(0);
+    if (waiting_ == waits_.size()) start(goes_first());
     waits_[waiting_++] = to_write(w);
   }
   [[nodiscard]] static Write to_write(const Written& w) {
-    Write x{w.ready, 0, 0, false, w.due, w.part, w.nth, w.mask, w.line};
+    Write x{w.ready, 0, 0, false, w.due, w.part, w.nth, w.mask, w.line, w.order, w.leaves};
     x.measure();
     return x;
   }
@@ -1601,10 +1936,24 @@ class Model {
     busy_ = at + w.cycles;
     turned_ = true;
     partly_ = w.partly;
+    std::copy_backward(sent_.begin(), sent_.end() - 1, sent_.end());
+    sent_[0] = {
+        busy_ + kWritten, w.due ? w.ready + kFollowsSent : 0, w.nth, w.part, held(w.mask), w.line};
     std::copy(waits_.begin() + static_cast<std::ptrdiff_t>(n) + 1,
               waits_.begin() + static_cast<std::ptrdiff_t>(waiting_),
               waits_.begin() + static_cast<std::ptrdiff_t>(n));
     --waiting_;
+  }
+  // Which of the writes that wait is next: the fullest of those that are due together. Long ago is
+  // all the same.
+  [[nodiscard]] std::size_t goes_first() const {
+    const auto due = [&](const Write& w) { return std::max(w.ready + kOverdue, cycle_); };
+    std::size_t next = 0;
+    for (std::size_t n = 1; n < waiting_; ++n) {
+      const Cycle a = due(waits_[n]), b = due(waits_[next]);
+      if (a < b || (a == b && waits_[n].beats > waits_[next].beats)) next = n;
+    }
+    return next;
   }
   // The writes that start by `now`.
   void start_writes(Cycle now) {
@@ -1613,13 +1962,7 @@ class Model {
       if (!open.gone && to_write(open).ready <= now) write(open);
     }
     while (waiting_ != 0) {
-      // The fullest first of those that are due together. Long ago is all the same.
-      const auto due = [&](const Write& w) { return std::max(w.ready + kOverdue, cycle_); };
-      std::size_t next = 0;
-      for (std::size_t n = 1; n < waiting_; ++n) {
-        const Cycle a = due(waits_[n]), b = due(waits_[next]);
-        if (a < b || (a == b && waits_[n].beats > waits_[next].beats)) next = n;
-      }
+      const std::size_t next = goes_first();
       if (starts(waits_[next]) > now) return;
       start(next);
     }
@@ -1656,6 +1999,8 @@ class Model {
     wrote_ = 0;
     waiting_ = 0;
     turned_ = false;
+    sent_ = {};
+    places_ = {};
     return done;
   }
 
@@ -1700,6 +2045,22 @@ class Model {
       auto byte = static_cast<std::uint8_t>(v);
       s.raw(byte);
       if constexpr (S::kReads) v = static_cast<std::remove_reference_t<decltype(v)>>(byte);
+    };
+    const auto order = [&](Order& o) {
+      std::uint8_t v = o.packed();
+      small(v);
+      if constexpr (S::kReads) o.unpack(v);
+      small(o.ranks);
+    };
+    const auto leaving = [&](Leaving& x) {
+      Leaving v = x;
+      if constexpr (!S::kReads) {
+        if (v.next + kPartly + 1 <= cycle_) v = {};  // It has caught up.
+      }
+      s.time(v.next, kPartly + 1);
+      small(v.behind);
+      small(v.partly);
+      if constexpr (S::kReads) x = v;
     };
     if constexpr (S::kReads) cycle_ = kNow;
     small(slots_);
@@ -1820,9 +2181,7 @@ class Model {
     }
 
     // After a step of many cycles, writes that are over would seem to be still to come.
-    if constexpr (!S::kReads) {
-      if (wrote_ != 0 || waiting_ != 0) start_writes(std::max(cycle_, kSettled) - kSettled);
-    }
+    if constexpr (!S::kReads) settle_writes();
     // The lines still to be written, the newest last. Of the others only how much matters.
     std::size_t lines_left = 0;
     if constexpr (!S::kReads) {
@@ -1852,6 +2211,8 @@ class Model {
         small(w.gone);
         s.time(w.ready, 60);
         small(w.due);
+        order(w.order);
+        if (w.due) s.time(w.leaves, 4);
       }
       s.time(w.last, back == 1 ? 2 : 0);
       s.time(w.done, 0);
@@ -1870,16 +2231,51 @@ class Model {
       small(waits_[n].beats);
       small(waits_[n].partly);
       small(waits_[n].due);
-      // What is in it, if there can be more.
-      bool more = false;
-      if constexpr (!S::kReads) more = takes(waits_[n], cycle_);
-      small(more);
-      if (!more) continue;
-      std::uint32_t since = shared_ - waits_[n].nth;
+      std::uint32_t since = std::min(shared_ - waits_[n].nth, kShares);
       small(since);
       if constexpr (S::kReads) waits_[n].nth = shared_ - since;
       small(waits_[n].part);
       s.raw(waits_[n].mask);
+      if (waits_[n].due) s.time(waits_[n].leaves, 4);
+      order(waits_[n].order);
+    }
+    for (Sent& w : sent_) {
+      s.time(w.until, 0);
+      s.time(w.follows, 0);
+      if (std::max(w.until, w.follows) <= cycle_) continue;
+      std::uint32_t since = std::min(shared_ - w.nth, kShares);
+      small(since);
+      if constexpr (S::kReads) w.nth = shared_ - since;
+      small(w.part);
+      small(w.held);
+    }
+    small(stores_first_);
+    s.time(stored_at_, 2);
+    if (stored_at_ + 2 > cycle_) {
+      // Which doubleword it was, of which of the lines that were stored to.
+      std::uint8_t where = 0;
+      if constexpr (!S::kReads) {
+        where = static_cast<std::uint8_t>((last_stored_ & 3U) | (last_part_ & 3U) << 2);
+      }
+      small(where);
+      if constexpr (S::kReads) last_part_ = where >> 2;
+    }
+    leaving(leaving_);
+    // The last line that was made to go may still get more.
+    bool again = false;
+    if constexpr (!S::kReads) again = open() && writes_[(wrote_ - 1) % writes_.size()].due;
+    small(again);
+    if (again) {
+      leaving(before_);
+      s.time(left_at_, 16);
+    }
+    bool places = false;
+    if constexpr (!S::kReads) {
+      places = std::any_of(places_.begin(), places_.end(), [&](Cycle at) { return at > cycle_; });
+    }
+    small(places);
+    if (places) {
+      for (Cycle& at : places_) s.time(at, 0);
     }
     s.time(busy_, 60);
     small(turned_);
@@ -1907,6 +2303,15 @@ class Model {
   Cycle busy_ = 0;                 // Until when AXI SRAM is.
   bool turned_ = false;            // It was written to since it was read,
   bool partly_ = false;            // and the last doubleword only in part.
+  bool stores_first_ = false;      // Whether a store to AXI SRAM has issued since the last load.
+  Addr last_stored_ = 0;           // The doubleword stored there last,
+  std::uint8_t last_part_ = 0;     // in which of that store's lines,
+  Cycle stored_at_ = 0;            // and when.
+  std::array<Sent, 4> sent_{};     // The last lines written, the newest first.
+  Leaving leaving_{};
+  Leaving before_{};               // Without the last line that was made to go,
+  Cycle left_at_ = 0;              // which was then.
+  std::array<Cycle, 8> places_{};  // When what is going gives up its place: that line's first.
   bool whole_ = false;             // Whether a 32-bit instruction ended where this line begins.
   std::uint32_t behind_ = 0;       // How many of the next instructions have left the queue already,
   Cycle behind_at_ = 0;            // and when.
@@ -1997,6 +2402,10 @@ class Pipeline {
                        in_lines(access.addr) && goes_back(access);
     if (older) [[unlikely]]
       kind = kUnknown;
+    if (!access.write && node_->seen.near != 0 && in_lines(access.addr) && kind != kUnknown) {
+      const std::uint32_t recent = recent_stores(access);
+      kind = recent == kUnknown ? kUnknown : kind | recent << 20;
+    }
     const bool lone = node_ == &lone_;
     const Cycle t = issue({std::bit_cast<std::uint64_t>(op), pc, kind}, i, &access, earliest);
     note(access);
@@ -2011,6 +2420,21 @@ class Pipeline {
     model_.followed(i, pc);
     settle();
     return cycle_;
+  }
+
+  // See the model's.
+  void stacked(const Access& frame, Cycle t) {
+    load();
+    model_.stacked(frame, relative(t));
+    settle();
+    note(frame);
+    line_ = model_.newest();
+  }
+  [[nodiscard]] Cycle unstacks(const Access& frame, Cycle t, bool near, bool& read) {
+    load();
+    const Cycle wait = model_.unstacks(frame, relative(t), near, read);
+    settle();
+    return wait;
   }
 
   // After an instruction that took until `until` and let nothing issue with it.
@@ -2066,6 +2490,7 @@ class Pipeline {
           available(static_cast<std::uint8_t>(m.available())),
           stores(m.stores()),
           shares(m.shares()),
+          near(m.near()),
           flags(m.flags_just_set()),
           misled(m.misled()),
           beside(m.beside()),
@@ -2075,7 +2500,8 @@ class Pipeline {
     std::uint16_t loaded = 0;  // Registers with something loaded.
     std::uint8_t available = 0;
     std::uint8_t stores = 0;  // How many stores back one may still have to be written,
-    std::uint8_t shares = 0;  // and one to a line of AXI SRAM that takes more.
+    std::uint8_t shares = 0;  // and one to a line of AXI SRAM that takes more,
+    std::uint8_t near = 0;    // or that a load has to know of.
     bool flags : 1 = false;   // They were set just now.
     bool misled : 1 = false;  // See misled().
     bool beside : 1 = false;  // An access can issue with the one before,
@@ -2142,6 +2568,7 @@ class Pipeline {
     if (in_lines(x.addr)) {
       kind |= (x.addr >> 2 & 7) << 4 | 1U << 9 | std::uint32_t{x.rest} << 15;
       if (node_->seen.open && x.addr >> 5 == line_) kind |= 1U << 14;
+      if (x.write && x.addr >> 5 < line_) kind |= 1U << 19;
       return kind;
     }
     return kind | (x.addr < 0x10000 ? 2U : x.is_private() ? 3U : 0U) << 9;
@@ -2152,6 +2579,24 @@ class Pipeline {
       if (x.addr < s.addr + s.size && s.addr < x.addr + x.size) return true;
     }
     return false;
+  }
+  // Which of the last stores to AXI SRAM went to the lines that a load reads, in 3 bits each.
+  [[nodiscard]] std::uint32_t recent_stores(const Access& x) const {
+    const std::uint32_t near = node_->seen.near;
+    if (near >= shares_.size()) return kUnknown;
+    std::uint32_t kind = 0;
+    const Addr first = x.addr >> 5;
+    for (Addr line = first; line <= (x.addr + x.size - 1) >> 5; ++line) {
+      for (std::uint32_t back = 1; back <= near; ++back) {
+        const Model::Bytes& s = shares_[(shared_ - back) % shares_.size()];
+        if (line < s.addr >> 5 || line > (s.addr + s.size - 1) >> 5) continue;
+        const std::uint32_t which = 2 * (back - 1) + (line - (s.addr >> 5)) + 1;
+        if (which > 7 || line > first + 1 || line > (s.addr >> 5) + 1) return kUnknown;
+        kind |= which << (line == first ? 0 : 3);
+        break;
+      }
+    }
+    return kind;
   }
   // Whether it may go to a line of AXI SRAM that waits, but is not the newest.
   [[nodiscard]] bool goes_back(const Access& x) const {
@@ -2246,6 +2691,7 @@ class Pipeline {
     const Cycle cycles = model_.cycle() - model_at_;  // Below zero, if time was set back.
     cycle_ += cycles;
     model_at_ = model_.cycle();
+    model_.settle_writes();
     if (node_ == &lone_ && (!remember_ || --alone_ != 0)) {
       lone_.seen = Seen(model_);
       return;

@@ -59,6 +59,25 @@ The scripts that import `ax.py` do so unless `LABITCM=1` is set.
   out, and a load of the same bytes is then as fast as from DTCM. Stores to
   the same 32 bytes are written together (`axf.py`, `axs.py`).
 
+`mt.py` makes sequences that load and store several registers and `ex.py` makes exceptions, with
+the stack or the data in AXI SRAM. `fastrun.py` runs both, many images at once in Fluffy. The sets are
+`m1.py` to `m8.py` (transfers alone, in sequences, as patterns of stores, and of floating-point registers),
+`h1.py`, `h2.py` and `h2x.py` (handlers and their returns) and `hold.py` (random sequences, to judge a rule by;
+change its seed once it has been used to find one):
+
+```sh
+python3 hw/stm32h723/lab/m1.py dry     # Fluffy only: do this first, as a bad sequence can hang the board
+python3 hw/stm32h723/lab/m1.py board   # measure, and save the results in build/lab
+python3 hw/stm32h723/lab/m1.py         # compare Fluffy with what was saved
+```
+
+- `LDM` and `POP` take 5 or 6 cycles for each line of 32 bytes they go on in. `STM` and `PUSH`
+  store a doubleword a cycle.
+- A load of up to four doublewords that are still in the store buffer comes from there. When a
+  line has to go to make room, what was stored first is the first to be gone (`m8.py`).
+- An exception frame goes to the store buffer like a `PUSH` of eight registers. A return is quick
+  while its last doubleword, with PC and xPSR, is still there (`h2.py`, `h2x.py`).
+
 `score.py board` measures the AXI tables, and `score.py fluffy` compares
 Fluffy with them. Set `FLUFFY` to use another build than `build/gcc`.
 

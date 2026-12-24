@@ -558,7 +558,7 @@ unverified. The H723 profile models RAM and the core, without vendor peripherals
 
 ### Cortex-M7 exceptions
 
-What entry and return take was measured on the STM32H723 for some 480 combinations of where
+What entry and return take was measured on the STM32H723 for some 1,170 combinations of where
 the vectors, the handler, the stack and the code are, what runs before and after, and how the
 handler returns. The cycles are from a read of `DWT_CYCCNT` just before to one just after:
 
@@ -580,15 +580,22 @@ handler returns. The cycles are from a read of `DWT_CYCCNT` just before to one j
   words in a cycle.
 - A return cannot read the frame until it has been written, which only a handler of a few
   instructions in TCM notices.
-- With the stack in AXI SRAM entry is no slower, as the store buffer takes the frame. The return is
-  slower, most of all if the frame starts a line of 32 bytes: 22 cycles to ITCM instead of 17, and 28
-  to AXI SRAM instead of 21 to 23.
+- With the stack in AXI SRAM entry is no slower, as the store buffer takes a basic frame as it
+  would a `PUSH` of eight registers. The return takes PC and xPSR from there if they are still in it,
+  17 cycles to ITCM. If they are not, the frame is read: 5 cycles more if it starts in the first half
+  of a line of 32 bytes, 10 in the second, and as long as what is being written makes it wait. So what
+  the handler stores decides how long its return takes. A store buffer that is full as a handler in
+  ITCM returns is emptied first.
 
-`M7Cycles.ExceptionEntryAndReturn` and `M7Cycles.InterruptsLetInstructionsFinish` hold the board's
-numbers. Most combinations are exact. Those that are not:
+`M7Cycles.ExceptionEntryAndReturn`, `M7Cycles.InterruptsLetInstructionsFinish` and
+`M7Cycles.FramesInTheStoreBuffer` hold the board's numbers. Most combinations are exact. Those that
+are not:
 
-- Handlers that push to and pop from a stack in AXI SRAM. The model does not have what loading
-  several registers from there takes, and is up to 24 cycles too quick.
+- Handlers with their stack in AXI SRAM that push and pop. Most are within a cycle or two now, where
+  they were up to 24 too quick. With seven to nine registers they can still be up to 15 cycles off.
+- A `DSB` in such a handler: 1 to 3 cycles, and up to 12 with a frame that starts a line. A store
+  to the frame itself a few cycles before the return: 15.
+- A frame with floating-point state saved at once goes to AXI SRAM without the store buffer.
 - An `ISB` straight after the store that pends an interrupt, without the `DSB` that belongs between
   them: 3 or 4 cycles too slow. An interrupt let in by `CPSIE`: 2 or 3.
 - A `PUSH` and `POP` running as the interrupt comes: 4 cycles on the way in and out.
@@ -637,16 +644,28 @@ issued:
   the line is still there: a branch to another line waits only for the
   doubleword that the branch ends in, not for the rest of the line.
 - A load from AXI SRAM takes 5 cycles more than one from DTCM and blocks
-  what follows. A load of bytes that were just stored takes them from the
-  store buffer.
+  what follows, and the first after a store takes one more. A load of several
+  registers takes 5 or 6 more for each further line of 32 bytes it goes on in,
+  by whether it starts at an even word, but none for a line that comes from the store buffer.
+- A load of what the store buffer still holds, up to four doublewords, takes it from
+  there, 2 cycles after it was stored at the earliest. When a line has to go, its
+  doublewords leave in the order they were stored, one by one. A load of one that has
+  left waits until the line is written.
 - Stores to AXI SRAM wait, those to one line together. A timer that starts
   with the first of them ticks every 64 cycles, and a line is written on
   the second tick after its first store. Four doublewords can wait. A store
   that finds no room, even one to DTCM, makes the oldest line go at once,
-  and for two cycles each store takes a place of its own. A store can join
+  and for two cycles each store takes a place of its own. `STRD`, `PUSH` and `STM` store a
+  doubleword a cycle, and make a line go when they take the fourth place, not
+  when they need a fifth. A store can join
   any line that still waits. One to a line that was made to go in the last 16
-  cycles or so follows it at once, and so does the next. The memory is busy
+  cycles or so follows it at once, and so does the next. If another line was stored to
+  since, that is 6 cycles. The memory is busy
   for a cycle for each doubleword, or two if only part of it was stored.
+- `VLDR` and `VSTR` go through the same pipeline as `LDR` and `STR`, and `VLDM`, `VSTM`,
+  `VPUSH` and `VPOP` as the multiples of core registers. What an instruction calculates
+  can be stored 2 cycles before another could use it. The times of FP arithmetic
+  are still estimates from the Cortex-M4.
 - A conditional branch or an `IT` block issues at least 2 cycles after a `MULS`,
   even if another instruction has set the flags since. `ADC`, `SBC` and `RRX` do
   not issue with an instruction that sets C. 16-bit instructions in an `IT` block,
@@ -684,8 +703,7 @@ M14 allows 1 cycle. Six are further off: `entry_off6` by 4, `basic_entry_off6` b
 `nop32`, `lazy_entry_off10` and `svc4` from ITCM by 2, and the second pass of `loop2`
 by 5. The CTest replays hold those of M13 to their known values and fail on any other
 difference. Also not
-modelled: a return with `LDR PC`, wrong by up to 7 cycles, how fast the
-store buffer empties into AXI SRAM when it is full, which is approximate,
+modelled: a return with `LDR PC`, wrong by up to 7 cycles,
 and the time of loads from memories other than TCM and AXI SRAM.
 
 `nop16` and `nop32` differ, by 1 and 2 cycles, because of the results stored
@@ -698,11 +716,26 @@ lines waiting, the model wrote nearly every line in the board's cycle. One case
 with three lines differed, and one with a store within a few cycles of a line
 that had just gone.
 
-300 random orders of 3 to 14 stores to one, two or three lines, measured after the
-rules for joining a line that waits and for following one that goes, are off by
-467 cycles and 121 are exact. Before those rules it was 631 and 98. Not modelled
-yet: following a line that is not the newest, and three lines or stores in
-consecutive instructions, which are often off by 1 to 3 cycles.
+300 random orders of 3 to 14 stores to one, two or three lines
+are off by 418 cycles and 118 are exact. They were measured after the
+rules for joining a line that waits and for following one that goes, which took them
+from 631 and 98 to 467 and 121. The rules for transfers of several registers did the rest.
+Three lines or stores in consecutive instructions are often off by 1 to 3 cycles.
+
+Loads and stores of several registers in AXI SRAM were measured alone, in pairs, in
+patterns and in handlers. Alone, at each place in a line, 600 of 608 are exact and the
+others a cycle off. 300 random sequences of `PUSH`, `POP`, `LDR`, `LDRD`, `STR`, `STRD` and
+`NOP`, measured after the rules were chosen (`hold.py`):
+
+| Code | Exact | Within 1 cycle | Off by, in all | Largest |
+|---|---:|---:|---:|---:|
+| In ITCM | 173 | 235 | 395 | 21 |
+| In ITCM, before the rules | 31 | 130 | 1,134 | 21 |
+| In AXI SRAM | 64 | 147 | 752 | 25 |
+| In AXI SRAM, before | 54 | 114 | 1,323 | 25 |
+
+What is left is mostly in long runs of `PUSH`, and in code that shares AXI SRAM with
+its data: how the reads of both meet is off by a cycle or two for most, and by up to 10.
 
 After 16-bit instructions in ITCM, or an instruction that waited for a divide, a
 run of 32-bit ones can lose a cycle, once, that the model does not. It depends on

@@ -173,6 +173,7 @@ class M7Cycles : public ::testing::Test {
   static constexpr Addr kItcm = 0x1000;
   static constexpr Addr kAxi = 0x2401'0000;
   static constexpr Addr kStart = kAxi - 0x100;
+  Addr data_ = 0x2401'7000;  // What R6 is.
 
   static Code repeat(const Code& code, unsigned times, Code before = {}) {
     for (unsigned n = 0; n < times; ++n) before.insert(before.end(), code.begin(), code.end());
@@ -183,13 +184,13 @@ class M7Cycles : public ::testing::Test {
     return a;
   }
 
-  static std::uint32_t measure(Addr at, const Code& body, Cycle slice = 100'000) {
+  std::uint32_t measure(Addr at, const Code& body, Cycle slice = 100'000) {
     const auto regs = run(at, body, slice, {.vectors = kAxiVectors});
     return regs[5] - regs[4];
   }
 
-  static std::array<std::uint32_t, 13> run(Addr at, const Code& body, Cycle slice,
-                                           const Handlers& handlers) {
+  std::array<std::uint32_t, 13> run(Addr at, const Code& body, Cycle slice,
+                                    const Handlers& handlers) {
     auto spec = load_board(FLUFFY_SOURCE_DIR "/hw/stm32h723/board.toml");
     spec.core.vector_table = handlers.vectors;
     Board board(spec, {});
@@ -209,8 +210,8 @@ class M7Cycles : public ::testing::Test {
     vector(14, (handlers.at + 0x100) | 1);
     write(handlers.at, handlers.svc);
     write(handlers.at + 0x100, handlers.pendsv);
-    // DEMCR.TRCENA and DWT_CTRL.CYCCNTENA, then the start of the measured code.
-    write(kStart, {0x6001, 0x6013, 0x4738});
+    // DEMCR.TRCENA, DWT_CTRL.CYCCNTENA and CPACR, then the start of the measured code.
+    write(kStart, {0x6001, 0x6013, 0xF8CA, 0xB000, 0x4738});
     Code code(14, 0xBF00);
     code = join(code, {0xF3BF, 0x8F6F});  // ISB
     code = join(code, {0xF8D9, 0x4000});  // LDR.W R4, [R9]
@@ -226,10 +227,12 @@ class M7Cycles : public ::testing::Test {
     cpu.set_reg(1, 0x0100'0000);
     cpu.set_reg(2, 0xE000'1000);
     cpu.set_reg(3, 1);
-    cpu.set_reg(6, 0x2401'7000);
+    cpu.set_reg(6, data_);
     cpu.set_reg(7, at | 1);
     cpu.set_reg(8, 0xE000'ED04);  // ICSR, and PENDSVSET.
     cpu.set_reg(9, 0xE000'1004);
+    cpu.set_reg(10, 0xE000'ED88);
+    cpu.set_reg(11, 0x00F0'0000);
     cpu.set_reg(12, 0x1000'0000);
     const Addr end = at + static_cast<Addr>(code.size() * 2) - 4;
     cpu.add_breakpoint(end);
@@ -247,7 +250,7 @@ class M7Cycles : public ::testing::Test {
   // Cycles from before `body` to its handler's first instruction, and from its last to after the
   // return.
   using Both = std::pair<std::uint32_t, std::uint32_t>;
-  static Both interrupted(Addr at, const Code& body, Handlers handlers = {}, Code last = {0x4770}) {
+  Both interrupted(Addr at, const Code& body, Handlers handlers = {}, Code last = {0x4770}) {
     Code handler{0xF8D9, 0xA000};                                     // LDR.W R10, [R9]
     handler = join(repeat({0xBF00}, 30, handler), {0xF8D9, 0xB000});  // LDR.W R11, [R9]
     handlers.svc = handlers.pendsv = join(handler, last);
@@ -296,8 +299,94 @@ TEST_F(M7Cycles, AxiLoads) {
 TEST_F(M7Cycles, AxiStores) {
   EXPECT_EQ(measure(kItcm, join(repeat(kAdds, 1, kStore), kLoadBack)), 4U);
   EXPECT_EQ(measure(kItcm, join(repeat(kAdds, 16, kStore), kLoadBack)), 17U);
-  EXPECT_EQ(measure(kItcm, join(kStore, kLoadFar)), 7U);
+  EXPECT_EQ(measure(kItcm, join(kStore, kLoadFar)), 8U);  // One more than without the store.
   EXPECT_EQ(measure(kItcm, repeat(kStore, 16)), 18U);
+}
+
+// Loads and stores of several registers go by where in a line of 32 bytes they start. All as
+// measured on an STM32H723.
+TEST_F(M7Cycles, AxiMultiples) {
+  // Two to eight of R0 to R3, R7, R8, R10 and R11.
+  constexpr std::array<std::uint16_t, 9> kLists{0, 0, 0x3, 0x7, 0xF, 0x8F, 0x18F, 0x58F, 0xD8F};
+  const std::uint32_t loads[][8] = {
+      {7, 8, 7, 8, 7, 8, 7, 10},        {8, 9, 8, 9, 8, 9, 13, 11},
+      {8, 9, 8, 9, 8, 15, 13, 11},      {9, 10, 9, 10, 14, 16, 14, 12},
+      {9, 10, 9, 16, 14, 16, 14, 12},   {10, 11, 15, 17, 15, 17, 15, 13},
+      {10, 17, 15, 17, 15, 17, 15, 13},
+  };
+  for (unsigned n = 2; n <= 8; ++n) {
+    for (unsigned word = 0; word < 8; ++word) {
+      data_ = 0x2401'7000 + 4 * word;
+      const Code load{0xE896, kLists[n]};
+      EXPECT_EQ(measure(kItcm, load), loads[n - 2][word]) << n << " from " << word;
+      const std::uint32_t stored = 1 + (word % 2 + n + 1) / 2;  // As in DTCM.
+      EXPECT_EQ(measure(kItcm, {0xE886, kLists[n]}), stored) << n << " to " << word;
+    }
+  }
+  // What was pushed is taken from the store buffer, unless that is too small. Then the pop waits
+  // until the first line has been written.
+  const auto back = [&](unsigned n, unsigned word, unsigned nops) {
+    data_ = 0x2401'7040 + 4 * word;
+    return measure(kItcm, join(repeat(kNop, nops, {0xE926, kLists[n]}), {0xE8B6, kLists[n]}));
+  };
+  EXPECT_EQ(back(2, 0, 0), 4U);
+  EXPECT_EQ(back(2, 1, 0), 5U);
+  EXPECT_EQ(back(3, 0, 0), 6U);
+  EXPECT_EQ(back(3, 1, 0), 5U);
+  EXPECT_EQ(back(4, 0, 0), 5U);
+  EXPECT_EQ(back(4, 1, 0), 6U);
+  EXPECT_EQ(back(4, 1, 1), 7U);
+  EXPECT_EQ(back(8, 1, 1), 28U);
+  EXPECT_EQ(back(8, 2, 1), 24U);
+  EXPECT_EQ(back(8, 5, 1), 24U);
+}
+
+// When a line has to go, what was stored to it first is the first that a load can no longer take
+// from the store buffer. As measured on an STM32H723.
+TEST_F(M7Cycles, AxiLinesLeaveInOrder) {
+  const auto strd = [](unsigned at) {  // STRD R1, R2, [R6, #at]
+    return Code{0xE9C6, static_cast<std::uint16_t>(0x1200 | at / 4)};
+  };
+  const auto then_load = [&](unsigned at) {
+    const Code stores = join(join(join(strd(24), strd(32)), strd(8)), strd(16));
+    return measure(kItcm, join(stores, {0xF8D6, static_cast<std::uint16_t>(0x1000 | at)}));
+  };
+  EXPECT_EQ(then_load(20), 7U);   // Stored last,
+  EXPECT_EQ(then_load(12), 6U);   // the one before,
+  EXPECT_EQ(then_load(28), 21U);  // and first.
+  EXPECT_EQ(then_load(36), 6U);   // The other line stays.
+
+  // A load waits for the line it needs, and not for one that has long to go. The model is not exact
+  // here: the board takes 49.
+  data_ = 0x2401'7014;
+  Code code{0xE9D6, 0x120A, 0xE926, 0x000F};  // LDRD R1, R2, [R6, #40]; STMDB R6!, {R0-R3}
+  code = join(code, {0xF846, 0x1C10});        // STR R1, [R6, #-16]
+  code = join(code, strd(28));
+  code = join(code, {0xF8C6, 0x1038, 0xE946, 0x120A});    // STR R1, [R6, #56]; STRD [R6, #-40]
+  code = join(repeat(kNop, 12, code), {0xE946, 0x1208});  // STRD R1, R2, [R6, #-32]
+  EXPECT_EQ(measure(kItcm, join(code, {0xE8B6, 0x0D8F})), 55U);  // LDM R6!, eight registers
+}
+
+// Loads and stores of floating-point registers take what others do. As measured on an STM32H723.
+TEST_F(M7Cycles, FloatingPointTransfers) {
+  const Code one{0xED96, 0x8A00};       // VLDR S16, [R6]
+  const Code two{0xED96, 0x8B00};       // VLDR D8, [R6]
+  const Code put{0xED86, 0x8B00};       // VSTR D8, [R6]
+  const Code four{0xEC96, 0x8A04};      // VLDM R6, {S16-S19}
+  const Code put_four{0xEC86, 0x8A04};  // VSTM R6, {S16-S19}
+  for (const Addr data : {0x2000'A000U, 0x2401'7000U}) {
+    const std::uint32_t more = data < 0x2400'0000 ? 0 : 5;
+    data_ = data;
+    EXPECT_EQ(measure(kItcm, one), 2 + more);
+    EXPECT_EQ(measure(kItcm, two), 2 + more);
+    EXPECT_EQ(measure(kItcm, repeat(two, 2)), 3 + 2 * more);
+    EXPECT_EQ(measure(kItcm, repeat(put, 2)), 3U);
+    EXPECT_EQ(measure(kItcm, four), 3 + more);
+    EXPECT_EQ(measure(kItcm, put_four), 3U);
+    data_ = data + 4;
+    EXPECT_EQ(measure(kItcm, two), 2 + (more == 0 ? 0 : 8));
+    EXPECT_EQ(measure(kItcm, repeat(put, 2)), 5U);
+  }
 }
 
 // Remembering what the pipeline did gives the same cycles as working all of it out. Loops of random
@@ -312,7 +401,8 @@ TEST(M7Pipeline, RemembersExactly) {
   };
   std::mt19937 random(1);
   const auto below = [&](std::uint32_t n) { return static_cast<std::uint32_t>(random() % n); };
-  constexpr std::array<Addr, 5> kPlaces{0x4000, 0x2000'1000, 0x2400'9000, 0xE000'E100, 0x2000'1100};
+  constexpr std::array<Addr, 8> kPlaces{0x4000,      0x2000'1000, 0x2400'9000, 0xE000'E100,
+                                        0x2000'1100, 0x2400'9000, 0x2400'9020, 0x2400'9058};
   for (unsigned round = 0; round < 600; ++round) {
     m7::Pipeline remembers;
     m7::Pipeline works_out(false);
@@ -332,7 +422,8 @@ TEST(M7Pipeline, RemembersExactly) {
         const bool dual = line.info.kind == m7::Class::Dual;
         m7::Access& x = line.access;
         x.addr = kPlaces[below(kPlaces.size())] + below(16);
-        x.size = dual ? 4 + 4 * below(8) : 1U << below(3);
+        x.size = dual ? 4 + 4 * below(8) : line.info.both ? 8 : 1U << below(3);
+        x.floating = dual && below(4) == 0;
         x.write = dual ? below(2) == 0 : line.info.kind == m7::Class::Store;
         x.multiple = dual;
         if (dual) x.addr &= ~3U;
@@ -371,6 +462,23 @@ TEST(M7Pipeline, RemembersExactly) {
           return std::pair{t, p.cycle()};
         };
         ASSERT_EQ(run(remembers), run(works_out)) << round << ' ' << times << ' ' << n;
+      }
+      if (below(50) == 0) {  // An exception, with its frame in AXI SRAM.
+        const Cycle now = remembers.cycle() + below(30);
+        const m7::Access frame{
+            .addr = 0x2400'9000 + 8 * below(16), .size = 32, .write = true, .multiple = true};
+        remembers.stacked(frame, now);
+        works_out.stacked(frame, now);
+        remembers.restart(now + 10, body[0].pc);
+        works_out.restart(now + 10, body[0].pc);
+      }
+      if (below(50) == 0) {
+        const m7::Access frame{.addr = 0x2400'9000 + 8 * below(16), .size = 32, .multiple = true};
+        const Cycle now = remembers.cycle() + below(8);
+        bool read = false, reads = false;
+        const Cycle wait = remembers.unstacks(frame, now, true, read);
+        ASSERT_EQ(wait, works_out.unstacks(frame, now, true, reads));
+        ASSERT_EQ(read, reads);
       }
       if (below(50) == 0) {
         const Cycle now = remembers.cycle() + below(30);
@@ -508,7 +616,7 @@ TEST_F(M7Cycles, FlagsFromTheInstructionBefore) {
   constexpr std::uint16_t lsls = 0x005A;   // LSLS R2, R3, #1
   constexpr std::uint16_t moved = 0x001A;  // MOVS R2, R3
   constexpr std::uint16_t it = 0xBF08;     // IT EQ
-  const auto cycles = [](const Code& code) { return measure(kItcm, repeat(code, 8)); };
+  const auto cycles = [&](const Code& code) { return measure(kItcm, repeat(code, 8)); };
   EXPECT_EQ(cycles({muls, beq, nop}), 24U);
   EXPECT_EQ(cycles({muls, nop, beq, nop, nop}), 24U);
   EXPECT_EQ(cycles({muls, nop, nop, beq, nop}), 24U);
@@ -552,6 +660,25 @@ TEST_F(M7Cycles, ExceptionEntryAndReturn) {
   const Code pop = join(repeat(kNop, 8, {0xB510}), {0xBD10});
   EXPECT_EQ(interrupted(kItcm, svc, {}, pop), Both(19, 19));
   EXPECT_EQ(interrupted(kAxi, svc, {}, pop), Both(19, 24));
+}
+
+// A frame in AXI SRAM waits in the store buffer, as far as there is room. A return is quicker while
+// it does. What the handler stores makes it go. All as measured on an STM32H723.
+TEST_F(M7Cycles, FramesInTheStoreBuffer) {
+  const auto cycles = [&](unsigned doubleword, const Code& last) {
+    const Handlers handlers{.stack = 0x2401'8000 + doubleword * 8};
+    return interrupted(kItcm, {0xDF00}, handlers, join(repeat(kNop, 30, last), {0x4770})).second;
+  };
+  const std::array<std::uint32_t, 4> nothing{37, 32, 32, 32};
+  const std::array<std::uint32_t, 4> strd{38, 33, 33, 43};
+  const std::array<std::uint32_t, 4> push{39, 34, 44, 44};
+  const std::array<std::uint32_t, 4> str{37, 32, 32, 46};
+  for (unsigned n = 0; n < 4; ++n) {
+    EXPECT_EQ(cycles(n, {}), nothing[n]) << n;
+    EXPECT_EQ(cycles(n, {0xE94D, 0x0110}), strd[n]) << n;  // STRD R0, R1, [SP, #-64]
+    EXPECT_EQ(cycles(n, {0xB40F, 0xB004}), push[n]) << n;  // PUSH {R0-R3}; ADD SP, #16
+    EXPECT_EQ(cycles(n, {0xF84D, 0x0C40}), str[n]) << n;   // STR R0, [SP, #-64]
+  }
 }
 
 TEST_F(M7Cycles, InterruptsLetInstructionsFinish) {
@@ -611,7 +738,7 @@ TEST_F(M7Cycles, ReloadsWhatWasStored) {
 // wait for the rest of it. All as measured on an STM32H723.
 TEST_F(M7Cycles, AxiLoopEnds) {
   // One more pass of a loop around a loop of `count` passes, `pad` halfwords into its line.
-  const auto pass = [](std::uint16_t count, unsigned pad) {
+  const auto pass = [&](std::uint16_t count, unsigned pad) {
     const auto body = [&](std::uint16_t passes) {
       Code code = repeat(kNop, 13, {static_cast<std::uint16_t>(0x2300 | passes)});  // MOVS R3
       code.push_back(static_cast<std::uint16_t>(0x2500 | count));                   // MOVS R5
