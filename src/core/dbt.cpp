@@ -111,6 +111,10 @@ std::optional<Several> several(const Op& op) {
     case OpKind::Pop:
     case OpKind::PopPc:
       return listed(op.imm, 13, false, false, true);
+    case OpKind::LoadW:
+      // LDR PC,[SP],#4, which returns as POP {PC} does.
+      if (op.a != 15 || op.b != 13 || op.imm != 4 || op.c != (4 | kAdd | kWriteback)) return {};
+      return listed(1U << 15, 13, false, false, true);
     case OpKind::Stm:
       return listed(op.imm, op.b, true, false, true);
     case OpKind::Ldm:
@@ -876,7 +880,8 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
           (!valid(item->dst) || !readable(item->lhs) || !readable(item->rhs) || !valid(item->acc)))
         break;
     }
-    const auto many = several(op);
+    const bool loads_pc = op.kind == OpKind::LoadW && op.a == 15;
+    const auto many = loads_pc && !m4 ? std::nullopt : several(op);
     if (auto f = m4 || m33 ? floating(op, m33) : std::nullopt) {
       if (block.cycles > 200) break;  // An FpState counts to 255.
       // A block must be undone if a result is doubtful, so what can give one follows no store.
@@ -1183,7 +1188,7 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
       if (returns) {
         ir[size++] = {Kind::Jump, Flags::Keep, kNone, kNone, kNone, 0};
         block.indirect = true;
-        block.taken_extra = m4 ? 3 : 2;
+        block.taken_extra = m4 && !loads_pc ? 3 : 2;
       }
       if (m33) {
         // As single ones overlap. Nothing overlaps these on the other cores.
@@ -1252,7 +1257,7 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
     block.earlier_cycles = block.last_cycles;
     block.last_cycles = static_cast<std::uint8_t>(block.cycles - start);
     // The interpreter counts one before its words, for the branch or IT that follows.
-    block.last_words = many ? static_cast<std::uint8_t>(block.last_cycles - 1)
+    block.last_words = many && !loads_pc ? static_cast<std::uint8_t>(block.last_cycles - 1)
                        : op.kind == OpKind::VLdr || op.kind == OpKind::VStr ? op.c
                        : op.kind == OpKind::VLdm || op.kind == OpKind::VStm
                            ? static_cast<std::uint8_t>(op.imm)

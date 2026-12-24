@@ -923,6 +923,21 @@ TEST(Dbt, CortexM4CbzMatchesTracedInterpreterAtEveryLimit) {
   EXPECT_GT(m4_matches_traced_interpreter(code, 40).first, 270u);
 }
 
+// LDR pc,[sp],#4, as a compiler returns with after PUSH {lr}: to an even halfword and to an
+// odd one, to a 32-bit instruction, a branch and an IT.
+TEST(Dbt, CortexM4LoadOfPcMatchesTracedInterpreterAtEveryLimit) {
+  // LDR r5,=data; MOVS r0,#0; MOVS r4,#0; B loop
+  // f: PUSH {lr}; ADDS r4,#1; LDR pc,[sp],#4
+  // loop: BL f; ADD.W r4,r4,r0; NOP; BL f; ADD.W r4,r4,#3; BL f; BNE over; ADDS r4,#1
+  // over: BL f; IT NE; ADDNE r4,#1; ADDS r0,#1; CMP r0,#40; BNE loop; WFI
+  constexpr std::array<std::uint16_t, 32> code{
+      0x4d0e, 0x2000, 0x2400, 0xe003, 0xb500, 0x3401, 0xf85d, 0xfb04, 0xf7ff, 0xfffa, 0xeb04,
+      0x0400, 0xbf00, 0xf7ff, 0xfff5, 0xf104, 0x0403, 0xf7ff, 0xfff1, 0xd100, 0x3401, 0xf7ff,
+      0xffed, 0xbf18, 0x3401, 0x3001, 0x2828, 0xd1eb, 0xbf30, 0x46c0, 0x0000, 0x0000};
+  // 878, and 695 with it untranslated.
+  EXPECT_GT(m4_matches_traced_interpreter(code, 40).first, 800u);
+}
+
 // Random programs of 16-bit instructions with loads and stores of one register and several,
 // stack frames, calls, returns, conditional branches and a device's register, over several
 // pages, with an interrupt now and then and SysTick's at an odd period, which comes inside
@@ -976,14 +991,22 @@ class RandomProgram {
       patched_[n] = at_;
       put(0x2000 | low() << 8 | pick(256));  // MOVS, which main changes.
       if (wide_frame) put(0xe8bd);
-      put(wide_frame ? 0x8100 | saved : frame ? 0xbd00 | saved : 0x4770);  // POP {..,pc} or BX lr
+      if (frame && !wide_frame && v7_ && pick(2)) {
+        if (saved != 0) put(0xbc00 | saved);  // POP, and LDR pc,[sp],#4
+        load_pc();
+      } else {  // POP {..,pc} or BX lr
+        put(wide_frame ? 0x8100 | saved : frame ? 0xbd00 | saved : 0x4770);
+      }
     }
     const unsigned handler = at_;
     const bool leaf = seed % 2 != 0;
     put(leaf ? 0xb470 : 0xb570);  // PUSH {r4-r6} or {r4-r6,lr}: main may be about to use them.
     for (unsigned i = 0; i < 6; ++i) piece(nullptr);
-    put(leaf ? 0xbc70 : 0xbd70);  // POP {r4-r6}, then BX lr, or POP {r4-r6,pc}
+    const bool loads = !leaf && v7_ && seed % 4 == 0;
+    // POP {r4-r6}, then BX lr or LDR pc,[sp],#4; or POP {r4-r6,pc}
+    put(leaf || loads ? 0xbc70 : 0xbd70);
     if (leaf) put(0x4770);
+    if (loads) load_pc();
     const std::uint32_t vector = handler | 1;
     std::memcpy(image.data() + 60, &vector, 4);  // SysTick's.
     std::memcpy(image.data() + 64, &vector, 4);
@@ -1068,6 +1091,10 @@ class RandomProgram {
     const std::uint32_t s = offset >> 24 & 1, i1 = offset >> 23 & 1, i2 = offset >> 22 & 1;
     put(0xf000 | s << 10 | (offset >> 12 & 0x3ff));
     put(0xd000 | ((i1 ^ s) ^ 1) << 13 | ((i2 ^ s) ^ 1) << 11 | (offset >> 1 & 0x7ff));
+  }
+  void load_pc() {  // LDR pc,[sp],#4
+    put(0xf85d);
+    put(0xfb04);
   }
   // LDR rt,[pc,#0 or 2]; B over the word.
   void literal(unsigned rt, std::uint32_t value) {

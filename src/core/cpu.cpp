@@ -2795,14 +2795,16 @@ template <dbt::Core C, bool Guarded>
       if (!thumb_) attention_ = true;
       if (M33) m33_before_ = (pc_ & 2) != 0 ? kM33OddTarget : 0;
     } else {
-      // BX that returns from an exception takes no refill on the Cortex-M4.
+      // BX that returns from an exception takes no refill on the Cortex-M4, and LDR of PC takes
+      // a cycle in its place.
       const bool exception = returns_from_exception(flags.target);
-      const bool returns = (M4 || M33) && last->last == OpKind::Bx && exception;
-      if (returns) t_ -= last->taken_extra;
+      const bool loads = M4 && last->last == OpKind::LoadW;
+      const bool returns = (M4 || M33) && (last->last == OpKind::Bx || loads) && exception;
+      if (returns) t_ -= last->taken_extra - (loads ? 1U : 0U);
       // On the Cortex-M33 one that returns to Secure state takes a cycle more than others.
       if (M33 && last->last == OpKind::Bx && security_ && !secure_ && (flags.target >> 24) == 0xFE)
         ++t_;
-      const Cycle issued = t_ - last->last_cycles - overlap;
+      const Cycle issued = t_ - (loads ? 1U : 0U) - last->last_cycles - overlap;
       branch_exchange(flags.target);
       if constexpr (M33) {
         // As m33_after and transfer() leave them.

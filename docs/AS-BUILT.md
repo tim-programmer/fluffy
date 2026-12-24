@@ -194,7 +194,8 @@ in the block's own page. The CPU checks before a block that the code's
 memory could be read at once, and a link to one with literals tests what
 it found. A load
 through a pointer that came from a literal has a constant address. `BL`
-ends a block as `B` does, after setting LR. `CBZ` and `CBNZ` end a
+ends a block as `B` does, after setting LR, and on the M4 `LDR PC,[SP],#4`
+does as `POP {PC}` does, a cycle quicker. `CBZ` and `CBNZ` end a
 block as `B<cond>` does, on the register and not the flags. Taken they are
 3 cycles on the M4, with a target that is never fetched early, and 2 on
 the M33.
