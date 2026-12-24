@@ -335,9 +335,10 @@ read-only zeros for the other counters, and traps for misaligned accesses. The
 [hw/esp32c6](../hw/esp32c6/README.md#results-on-revision-v01): its CSRs and their writable
 bits, misaligned accesses that complete, and instruction bits in `mtval` for `ECALL` and
 `EBREAK`. Its PMP, triggers, user-mode interrupts and most of `mpccr`'s events follow the
-[privilege probe](../hw/esp32c6/README.md#privilege). While the PMP applies, in user mode or with
-a locked entry, or a trigger is armed or an event counted, every instruction runs over the bus,
-which is about ten times slower. The registers of the PMAs, and user mode's for GPIO at `0x803`,
+[privilege probe](../hw/esp32c6/README.md#privilege). In user mode, or while a trigger is armed or an
+event counted, every instruction runs over the bus, which is about ten times slower. A locked PMP
+entry, which binds machine mode too, only limits what is reached directly: whole pages of 1 KiB
+under one entry, for what it allows. The registers of the PMAs, and user mode's for GPIO at `0x803`,
 only hold what is written.
 
 An atomic instruction is one request, `BusRequest::atomic`, which `System` carries out as a read
