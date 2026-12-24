@@ -801,7 +801,7 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
     if (core_ == Core::M0Plus && is_wide_kind(op) && op.kind != OpKind::Bl) break;
     const std::uint8_t traits = m33::kTraits[static_cast<unsigned>(op.kind)];
     const bool nop = m33 && op.kind == OpKind::Nop && op.imm == 0;
-    const bool barrier = m33 && op.kind == OpKind::Barrier;
+    const bool barrier = (m4 || m33) && op.kind == OpKind::Barrier;
     if (m33) {
       if (op.kind == OpKind::Udf) break;
       // Its cycles depend on how the instruction before issued. As the first, it is timed for
@@ -841,7 +841,7 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
       // As the Cortex-M4's branches to an address in a register, it refills.
       block.taken_extra = m4 ? 2 : 1;
     } else if (nop || barrier) {
-      // Nothing, but it can take a cycle, or two.
+      // Nothing, but it can take a cycle, or up to three.
       block.barrier = block.barrier || barrier;
     } else if (op.kind == OpKind::Movt && valid(op.a)) {
       if (const Value low = values[op.a]; low.reg == kNone) {
@@ -1127,6 +1127,7 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
       }
       // It runs in the data phase of a store before it.
       if (m4 && before == Before::Store) --block.cycles;
+      if (m4 && barrier && op.imm == kIsb) block.cycles += 2;
       if (m33) {
         // The Cortex-M33 waits a cycle for a late result of the instruction before. It runs
         // in the data phase of a store, and of a load whose result it does not read.

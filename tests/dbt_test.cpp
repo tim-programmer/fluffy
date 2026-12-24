@@ -938,6 +938,20 @@ TEST(Dbt, CortexM4LoadOfPcMatchesTracedInterpreterAtEveryLimit) {
   EXPECT_GT(m4_matches_traced_interpreter(code, 40).first, 800u);
 }
 
+// DSB, DMB and ISB, after a store and not, and before a branch and an IT.
+TEST(Dbt, CortexM4BarriersMatchTracedInterpreterAtEveryLimit) {
+  // LDR r5,=data; MOVS r0,#0; MOVS r4,#0
+  // loop: ADDS r0,#1; STR r0,[r5]; DSB; ISB; ADDS r4,r4,r0; DMB; IT NE; ADDNE r4,#1; ISB;
+  // BNE over; ADDS r4,#1
+  // over: STR r4,[r5,#4]; ISB; CMP r0,#40; DSB; BNE loop; WFI
+  constexpr std::array<std::uint16_t, 28> code{
+      0x4d0c, 0x2000, 0x2400, 0x3001, 0x6028, 0xf3bf, 0x8f4f, 0xf3bf, 0x8f6f, 0x1824,
+      0xf3bf, 0x8f5f, 0xbf18, 0x3401, 0xf3bf, 0x8f6f, 0xd100, 0x3401, 0x606c, 0xf3bf,
+      0x8f6f, 0x2828, 0xf3bf, 0x8f4f, 0xd1e9, 0xbf30, 0x0000, 0x0000};
+  // 495, and 290 with them untranslated.
+  EXPECT_GT(m4_matches_traced_interpreter(code, 40).first, 400u);
+}
+
 // Random programs of 16-bit instructions with loads and stores of one register and several,
 // stack frames, calls, returns, conditional branches and a device's register, over several
 // pages, with an interrupt now and then and SysTick's at an odd period, which comes inside

@@ -52,7 +52,7 @@ one way and `Block::m33_entry` says which: a block that starts with a
 branch, for instance, for a branch that led to it. When it is entered
 another way, `Page::entered` finds or makes a block for exactly that one,
 of the four that differ. `DSB`, `DMB` and `ISB` take two cycles in a
-block, which then needs two more to spare, since an interrupt comes
+block, and on the M4 one, one and three. It then needs two more to spare, since an interrupt comes
 before one that it would find unfinished. A block that changes SP
 runs only if the lowest value it gives SP is not below the stack limit;
 otherwise the interpreter finds the instruction that faults. A link
