@@ -294,6 +294,21 @@ TEST(RiscvHart, MisalignedAccessesTrapOnTheGenericProfile) {
   EXPECT_EQ(m.hart.reg(3), 9U);
 }
 
+// Read and written on a revision v0.1 chip.
+TEST(RiscvHart, Esp32C6HasItsCounterAtTwoAddresses) {
+  Hart hart({.profile = Profile::Esp32C6Hp, .extensions = kM | kA | kC});
+  hart.reset(0);
+  EXPECT_EQ(hart.csr(0x801), hart.csr(0x7E1));
+  ASSERT_TRUE(hart.set_csr(0x801, 1));
+  EXPECT_EQ(hart.csr(0x7E1), 1U);
+  ASSERT_TRUE(hart.set_csr(0x802, 0x1234));
+  EXPECT_EQ(hart.csr(0x7E2), 0x1234U);
+  ASSERT_TRUE(hart.set_csr(0x7E0, 1));
+  EXPECT_EQ(hart.csr(0x800), 1U);
+  ASSERT_TRUE(hart.set_csr(0x800, 0));
+  EXPECT_EQ(hart.csr(0x7E0), 0U);
+}
+
 TEST(RiscvHart, Esp32C6CompletesMisalignedAccesses) {
   Machine m(esp32c6_hp(kRam));
   m.poke(kData, 0x44332211);

@@ -405,9 +405,9 @@ class Hart final : public Master {
   std::uint32_t tcontrol_ = 0;
   bool triggers_armed_ = false;
   // Registers that hold what is written, and do nothing: the PMA's at 0xBC0, and user mode's
-  // counter and GPIO at 0x800.
+  // GPIO at 0x803.
   std::array<std::uint32_t, 32> pma_{};
-  std::array<std::uint32_t, 6> user_csrs_{};
+  std::array<std::uint32_t, 3> user_csrs_{};
   std::uint32_t mpcer_ = 0;
   std::uint32_t mpcmr_ = 0;
   std::uint32_t mpccr_ = 0;  // As of the last change to any of the three.

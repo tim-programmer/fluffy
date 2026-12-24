@@ -337,7 +337,7 @@ bits, misaligned accesses that complete, and instruction bits in `mtval` for `EC
 `EBREAK`. Its PMP, triggers, user-mode interrupts and most of `mpccr`'s events follow the
 [privilege probe](../hw/esp32c6/README.md#privilege). While the PMP applies, in user mode or with
 a locked entry, or a trigger is armed or an event counted, every instruction runs over the bus,
-which is about ten times slower. The registers of the PMAs, and those of user mode at `0x800`,
+which is about ten times slower. The registers of the PMAs, and user mode's for GPIO at `0x803`,
 only hold what is written.
 
 An atomic instruction is one request, `BusRequest::atomic`, which `System` carries out as a read

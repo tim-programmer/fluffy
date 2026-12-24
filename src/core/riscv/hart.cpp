@@ -97,6 +97,11 @@ bool is_slow_csr(unsigned number) {
          (number >= 0xBC0 && number < 0xBE0);
 }
 
+// The counter's registers from 0x7E0 are also at 0x800, where user mode reaches them.
+unsigned counter_register(unsigned number) {
+  return number >= 0x800 && number <= 0x802 ? number - 0x20 : number;
+}
+
 }  // namespace
 
 std::string_view profile_name(Profile profile) {
@@ -196,7 +201,7 @@ void Hart::reset(Cycle at) {
   tselect_ = tcontrol_ = 0;
   triggers_armed_ = false;
   pma_ = {};
-  user_csrs_ = {0, kEspMpcmr};
+  user_csrs_ = {};
   counting_from_ = 0;
   mpcer_ = 0;
   mpcmr_ = esp32c6() ? kEspMpcmr : 0;
@@ -1183,6 +1188,7 @@ void Hart::fold_esp_counter(Cycle now) {
 }
 
 std::optional<std::uint32_t> Hart::read_csr(unsigned number, Cycle now) const {
+  if (esp32c6()) number = counter_register(number);
   const std::uint64_t mcycle = cycles(now) + cycle_offset_;
   const std::uint64_t minstret = retired_ + instret_offset_;
   switch (number) {
@@ -1256,7 +1262,7 @@ std::optional<std::uint32_t> Hart::read_csr(unsigned number, Cycle now) const {
     }
     if (number >= 0x3A0 && number <= 0x3A3) return pmpcfg_[number - 0x3A0];
     if (number >= 0x3B0 && number <= 0x3BF) return pmpaddr_[number - 0x3B0];
-    if (number >= 0x800 && number <= 0x805) return user_csrs_[number - 0x800];
+    if (number >= 0x803 && number <= 0x805) return user_csrs_[number - 0x803];
     if (number >= 0xBC0 && number <= 0xBDF) return pma_[number - 0xBC0];
     return std::nullopt;
   }
@@ -1289,6 +1295,7 @@ std::optional<std::uint32_t> Hart::read_csr(unsigned number, Cycle now) const {
 }
 
 bool Hart::write_csr(unsigned number, std::uint32_t value, Cycle now) {
+  if (esp32c6()) number = counter_register(number);
   const std::uint64_t mcycle = cycles(now) + cycle_offset_;
   // A write to minstret takes effect after the writing instruction retires.
   const std::uint64_t retired_after = retired_ + 1;
@@ -1399,8 +1406,8 @@ bool Hart::write_csr(unsigned number, std::uint32_t value, Cycle now) {
       if ((config(index) & kPmpLock) == 0 && !starts_locked) pmpaddr_[index] = value;
       return true;
     }
-    if (number >= 0x800 && number <= 0x805) {
-      user_csrs_[number - 0x800] = value;
+    if (number >= 0x803 && number <= 0x805) {
+      user_csrs_[number - 0x803] = value;
       return true;
     }
     if (number >= 0xBC0 && number <= 0xBDF) {

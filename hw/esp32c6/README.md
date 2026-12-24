@@ -65,7 +65,8 @@ These are what the hart's `Esp32C6Hp` profile reproduces:
   `mcountinhibit`, `mhpmevent3`, `mhpmcounter3`, `menvcfg`, `mstatush`,
   `mconfigptr`, `sstatus` or `satp`. Reading any of them is an illegal
   instruction. Espressif's counter is `mpccr` (`0x7E2`), with events in `mpcer`
-  (`0x7E0`, 17 bits) and its mode in `mpcmr` (`0x7E1`, reset 3).
+  (`0x7E0`, 17 bits) and its mode in `mpcmr` (`0x7E1`, reset 3). User mode reaches the same
+  registers at `0x800` to `0x802`.
 - `mstatus` resets to `0x00201800`: MPP is machine mode and TW is set. Writable
   bits are UIE, MIE, UPIE, MPIE, MPP and TW. `MRET` leaves MPP at user mode.
 - `mtvec` is always vectored: its mode reads 1, and its base is a multiple of 256.
