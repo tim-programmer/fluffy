@@ -343,7 +343,11 @@ void Cpu::loaded(unsigned reg, std::uint32_t data, std::uint32_t size, bool sign
     return;
   }
   if (returns_from_exception(data)) {
-    t_ += kBranchExtra;
+    if (m7_pipeline_ != nullptr) {
+      m7_loaded_return_ = true;
+    } else {
+      t_ += kBranchExtra;
+    }
   } else {
     refill(kLoadPcExtra);
     m4_pending_ |= kM4CheckTarget;
@@ -858,7 +862,7 @@ void Cpu::execute_v7(const Op& op) {
         }
         regs_[op.a] = 0;
         if (m7_pipeline_ != nullptr) {
-          t_ += op.kind == OpKind::Sdiv ? 3 : 2;
+          t_ += m7::divide_cycles(n, m, op.kind == OpKind::Sdiv);
         } else if (!v8_) {
           ++t_;
         }
@@ -886,10 +890,7 @@ void Cpu::execute_v7(const Op& op) {
         return sign && static_cast<std::int32_t>(v) < 0 ? 0 - v : v;
       };
       if (m7_pipeline_ != nullptr) {
-        // As measured on an STM32H723: two bits of the quotient in a cycle. Zero is divided
-        // as if it had eight.
-        const int bits = std::bit_width(magnitude(m)) - (n == 0 ? 8 : std::bit_width(magnitude(n)));
-        t_ += (bits > 0 ? 2U : 3U + static_cast<unsigned>(-bits) / 2) + (sign ? 1U : 0U);
+        t_ += m7::divide_cycles(n, m, sign);
         break;
       }
       const int longer = std::countl_zero(magnitude(m)) - std::countl_zero(magnitude(n));
@@ -1435,7 +1436,7 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
   attention_ = true;
   const Cycle written = t_ + 1;  // Writes take effect at the end of the access.
   // The Cortex-M33 acts on them 2 cycles later, as measured on an MCXN947.
-  const Cycle ready = t_ + kWriteRecognitionDelay + (v8_ ? 2 : 0);
+  const Cycle ready = t_ + kWriteRecognitionDelay + (v8_ ? 2 : 0) + m7_recognition();
   const auto byte_written = [&](unsigned i) { return (lanes >> (8 * i) & 0xFF) != 0; };
   const bool ns_view = security_ && !secure_;
   if (security_ && security_write(addr, data, lanes)) return;

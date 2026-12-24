@@ -576,6 +576,11 @@ class Cpu final : public Master {
   void refetch(Cycle cycles);
   void enter(std::uint32_t return_address);
   void fetch_vector(Cycle by);
+  void m7_entered();
+  [[nodiscard]] Cycle m7_resuming(Addr frame, bool eager, bool fp_frame) const;
+  [[nodiscard]] bool m7_abandons(const Op& op) const;
+  // How much longer than an M4 the Cortex-M7 runs instructions for before it takes an interrupt.
+  [[nodiscard]] Cycle m7_recognition() const { return m7_pipeline_ != nullptr ? 4 : 0; }
   void tail_chain(unsigned number, std::uint32_t return_value, Cycle at);
   bool abandon_return(Cycle by);
   bool has_event();
@@ -916,6 +921,11 @@ class Cpu final : public Master {
   bool in_callback_ = false;      // In a fault, system access or lockup hook.
   Cycle m33_pendsv_at_ = kNever;  // Recognition of a fresh ICSR write.
   bool m33_short_entry_ = false;
+  enum class M7Entry : std::uint8_t { Basic, Eager, TailChain };
+  M7Entry m7_entry_ = M7Entry::Basic;
+  bool m7_loaded_return_ = false;  // POP or LDR gave the last address branched to.
+  bool m7_interrupt_ = false;      // Being entered, and not made by an instruction.
+  Cycle m7_frame_at_ = 0;          // When a return can read the frame that was written last.
   InstructionTrace trace_;
 };
 

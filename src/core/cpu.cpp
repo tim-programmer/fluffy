@@ -116,6 +116,28 @@ constexpr Cycle kSleepingTailChainDelay = 5;
 // A more urgent exception can replace the one being entered until its vector has been
 // fetched. Doing so after stacking has finished means fetching again.
 constexpr Cycle kRefetchDelay = 2;
+// The Cortex-M7's, as measured on an STM32H723. An exception that an instruction makes has these
+// idle cycles too. An interrupt has none, but lets instructions run for longer first: see
+// Cpu::m7_recognition().
+constexpr Cycle kM7EntryDelay = 4;
+// What reading the vector and then the handler each add if not from tightly coupled memory. They
+// are read while the frame is written, so one with floating-point state hides both.
+constexpr Cycle kM7ReadExtra = 4;
+constexpr Cycle kM7TailChainDelay = 8;
+// From when the handler could have started to when a return can read the frame.
+constexpr Cycle kM7FrameWritten = 4;
+// From the last word of a frame that is not in DTCM to the first instruction, with and without
+// floating-point state to load. A frame that starts with a line of 32 bytes takes longer.
+constexpr Cycle kM7FrameExtra = 6;
+constexpr Cycle kM7FpFrameExtra = 13;
+constexpr Cycle kM7WholeLineExtra = 5;
+
+// No divide takes longer. An interrupt gives up one that is not over.
+constexpr Cycle kM7LongestDivide = 20;
+
+constexpr bool m7_tightly_coupled(Addr addr) {
+  return addr < 0x10000 || addr - 0x2000'0000 < 0x20000;
+}
 
 // Cycles for an instruction that can be abandoned before it has any effect, or zero.
 constexpr Cycle abandonable_cycles(const Op& op) {
@@ -256,6 +278,8 @@ void Cpu::reset(Cycle at) {
   m4_fp_latest_ = 0;
   m33_pendsv_at_ = kNever;
   m33_short_entry_ = false;
+  m7_frame_at_ = 0;
+  m7_interrupt_ = m7_loaded_return_ = false;
   m33_before_ = 0;
   m33_late_ = 0;
   m33_late_at_ = kNever;
@@ -296,7 +320,7 @@ void Cpu::reset(Cycle at) {
 
 void Cpu::set_irq(unsigned irq, bool level, Cycle now) {
   if (irq >= config_.irq_count) return;
-  if (!nvic_.set_line(irq, level, now + kRecognitionDelay)) return;
+  if (!nvic_.set_line(irq, level, now + kRecognitionDelay + m7_recognition())) return;
   attention_ = true;
   if (send_event_on_pend_) event_ = true;
   if (hooks_.wake) hooks_.wake();
@@ -304,14 +328,14 @@ void Cpu::set_irq(unsigned irq, bool level, Cycle now) {
 
 void Cpu::pend_irq(unsigned irq, Cycle now) {
   if (irq >= config_.irq_count) return;
-  nvic_.pend(exception::kFirstIrq + irq, now + kRecognitionDelay);
+  nvic_.pend(exception::kFirstIrq + irq, now + kRecognitionDelay + m7_recognition());
   attention_ = true;
   if (send_event_on_pend_) event_ = true;
   if (hooks_.wake) hooks_.wake();
 }
 
 void Cpu::set_nmi(Cycle now) {
-  nvic_.pend(exception::kNmi, now + kRecognitionDelay);
+  nvic_.pend(exception::kNmi, now + kRecognitionDelay + m7_recognition());
   attention_ = true;
   if (send_event_on_pend_) event_ = true;
   if (hooks_.wake) hooks_.wake();
@@ -956,7 +980,8 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
       if (config_.type == CoreType::CortexM7 && addr - 0x2000'0000 < 0x20000) {
         const bool fp = (x.after == After::Stack || x.after == After::Unstack) && x.index >= 8 &&
                         x.index < 24 && (addr & 7) == 4;
-        const bool burst = restartable && instruction_ < 0x10000 && x.count > 1;
+        const bool returns = x.after == After::Pop && (x.registers >> 15) != 0;
+        const bool burst = restartable && (instruction_ < 0x10000 || returns) && x.count > 1;
         if ((fp || burst) && (x.index & 1)) --t_;
       }
       finish_word();
@@ -998,7 +1023,7 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
       !((x.registers >> 15) != 0 && returns_from_exception(x.data[x.count - 1U]))) {
     refill(x.extra);
     if (v7_ && (x.registers >> 15) != 0) m4_pending_ |= kM4CheckTarget;
-  } else {
+  } else if (config_.type != CoreType::CortexM7 || x.after != After::Pop) {
     t_ += x.extra;
   }
   phase_ = Phase::Running;
@@ -1182,7 +1207,10 @@ void Cpu::finish_transfer() {
       for (std::uint32_t list = x.registers & 0x7FFF; list != 0; list &= list - 1) {
         regs_[static_cast<std::size_t>(std::countr_zero(list))] = x.data[i++];
       }
-      if ((x.registers >> 15) != 0) branch_exchange(x.data[i]);
+      if ((x.registers >> 15) != 0) {
+        m7_loaded_return_ = config_.type == CoreType::CortexM7;
+        branch_exchange(x.data[i]);
+      }
       break;
     }
     case After::Fetch:
@@ -1282,10 +1310,12 @@ void Cpu::finish_transfer() {
       event_ = true;
       pc_ = x.data[0] & ~1U;
       thumb_ = (x.data[0] & 1) != 0;
-      if (!m33_short_entry_) t_ += kVectorExtra;
+      const bool idle = !m33_short_entry_ && !m7_interrupt_;
+      if (idle) t_ += kVectorExtra;
+      if (config_.type == CoreType::CortexM7) m7_entered();
       update_next_interrupt();
-      if (!m33_short_entry_) refill(kExceptionRefill);
-      m33_short_entry_ = false;
+      if (idle) refill(kExceptionRefill);
+      m33_short_entry_ = m7_interrupt_ = false;
       attention_ = true;
       if (stepping_) stop_next_ = true;
       break;
@@ -1332,14 +1362,10 @@ void Cpu::finish_transfer() {
       } else {
         update_next_interrupt();
         if (config_.type == CoreType::CortexM7) {
-          // As measured on an STM32H723. Code in ITCM resumes three cycles sooner, and a
-          // frame whose floating-point state was never saved one cycle sooner.
-          if (x.count > 8) {
-            t_ += 2;
-          } else {
-            t_ += pc_ < 0x10000 ? 4 : 7;
-            if (!fp_frame) ++t_;
-          }
+          const Cycle cycles = m7_resuming(x.addr, x.count > 8, fp_frame);
+          // A return that was loaded starts as the word arrives. Time cannot go back for that, so
+          // the cycle comes off here.
+          t_ += m7_loaded_return_ && cycles != 0 ? cycles - 1 : cycles;
         }
         refill(kExceptionRefill);
         attention_ = true;
@@ -1442,7 +1468,8 @@ void Cpu::update_next_interrupt() {
   if (nvic_.group_level(exception::kSysTick) < priority) {
     const Cycle timer = systick_.next_interrupt();
     if (timer != kNever) {
-      next_interrupt_ = std::min(next_interrupt_, timer + kTimerRecognitionDelay);
+      next_interrupt_ =
+          std::min(next_interrupt_, timer + kTimerRecognitionDelay + m7_recognition());
     }
   }
   if (security_ && nvic_.group_level(exception::kSysTick + exception::kNonSecure) < priority) {
@@ -1500,7 +1527,7 @@ void Cpu::refetch(Cycle cycles) {
 void Cpu::sync_systick(Cycle now) {
   const Cycle zero = systick_.next_interrupt();
   if (systick_.update(now)) {
-    nvic_.pend(exception::kSysTick, zero + kTimerRecognitionDelay);
+    nvic_.pend(exception::kSysTick, zero + kTimerRecognitionDelay + m7_recognition());
     attention_ = true;
     if (send_event_on_pend_) event_ = true;
   }
@@ -1534,9 +1561,9 @@ void Cpu::enter(std::uint32_t return_address) {
   // entry. The eight frame stores and the vector read still use the bus.
   m33_short_entry_ = m33_short_entry_ && t_ == m33_pendsv_at_ &&
                      exception::visible(entering_) == exception::kPendSv;
-  // Additional latency with vectors in AXI SRAM and the frame in DTCM.
-  // The M7 split probes measure entry and return separately.
-  if (!m33_short_entry_) t_ += kEntryDelay;
+  const unsigned entering = exception::visible(entering_);
+  m7_interrupt_ = config_.type == CoreType::CortexM7 &&
+                  (entering >= exception::kPendSv || entering == exception::kNmi);
   // CCR.STKALIGN, always set on the M0+, pads the frame to 8 bytes.
   const bool align = (ccr_ & 0x200) != 0;
   // With floating-point state, the frame has room for S0 to S15 and FPSCR. They are saved
@@ -1548,9 +1575,7 @@ void Cpu::enter(std::uint32_t return_address) {
   const bool lazy = fp_frame && (fpccr_ & lazy_bits) == lazy_bits;
   // From Secure state with FPCCR.TS, S16 to S31 go after the reserved word, and are cleared
   // too, as on the MCXN947: for a Secure handler as for a Non-secure one.
-  // Deferred preservation moves only the basic frame. For an eager save
-  // the core overlaps the extra transfers with exception entry.
-  if (config_.type == CoreType::CortexM7) t_ += fp_frame && !lazy ? 4 : 12;
+  // Deferred preservation moves only the basic frame.
   const bool high = fp_frame && fp_high_saved();
   // From Secure state to a Non-secure handler, the additional state context goes below the
   // frame: the integrity signature, a word left as it was, and R4 to R11.
@@ -1562,6 +1587,14 @@ void Cpu::enter(std::uint32_t return_address) {
                                  : 0x68) -
                       extra * 4) &
                      (align ? ~7U : ~3U);
+  if (config_.type == CoreType::CortexM7) {
+    m7_entry_ = fp_frame && !lazy ? M7Entry::Eager : M7Entry::Basic;
+    // Writing floating-point state elsewhere than to DTCM, a word at a time, takes these up.
+    const bool slow = m7_entry_ == M7Entry::Eager && !m7_tightly_coupled(frame);
+    if (!m7_interrupt_ && !slow) t_ += kEntryDelay + kM7EntryDelay;
+  } else if (!m33_short_entry_) {
+    t_ += kEntryDelay;
+  }
   begin(After::Stack, frame + extra * 4, !fp_frame || lazy ? 8 : high ? 42 : 25, true);
   std::copy_n(regs_.begin(), 4, transfer_.data.begin());
   transfer_.data[4] = regs_[12];
@@ -1662,6 +1695,8 @@ void Cpu::tail_chain(unsigned number, std::uint32_t return_value, Cycle at) {
   const bool stacking = tail_chain_state(number, return_value);
   regs_[kLr] = return_value;
   if (stacking) return;
+  m7_entry_ = M7Entry::TailChain;
+  m7_loaded_return_ = false;
   begin(After::Vector, vtor_ + exception::visible(number) * 4, 1, false);
 }
 
@@ -1682,6 +1717,34 @@ bool Cpu::abandon_return(Cycle by) {
   // Not before the word that has just arrived, if that was slow.
   tail_chain(number, transfer_.registers, std::max(ready + kLateTailChainDelay, now));
   return true;
+}
+
+// The handler's first instruction comes later if its vector or it is not in tightly coupled memory.
+void Cpu::m7_entered() {
+  const bool far_vector = !m7_tightly_coupled(vtor_);
+  const bool far_code = !m7_tightly_coupled(pc_);
+  if (m7_entry_ != M7Entry::TailChain) {
+    m7_frame_at_ = t_ + (m7_interrupt_ ? 0 : kExceptionRefill) + kM7FrameWritten;
+  }
+  if (m7_entry_ == M7Entry::Eager) return;
+  t_ += (far_vector ? kM7ReadExtra : 0) + (far_code ? kM7ReadExtra : 0);
+  if (m7_entry_ == M7Entry::TailChain && far_vector && far_code) --t_;
+}
+
+// From the end of reading the frame at `frame` to the code it returns to.
+Cycle Cpu::m7_resuming(Addr frame, bool eager, bool fp_frame) const {
+  const bool far_code = !m7_tightly_coupled(pc_);
+  if (m7_tightly_coupled(frame)) {
+    if (eager) return 0;
+    // One with room for floating-point state never saved is a cycle quicker, or slower to ITCM.
+    return far_code ? (fp_frame ? 7 : 8) : (fp_frame ? 4 : 3);
+  }
+  Cycle cycles = eager ? kM7FpFrameExtra : kM7FrameExtra;
+  const unsigned at = (frame & 31) / 8;  // The doubleword of its line that the frame starts at.
+  if (at == 0) cycles += kM7WholeLineExtra;
+  if (far_code) cycles += (eager ? 3 : 4) + (at == 0 ? 2 : 3 - at);
+  if (!eager && !m7_tightly_coupled(instruction_)) --cycles;  // The handler's last.
+  return cycles;
 }
 
 void Cpu::exception_return(std::uint32_t value) {
@@ -1739,9 +1802,10 @@ void Cpu::exception_return(std::uint32_t value) {
   const unsigned next = nvic_.next(execution_priority());
   if (next != 0) {
     tail_chain(next, value,
-               urgent == kNever ? t_ + (v8_   ? kM33TailChainDelay
-                                        : v7_ ? kM4TailChainDelay
-                                              : kTailChainDelay)
+               urgent == kNever ? t_ + (v8_                                  ? kM33TailChainDelay
+                                        : config_.type == CoreType::CortexM7 ? kM7TailChainDelay
+                                        : v7_                                ? kM4TailChainDelay
+                                                                             : kTailChainDelay)
                                 : std::max(urgent, t_ + 1) + kLateTailChainDelay);
     return;
   }
@@ -1790,6 +1854,10 @@ void Cpu::restore(std::uint32_t value) {
     const bool to_secure = (value & 0x40) != 0;
     additional = to_secure && ((value & 1) == 0 || (value & 0x20) == 0);
     switch_state(to_secure);
+  }
+  if (config_.type == CoreType::CortexM7 && t_ <= m7_frame_at_) {
+    t_ = m7_frame_at_;
+    m7_loaded_return_ = false;
   }
   const bool process = (value & 0xC) == 0xC;  // To Thread mode, on the process stack.
   // Floating-point state never saved is still in the registers.
@@ -2026,7 +2094,9 @@ static constexpr std::uint32_t bytes_of(std::uint32_t registers) {
   if (info.kind == m7::Class::Other) [[unlikely]] {
     if (op.kind == OpKind::Svc) ++t_;
     if (info.special) t_ += kM7Special - 1;
-    if (op.kind == OpKind::Barrier && op.imm == kIsb) t_ += pc_ < 0x10000 ? 5 : 12;
+    if (op.kind == OpKind::Barrier && op.imm == kIsb) {  // An interrupt cuts the refill short.
+      t_ = std::min(t_ + (pc_ < 0x10000 ? 5 : 12), std::max(t_, next_interrupt_));
+    }
   }
 }
 
@@ -2131,6 +2201,13 @@ std::optional<Op> Cpu::m7_peek(Addr at) {
   if (!op) return;
   const m7::Info info = m7::info(*op);
   if (info.kind == m7::Class::Load) m7_pipeline_->misled(info, m7_access(*op, info, at));
+}
+
+// Whether an interrupt will be taken before a divide is over. It starts again after the handler.
+bool Cpu::m7_abandons(const Op& op) const {
+  if (op.kind != OpKind::Udiv && op.kind != OpKind::Sdiv) return false;
+  return t_ + m7::divide_cycles(regs_[op.b], regs_[op.c], op.kind == OpKind::Sdiv) >
+         next_interrupt_;
 }
 
 // A transfer of several registers has finished.
@@ -2931,7 +3008,11 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
           if (op == nullptr) continue;
         }
       }
-      if (t_ + kRecognitionDelay > next_interrupt_) [[unlikely]] {
+      if (t_ + (M7 ? kM7LongestDivide : kRecognitionDelay) > next_interrupt_) [[unlikely]] {
+        if (M7 && m7_abandons(*op)) {
+          t_ = next_interrupt_;
+          continue;
+        }
         if (M33 ? m33_interrupt_before(*op) : t_ + abandonable_cycles(*op) > next_interrupt_) {
           t_ = next_interrupt_;
           continue;
@@ -3446,6 +3527,7 @@ template <bool V7, bool M4>
       break;
     case OpKind::Bx:
       if (returns_from_exception(read(op.c))) {
+        m7_loaded_return_ = false;
         if (t_ >= next_interrupt_) {  // Too late to be preempted, except in this cycle.
           again();
           break;

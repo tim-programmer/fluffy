@@ -129,6 +129,17 @@ constexpr bool keeps_carry(const Op& op) {
   }
 }
 
+// What a divide takes, as measured on an STM32H723: two bits of the quotient in a cycle. Zero is
+// divided as if it had eight.
+constexpr unsigned divide_cycles(std::uint32_t n, std::uint32_t m, bool sign) {
+  if (m == 0) return sign ? 3 : 2;
+  const auto width = [&](std::uint32_t v) {
+    return static_cast<int>(std::bit_width(sign && static_cast<std::int32_t>(v) < 0 ? 0 - v : v));
+  };
+  const int bits = width(m) - (n == 0 ? 8 : width(n));
+  return (bits > 0 ? 2U : 3U + static_cast<unsigned>(-bits) / 2) + (sign ? 1U : 0U);
+}
+
 constexpr Info info(const Op& op) {
   using K = OpKind;
   Info i;

@@ -151,6 +151,20 @@ void replay_m7(const std::string& name, const std::map<std::string, unsigned>& p
   EXPECT_TRUE(verified.empty()) << "Missing a required probe in " << name;
 }
 
+constexpr Addr kItcmHandler = 0x2000;
+constexpr Addr kAxiHandler = 0x2401'2000;
+constexpr Addr kDtcmVectors = 0x2000'8000;
+constexpr Addr kAxiVectors = 0x2400'8000;
+
+// Handlers for SVC and PendSV, and where they, the vectors and the stack are.
+struct Handlers {
+  std::vector<std::uint16_t> svc{};
+  std::vector<std::uint16_t> pendsv{};
+  Addr at = kItcmHandler;
+  Addr vectors = kDtcmVectors;
+  Addr stack = 0x2001'0000;
+};
+
 // Cycles between two reads of DWT_CYCCNT with instructions between them, which follow an ISB at
 // the start of 32 aligned bytes.
 class M7Cycles : public ::testing::Test {
@@ -170,15 +184,31 @@ class M7Cycles : public ::testing::Test {
   }
 
   static std::uint32_t measure(Addr at, const Code& body, Cycle slice = 100'000) {
+    const auto regs = run(at, body, slice, {.vectors = kAxiVectors});
+    return regs[5] - regs[4];
+  }
+
+  static std::array<std::uint32_t, 13> run(Addr at, const Code& body, Cycle slice,
+                                           const Handlers& handlers) {
     auto spec = load_board(FLUFFY_SOURCE_DIR "/hw/stm32h723/board.toml");
-    spec.core.vector_table = 0x2400'8000;
+    spec.core.vector_table = handlers.vectors;
     Board board(spec, {});
     const auto write = [&](Addr addr, const Code& code) {
+      if (code.empty()) return;
       std::vector<std::uint8_t> bytes(code.size() * 2);
       std::memcpy(bytes.data(), code.data(), bytes.size());
       EXPECT_TRUE(board.system().debug_write(board.port(), addr, bytes));
     };
-    write(0x2400'8000, {0x0000, 0x2001, (kStart & 0xFFFF) | 1, kStart >> 16});  // SP and reset.
+    const auto vector = [&](unsigned number, std::uint32_t value) {
+      write(handlers.vectors + number * 4,
+            {static_cast<std::uint16_t>(value), static_cast<std::uint16_t>(value >> 16)});
+    };
+    vector(0, handlers.stack);
+    vector(1, kStart | 1);
+    vector(11, handlers.at | 1);
+    vector(14, (handlers.at + 0x100) | 1);
+    write(handlers.at, handlers.svc);
+    write(handlers.at + 0x100, handlers.pendsv);
     // DEMCR.TRCENA and DWT_CTRL.CYCCNTENA, then the start of the measured code.
     write(kStart, {0x6001, 0x6013, 0x4738});
     Code code(14, 0xBF00);
@@ -198,7 +228,9 @@ class M7Cycles : public ::testing::Test {
     cpu.set_reg(3, 1);
     cpu.set_reg(6, 0x2401'7000);
     cpu.set_reg(7, at | 1);
+    cpu.set_reg(8, 0xE000'ED04);  // ICSR, and PENDSVSET.
     cpu.set_reg(9, 0xE000'1004);
+    cpu.set_reg(12, 0x1000'0000);
     const Addr end = at + static_cast<Addr>(code.size() * 2) - 4;
     cpu.add_breakpoint(end);
     StopReason stopped = StopReason::Limit;
@@ -207,7 +239,21 @@ class M7Cycles : public ::testing::Test {
     }
     EXPECT_EQ(stopped, StopReason::Stopped);
     EXPECT_EQ(cpu.reg(15), end);
-    return cpu.reg(5) - cpu.reg(4);
+    std::array<std::uint32_t, 13> regs{};
+    for (unsigned n = 0; n < regs.size(); ++n) regs[n] = cpu.reg(n);
+    return regs;
+  }
+
+  // Cycles from before `body` to its handler's first instruction, and from its last to after the
+  // return.
+  using Both = std::pair<std::uint32_t, std::uint32_t>;
+  static Both interrupted(Addr at, const Code& body, Handlers handlers = {}, Code last = {0x4770}) {
+    Code handler{0xF8D9, 0xA000};                                     // LDR.W R10, [R9]
+    handler = join(repeat({0xBF00}, 30, handler), {0xF8D9, 0xB000});  // LDR.W R11, [R9]
+    handlers.svc = handlers.pendsv = join(handler, last);
+    // The board's probes began 4 bytes into a line.
+    const auto regs = run(at + 4, body, 100'000, handlers);
+    return {regs[10] - regs[4], regs[5] - regs[11]};
   }
 };
 
@@ -482,6 +528,48 @@ TEST_F(M7Cycles, FlagsFromTheInstructionBefore) {
   EXPECT_EQ(cycles({it, muls, it, movs}), 16U);
   EXPECT_EQ(cycles({cmp, it, muls, it, movs, nop}), 24U);
   EXPECT_EQ(cycles({it, muls, nop, beq}), 16U);
+}
+
+// Exception entry and return go by where the vectors, the handler, the frame and the code are. An
+// interrupt lets the code before it run for longer. All as measured on an STM32H723.
+TEST_F(M7Cycles, ExceptionEntryAndReturn) {
+  const Code svc{0xDF00};
+  EXPECT_EQ(interrupted(kItcm, svc), Both(19, 14));
+  EXPECT_EQ(interrupted(kAxi, svc), Both(19, 19));
+  EXPECT_EQ(interrupted(kItcm, svc, {.at = kAxiHandler}), Both(23, 13));
+  EXPECT_EQ(interrupted(kAxi, svc, {.at = kAxiHandler}), Both(23, 18));
+  EXPECT_EQ(interrupted(kAxi, svc, {.vectors = kAxiVectors}).first, 23U);
+  EXPECT_EQ(interrupted(kAxi, svc, {.at = kAxiHandler, .vectors = kAxiVectors}).first, 27U);
+  // A frame in AXI SRAM, at each doubleword of a line.
+  const std::array<std::uint32_t, 4> to_itcm{22, 17, 17, 17};
+  const std::array<std::uint32_t, 4> to_axi{28, 23, 22, 21};
+  for (unsigned n = 0; n < 4; ++n) {
+    const Handlers handlers{.stack = 0x2401'8000 + n * 8};
+    EXPECT_EQ(interrupted(kItcm, svc, handlers), Both(19, to_itcm[n]));
+    EXPECT_EQ(interrupted(kAxi, svc, handlers), Both(19, to_axi[n]));
+  }
+  // PUSH {R4, LR}, eight NOPs and POP {R4, PC}.
+  const Code pop = join(repeat(kNop, 8, {0xB510}), {0xBD10});
+  EXPECT_EQ(interrupted(kItcm, svc, {}, pop), Both(19, 19));
+  EXPECT_EQ(interrupted(kAxi, svc, {}, pop), Both(19, 24));
+}
+
+TEST_F(M7Cycles, InterruptsLetInstructionsFinish) {
+  const Code pend{0xF8C8, 0xC000};  // STR.W R12, [R8]
+  EXPECT_EQ(interrupted(kItcm, repeat(kAdds, 30, pend)), Both(16, 36));
+  EXPECT_EQ(interrupted(kAxi, repeat(kAdds, 30, pend)), Both(16, 42));
+  // A divide that would take too long starts again after the handler.
+  EXPECT_EQ(interrupted(kItcm, join(pend, {0xBF00, 0xFBBC, 0xF2F3})).first, 16U);
+  // The first handler pends the second, which reads the counter into R7.
+  Handlers chain{.svc = {0xF8C8, 0xC000, 0xBF00, 0xBF00, 0xBF00, 0xBF00, 0xF8D9, 0xB000, 0x4770},
+                 .pendsv = {0xF8D9, 0x7000, 0x4770}};
+  const auto next = [&] {
+    const auto regs = run(kItcm, {0xDF00}, 100'000, chain);
+    return regs[7] - regs[11];
+  };
+  EXPECT_EQ(next(), 13U);
+  chain.vectors = kAxiVectors;
+  EXPECT_EQ(next(), 17U);
 }
 
 // A load of what was only just stored waits, for longer the more is still to be written to that

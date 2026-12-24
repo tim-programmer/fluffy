@@ -544,7 +544,8 @@ Each pair is stable across all eight instruction offsets with DTCM results.
 The M7 model tracks selected paired instructions, register forwarding,
 multiply dependencies, load overlap and the effect of preceding NOPs on
 issue slots. The fetch model estimates the available instruction bytes after
-stores. A return to ITCM saves three cycles in the deferred-frame experiment.
+stores. These probes have their vectors and handler in AXI SRAM, and
+[Cortex-M7 exceptions](#cortex-m7-exceptions) has the times with them elsewhere.
 Direct DTCM transfers of an eager frame charge eight pairs for S0 to S15.
 Indirect bus transfers still serialize each word. Many other instruction
 latencies, including FP arithmetic, inherit M4 estimates.
@@ -554,6 +555,49 @@ The shared-AXI tests pin the model's unresolved values so a further regression
 fails CTest. The strict comparison still reports every difference. Timing
 with caches enabled, flash wait states and general AXI arbitration remains
 unverified. The H723 profile models RAM and the core, without vendor peripherals.
+
+### Cortex-M7 exceptions
+
+What entry and return take was measured on the STM32H723 for some 480 combinations of where
+the vectors, the handler, the stack and the code are, what runs before and after, and how the
+handler returns. The cycles are from a read of `DWT_CYCCNT` just before to one just after:
+
+| | Cycles |
+|---|---:|
+| `SVC` to its handler, all in TCM | 19 |
+| Vector table in AXI SRAM | 4 more |
+| Handler in AXI SRAM | 4 more |
+| Entry with floating-point state saved at once, wherever they are | 27 or 28 |
+| A store that pends PendSV or an interrupt, to its handler | 3 less than `SVC` |
+| From one handler to the next, both in TCM | 13, and the same 4 for each |
+| `BX LR` to ITCM, with a basic frame in DTCM | 14 |
+| `BX LR` to AXI SRAM, with a basic frame in DTCM | 19 |
+
+- After the store that pends an interrupt, instructions go on for about 4 cycles more than on the
+  Cortex-M4, while entry itself is shorter. A divide that is not over by then is given up, and
+  starts again after the handler.
+- An exception return with `POP` or `LDR PC` starts as its last word arrives, and loads two
+  words in a cycle.
+- A return cannot read the frame until it has been written, which only a handler of a few
+  instructions in TCM notices.
+- With the stack in AXI SRAM entry is no slower, as the store buffer takes the frame. The return is
+  slower, most of all if the frame starts a line of 32 bytes: 22 cycles to ITCM instead of 17, and 28
+  to AXI SRAM instead of 21 to 23.
+
+`M7Cycles.ExceptionEntryAndReturn` and `M7Cycles.InterruptsLetInstructionsFinish` hold the board's
+numbers. Most combinations are exact. Those that are not:
+
+- Handlers that push to and pop from a stack in AXI SRAM. The model does not have what loading
+  several registers from there takes, and is up to 24 cycles too quick.
+- An `ISB` straight after the store that pends an interrupt, without the `DSB` that belongs between
+  them: 3 or 4 cycles too slow. An interrupt let in by `CPSIE`: 2 or 3.
+- A `PUSH` and `POP` running as the interrupt comes: 4 cycles on the way in and out.
+- `POP` straight after the `PUSH` of the same registers: up to 3.
+- Vectors, handler and frame all in AXI SRAM: up to 4, as they meet there.
+- A `VSQRT` that is still running as an `SVC` comes, which the board waits for: 13.
+
+Waking from `WFI`, a more urgent interrupt that comes during entry, one that comes during a return,
+and SysTick reaching zero use these rules but were not measured on this core.
 
 ### Cortex-M7 pipeline work
 
