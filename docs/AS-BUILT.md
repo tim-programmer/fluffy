@@ -358,7 +358,10 @@ or above the threshold, and `Hart::Hooks::take_interrupt` lets it choose which t
 the highest priority, then the lowest number. They follow the
 [interrupt probe](../hw/esp32c6/README.md#interrupts), whose 855 results
 `Esp32C6.InterruptProbeMatchesTheChip` compares. Lines that `mideleg` delegates never interrupt
-machine mode. A change reaches the hart 14 cycles later, as measured.
+machine mode. A change reaches the hart 14 cycles later, as measured, but a write to the settings
+other than CLEAR that takes a line away does so at once. The block's CONF selects its settings
+instead of INTPRI's, as the chip's ROM does, and
+`Esp32C6.InterruptProbeMatchesTheChipWithThePlicSelected` compares that.
 
 Lines 0, 3, 4 and 7 come from the CPU's CLINT (`esp32c6_clint.hpp`), which drives the hart
 directly, after 7 cycles. INTPRI's model still chooses among pending lines, and puts these after all others. The
@@ -1466,9 +1469,9 @@ counters; `mtvec` is always vectored; and `mideleg` exists without supervisor mo
 
 The interrupt probe raises the software interrupts through the matrix and INTPRI: enables,
 thresholds, priorities and ties, every line, edges, and the ways to clear them. It found that
-only INTPRI's settings matter on this revision, not those of the block ESP-IDF calls the PLIC,
-and that an edge on an enabled line can be cleared only once it is claimed, by the CPU taking it
-or an access to CLAIM. On a disabled line, CLEAR alone does it. [The probes' README](../hw/esp32c6/README.md#interrupts) has the rules.
+INTPRI's settings decide after a reset, and those of the block ESP-IDF calls the PLIC once its CONF
+is 1, as the ROM leaves it, and that an edge on an enabled line can be cleared only once it is
+claimed, by the CPU taking it or an access to CLAIM. On a disabled line, CLEAR alone does it. [The probes' README](../hw/esp32c6/README.md#interrupts) has the rules.
 
 ## Verification against QEMU
 

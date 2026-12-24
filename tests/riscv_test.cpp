@@ -782,6 +782,13 @@ TEST(Esp32C6, ProbeMatchesTheChip) {
 
 TEST(Esp32C6, InterruptProbeMatchesTheChip) { compare_with_chip("esp32c6-intc", 0); }
 
+// The same with the block at 0x20001000 in charge, as the ROM leaves the chip, and what selects it.
+TEST(Esp32C6, InterruptProbeMatchesTheChipWithThePlicSelected) {
+  compare_with_chip("esp32c6-plic", 0,
+                    {// Cycles from a change that lets a line in to the handler.
+                     0x5420'0010, 0x5420'0011, 0x5420'0012, 0x5420'0110, 0x5420'0111, 0x5420'0112});
+}
+
 TEST(Esp32C6, ClintProbeMatchesTheChip) { compare_with_chip("esp32c6-clint", 0); }
 
 TEST(Esp32C6, AtomicsProbeMatchesTheChip) {

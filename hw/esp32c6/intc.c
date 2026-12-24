@@ -16,26 +16,47 @@ extern char vectors[];
 #define SOFTWARE(n) REG(0x600C5090u + 4u * (n))
 #define SOURCE(n) (22u + (n))
 // The two sets of controller registers: INTPRI's, on the peripheral bus, and those at
-// 0x20001000, which ESP-IDF calls the PLIC.
-#define I_ENABLE REG(0x600C5000u)
-#define I_TYPE REG(0x600C5004u)
-#define I_PENDING REG(0x600C5008u)
-#define I_PRIORITY(line) REG(0x600C500Cu + 4u * (line))
-#define I_THRESHOLD REG(0x600C508Cu)
-#define I_CLEAR REG(0x600C50A8u)
-#define P_ENABLE REG(0x20001000u)
-#define P_TYPE REG(0x20001004u)
-#define P_CLEAR REG(0x20001008u)
-#define P_PENDING REG(0x2000100Cu)
-#define P_PRIORITY(line) REG(0x20001010u + 4u * (line))
-#define P_THRESHOLD REG(0x20001090u)
+// 0x20001000, which ESP-IDF calls the PLIC. The latter's CONF selects the set that decides. The
+// chip resets to INTPRI's, and its ROM selects the other. Built with SELECT_PLIC, the probe does
+// so too, and has the names of the two sets exchanged: I_ is always the set in charge.
+#define INTPRI(offset) REG(0x600C5000u + (offset))
+#define PLIC(offset) REG(0x20001000u + (offset))
+#ifndef SELECT_PLIC
+#define I_ENABLE INTPRI(0x00)
+#define I_TYPE INTPRI(0x04)
+#define I_PENDING INTPRI(0x08)
+#define I_PRIORITY(line) INTPRI(0x0C + 4u * (line))
+#define I_THRESHOLD INTPRI(0x8C)
+#define I_CLEAR INTPRI(0xA8)
+#define P_ENABLE PLIC(0x00)
+#define P_TYPE PLIC(0x04)
+#define P_CLEAR PLIC(0x08)
+#define P_PENDING PLIC(0x0C)
+#define P_PRIORITY(line) PLIC(0x10 + 4u * (line))
+#define P_THRESHOLD PLIC(0x90)
+#else
+#define P_ENABLE INTPRI(0x00)
+#define P_TYPE INTPRI(0x04)
+#define P_PENDING INTPRI(0x08)
+#define P_PRIORITY(line) INTPRI(0x0C + 4u * (line))
+#define P_THRESHOLD INTPRI(0x8C)
+#define P_CLEAR INTPRI(0xA8)
+#define I_ENABLE PLIC(0x00)
+#define I_TYPE PLIC(0x04)
+#define I_CLEAR PLIC(0x08)
+#define I_PENDING PLIC(0x0C)
+#define I_PRIORITY(line) PLIC(0x10 + 4u * (line))
+#define I_THRESHOLD PLIC(0x90)
+#endif
+#define M_CONF PLIC(0x3FC)
+#define U_CONF PLIC(0x7FC)
 #define P_CLAIM REG(0x20001094u)
 
-#define CSR_READ(name)                                 \
-  ({                                                   \
-    uint32_t value_;                                   \
+#define CSR_READ(name)                                  \
+  ({                                                    \
+    uint32_t value_;                                    \
     __asm__ volatile("csrr %0, " #name : "=r"(value_)); \
-    value_;                                            \
+    value_;                                             \
   })
 #define CSR_WRITE(name, value) __asm__ volatile("csrw " #name ", %0" ::"r"(value))
 
@@ -269,8 +290,115 @@ static void take_with(void (*handler)(uint32_t)) {
   interrupts_off();
 }
 
+#ifdef SELECT_PLIC
+static volatile uint32_t taken_at;
+static void note_time(uint32_t line) {
+  (void)line;
+  if (entries == 1) taken_at = CSR_READ(0x7E2);
+}
+
+// Writes `value` to `reg` with interrupts on, and gives the cycles until the handler notes the
+// time.
+static uint32_t cycles_after(volatile uint32_t* reg, uint32_t value) {
+  pause();
+  in_handler = note_time;
+  interrupts_on();
+  pause();
+  const uint32_t start = CSR_READ(0x7E2);
+  *reg = value;
+  pause();
+  interrupts_off();
+  return taken_at - start;
+}
+
+// A line is pending when `reg` is written, and the next instruction turns interrupts on.
+static void hide(uint32_t tag, volatile uint32_t* reg, uint32_t value) {
+  __asm__ volatile(
+      "sw %1, 0(%0); csrsi mstatus, 8; .rept 32; nop; .endr; csrci mstatus, 8" ::"r"(reg),
+      "r"(value)
+      : "memory");
+  put(tag, entries);
+  quiesce();
+}
+
+static void pending_line(void) {
+  route(0, 9, 2);
+  I_THRESHOLD = 1;
+  P_THRESHOLD = 1;
+  SOFTWARE(0) = 1;
+  pause();
+}
+
+// 20: the selection, and how soon a change to the set in charge acts.
+static void selection(void) {
+  mask(0x54000000, &M_CONF);
+  mask(0x54000010, &U_CONF);
+  for (uint32_t conf = 0; conf < 4; ++conf) {
+    // The machine's CONF and user mode's, with a line enabled in one set and then the other.
+    for (unsigned set = 0; set < 2; ++set) {
+      M_CONF = conf & 1;
+      U_CONF = conf >> 1;
+      route(0, 9, 1);
+      if (set == 0) INTPRI(0) = 0;
+      if (set == 1) PLIC(0) = 0;
+      SOFTWARE(0) = 1;
+      take(0x54100000 | conf << 12 | set << 8);
+      quiesce();
+    }
+  }
+  for (uint32_t conf = 0; conf < 2; ++conf) {
+    const uint32_t tag = 0x54200000 | conf << 8;
+    M_CONF = conf;
+    volatile uint32_t* const set = conf ? &PLIC(0) : &INTPRI(0);
+    volatile uint32_t* const priorities = conf ? &PLIC(0x10) : &INTPRI(0x0C);
+    volatile uint32_t* const threshold = conf ? &PLIC(0x90) : &INTPRI(0x8C);
+    pending_line();
+    hide(tag | 0, threshold, 5);
+    pending_line();
+    hide(tag | 1, set, 0);
+    pending_line();
+    hide(tag | 2, &priorities[9], 0);
+    pending_line();
+    hide(tag | 3, &SOFTWARE(0), 0);
+    pending_line();
+    *threshold = 5;
+    put(tag | 0x10, cycles_after(threshold, 1));
+    quiesce();
+    pending_line();
+    *set = 0;
+    put(tag | 0x11, cycles_after(set, 1u << 9));
+    quiesce();
+    pending_line();
+    SOFTWARE(0) = 0;
+    put(tag | 0x12, cycles_after(&SOFTWARE(0), 1));
+    quiesce();
+  }
+  M_CONF = 1;
+  // An edge latched under one selection, seen under the other and back.
+  latch_edge();
+  put(0x54300000, CSR_READ(mip) | I_PENDING << 1 | P_PENDING << 2);
+  M_CONF = 0;
+  pause();
+  put(0x54300001, CSR_READ(mip) | I_PENDING << 1 | P_PENDING << 2);
+  M_CONF = 1;
+  pause();
+  put(0x54300002, CSR_READ(mip) | I_PENDING << 1 | P_PENDING << 2);
+  quiesce();
+}
+#endif
+
 int main(void) {
   signature[0] = 0;
+#ifdef SELECT_PLIC
+  // This one also runs after the ROM, which leaves its own settings.
+  CSR_WRITE(mstatus, 0x1800);
+  CSR_WRITE(mie, 0);
+  CSR_WRITE(mideleg, 0x111);
+  CSR_WRITE(0x7E0, 1);
+  CSR_WRITE(0x7E1, 1);
+  for (unsigned source = 0; source < 77; ++source) MATRIX(source) = 0;
+  M_CONF = 1;
+#endif
   CSR_WRITE(mtvec, (uint32_t)(uintptr_t)vectors);
   put(0x50000000, CSR_READ(mtvec));
   put(0x50000001, CSR_READ(mideleg));
@@ -310,8 +438,8 @@ int main(void) {
     if (gates & 8) P_PRIORITY(9) = 1;
     SOFTWARE(0) = 1;
     pause();
-    const uint32_t pending = (CSR_READ(mip) >> 9 & 1) | (I_PENDING >> 9 & 1) << 1 |
-                             (P_PENDING >> 9 & 1) << 2;
+    const uint32_t pending =
+        (CSR_READ(mip) >> 9 & 1) | (I_PENDING >> 9 & 1) << 1 | (P_PENDING >> 9 & 1) << 2;
     interrupts_on();
     pause();
     interrupts_off();
@@ -464,16 +592,35 @@ int main(void) {
     latch_edge();
     if (way == 5) CSR_WRITE(mie, 0);
     switch (way) {
-      case 0: I_CLEAR = 1u << 9; break;
-      case 1: P_CLEAR = 1u << 9; break;
+      case 0:
+        I_CLEAR = 1u << 9;
+        break;
+      case 1:
+        P_CLEAR = 1u << 9;
+        break;
       case 2:
-      case 5: clear(1u << 9); break;
-      case 3: I_TYPE = 0; break;
-      case 4: I_ENABLE = 0; break;
-      case 6: MATRIX(SOURCE(0)) = 0; break;
-      case 7: (void)P_CLAIM; P_CLAIM = 9; break;
-      case 8: I_CLEAR = 0xFFFFFFFF; break;
-      case 9: I_THRESHOLD = 15; break;
+      case 5:
+        clear(1u << 9);
+        break;
+      case 3:
+        I_TYPE = 0;
+        break;
+      case 4:
+        I_ENABLE = 0;
+        break;
+      case 6:
+        MATRIX(SOURCE(0)) = 0;
+        break;
+      case 7:
+        (void)P_CLAIM;
+        P_CLAIM = 9;
+        break;
+      case 8:
+        I_CLEAR = 0xFFFFFFFF;
+        break;
+      case 9:
+        I_THRESHOLD = 15;
+        break;
     }
     pause();
     snap(tag);
@@ -585,8 +732,8 @@ int main(void) {
       SOFTWARE(0) = 1;
       pause();
       const uint32_t bit = 1u << line;
-      const uint32_t pending = (CSR_READ(mip) == bit) | (I_PENDING == bit) << 1 |
-                               (P_PENDING == bit) << 2;
+      const uint32_t pending =
+          (CSR_READ(mip) == bit) | (I_PENDING == bit) << 1 | (P_PENDING == bit) << 2;
       interrupts_on();
       pause();
       interrupts_off();
@@ -597,9 +744,8 @@ int main(void) {
   CSR_WRITE(mideleg, delegated);
 
   // 14: the claim register. Lines and INTPRI's priorities, then the other set's.
-  static const uint8_t claims[][6] = {{9, 2, 2, 10, 5, 5}, {9, 5, 5, 10, 2, 2},
-                                      {9, 3, 3, 10, 3, 3}, {9, 2, 5, 10, 5, 2},
-                                      {9, 3, 2, 10, 3, 5}, {20, 3, 3, 6, 3, 3},
+  static const uint8_t claims[][6] = {{9, 2, 2, 10, 5, 5}, {9, 5, 5, 10, 2, 2}, {9, 3, 3, 10, 3, 3},
+                                      {9, 2, 5, 10, 5, 2}, {9, 3, 2, 10, 3, 5}, {20, 3, 3, 6, 3, 3},
                                       {9, 0, 0, 10, 0, 0}};
   put(0x53400000, P_CLAIM);
   for (unsigned i = 0; i < sizeof claims / sizeof claims[0]; ++i) {
@@ -974,6 +1120,9 @@ int main(void) {
   mask(0x53900100, &P_PRIORITY(3));
   mask(0x53900110, &P_PRIORITY(4));
   mask(0x53900120, &P_PRIORITY(7));
+#ifdef SELECT_PLIC
+  selection();
+#endif
 
   put(0x7FFFFFFF, 0x600DF00D);
   return 0;
