@@ -304,8 +304,13 @@ std::optional<Floating> floating(const Op& op, bool m33) {
       f.step.latency = f.step.status = 2;
       return f;
     case OpKind::VMrs:
-      if (op.a != 15) return {};
-      f.operation = {Kind::FloatFlags, Flags::NZCV, kNone, kNone, kNone, 0};
+      if (op.a == 15) {
+        f.operation = {Kind::FloatFlags, Flags::NZCV, kNone, kNone, kNone, 0};
+      } else if (general(op.a)) {
+        f.operation = {Kind::FloatStatus, Flags::Keep, op.a, kNone, kNone, 0};
+      } else {
+        return {};
+      }
       f.step.reads_status = true;
       f.step.early = false;
       return f;
@@ -784,6 +789,7 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
     }
   };
   std::uint32_t fp_used = 0;  // S registers.
+  bool computes = false;      // Of them.
   unsigned fp_end = 0;        // When the last floating-point instruction ended.
   // What the instruction before allows this one, as m4_before decides it.
   enum class Before { Other, Load, Store } before = Before::Other;
@@ -886,6 +892,9 @@ const Block* Page::compile(const Ops& ops, unsigned index, std::uint8_t& entry,
       if (block.cycles > 200) break;  // An FpState counts to 255.
       // A block must be undone if a result is doubtful, so what can give one follows no store.
       if (f->checked && block.stores) break;
+      // Whether what the block computed is inexact is not known before its end.
+      if (f->operation.kind == Kind::FloatStatus && computes) break;
+      computes = computes || f->operation.kind == Kind::Float;
       const std::uint32_t used = fp_used | f->step.reads | f->step.writes;
       if (std::popcount(used) > static_cast<int>(kFloatRegisters)) break;
       const bool several = op.kind == OpKind::VLdm || op.kind == OpKind::VStm;

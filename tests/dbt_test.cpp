@@ -864,7 +864,7 @@ std::pair<std::uint64_t, std::uint64_t> m4_matches_traced_interpreter(
     }
   };
   const auto run = [&](bool trace, Cycle limit) {
-    Cpu cpu({.type = CoreType::CortexM4, .dsp = true, .vector_table = base});
+    Cpu cpu({.type = CoreType::CortexM4, .fpu = true, .dsp = true, .vector_table = base});
     System system;
     const auto port = system.add_master(cpu);
     system.map(port, base, 4096, system.add_device<Memory>(4096));
@@ -965,6 +965,25 @@ TEST(Dbt, CortexM4ComparisonsInItBlocksMatchTracedInterpreterAtEveryLimit) {
       0xebb4, 0x0f82, 0xbf38, 0x3401, 0x2828, 0xd1e9, 0xbf30, 0x46c0, 0x0000, 0x0000};
   // 605, and 365 with them untranslated.
   EXPECT_GT(m4_matches_traced_interpreter(code, 40).first, 500u);
+}
+
+// VMRS to a core register: the flags of a comparison in its block and in the one before, a
+// quotient's inexact, and a flag that was set before.
+TEST(Dbt, CortexM4StatusToCoreRegisterMatchesTracedInterpreterAtEveryLimit) {
+  // LDR r5,=data; MOVW r6,#0xed88; MOVT r6,#0xe000; MOV.W r3,#0xf00000; STR r3,[r6]; DSB; ISB;
+  // MOVS r0,#0; MOVS r4,#0; MOVS r7,#2; VMOV s1,#20; VMOV s3,#3
+  // loop: VMSR FPSCR,r7; ADDS r0,#1; VMOV s0,r0; VCVT.F32.U32 s0,s0; VCMP s0,s1;
+  // VMRS r3,FPSCR; ADD.W r4,r3,r4,ROR #7; VDIV s2,s0,s3; BCC over; ADDS r4,#1
+  // over: VMRS r3,FPSCR; ADD.W r4,r3,r4,ROR #7; VCMP s0,s3; VMRS r3,FPSCR; EORS r4,r3;
+  // CMP r0,#40; BNE loop; WFI
+  constexpr std::array<std::uint16_t, 50> code{
+      0x4d17, 0xf64e, 0x5688, 0xf2ce, 0x0600, 0xf44f, 0x0370, 0x6033, 0xf3bf, 0x8f4f,
+      0xf3bf, 0x8f6f, 0x2000, 0x2400, 0x2702, 0xeef3, 0x0a04, 0xeef0, 0x1a08, 0xeee1,
+      0x7a10, 0x3001, 0xee00, 0x0a10, 0xeeb8, 0x0a40, 0xeeb4, 0x0a60, 0xeef1, 0x3a10,
+      0xeb03, 0x14f4, 0xee80, 0x1a21, 0xd300, 0x3401, 0xeef1, 0x3a10, 0xeb03, 0x14f4,
+      0xeeb4, 0x0a61, 0xeef1, 0x3a10, 0x405c, 0x2828, 0xd1e3, 0xbf30, 0x0000, 0x0000};
+  // 494, and 396 with it untranslated.
+  EXPECT_GT(m4_matches_traced_interpreter(code, 40).first, 450u);
 }
 
 // Random programs of 16-bit instructions with loads and stores of one register and several,

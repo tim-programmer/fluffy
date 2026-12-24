@@ -2053,6 +2053,31 @@ above, so the two do not compare.) Without the two things remembered it was
 about 2%: the way through `System::run` cost only about 50 host cycles an
 access. Guest instructions, cycles and the times of all calls are the same.
 
+### What a Cortex-M4 firmware's idle loop still interpreted
+
+A large firmware for a Cortex-M4 that never sleeps goes round its scheduler's
+idle loop about 131,000 times in each second of its own time. Besides its
+device registers, four kinds of instruction ended blocks there: a return with
+`LDR PC,[SP],#4`, with which GCC pops PC alone, barriers,
+a comparison in an IT block, and `VMRS` to a core register. Blocks now hold
+all four, the last two on the M33 as well.
+
+Host cycles and instructions for each second of that firmware's time, on the
+Core i7-11850H, two runs of the first and last build and one of the others:
+
+| Build | Host cycles | Host instructions |
+|---|---:|---:|
+| Before | 2.07B | 4.55B |
+| With `LDR PC` | 2.01B | 4.38B |
+| With barriers | 1.96B | 4.30B |
+| With comparisons in IT blocks | 1.91B | 4.08B |
+| With `VMRS` | 1.94B | 4.02B |
+
+That is 6% fewer cycles. Runs of one build differ by up to 2.5%, so the last
+step shows in the instructions only. A Cortex-M33 firmware's stayed within that.
+Guest state is the same. What is left there is mostly
+the cost of entering and leaving generated code around device registers.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661
@@ -2066,8 +2091,8 @@ for M16.
    the Cortex-M33, and the rest of single precision" for what is left.
 2. **Remaining coverage, by the profile.** `PUSH`, `POP`, `STM`, `BX`
    and `POP {pc}` are done, and so are "The Cortex-M33's integer code,
-   again" and "Cortex-M4 blocks of one instruction". Candidates are loads,
-   stores and compares in IT blocks, `MRS` and `MSR`, `SEL` with the
+   again" and "Cortex-M4 blocks of one instruction". Candidates are loads
+   and stores in IT blocks, `VMSR`, `MRS` and `MSR`, `SEL` with the
    parallel arithmetic, divides and shifts by a register.
    Byte and halfword transfers and the halfword DSP multiplies are
    done. Other saturating DSP forms need Q and GE tests against the

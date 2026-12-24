@@ -249,12 +249,12 @@ A Cortex-M4 or M33 block can hold single-precision VMUL, VNMUL, VADD,
 VSUB, VDIV, VSQRT, VMLA, VMLS, VNMLA, VNMLS, the fused VFMA, VFMS, VFNMA
 and VFNMS if the host has FMA3, VCMP and VCMPE, VCVT and VCVTR between a
 number and a 32-bit integer, VMOV of a register, a constant or a core
-register, VABS, VNEG, VMRS to the flags, VLDR and VSTR of one or two
+register, VABS, VNEG, VMRS, VLDR and VSTR of one or two
 words, and VLDM and VSTM of up to eight. On the M33 also VSEL, VMAXNM and
 VMINNM. An IT block can hold VMOV between S registers. Double precision,
 VCVT with fraction bits or of half precision, VRINT, VCVT with a rounding
-mode of its own, VMOV of two core registers, VMSR and VMRS to a core
-register are the interpreter's, and so is all floating point on the M7. A
+mode of its own, VMOV of two core registers and VMSR
+are the interpreter's, and so is all floating point on the M7. A
 block runs only where the interpreter's checks would do nothing: the FPU
 is enabled, its context belongs to the running code and security state
 with nothing left to save, FPSCR selects round to nearest without
@@ -274,7 +274,8 @@ the chain ends with the block before; otherwise the CPU interprets it.
 So that nothing else has to be undone, arithmetic does not follow a
 store in a block. The only cumulative flag left is inexact, which the CPU
 adds to FPSCR. VCMP's N, Z, C and V are kept in `dbt::Results`, where VMRS
-finds them, and go to FPSCR at the end.
+finds them, and go to FPSCR at the end. VMRS to a core register adds the
+inexact flag of the blocks before, so it follows no arithmetic in its own.
 
 `dbt::FpStep` times these instructions as `m4_fp_issue` and `m4_fp_done`
 do, for an FPU that has finished at entry. On the M33 the core hands most

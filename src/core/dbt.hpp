@@ -51,6 +51,7 @@ enum class Kind {
   FloatLoad,      // As Load, to `s`.
   FloatStore,     // As Store, of `s`.
   FloatCompare,   // `s` with the S register `imm`, or with zero if that is 32, to FPSCR's flags.
+  FloatStatus,    // `dst` becomes FPSCR.
   FloatFlags,     // The flags become FPSCR's.
   // `s` becomes one of two S registers: the one in the low byte of `imm` if the condition in the
   // third byte holds, or the one in the second.

@@ -191,7 +191,10 @@ class Writer {
     immediate(0x8000'0000);
     put({0x0f, 0x42, 0xc1, 0xb9});  // cmovb eax,ecx; mov ecx,imm32: equal
     immediate(0x6000'0000);
-    put({0x0f, 0x44, 0xc1, 0x89, 0x86});  // cmove eax,ecx; mov [rsi+disp32],eax
+    put({0x0f, 0x44, 0xc1, 0x81, 0xa6});  // cmove eax,ecx; and dword [rsi+disp32],imm32
+    immediate(offsetof(Results, fp_status));
+    immediate(0x0fff'ffff);
+    put({0x09, 0x86});  // or [rsi+disp32],eax
     immediate(offsetof(Results, fp_status));
   }
   void convert(std::uint32_t what, std::uint8_t d, std::uint8_t m) {
@@ -740,6 +743,13 @@ class Writer {
         cached = kNone;
         return;
       }
+      case Kind::FloatStatus:
+        // With the block before's inexact, which is kept apart.
+        put({0x0f, 0xb6, 0x4e, 0x4a, 0xc1, 0xe1, 0x04});  // movzx ecx,byte [rsi+74]; shl ecx,4
+        put({0x8b, 0x86});                                // mov eax,[rsi+disp32]
+        immediate(offsetof(Results, fp_status));
+        put({0x09, 0xc8});  // or eax,ecx
+        break;
       case Kind::FloatFlags:
         put({0x8b, 0x86});  // mov eax,[rsi+disp32]
         immediate(offsetof(Results, fp_status));
