@@ -3,7 +3,7 @@
 What exists today, and where it differs from [DESIGN.md](DESIGN.md). Update this with
 every change that affects behaviour, structure, accuracy or known gaps.
 
-Last updated: 2026-12-23
+Last updated: 2026-12-24
 
 ## Status
 
@@ -928,6 +928,14 @@ Within each cycle, events run first, then masters run privately, then bus reques
 granted. A signal raised in one cycle is seen by masters in the next. A master may run
 ahead until the next event, or to the cycle after any other master's next step, because
 nothing can reach it sooner.
+
+A core that makes a load or store over the bus asks `System` for it at once,
+through `DirectMemory::request`, and runs on. `System::grant_now` agrees only
+if `System::run` would do nothing else before that request, and works out
+again how far the core may run once the device has answered. Otherwise the
+core returns the request to `System::run`, as it does for every fetch. Both
+ways give the same cycles and the same calls of the device: a device's
+callback finds the same `now()`. RV32 harts always return the request.
 
 A request granted in cycle `t` completes in `t + 1` plus wait states, and the device is
 busy until then. The highest priority wins a contended device, and equal priorities

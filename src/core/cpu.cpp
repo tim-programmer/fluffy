@@ -961,14 +961,28 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
       }
       finish_word();
     } else {
-      action = Action::access(t_, {.addr = addr,
-                                   .data = x.write ? data : 0,
-                                   .size = x.size,
-                                   .write = x.write,
-                                   .instruction = code,
-                                   .privileged = privileged_access,
-                                   .secure = secure_ && (!security_ || data_secure(addr))});
-      return false;
+      const BusRequest request{.addr = addr,
+                               .data = x.write ? data : 0,
+                               .size = x.size,
+                               .write = x.write,
+                               .instruction = code,
+                               .privileged = privileged_access,
+                               .secure = secure_ && (!security_ || data_secure(addr))};
+      const std::optional<Cycle> next = direct_data_ ? memory_->request(request, t_) : std::nullopt;
+      if (!next) {
+        action = Action::access(t_, request);
+        return false;
+      }
+      // complete() has been called, or reset(). What advance() found out as it began may have
+      // changed.
+      if (*next == 0 || !fetch_timing_known_ || needs_care()) {
+        action = Action::yield(advance_start_);  // Not t_: finish_word() may have added to it.
+        return false;
+      }
+      horizon = horizon_ = *next;
+      if (page_ != nullptr &&
+          (page_->current_version == nullptr || page_->version != *page_->current_version))
+        page_ = nullptr;
     }
   }
   if (restartable && !x.write && !x.fault) {
@@ -1017,6 +1031,7 @@ void Cpu::abandon_transfer() {
 }
 
 void Cpu::complete(const BusResult& result) {
+  advance_start_ = result.done;  // Where it goes on, in the same advance() or the next.
   if (phase_ == Phase::Fetching) {
     phase_ = Phase::Running;
     if (refill_fetch_) {
@@ -1836,6 +1851,15 @@ void Cpu::notify_system_access(Addr addr, std::uint32_t size, bool write, std::u
 
 // --- Execution ---
 
+// Whether run() has to be `Careful`.
+bool Cpu::needs_care() const {
+  // Breakpoints are already marked at decode. Only stepping over one
+  // requires tracking resume_at_ after each instruction.
+  const bool passing = !breakpoints_.empty() && resume_at_ != kNowhere;
+  return fetches_take_time_ || stepping_ || stop_next_ || passing || instruction_limit_ != kNever ||
+         trace_ != nullptr;
+}
+
 Action Cpu::advance(Cycle now, Cycle horizon) {
   untouched_ = false;
   advance_start_ = now;
@@ -1847,11 +1871,7 @@ Action Cpu::advance(Cycle now, Cycle horizon) {
     // Competing for the bus to fetch is measured only on the Cortex-M0+.
     fetches_take_time_ = memory_ != nullptr && memory_->fetches_take_time(!v7_);
   }
-  // Breakpoints are already marked at decode. Only stepping over one
-  // requires tracking resume_at_ after each instruction.
-  const bool passing = !breakpoints_.empty() && resume_at_ != kNowhere;
-  const bool careful = fetches_take_time_ || stepping_ || stop_next_ || passing ||
-                       instruction_limit_ != kNever || trace_;
+  const bool careful = needs_care();
   if (security_) {
     return careful ? run<true, true, true, true>(horizon) : run<false, true, true, true>(horizon);
   }
@@ -2810,6 +2830,7 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
     switch (phase_) {
       case Phase::Transferring:
         if (!transfer(horizon, action)) return action;
+        horizon = horizon_;  // Its requests may have moved it.
         continue;
       case Phase::LockedUp:
       case Phase::AwaitingReset:

@@ -185,6 +185,9 @@ class System {
     PortMemory(System& system, PortId port) : system_(system), port_(port) {}
     DirectWindow window(Addr addr) override;
     bool fetches_take_time(bool contended) override;
+    std::optional<Cycle> request(const BusRequest& request, Cycle at) override {
+      return system_.grant_now(static_cast<std::size_t>(port_), request, at);
+    }
 
    private:
     [[nodiscard]] DirectWindow no_window(Addr addr) const;
@@ -224,6 +227,7 @@ class System {
     bool ignored = false;           // Unprivileged, where only privileged accesses count.
     Arbiter* arbiter = nullptr;     // For the device, or the bank of it.
     std::vector<Region> regions{};  // Sorted by base.
+    std::size_t found = 0;          // Where route() last found one.
     std::unique_ptr<PortMemory> memory{};
     // The page of memory that a LoadReserved reserved, by its version, and that version then.
     // Null if there is none, or if the device is not plain memory.
@@ -235,6 +239,8 @@ class System {
   Port& port(PortId id);
   [[nodiscard]] const Port& port(PortId id) const;
   static const Region* find(const Port& port, Addr addr, std::uint64_t size);
+  // Takes a master's request, for route() and grant().
+  void present(std::size_t index, const BusRequest& request);
   // Points the port's request at its device, or records why it cannot be.
   static void route(Port& port);
   static DeviceResponse access_atomically(Port& port);
@@ -247,6 +253,9 @@ class System {
   [[nodiscard]] bool wins_over(std::size_t challenger, std::size_t holder,
                                const Arbiter& arbiter) const;
   void grant(std::size_t index);
+  [[nodiscard]] Cycle others_at(std::size_t index) const;
+  [[nodiscard]] Cycle horizon(std::size_t index) const;
+  std::optional<Cycle> grant_now(std::size_t index, const BusRequest& request, Cycle at);
 
   EventQueue events_;  // Declared first: devices own events that refer to it.
   std::vector<Port> ports_;  // Before devices_: device destructors may touch ports via signals.
@@ -254,6 +263,8 @@ class System {
   Cycle now_ = 0;
   Cycle slice_ = 0;
   bool stop_requested_ = false;
+  Cycle until_ = kNever;    // Of the run.
+  Cycle horizon_ = kNever;  // Of the master that is running.
   Cycle alarm_at_ = kNever;
   Alarm alarm_ = nullptr;
   void* alarm_user_ = nullptr;

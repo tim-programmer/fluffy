@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 namespace fluffy {
 
@@ -125,6 +126,12 @@ class DirectMemory {
   // `contended`, there is another master to compete with. Like a window, this holds until the
   // map changes.
   virtual bool fetches_take_time(bool contended) = 0;
+  // Makes a request in cycle `at`, for the master whose advance() calls this, if that is the
+  // same as returning an Action. complete() has then been called, and the result is the horizon
+  // from here on, which is after the request's `done`. Or it is 0: advance() must then return a
+  // Yield at `done`, or anything if the master was held or reset. As between two calls of
+  // advance(), the map can have changed, and memory that others write.
+  virtual std::optional<Cycle> request(const BusRequest& request, Cycle at) = 0;
 };
 
 class Master {

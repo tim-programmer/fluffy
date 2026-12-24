@@ -2031,6 +2031,28 @@ M33, with the MPU or without. Guest instructions and cycles are the same.
 A loop that loads from code memory is still entered from the CPU each time
 around, as linked blocks have one window for their loads and stores.
 
+### Device registers without leaving the CPU
+
+The same firmware makes about 0.7 million accesses to device registers in
+each second of its own time. Each returned from the CPU to `System::run`,
+which granted it and called the CPU again. Now the CPU asks for it at once
+and runs on if nothing else is due: see
+[How a cycle works](AS-BUILT.md#how-a-cycle-works). 98.5% of them do. A port
+also remembers the region it last found, and the CPU the last answer of the
+security attribution units.
+
+Three runs of each build in turn, on the Core i7-11850H, and the means:
+
+| Build | Host cycles | Host instructions |
+|---|---:|---:|
+| Before | 2.20B | 5.69B |
+| After | 2.13B | 5.38B |
+
+That is 3.3% fewer cycles. (The callbacks take less time than in the table
+above, so the two do not compare.) Without the two things remembered it was
+about 2%: the way through `System::run` cost only about 50 host cycles an
+access. Guest instructions, cycles and the times of all calls are the same.
+
 ### M16 future experiments and speed targets
 
 Reaching 200 MIPS on the mixed workload means running its 131,882,661

@@ -108,8 +108,10 @@ bool Cpu::data_allowed(Addr addr) {
   return true;
 }
 
-bool Cpu::data_secure(Addr addr) const {
-  return secure_ && attribute(addr).security != Security::NonSecure;
+bool Cpu::data_secure(Addr addr) {
+  if (!secure_) return false;
+  if (addr < attributed_.low || addr > attributed_.high) attributed_ = attribute(addr);
+  return attributed_.security != Security::NonSecure;
 }
 
 bool Cpu::can_access(Addr addr, std::size_t size, bool write) const {
