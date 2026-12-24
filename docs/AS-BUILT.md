@@ -335,9 +335,10 @@ read-only zeros for the other counters, and traps for misaligned accesses. The
 [hw/esp32c6](../hw/esp32c6/README.md#results-on-revision-v01): its CSRs and their writable
 bits, misaligned accesses that complete, and instruction bits in `mtval` for `ECALL` and
 `EBREAK`. Its PMP, triggers, user-mode interrupts and most of `mpccr`'s events follow the
-[privilege probe](../hw/esp32c6/README.md#privilege). While the PMP applies, in user mode or with
-a locked entry, or a trigger is armed or an event counted, every instruction runs over the bus,
-which is about ten times slower. The registers of the PMAs, and those of user mode at `0x800`,
+[privilege probe](../hw/esp32c6/README.md#privilege). In user mode, or while a trigger is armed or an
+event counted, every instruction runs over the bus, which is about ten times slower. A locked PMP
+entry, which binds machine mode too, only limits what is reached directly: whole pages of 1 KiB
+under one entry, for what it allows. The registers of the PMAs, and user mode's for GPIO at `0x803`,
 only hold what is written.
 
 An atomic instruction is one request, `BusRequest::atomic`, which `System` carries out as a read
@@ -358,7 +359,10 @@ or above the threshold, and `Hart::Hooks::take_interrupt` lets it choose which t
 the highest priority, then the lowest number. They follow the
 [interrupt probe](../hw/esp32c6/README.md#interrupts), whose 855 results
 `Esp32C6.InterruptProbeMatchesTheChip` compares. Lines that `mideleg` delegates never interrupt
-machine mode. A change reaches the hart 14 cycles later, as measured.
+machine mode. A change reaches the hart 14 cycles later, as measured, but a write to the settings
+other than CLEAR that takes a line away does so at once. The block's CONF selects its settings
+instead of INTPRI's, as the chip's ROM does, and
+`Esp32C6.InterruptProbeMatchesTheChipWithThePlicSelected` compares that.
 
 Lines 0, 3, 4 and 7 come from the CPU's CLINT (`esp32c6_clint.hpp`), which drives the hart
 directly, after 7 cycles. INTPRI's model still chooses among pending lines, and puts these after all others. The
@@ -1498,9 +1502,9 @@ counters; `mtvec` is always vectored; and `mideleg` exists without supervisor mo
 
 The interrupt probe raises the software interrupts through the matrix and INTPRI: enables,
 thresholds, priorities and ties, every line, edges, and the ways to clear them. It found that
-only INTPRI's settings matter on this revision, not those of the block ESP-IDF calls the PLIC,
-and that an edge on an enabled line can be cleared only once it is claimed, by the CPU taking it
-or an access to CLAIM. On a disabled line, CLEAR alone does it. [The probes' README](../hw/esp32c6/README.md#interrupts) has the rules.
+INTPRI's settings decide after a reset, and those of the block ESP-IDF calls the PLIC once its CONF
+is 1, as the ROM leaves it, and that an edge on an enabled line can be cleared only once it is
+claimed, by the CPU taking it or an access to CLAIM. On a disabled line, CLEAR alone does it. [The probes' README](../hw/esp32c6/README.md#interrupts) has the rules.
 
 ## Verification against QEMU
 

@@ -59,7 +59,7 @@ class Clock {
 //
 // Modelled: the CPU's clock, UART0's and the system timer's, and the bus clocks and resets of
 // those two and the interrupt matrix. The internal 17.5 MHz oscillator counts as 20 MHz, and the
-// speed of the buses makes no difference.
+// speed of the buses makes no difference. The registers of the other devices hold what is written.
 class Pcr final : public Peripheral {
  public:
   // What the registers for one device do to it.

@@ -50,6 +50,8 @@ class LineDelay {
       : hart_(hart), delay_(delay), event_([this] { arrive(); }) {}
 
   void set(System& system, unsigned line, bool level);
+  // Takes a line from the hart at once, with any change of it on its way.
+  void withdraw(unsigned line);
   // Drops what is on its way, and every line.
   void reset(System& system);
 
@@ -70,12 +72,23 @@ class LineDelay {
   Event event_;
 };
 
+// The registers of one of the two sets below, with which the controller decides.
+struct InterruptSettings {
+  Register* enable = nullptr;
+  Register* type = nullptr;
+  Register* threshold = nullptr;
+  Register* clear = nullptr;
+  std::array<Register*, 32> priority{};
+};
+
 // INTPRI, at 0x600C5000: the controller that decides which lines reach the hart, and in what
-// order. It also has the four software interrupts, whose outputs are matrix sources.
+// order, by its own registers or by those of the block below. It also has the four software
+// interrupts, whose outputs are matrix sources.
 //
 //   0x00  ENABLE      One bit for each line.
 //   0x04  TYPE        0 for level, 1 for edge.
-//   0x08  EIP_STATUS  Lines that are enabled, active and at or above the threshold.
+//   0x08  EIP_STATUS  Lines that are enabled, active and at or above the threshold. Less
+//                      those that mideleg delegates while the block below is selected.
 //   0x0C  PRI         32 registers of four bits. Priority 0 is not special.
 //   0x8C  THRESH      Eight bits.
 //   0x90  FROM_CPU    Four software interrupts, bit 0 of each.
@@ -102,23 +115,28 @@ class InterruptController final : public Peripheral {
   // written if it was claimed before.
   std::uint32_t claim();
   void complete(std::uint32_t line);
+  // The settings that decide, instead of its own until null is given. They must outlive this.
+  void select(const InterruptSettings* settings);
+  // After a write to one of `settings`: to any but CLEAR, and to CLEAR.
+  void changed(const InterruptSettings& settings);
+  void cleared(const InterruptSettings& settings, std::uint32_t lines);
   // EIP_STATUS.
   [[nodiscard]] std::uint32_t pending() const;
 
  private:
   void on_reset() override;
-  void update();
+  // `at_once` if a line that is no longer pending also goes from the hart at once.
+  void update(bool at_once = false);
   void drop(std::uint32_t lines);
   [[nodiscard]] std::uint32_t active() const;
+  // The lines that are enabled and have at least the threshold's priority.
+  [[nodiscard]] std::uint32_t allowed() const;
   [[nodiscard]] unsigned highest(std::uint32_t lines) const;
 
   riscv::Hart& hart_;
   LineDelay delay_;
-  Register* enable_ = nullptr;
-  Register* type_ = nullptr;
-  Register* threshold_ = nullptr;
-  Register* clear_ = nullptr;
-  std::array<Register*, 32> priority_{};
+  InterruptSettings own_;
+  const InterruptSettings* settings_ = &own_;
   std::uint32_t lines_ = 0;
   std::uint32_t latched_ = 0;  // Active lines. A level line follows its input.
   std::uint32_t claimed_ = 0;  // Edge lines only.
@@ -126,12 +144,23 @@ class InterruptController final : public Peripheral {
   std::uint32_t outputs_ = 0;  // As last given to the hart.
 };
 
-// The block at 0x20001000 that ESP-IDF calls the PLIC. On revision v0.1 its enables, types,
-// priorities, threshold and CLEAR hold what is written and do nothing. EIP_STATUS (0x0C)
-// shows INTPRI's, less the lines that mideleg delegates, and CLAIM (0x94) works.
+// The block at 0x20001000 that ESP-IDF calls the PLIC. Its CONF, 0 after a reset, selects whose
+// settings decide: INTPRI's, or if it is 1 this block's, as the chip's ROM leaves it. The others
+// then hold what is written and do nothing. hw/esp32c6/intc.c measures both.
+//
+//   0x000  ENABLE      0x004  TYPE      0x008  CLEAR     Of all lines but 0, 3, 4 and 7.
+//   0x00C  EIP_STATUS  INTPRI's, less the lines that mideleg delegates.
+//   0x010  PRI         32 registers of four bits.
+//   0x090  THRESH      Four bits.
+//   0x094  CLAIM       Works whichever is selected.
+//   0x3FC  CONF        Bit 0. Bit 16 holds what is written.
+//   0x7FC  User mode's CONF, which holds what is written.
 class Plic final : public Peripheral {
  public:
   Plic(riscv::Hart& hart, InterruptController& controller, std::uint32_t wait_states = 0);
+
+ private:
+  InterruptSettings settings_;
 };
 
 }  // namespace fluffy::esp32c6

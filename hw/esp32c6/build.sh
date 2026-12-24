@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# Usage: build.sh output.elf [riscv32-elf-gcc] [cpu|intc|clint|systimer|uart|atomic|priv|clock|line|timing|mix]
+# Usage: build.sh output.elf [riscv32-elf-gcc] [cpu|intc|plic|clint|systimer|uart|atomic|priv|clock|line|timing|mix]
 # Builds the CPU, interrupt, CLINT, system timer, UART, atomics, privilege, clock, second UART, timing or benchmark probe for RV32IMC, which
 # both the ESP32-C6 and Fluffy's hart run.
 set -eu
@@ -9,6 +9,7 @@ compiler=${2:-${RISCV_GCC:-riscv32-esp-elf-gcc}}
 case ${3:-cpu} in
   cpu) sources="$here/probe.c" ;;
   intc) sources="$here/intc.S $here/intc.c" ;;
+  plic) sources="-DSELECT_PLIC $here/intc.S $here/intc.c" ;;
   clint) sources="$here/intc.S $here/clint.c" ;;
   systimer) sources="$here/intc.S $here/systimer.c" ;;
   uart) sources="$here/intc.S $here/uart.c" ;;

@@ -57,6 +57,7 @@ struct Shape {
   unsigned harts = 1;
   std::size_t banks = 1;
   bool vendor = false;  // With kXfluffy.
+  bool locked = false;  // Locked PMP entries bind machine mode.
 };
 
 struct Machine {
@@ -201,7 +202,7 @@ class Programs {
 };
 
 using Case = std::tuple<int, unsigned>;
-constexpr std::array<Shape, 7> kSetups{{
+constexpr std::array<Shape, 8> kSetups{{
     {},
     {.extensions = kM},
     {.extensions = kM | kA | kC, .profile = Profile::Esp32C6Hp},
@@ -209,7 +210,25 @@ constexpr std::array<Shape, 7> kSetups{{
     {.extensions = kC, .harts = 2},
     {.vendor = true},
     {.extensions = kM | kA | kC, .profile = Profile::Esp32C6Hp, .vendor = true},
+    {.extensions = kM | kA | kC, .profile = Profile::Esp32C6Hp, .locked = true},
 }};
+
+// Locked entries that share pages with other memory: parts of the slow memory and one word of the
+// fast for reading only, a page of its alias without writing, and a device without reading.
+void lock_parts(Hart& hart) {
+  EXPECT_TRUE(hart.set_csr(0x3B0, (kSlow + 0x400) >> 2));
+  EXPECT_TRUE(hart.set_csr(0x3B1, (kSlow + 0x900) >> 2));
+  EXPECT_TRUE(hart.set_csr(0x3B2, (kCode + 0x840) >> 2));
+  EXPECT_TRUE(hart.set_csr(0x3B3, (kAlias + 0x800) >> 2 | 0x7F));
+  EXPECT_TRUE(hart.set_csr(0x3B4, kDevice >> 2 | 1));
+  EXPECT_TRUE(hart.set_csr(0x3A0, 0x9D91'8900));
+  EXPECT_TRUE(hart.set_csr(0x3A1, 0x9A));
+}
+// And then the first page of the fast memory without execution.
+void lock_code(Hart& hart) {
+  EXPECT_TRUE(hart.set_csr(0x3B5, kCode >> 2 | 0x7F));
+  EXPECT_TRUE(hart.set_csr(0x3A1, 0x9B9A));
+}
 
 class RiscvDirect : public testing::TestWithParam<Case> {};
 
@@ -250,6 +269,12 @@ TEST_P(RiscvDirect, MatchesTheBus) {
   for (unsigned i = 0; i < setup.harts; ++i) restart(i);
   std::uint64_t traps = 0;
   for (unsigned slice = 0; slice < 3000; ++slice) {
+    if (setup.locked && slice == 1000) {
+      for (Machine* m : {&direct, &bus}) lock_parts(*m->harts[0]);
+    }
+    if (setup.locked && slice == 2000) {
+      for (Machine* m : {&direct, &bus}) lock_code(*m->harts[0]);
+    }
     const Cycle until = direct.system.now() + 1 + programs.below(slice % 4 == 0 ? 300 : 9);
     const std::uint64_t limit = programs.below(5) == 0 ? 1 + programs.below(20) : 0;
     const bool breakpoint = programs.below(8) == 0;
@@ -733,6 +758,13 @@ class LoopingProgram {
   std::uint32_t at_ = 0;
 };
 
+// A locked entry leaves the code as fast as it was where it allows everything.
+void lock_unused(Hart& hart) {
+  EXPECT_TRUE(hart.set_csr(0x3B0, kHandler >> 2 | 0x7F));
+  EXPECT_TRUE(hart.set_csr(0x3B1, 0x7FFF'FFFF));
+  EXPECT_TRUE(hart.set_csr(0x3A0, 0x9F9D));
+}
+
 TEST(RiscvLoops, MatchTheBusAtRandomStops) {
   std::uint64_t instructions = 0;
   [[maybe_unused]] std::uint64_t translated = 0;
@@ -768,6 +800,7 @@ TEST(RiscvLoops, MatchTheBusAtRandomStops) {
       ASSERT_TRUE(hart.set_csr(0x304, 1U << 11));
       ASSERT_TRUE(hart.set_csr(0x300, 0x1888));
       hart.set_pc(kCode + program.start);
+      if (seed % 4 == 3) lock_unused(hart);
     }
     for (unsigned stop = 0; stop < 300; ++stop) {
       const Cycle until = direct.system.now() + 1 + below(stop % 3 == 0 ? 40 : 2500);
@@ -793,6 +826,9 @@ TEST(RiscvLoops, MatchTheBusAtRandomStops) {
     instructions += direct.harts[0]->instructions();
 #ifdef FLUFFY_DBT
     translated += direct.harts[0]->translated_instructions();
+    if (seed % 4 == 3) {
+      EXPECT_GT(direct.harts[0]->translated_instructions() * 8, direct.harts[0]->instructions());
+    }
 #endif
   }
   EXPECT_GT(instructions, 40U * 50'000);
@@ -849,7 +885,7 @@ TEST(RiscvLoops, CallWhatTheyHaveJustChanged) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Seeds, RiscvDirect,
-                         testing::Combine(testing::Range(0, 7), testing::Range(1U, 9U)),
+                         testing::Combine(testing::Range(0, 8), testing::Range(1U, 9U)),
                          [](const testing::TestParamInfo<Case>& test) {
                            return "setup" + std::to_string(std::get<0>(test.param)) + "_seed" +
                                   std::to_string(std::get<1>(test.param));

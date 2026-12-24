@@ -198,14 +198,20 @@ class Hart final : public Master {
 
   // Whether something that only the bus path does is on for each instruction.
   [[nodiscard]] bool watched_by_csrs() const {
-    return pmp_applies() || triggers_armed_ || counts_events();
+    return privilege_ == Privilege::User || triggers_armed_ || counts_events();
   }
   // Whether the PMP checks accesses made now. User mode needs a matching entry for each.
   [[nodiscard]] bool pmp_applies() const { return privilege_ == Privilege::User || pmp_locked_; }
   // Whether the PMP allows the aligned word at `addr` to be accessed. `need` is a pmpcfg's R, W
   // and X bits.
+  static constexpr std::uint32_t kPmpRead = 1U << 0;
+  static constexpr std::uint32_t kPmpWrite = 1U << 1;
+  static constexpr std::uint32_t kPmpExecute = 1U << 2;
   [[nodiscard]] bool pmp_allows(Addr addr, std::uint32_t need) const;
   void write_pmpcfg(unsigned index, std::uint32_t value);
+  // The part of a window around `addr` that locked entries leave to machine mode, with only what
+  // they allow. It has whole pages, all under the same entry. No window if the page is not.
+  [[nodiscard]] DirectWindow permitted(DirectWindow window, Addr addr) const;
   // Whether a trigger of a kind, tdata1's bits for load, store or execute, matches an access.
   bool triggered(Addr addr, std::uint32_t size, std::uint32_t kinds);
   // Whether the performance counter counts more than cycles and instructions.
@@ -405,9 +411,9 @@ class Hart final : public Master {
   std::uint32_t tcontrol_ = 0;
   bool triggers_armed_ = false;
   // Registers that hold what is written, and do nothing: the PMA's at 0xBC0, and user mode's
-  // counter and GPIO at 0x800.
+  // GPIO at 0x803.
   std::array<std::uint32_t, 32> pma_{};
-  std::array<std::uint32_t, 6> user_csrs_{};
+  std::array<std::uint32_t, 3> user_csrs_{};
   std::uint32_t mpcer_ = 0;
   std::uint32_t mpcmr_ = 0;
   std::uint32_t mpccr_ = 0;  // As of the last change to any of the three.

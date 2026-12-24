@@ -65,7 +65,8 @@ These are what the hart's `Esp32C6Hp` profile reproduces:
   `mcountinhibit`, `mhpmevent3`, `mhpmcounter3`, `menvcfg`, `mstatush`,
   `mconfigptr`, `sstatus` or `satp`. Reading any of them is an illegal
   instruction. Espressif's counter is `mpccr` (`0x7E2`), with events in `mpcer`
-  (`0x7E0`, 17 bits) and its mode in `mpcmr` (`0x7E1`, reset 3).
+  (`0x7E0`, 17 bits) and its mode in `mpcmr` (`0x7E1`, reset 3). User mode reaches the same
+  registers at `0x800` to `0x802`.
 - `mstatus` resets to `0x00201800`: MPP is machine mode and TW is set. Writable
   bits are UIE, MIE, UPIE, MPIE, MPP and TW. `MRET` leaves MPP at user mode.
 - `mtvec` is always vectored: its mode reads 1, and its base is a multiple of 256.
@@ -157,11 +158,12 @@ The sources are the four software interrupts in INTPRI, sources 22 to 25. On rev
 five bits. Line 0 means none. The status registers at `0x134`, `0x138` and `0x13C` show the
 sources' own levels.
 
-**INTPRI**, at `0x600C5000`, decides what reaches the CPU.
+**INTPRI**, at `0x600C5000`, decides what reaches the CPU, unless the block at `0x20001000` is
+selected instead, [below](#the-block-at-0x20001000).
 
 | Offset | Register | Behaviour |
 |---|---|---|
-| `0x00` | ENABLE | 32 bits, the only enables that matter |
+| `0x00` | ENABLE | 32 bits |
 | `0x04` | TYPE | 1 for edge |
 | `0x08` | EIP_STATUS | Read-only: the lines enabled, active and with a priority of at least the threshold |
 | `0x0C` + 4n | PRI | Four bits. Priority 0 is taken when the threshold is 0 |
@@ -195,8 +197,21 @@ if the line is **claimed**:
   write.
 - Level lines do not stay claimed.
 
-**The block at `0x20001000`**, which ESP-IDF 6.1 programs as the PLIC. None of its settings affects
-delivery.
+- A write to ENABLE, PRI or THRESH that takes a line from the CPU does so at once, with no fence.
+  One that gives it a line takes as long as a source does.
+
+### The block at `0x20001000`
+
+ESP-IDF 6.1 programs it as the PLIC. Its CONF selects whose settings decide. After a reset it is 0,
+and INTPRI's do. The ROM writes 1, and then this block's ENABLE, TYPE, CLEAR, PRI and THRESH do
+all that INTPRI's are said to do above, and INTPRI's only hold what is written. Neither shows what is
+written to the other. INTPRI's EIP_STATUS then leaves out delegated lines too. An edge that is latched stays so when CONF
+changes, if both make its line an edge line.
+
+`intc.c` with `SELECT_PLIC`, built with `plic`, runs the same tests with 1 in CONF, and then
+compares the two settings. `Esp32C6.InterruptProbeMatchesTheChipWithThePlicSelected` compares its
+948 pairs, the same in two captures, which were taken through the ROM's download mode. It leaves
+out the 6 that count cycles up to the handler.
 
 | Offset | Register | Behaviour |
 |---|---|---|
@@ -204,7 +219,9 @@ delivery.
 | `0x0C` | EIP_STATUS | INTPRI's, less the lines `mideleg` delegates |
 | `0x10` + 4n | PRI | Four bits. Those of lines 0, 3, 4 and 7 are fixed at 1, 3, 0 and 2, the CLINT's priorities |
 | `0x90` | THRESH | Four bits |
-| `0x94` | CLAIM | The line the CPU would take next by INTPRI's priorities, or 0. It ignores the threshold but not `mie` |
+| `0x94` | CLAIM | The line the CPU would take next by the priorities that decide, or 0. It ignores the threshold but not `mie` |
+| `0x3FC` | CONF | Bit 0 selects this block. Bit 16 holds what is written |
+| `0x7FC` | CONF of user mode | The same bits. It has no effect on machine mode |
 
 At a reset halt, source 43 (UART0) is on line 5 and the rest of the matrix and INTPRI is zero.
 OpenOCD read these. The manual gives 0 for every source, and UART0 is already set for 115200

@@ -75,6 +75,14 @@ void LineDelay::set(System& system, unsigned line, bool level) {
   if (!event_.pending()) system.schedule(event_, delay_);
 }
 
+void LineDelay::withdraw(unsigned line) {
+  std::erase_if(changes_, [line](const Change& change) { return change.line == line; });
+  levels_ &= ~(1U << line);
+  if ((arrived_ >> line & 1) == 0) return;
+  arrived_ ^= 1U << line;
+  hart_.set_interrupt(line, false);
+}
+
 void LineDelay::arrive() {
   const Cycle now = system_->now();
   while (!changes_.empty() && changes_.front().at <= now) {
@@ -99,21 +107,23 @@ void LineDelay::reset(System& system) {
 
 InterruptController::InterruptController(riscv::Hart& hart, std::uint32_t wait_states)
     : Peripheral(wait_states), hart_(hart), delay_(hart, kDelay) {
-  const auto changed = [this](std::uint32_t, std::uint32_t) { update(); };
-  enable_ = &add_register({.name = "ENABLE", .offset = 0x00}).on_write(changed);
-  type_ = &add_register({.name = "TYPE", .offset = 0x04}).on_write(changed);
+  const auto written = [this](std::uint32_t, std::uint32_t) { changed(own_); };
+  own_.enable = &add_register({.name = "ENABLE", .offset = 0x00}).on_write(written);
+  own_.type = &add_register({.name = "TYPE", .offset = 0x04}).on_write(written);
   add_register({.name = "EIP_STATUS",
                 .offset = 0x08,
                 .fields = {{.width = 32, .access = FieldAccess::ReadOnly}}})
-      .on_read([this](std::uint32_t) { return pending(); });
+      .on_read([this](std::uint32_t) {
+        return settings_ == &own_ ? pending() : pending() & ~delegated(hart_);
+      });
   for (unsigned line = 0; line < 32; ++line) {
-    priority_[line] = &add_register({.name = "PRI" + std::to_string(line),
-                                     .offset = 0x0C + 4 * line,
-                                     .fields = {{.width = 4}}})
-                           .on_write(changed);
+    own_.priority[line] = &add_register({.name = "PRI" + std::to_string(line),
+                                         .offset = 0x0C + 4 * line,
+                                         .fields = {{.width = 4}}})
+                               .on_write(written);
   }
-  threshold_ =
-      &add_register({.name = "THRESH", .offset = 0x8C, .fields = {{.width = 8}}}).on_write(changed);
+  own_.threshold =
+      &add_register({.name = "THRESH", .offset = 0x8C, .fields = {{.width = 8}}}).on_write(written);
   for (unsigned n = 0; n < software.size(); ++n) {
     Register& request = add_register(
         {.name = "FROM_CPU" + std::to_string(n), .offset = 0x90 + 4 * n, .fields = {{.width = 1}}});
@@ -121,11 +131,25 @@ InterruptController::InterruptController(riscv::Hart& hart, std::uint32_t wait_s
       software[n].set(request.value() != 0);
     });
   }
-  clear_ = &add_register({.name = "CLEAR", .offset = 0xA8});
-  clear_->on_write([this](std::uint32_t written, std::uint32_t) { drop(written); });
+  own_.clear = &add_register({.name = "CLEAR", .offset = 0xA8});
+  own_.clear->on_write([this](std::uint32_t lines, std::uint32_t) { cleared(own_, lines); });
+}
+
+void InterruptController::select(const InterruptSettings* settings) {
+  settings_ = settings != nullptr ? settings : &own_;
+  update(true);
+}
+
+void InterruptController::changed(const InterruptSettings& settings) {
+  if (settings_ == &settings) update(true);
+}
+
+void InterruptController::cleared(const InterruptSettings& settings, std::uint32_t lines) {
+  if (settings_ == &settings) drop(lines);
 }
 
 void InterruptController::on_reset() {
+  settings_ = &own_;
   latched_ = claimed_ = taken_ = 0;
   for (Signal& signal : software) signal.set(false);
   update();
@@ -134,7 +158,8 @@ void InterruptController::on_reset() {
 
 void InterruptController::set_lines(std::uint32_t lines) {
   // An edge counts only while its line is enabled.
-  const std::uint32_t edges = lines & ~lines_ & type_->value() & enable_->value();
+  const std::uint32_t edges =
+      lines & ~lines_ & settings_->type->value() & settings_->enable->value();
   lines_ = lines;
   latched_ |= edges;
   claimed_ &= ~(edges & taken_);
@@ -142,30 +167,37 @@ void InterruptController::set_lines(std::uint32_t lines) {
   update();
 }
 
-void InterruptController::update() {
+void InterruptController::update(bool at_once) {
   // A level line's latch follows it, so it stays if the line then becomes an edge line.
-  const std::uint32_t type = type_->value();
-  latched_ = (latched_ & type) | (lines_ & enable_->value() & ~type);
+  const std::uint32_t type = settings_->type->value();
+  latched_ = (latched_ & type) | (lines_ & settings_->enable->value() & ~type);
   // While a line is disabled, CLEAR drops its edge without a claim.
-  latched_ &= ~(clear_->value() & ~enable_->value());
+  latched_ &= ~(settings_->clear->value() & ~settings_->enable->value());
   claimed_ &= type;
   taken_ &= type;
   const std::uint32_t outputs = pending();
   const std::uint32_t changed = outputs ^ outputs_;
   outputs_ = outputs;
   for (unsigned line = 0; line < 32; ++line) {
-    if (changed >> line & 1) delay_.set(system(), line, (outputs >> line & 1) != 0);
+    const bool level = (outputs >> line & 1) != 0;
+    if (at_once && !level && ((changed | ~allowed()) >> line & 1) != 0) {
+      delay_.withdraw(line);  // Also if its source has just fallen, and that is on its way.
+    } else if ((changed >> line & 1) != 0) {
+      delay_.set(system(), line, level);
+    }
   }
 }
 
 std::uint32_t InterruptController::active() const {
-  return latched_ & enable_->value() & ~kReserved;
+  return latched_ & settings_->enable->value() & ~kReserved;
 }
 
-std::uint32_t InterruptController::pending() const {
-  std::uint32_t lines = active();
+std::uint32_t InterruptController::pending() const { return active() & allowed(); }
+
+std::uint32_t InterruptController::allowed() const {
+  std::uint32_t lines = settings_->enable->value();
   for (unsigned line = 0; line < 32; ++line) {
-    if (priority_[line]->value() < threshold_->value()) lines &= ~(1U << line);
+    if (settings_->priority[line]->value() < settings_->threshold->value()) lines &= ~(1U << line);
   }
   return lines;
 }
@@ -174,7 +206,8 @@ unsigned InterruptController::highest(std::uint32_t lines) const {
   unsigned best = 32;
   for (unsigned line = 0; line < 32; ++line) {
     if ((lines >> line & 1) == 0) continue;
-    if (best == 32 || priority_[line]->value() > priority_[best]->value()) best = line;
+    if (best == 32 || settings_->priority[line]->value() > settings_->priority[best]->value())
+      best = line;
   }
   return best;
 }
@@ -188,7 +221,7 @@ unsigned InterruptController::take(std::uint32_t pending) {
   }
   pending &= ~kReserved;
   const unsigned line = highest(pending);
-  const std::uint32_t bit = 1U << line & type_->value();
+  const std::uint32_t bit = 1U << line & settings_->type->value();
   claimed_ |= bit;
   taken_ |= bit;
   return line;
@@ -198,7 +231,7 @@ std::uint32_t InterruptController::claim() {
   const std::uint32_t lines = active() & hart_.csr(kMie).value_or(0) & ~delegated(hart_);
   if (lines == 0) return 0;
   const unsigned line = highest(lines);
-  const std::uint32_t bit = 1U << line & type_->value();
+  const std::uint32_t bit = 1U << line & settings_->type->value();
   claimed_ |= bit;
   taken_ &= ~bit;
   return line;
@@ -222,9 +255,17 @@ Plic::Plic(riscv::Hart& hart, InterruptController& controller, std::uint32_t wai
     : Peripheral(wait_states) {
   // The lines that can be written: all but the reserved ones.
   const std::vector<Field> lines = {{1, 2}, {5, 2}, {8, 24}};
-  add_register({.name = "ENABLE", .offset = 0x00, .fields = lines});
-  add_register({.name = "TYPE", .offset = 0x04, .fields = lines});
-  add_register({.name = "CLEAR", .offset = 0x08, .fields = lines});
+  const auto written = [this, &controller](std::uint32_t, std::uint32_t) {
+    controller.changed(settings_);
+  };
+  settings_.enable =
+      &add_register({.name = "ENABLE", .offset = 0x00, .fields = lines}).on_write(written);
+  settings_.type =
+      &add_register({.name = "TYPE", .offset = 0x04, .fields = lines}).on_write(written);
+  settings_.clear = &add_register({.name = "CLEAR", .offset = 0x08, .fields = lines});
+  settings_.clear->on_write([this, &controller](std::uint32_t value, std::uint32_t) {
+    controller.cleared(settings_, value);
+  });
   add_register({.name = "EIP_STATUS",
                 .offset = 0x0C,
                 .fields = {{.width = 32, .access = FieldAccess::ReadOnly}}})
@@ -233,16 +274,25 @@ Plic::Plic(riscv::Hart& hart, InterruptController& controller, std::uint32_t wai
     // The CPU's own interrupts have fixed priorities.
     const bool fixed = (kReserved >> line & 1) != 0;
     const std::uint32_t priority = line == 0 ? 1 : line == 3 ? 3 : line == 7 ? 2 : 0;
-    add_register({.name = "PRI" + std::to_string(line),
-                  .offset = 0x10 + 4 * line,
-                  .reset = priority,
-                  .fields = {{.width = 4,
-                              .access = fixed ? FieldAccess::ReadOnly : FieldAccess::ReadWrite}}});
+    settings_.priority[line] =
+        &add_register(
+             {.name = "PRI" + std::to_string(line),
+              .offset = 0x10 + 4 * line,
+              .reset = priority,
+              .fields = {{.width = 4,
+                          .access = fixed ? FieldAccess::ReadOnly : FieldAccess::ReadWrite}}})
+             .on_write(written);
   }
-  add_register({.name = "THRESH", .offset = 0x90, .fields = {{.width = 4}}});
+  settings_.threshold =
+      &add_register({.name = "THRESH", .offset = 0x90, .fields = {{.width = 4}}}).on_write(written);
   add_register({.name = "CLAIM", .offset = 0x94, .fields = {{.width = 32}}})
       .on_read([&](std::uint32_t) { return controller.claim(); })
-      .on_write([&](std::uint32_t written, std::uint32_t) { controller.complete(written); });
+      .on_write([&](std::uint32_t line, std::uint32_t) { controller.complete(line); });
+  Register& conf = add_register({.name = "CONF", .offset = 0x3FC, .fields = {{0, 1}, {16, 1}}});
+  conf.on_write([this, &controller, &conf](std::uint32_t, std::uint32_t) {
+    controller.select((conf.value() & 1) != 0 ? &settings_ : nullptr);
+  });
+  add_register({.name = "UCONF", .offset = 0x7FC, .fields = {{0, 1}, {16, 1}}});
 }
 
 }  // namespace fluffy::esp32c6

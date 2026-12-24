@@ -294,6 +294,21 @@ TEST(RiscvHart, MisalignedAccessesTrapOnTheGenericProfile) {
   EXPECT_EQ(m.hart.reg(3), 9U);
 }
 
+// Read and written on a revision v0.1 chip.
+TEST(RiscvHart, Esp32C6HasItsCounterAtTwoAddresses) {
+  Hart hart({.profile = Profile::Esp32C6Hp, .extensions = kM | kA | kC});
+  hart.reset(0);
+  EXPECT_EQ(hart.csr(0x801), hart.csr(0x7E1));
+  ASSERT_TRUE(hart.set_csr(0x801, 1));
+  EXPECT_EQ(hart.csr(0x7E1), 1U);
+  ASSERT_TRUE(hart.set_csr(0x802, 0x1234));
+  EXPECT_EQ(hart.csr(0x7E2), 0x1234U);
+  ASSERT_TRUE(hart.set_csr(0x7E0, 1));
+  EXPECT_EQ(hart.csr(0x800), 1U);
+  ASSERT_TRUE(hart.set_csr(0x800, 0));
+  EXPECT_EQ(hart.csr(0x7E0), 0U);
+}
+
 TEST(RiscvHart, Esp32C6CompletesMisalignedAccesses) {
   Machine m(esp32c6_hp(kRam));
   m.poke(kData, 0x44332211);
@@ -767,6 +782,13 @@ TEST(Esp32C6, ProbeMatchesTheChip) {
 
 TEST(Esp32C6, InterruptProbeMatchesTheChip) { compare_with_chip("esp32c6-intc", 0); }
 
+// The same with the block at 0x20001000 in charge, as the ROM leaves the chip, and what selects it.
+TEST(Esp32C6, InterruptProbeMatchesTheChipWithThePlicSelected) {
+  compare_with_chip("esp32c6-plic", 0,
+                    {// Cycles from a change that lets a line in to the handler.
+                     0x5420'0010, 0x5420'0011, 0x5420'0012, 0x5420'0110, 0x5420'0111, 0x5420'0112});
+}
+
 TEST(Esp32C6, ClintProbeMatchesTheChip) { compare_with_chip("esp32c6-clint", 0); }
 
 TEST(Esp32C6, AtomicsProbeMatchesTheChip) {
@@ -882,6 +904,26 @@ TEST(Esp32C6, DevicesKeepTimeWhenTheCpuClockChanges) {
 }
 
 // Bytes from the host can stop and start the transmitter, and form a command.
+TEST(Esp32C6, ClockRegistersOfOtherDevicesHoldWhatIsWritten) {
+  Board board(load_board(FLUFFY_SOURCE_DIR "/boards/esp32c6.toml"), {});
+  board.reset();
+  const std::array<std::uint32_t, 5> code{0x6009'60B7,   // lui x1, 0x60096
+                                          0x01C0'A103,   // lw x2, 0x1C(x1), of MSPI_CLK_CONF
+                                          0x0000'AE23,   // sw x0, 0x1C(x1)
+                                          0x01C0'A183,   // lw x3, 0x1C(x1)
+                                          0x0000'006F};  // j .
+  for (std::uint32_t i = 0; i < code.size(); ++i) {
+    std::array<std::uint8_t, 4> bytes{};
+    for (unsigned n = 0; n < 4; ++n) bytes[n] = static_cast<std::uint8_t>(code[i] >> (8 * n));
+    ASSERT_TRUE(board.system().debug_write(board.port(), 0x4080'0000 + 4 * i, bytes));
+  }
+  board.hart()->set_reg(3, 1);
+  board.hart()->set_pc(0x4080'0000);
+  board.system().run(200);
+  EXPECT_EQ(board.hart()->reg(2), 0x300U);
+  EXPECT_EQ(board.hart()->reg(3), 0U);
+}
+
 TEST(Esp32C6, UartObeysFlowControlFromTheHost) {
   std::string output;
   Board board(load_board(FLUFFY_SOURCE_DIR "/boards/esp32c6.toml"),

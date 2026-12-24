@@ -43,9 +43,6 @@ constexpr std::uint32_t kMpte = 1U << 7;
 constexpr std::uint32_t kUie = 1U << 0;
 constexpr std::uint32_t kUpie = 1U << 4;
 // pmpcfg's fields.
-constexpr std::uint32_t kPmpRead = 1U << 0;
-constexpr std::uint32_t kPmpWrite = 1U << 1;
-constexpr std::uint32_t kPmpExecute = 1U << 2;
 constexpr std::uint32_t kPmpLock = 1U << 7;
 constexpr std::uint32_t kEspMpcer = 0x0001'FFFF;
 constexpr std::uint32_t kEspMpcmr = 0x0000'0003;  // Count enable and saturation.
@@ -95,6 +92,11 @@ bool is_slow_csr(unsigned number) {
   return number == 0x300 || number == 0x303 || number == 0x000 || number == 0x041 ||
          (number >= 0x3A0 && number < 0x3C0) || (number >= 0x7A1 && number <= 0x7A5) ||
          (number >= 0xBC0 && number < 0xBE0);
+}
+
+// The counter's registers from 0x7E0 are also at 0x800, where user mode reaches them.
+unsigned counter_register(unsigned number) {
+  return number >= 0x800 && number <= 0x802 ? number - 0x20 : number;
 }
 
 }  // namespace
@@ -189,6 +191,7 @@ void Hart::reset(Cycle at) {
   cycle_offset_ = instret_offset_ = 0;
   pmpcfg_ = {};
   pmpaddr_ = {};
+  if (pmp_locked_) map_changed();
   pmp_locked_ = false;
   uie_ = uepc_ = ucause_ = 0;
   utvec_ = 1;
@@ -196,7 +199,7 @@ void Hart::reset(Cycle at) {
   tselect_ = tcontrol_ = 0;
   triggers_armed_ = false;
   pma_ = {};
-  user_csrs_ = {0, kEspMpcmr};
+  user_csrs_ = {};
   counting_from_ = 0;
   mpcer_ = 0;
   mpcmr_ = esp32c6() ? kEspMpcmr : 0;
@@ -610,8 +613,63 @@ bool Hart::pmp_allows(Addr addr, std::uint32_t need) const {
   return privilege_ == Privilege::Machine;
 }
 
+DirectWindow Hart::permitted(DirectWindow window, Addr addr) const {
+  if (window.data == nullptr || !pmp_locked_) return window;
+  std::uint64_t begin = window.base;
+  std::uint64_t end = begin + window.size;
+  for (unsigned i = 0; i < pmpaddr_.size(); ++i) {
+    const std::uint32_t config = pmpcfg_[i / 4] >> (8 * (i % 4)) & 0xFF;
+    const std::uint64_t address = pmpaddr_[i];
+    std::uint64_t from = address;  // In words, up to but not including `to`.
+    std::uint64_t to = address + 1;
+    switch (config >> 3 & 3) {
+      case 0:
+        continue;
+      case 1:
+        from = i == 0 ? 0 : pmpaddr_[i - 1];
+        to = address;
+        break;
+      case 2:
+        break;
+      default: {
+        const std::uint64_t inside = address ^ (address + 1);
+        from = address & ~inside;
+        to = from + inside + 1;
+      }
+    }
+    if (from >= to) continue;
+    from *= 4;
+    to *= 4;
+    if (addr < from) {
+      end = std::min(end, from);
+    } else if (addr >= to) {
+      begin = std::max(begin, to);
+    } else {
+      begin = std::max(begin, from);
+      end = std::min(end, to);
+      if ((config & kPmpLock) != 0) {
+        window.readable = window.readable && (config & kPmpRead) != 0;
+        window.writable = window.writable && (config & kPmpWrite) != 0;
+        window.executable = window.executable && (config & kPmpExecute) != 0;
+      }
+      break;
+    }
+  }
+  constexpr std::uint32_t kPage = DirectWindow::kPageSize;
+  begin = (begin + kPage - 1) / kPage * kPage;
+  if (end != std::uint64_t{window.base} + window.size) end = end / kPage * kPage;
+  if (addr < begin || addr >= end) return {};
+  const auto skipped = static_cast<std::uint32_t>(begin - window.base);
+  window.data += skipped;
+  window.versions += skipped / kPage;
+  window.base += skipped;
+  window.size = end - begin;
+  return window;
+}
+
 void Hart::write_pmpcfg(unsigned index, std::uint32_t value) {
   std::uint32_t& reg = pmpcfg_[index];
+  const std::uint32_t before = reg;
   for (unsigned shift = 0; shift < 32; shift += 8) {
     if ((reg >> shift & kPmpLock) == 0) {
       reg = (reg & ~(0xFFU << shift)) | (value & 0xFFU << shift);
@@ -619,6 +677,7 @@ void Hart::write_pmpcfg(unsigned index, std::uint32_t value) {
   }
   pmp_locked_ = std::any_of(pmpcfg_.begin(), pmpcfg_.end(),
                             [](std::uint32_t r) { return (r & 0x8080'8080) != 0; });
+  if (pmp_locked_ && reg != before) map_changed();
 }
 
 bool Hart::triggered(Addr addr, std::uint32_t size, std::uint32_t kinds) {
@@ -1183,6 +1242,7 @@ void Hart::fold_esp_counter(Cycle now) {
 }
 
 std::optional<std::uint32_t> Hart::read_csr(unsigned number, Cycle now) const {
+  if (esp32c6()) number = counter_register(number);
   const std::uint64_t mcycle = cycles(now) + cycle_offset_;
   const std::uint64_t minstret = retired_ + instret_offset_;
   switch (number) {
@@ -1256,7 +1316,7 @@ std::optional<std::uint32_t> Hart::read_csr(unsigned number, Cycle now) const {
     }
     if (number >= 0x3A0 && number <= 0x3A3) return pmpcfg_[number - 0x3A0];
     if (number >= 0x3B0 && number <= 0x3BF) return pmpaddr_[number - 0x3B0];
-    if (number >= 0x800 && number <= 0x805) return user_csrs_[number - 0x800];
+    if (number >= 0x803 && number <= 0x805) return user_csrs_[number - 0x803];
     if (number >= 0xBC0 && number <= 0xBDF) return pma_[number - 0xBC0];
     return std::nullopt;
   }
@@ -1289,6 +1349,7 @@ std::optional<std::uint32_t> Hart::read_csr(unsigned number, Cycle now) const {
 }
 
 bool Hart::write_csr(unsigned number, std::uint32_t value, Cycle now) {
+  if (esp32c6()) number = counter_register(number);
   const std::uint64_t mcycle = cycles(now) + cycle_offset_;
   // A write to minstret takes effect after the writing instruction retires.
   const std::uint64_t retired_after = retired_ + 1;
@@ -1396,11 +1457,14 @@ bool Hart::write_csr(unsigned number, std::uint32_t value, Cycle now) {
       const auto config = [this](unsigned i) { return pmpcfg_[i / 4] >> (8 * (i % 4)) & 0xFF; };
       const bool starts_locked =
           index + 1 < pmpaddr_.size() && (config(index + 1) & 0x98) == (kPmpLock | 1U << 3);
-      if ((config(index) & kPmpLock) == 0 && !starts_locked) pmpaddr_[index] = value;
+      if ((config(index) & kPmpLock) == 0 && !starts_locked && pmpaddr_[index] != value) {
+        pmpaddr_[index] = value;
+        if (pmp_locked_) map_changed();
+      }
       return true;
     }
-    if (number >= 0x800 && number <= 0x805) {
-      user_csrs_[number - 0x800] = value;
+    if (number >= 0x803 && number <= 0x805) {
+      user_csrs_[number - 0x803] = value;
       return true;
     }
     if (number >= 0xBC0 && number <= 0xBDF) {

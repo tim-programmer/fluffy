@@ -56,7 +56,7 @@ const DirectWindow* Hart::window(Addr addr) {
   for (const DirectWindow& w : windows_) {
     if (addr - w.base < w.size) return w.data != nullptr ? &w : nullptr;
   }
-  const DirectWindow found = direct_->window(addr);
+  const DirectWindow found = permitted(direct_->window(addr), addr);
   if (found.size == 0) return nullptr;
   DirectWindow& slot = windows_[next_window_++ % windows_.size()];
   slot = found;
@@ -74,7 +74,7 @@ Hart::CodePage* Hart::turn_page(Addr pc) {
     }
     return page_ = slot.get();
   }
-  const DirectWindow found = direct_->window(pc);
+  const DirectWindow found = permitted(direct_->window(pc), pc);
   if (found.data == nullptr || !found.executable) return page_ = nullptr;
   if (slot == nullptr) slot = std::make_unique<CodePage>();
   const std::uint32_t offset = base - found.base;
@@ -353,7 +353,8 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
     Cycle done = ready + (Pipelined ? 1 : 0);
     std::uint8_t came = Pipeline::kStraight;
 
-    // Both leave the loop if the address is misaligned, before anything has happened. Without
+    // Both leave the loop if the address is misaligned, or the PMP forbids an access that is not
+    // direct, before anything has happened. Without
     // direct memory at the address, or time for the access before the horizon, the
     // instruction goes on over the bus from its access.
     const auto access = [&](Addr addr, std::uint32_t size, bool write,
@@ -389,6 +390,7 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
     if (addr % sizeof(type) != 0) goto out;                                                \
     const DirectWindow* w = nullptr;                                                       \
     if (!access(addr, sizeof(type), false, w)) {                                           \
+      if (pmp_applies() && !pmp_allows(addr, kPmpRead)) goto out;                          \
       return request({.kind = MemoryOp::Kind::Load,                                        \
                       .rd = op.rd,                                                         \
                       .addr = addr,                                                        \
@@ -409,6 +411,7 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
     if (addr % sizeof(type) != 0) goto out;                                                  \
     const DirectWindow* w = nullptr;                                                         \
     if (!access(addr, sizeof(type), true, w)) {                                              \
+      if (pmp_applies() && !pmp_allows(addr, kPmpWrite)) goto out;                           \
       return request(                                                                        \
           {.kind = MemoryOp::Kind::Store, .addr = addr, .bytes = sizeof(type), .store = b}); \
     }                                                                                        \
