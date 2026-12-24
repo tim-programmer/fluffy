@@ -408,6 +408,10 @@ std::optional<Operation> lower_shifted(const Op& op) {
       return Operation{Kind::SubShift, sum, a, b, m, shift};
     case K::RsbShift:
       return Operation{Kind::SubFromShift, sum, a, b, m, shift};
+    case K::AdcShift:
+      return Operation{Kind::AddCarryShift, sum, a, b, m, shift};
+    case K::SbcShift:
+      return Operation{Kind::SubCarryShift, sum, a, b, m, shift};
     case K::CmnShift:
       return Operation{Kind::AddShift, Flags::NZCV, kNone, b, m, shift};
     case K::CmpShift:

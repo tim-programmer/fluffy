@@ -458,9 +458,9 @@ class Writer {
     };
     // The host's CF for ADC, or for SBB, which subtracts it where ARM adds C.
     const auto carry_in = [&] {
-      if (op.kind != Kind::AddCarry && op.kind != Kind::SubCarry) return;
+      if (!takes_carry(op.kind)) return;
       put({0x0f, 0xba, 0x66, 0x08, 0x00});  // bt dword [rsi+8],0
-      if (op.kind == Kind::SubCarry) put({0xf5});  // cmc
+      if (op.kind == Kind::SubCarry || op.kind == Kind::SubCarryShift) put({0xf5});  // cmc
     };
     const auto binary = [&](std::uint8_t reg, std::uint8_t imm) {
       if (op.kind != Kind::Sub && op.kind != Kind::SubCarry && op.rhs != kNone &&
@@ -581,6 +581,8 @@ class Writer {
       case Kind::AndNotShift:
       case Kind::SubShift:
       case Kind::SubFromShift:
+      case Kind::AddCarryShift:
+      case Kind::SubCarryShift:
       case Kind::Shift: {
         load(op.rhs);
         constexpr std::uint8_t shifts[]{0xe0, 0xe8, 0xf8, 0xc8};  // shl, shr, sar, ror
@@ -607,6 +609,16 @@ class Writer {
             put({0x89, 0xc1});  // mov ecx,eax
             operand(0x8b, op.lhs);
             put({0x29, 0xc8});  // sub eax,ecx
+            break;
+          case Kind::AddCarryShift:
+            carry_in();
+            operand(0x13, op.lhs);
+            break;
+          case Kind::SubCarryShift:
+            put({0x89, 0xc1});  // mov ecx,eax
+            operand(0x8b, op.lhs);
+            carry_in();
+            put({0x19, 0xc8});  // sbb eax,ecx
             break;
           case Kind::SubFromShift:
             operand(0x2b, op.lhs);
@@ -847,7 +859,8 @@ class Writer {
     // ARM subtraction records no borrow, and a shift its last bit out as
     // the host does. MOV and SETcc preserve EFLAGS.
     const bool subtracts = op.kind == Kind::Sub || op.kind == Kind::SubCarry ||
-                           op.kind == Kind::SubShift || op.kind == Kind::SubFromShift;
+                           op.kind == Kind::SubShift || op.kind == Kind::SubFromShift ||
+                           op.kind == Kind::SubCarryShift;
     if (c && !shifter_carry(op.kind))
       put({0x0f, static_cast<std::uint8_t>(subtracts ? 0x93 : 0x92), 0x46, 8});
     if (v) put({0x0f, 0x90, 0x46, 9});  // seto [rsi+9]
@@ -1020,8 +1033,8 @@ bool emit(std::span<const Operation> operations, Block& block, CodeMemory& memor
   const auto needed = [&](std::size_t from, Flags least) {
     for (std::size_t i = from + 1; i < operations.size(); ++i) {
       const auto& next = operations[i];
-      if (next.cond != kNone || next.kind == Kind::Branch || next.kind == Kind::AddCarry ||
-          next.kind == Kind::SubCarry || next.kind == Kind::FloatSelect)
+      if (next.cond != kNone || next.kind == Kind::Branch || takes_carry(next.kind) ||
+          next.kind == Kind::FloatSelect)
         return true;
       if (next.flags >= least) return false;
     }

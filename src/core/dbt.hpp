@@ -37,6 +37,8 @@ enum class Kind {
   AndNotShift,
   SubShift,       // `lhs` minus that.
   SubFromShift,   // That minus `lhs`.
+  AddCarryShift,  // With C from Results, as AddCarry.
+  SubCarryShift,
   Shift,          // `rhs` shifted alone.
   LeadingZeros,   // Of `lhs`.
   Multiply,       // `lhs` times `rhs` plus `acc`, with the kMultiply* options in `imm`.
@@ -65,6 +67,11 @@ enum class Kind {
   BranchCompare,  // If `lhs` compares with `rhs` as `imm`, a kCompare* value, says.
   TargetAdd       // As Target, with `imm` added and bit 0 cleared.
 };
+// What takes C from Results.
+constexpr bool takes_carry(Kind kind) {
+  return kind == Kind::AddCarry || kind == Kind::SubCarry || kind == Kind::AddCarryShift ||
+         kind == Kind::SubCarryShift;
+}
 // Whose timing a page's blocks follow.
 // - M0Plus: 16-bit instructions only, each taking its own cycles.
 // - M4: a load or store overlaps what follows it.

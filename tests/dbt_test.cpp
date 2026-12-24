@@ -2753,6 +2753,53 @@ TEST(Dbt, DualMultipliesMatchScalarResults) {
   }
 }
 
+TEST(Dbt, CarryOfAShiftedRegisterMatchesScalarResults) {
+  constexpr std::array<std::uint32_t, 6> edges{0,          1,          0x7fffffff,
+                                               0x80000000, 0xffff0000, 0xffffffff};
+  std::mt19937 random(5);
+  for (unsigned variant = 0; variant < 16; ++variant) {
+    // ADCS or SBCS r0, r1, r2, <shift> #n, with S or without; then ADDW r3, r0, #0, and ADC r4, r5,
+    // r5, which takes the carry that the first leaves.
+    const bool subtracts = (variant & 1) != 0, sets = (variant & 2) != 0;
+    const unsigned type = variant >> 2, amount = 1 + (variant * 7) % 31;
+    dbt::Page::Ops ops{};
+    ops[0] = {subtracts ? OpKind::SbcShift : OpKind::AdcShift, 0, 1, sets ? kS : std::uint8_t{0},
+              2 | type << 8 | amount << 16};
+    ops[2] = {OpKind::AddWide, 3, 0, 0, 0};
+    ops[4] = {OpKind::AdcShift, 4, 5, 0, 5};
+    unsigned budget = 1;
+    dbt::Page page(budget);
+    const dbt::Block* block = nullptr;
+    for (unsigned i = 0; i < 16; ++i) block = page.lookup(ops, 0);
+    ASSERT_NE(block, nullptr) << variant;
+    ASSERT_EQ(block->count, 3u);
+    for (unsigned i = 0; i < 600; ++i) {
+      const std::uint32_t n = i < 72 ? edges[i / 12] : static_cast<std::uint32_t>(random());
+      const std::uint32_t m = i < 72 ? edges[i / 2 % 6] : static_cast<std::uint32_t>(random());
+      const std::uint8_t carry = i & 1;
+      const std::uint32_t shifted =
+          type == 0   ? m << amount
+          : type == 1 ? m >> amount
+          : type == 2 ? static_cast<std::uint32_t>(static_cast<std::int32_t>(m) >> amount)
+                      : std::rotr(m, static_cast<int>(amount));
+      const std::uint32_t added = subtracts ? ~shifted : shifted;
+      const std::uint64_t sum = std::uint64_t{n} + added + carry;
+      const auto result = static_cast<std::uint32_t>(sum);
+      std::array<std::uint32_t, 15> regs{7, n, m, 0, 0, 100};
+      dbt::Results flags{dbt::Results::pack(1, 1), carry, 1, 0};
+      EXPECT_FALSE(block->run(regs.data(), flags, nullptr));
+      const std::uint8_t after = sets ? static_cast<std::uint8_t>(sum >> 32) : carry;
+      ASSERT_EQ(regs[0], result) << variant << std::hex << ' ' << n << ' ' << m;
+      ASSERT_EQ(regs[3], result);
+      ASSERT_EQ(regs[4], 200u + after);
+      ASSERT_EQ(flags.carry, after);
+      ASSERT_EQ(flags.n(), sets ? result : 1u);
+      ASSERT_EQ(flags.z(), sets ? result : 1u);
+      ASSERT_EQ(flags.overflow, sets ? ((n ^ result) & (added ^ result)) >> 31 : 1u);
+    }
+  }
+}
+
 TEST(Dbt, FloatBlockReportsInexactAndDoubtfulResults) {
   // VMUL s2,s0,s1; VADD s3,s2,s0. The sum waits for the product.
   dbt::Page::Ops ops{};
