@@ -468,6 +468,17 @@ typedef void (*fluffy_trap_fn)(fluffy_system* f, const fluffy_trap* trap, void* 
 FLUFFY_API int fluffy_hook_trap(fluffy_system* f, fluffy_trap_fn hook, void* user,
                                 fluffy_hook* out);
 
+/* Version 5: for a device that watches an RV32 hart's stack, as the ESP32-C6's does. After the
+ * first instruction with sp (x2) below `lowest` or above `highest`, the hooks of
+ * fluffy_hook_stack are called with that instruction's address, and not again until this is
+ * called again, which such a hook may do. 0 and 0xFFFFFFFF, as at first, allow everything. They
+ * stay through a reset. */
+FLUFFY_API int fluffy_stack_bounds(fluffy_system* f, uint32_t core, uint32_t lowest,
+                                   uint32_t highest);
+typedef void (*fluffy_stack_fn)(fluffy_system* f, uint32_t core, uint32_t pc, void* user);
+FLUFFY_API int fluffy_hook_stack(fluffy_system* f, fluffy_stack_fn hook, void* user,
+                                 fluffy_hook* out);
+
 /* Allowed inside the hook being removed. */
 FLUFFY_API int fluffy_hook_remove(fluffy_system* f, fluffy_hook hook);
 

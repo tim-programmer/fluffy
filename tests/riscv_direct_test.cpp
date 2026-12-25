@@ -865,6 +865,143 @@ TEST(RiscvLoops, MatchTheBusAtRandomStops) {
 }
 
 // The wait that firmware makes for a time to pass.
+// Functions with frames of all sizes that call the next one, and a loop that calls the first. The
+// bounds change at each time that sp leaves them.
+class StackProgram {
+ public:
+  explicit StackProgram(unsigned seed) : random_(seed) {
+    std::vector<Addr> functions;
+    for (unsigned depth = 0; depth < 6; ++depth) {
+      const std::uint32_t frame = 16 * (1 + pick(6));
+      functions.push_back(at_);
+      const bool halves = pick(2) == 0;
+      if (halves) {  // C.ADDI16SP, which has its immediate in pieces.
+        half(static_cast<std::uint16_t>(0x6101 | 1U << 12 | (-frame >> 7 & 3) << 3 |
+                                        (-frame >> 6 & 1) << 5 | (-frame >> 5 & 1) << 2 |
+                                        (-frame >> 4 & 1) << 6));
+      } else {
+        addi(2, 2, -frame);
+      }
+      if (pick(3) == 0) {  // Down further, by a sum with a constant, and back.
+        addi(7, 0, -32U);
+        word(7U << 20 | 2U << 15 | 2U << 7 | 0x33);
+        addi(2, 2, 32);
+      }
+      store(1, 2, 12);
+      if (depth != 0 && pick(5) != 0) call(functions[pick(depth)]);
+      if (pick(4) == 0) {  // By what a block cannot know.
+        addi(8, 2, 0);
+        addi(2, 8, 0);
+      }
+      load(1, 2, 12);
+      addi(2, 2, frame);
+      word(0x0000'8067);  // RET
+    }
+    start = at_;
+    addi(9, 9, 1);
+    for (unsigned i = 0; i < 4; ++i) call(functions[2 + pick(4)]);
+    jump(0, start);
+  }
+  std::vector<std::uint8_t> image;
+  Addr start = 0;
+
+ private:
+  std::uint32_t pick(std::uint32_t n) { return static_cast<std::uint32_t>(random_() % n); }
+  void half(std::uint32_t value) {
+    image.push_back(static_cast<std::uint8_t>(value));
+    image.push_back(static_cast<std::uint8_t>(value >> 8));
+    at_ += 2;
+  }
+  void word(std::uint32_t value) {
+    half(value & 0xFFFF);
+    half(value >> 16);
+  }
+  void addi(std::uint32_t rd, std::uint32_t from, std::uint32_t by) {
+    word((by & 0xFFF) << 20 | from << 15 | rd << 7 | 0x13);
+  }
+  void store(std::uint32_t what, std::uint32_t base, std::uint32_t at) {
+    word(what << 20 | base << 15 | 2U << 12 | (at & 31) << 7 | 0x23);
+  }
+  void load(std::uint32_t rd, std::uint32_t base, std::uint32_t at) {
+    word(at << 20 | base << 15 | 2U << 12 | rd << 7 | 0x03);
+  }
+  void jump(std::uint32_t rd, Addr to) {
+    const std::uint32_t by = to - at_;
+    word((by >> 20 & 1) << 31 | (by >> 1 & 0x3FF) << 21 | (by >> 11 & 1) << 20 |
+         (by >> 12 & 0xFF) << 12 | rd << 7 | 0x6F);
+  }
+  void call(Addr to) { jump(1, to); }
+
+  std::mt19937_64 random_;
+  Addr at_ = 0;
+};
+
+TEST(RiscvStack, LeavesItsBoundsWhereTheBusDoes) {
+  constexpr std::uint32_t kTop = kAlias + 0xF00;
+  std::size_t left = 0;
+  for (unsigned seed = 0; seed < 12; ++seed) {
+    const Shape setup{.extensions = kM | kA | kC,
+                      .profile = seed % 2 == 0 ? Profile::Generic : Profile::Esp32C6Hp};
+    const StackProgram program(seed);
+    Machine direct(setup, true);
+    Machine bus(setup, false);
+    struct Exit {
+      Cycle at;
+      Addr pc;
+      std::uint32_t sp;
+      bool operator==(const Exit&) const = default;
+    };
+    std::array<std::vector<Exit>, 2> exits;
+    std::array<std::mt19937_64, 2> randoms{std::mt19937_64{seed}, std::mt19937_64{seed}};
+    std::size_t n = 0;
+    for (Machine* m : {&direct, &bus}) {
+      ASSERT_TRUE(m->ram->debug_write(0, program.image));
+      Hart& hart = *m->harts[0];
+      hart.set_reg(2, kTop);
+      hart.set_pc(kCode + program.start);
+      auto& random = randoms[n];
+      auto& log = exits[n++];
+      const auto choose = [&hart, &random] {
+        const auto lowest = static_cast<std::uint32_t>(kTop - 8 * (random() % 60));
+        // Now and then sp is outside already, above or below.
+        const auto highest = static_cast<std::uint32_t>(lowest + 16 * (random() % 40));
+        hart.set_stack_bounds(lowest, highest);
+      };
+      hart.on_stack_left([&log, &hart, m, choose](Addr pc) {
+        log.push_back({m->system.now(), pc, hart.reg(2)});
+        // Leaves it be for a while at times, so that blocks are made and linked.
+        if (log.size() % 4 != 0) choose();
+      });
+      hart.set_stack_bounds(kTop - 64, kTop);
+    }
+    for (unsigned stop = 0; stop < 100; ++stop) {
+      const Cycle until = direct.system.now() + 1 + randoms[0]() % 900;
+      randoms[1]();
+      ASSERT_EQ(direct.system.run(until), bus.system.run(until));
+      ASSERT_EQ(exits[0], exits[1]) << "seed " << seed << " stop " << stop;
+      const Hart& a = *direct.harts[0];
+      const Hart& b = *bus.harts[0];
+      ASSERT_EQ(a.pc(), b.pc()) << "seed " << seed << " stop " << stop;
+      ASSERT_EQ(a.instructions(), b.instructions()) << "seed " << seed << " stop " << stop;
+      ASSERT_EQ(a.reg(2), b.reg(2)) << "seed " << seed << " stop " << stop;
+      ASSERT_FALSE(a.last_trap()) << seed << " pc " << std::hex << a.last_trap()->pc;
+      // Bounds that hold the whole stack for a while, or a frame too few.
+      if (stop % 8 == 0) {
+        const auto lowest = static_cast<std::uint32_t>(
+            stop % 16 == 0 ? kTop - 0x400 : kTop - 16 * (stop % 20));
+        direct.harts[0]->set_stack_bounds(lowest, kTop);
+        bus.harts[0]->set_stack_bounds(lowest, kTop);
+      }
+    }
+    left += exits[0].size();
+#ifdef FLUFFY_DBT
+    EXPECT_GT(direct.harts[0]->translated_instructions() * 4, direct.harts[0]->instructions())
+        << seed;
+#endif
+  }
+  EXPECT_GT(left, 100U);
+}
+
 TEST(RiscvLoops, WaitForTheCycleCounterWithoutTheBus) {
   for (const auto& [setup, counter] :
        {std::pair{Shape{}, 0xB00U}, std::pair{Shape{}, 0xC00U},

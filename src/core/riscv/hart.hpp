@@ -154,6 +154,16 @@ class Hart final : public Master {
   // Calls `hook` as each trap is taken, before any state changes. Null removes it.
   using TrapHook = std::function<void(const Trap& trap, Cycle at)>;
   void on_trap(TrapHook hook) { trap_hook_ = std::move(hook); }
+  // For a device that watches the stack, as the ESP32-C6's does. After the first instruction with
+  // sp (x2) below `lowest` or above `highest`, calls the hook of on_stack_left() with that
+  // instruction's address, and then no more until this is called again, which the hook may do.
+  // 0 and ~0U, as at first, allow everything. A reset leaves them.
+  void set_stack_bounds(std::uint32_t lowest, std::uint32_t highest) {
+    stack_lowest_ = lowest;
+    stack_span_ = highest - lowest;
+  }
+  using StackHook = std::function<void(Addr)>;
+  void on_stack_left(StackHook hook) { stack_hook_ = std::move(hook); }
 
   // Why the hart ended the run, or None if it did not.
   [[nodiscard]] HaltReason halt_reason() const { return halt_reason_; }
@@ -207,6 +217,10 @@ class Hart final : public Master {
   // Whether something that only the bus path does is on for each instruction.
   [[nodiscard]] bool watched_by_csrs() const {
     return privilege_ == Privilege::User || triggers_armed_ || counts_events();
+  }
+  static constexpr unsigned kSp = 2;
+  [[nodiscard]] bool outside_stack(std::uint32_t sp) const {
+    return sp - stack_lowest_ > stack_span_;
   }
   // Whether the PMP checks accesses made now. User mode needs a matching entry for each.
   [[nodiscard]] bool pmp_applies() const {
@@ -403,6 +417,9 @@ class Hart final : public Master {
   std::uint64_t next_code_hook_ = 1;
   TrapHook trap_hook_;
   InstructionTrace trace_;
+  StackHook stack_hook_;
+  std::uint32_t stack_lowest_ = 0;
+  std::uint32_t stack_span_ = ~0U;  // From there to the highest.
   bool in_trap_hook_ = false;
   bool discard_fetch_ = false;     // The PC changed while this fetch was on the bus.
   bool hooks_ran_ = false;         // For the instruction at pc_.

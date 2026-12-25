@@ -26,7 +26,7 @@
 
 namespace {
 
-enum class HookKind : std::uint8_t { Code, Access, Problem, Exception, ResetRequest, Fault, Trap };
+enum class HookKind : std::uint8_t { Code, Access, Problem, Exception, ResetRequest, Fault, Trap, Stack };
 
 struct Hook {
   fluffy_hook id;
@@ -43,6 +43,7 @@ struct Hook {
   fluffy_reset_request_fn reset_request = nullptr;
   fluffy_fault_fn fault_fn = nullptr;
   fluffy_trap_fn trap_fn = nullptr;
+  fluffy_stack_fn stack_fn = nullptr;
   void* user = nullptr;
   bool removed = false;
 };
@@ -251,6 +252,23 @@ struct fluffy_system {
     for (std::size_t i = 0; i < count; ++i) {
       const Hook& hook = hooks[i];
       if (hook.kind == HookKind::Trap && !hook.removed) hook.trap_fn(this, &out, hook.user);
+    }
+  }
+
+  void left_stack(unsigned core, fluffy::Addr pc) {
+    struct Guard {
+      fluffy_system& self;
+      ~Guard() {
+        --self.dispatching;
+        self.forget_removed();
+      }
+    };
+    ++dispatching;
+    const Guard guard{*this};
+    const std::size_t count = hooks.size();
+    for (std::size_t i = 0; i < count; ++i) {
+      const Hook& hook = hooks[i];
+      if (hook.kind == HookKind::Stack && !hook.removed) hook.stack_fn(this, core, pc, hook.user);
     }
   }
 
@@ -634,6 +652,8 @@ int fluffy_open(const fluffy_options* options, fluffy_system** out) {
           [self, core](const fluffy::riscv::Trap& trap, fluffy::Cycle at) {
             self->trapped(core, trap, at);
           });
+      f->board->hart(core)->on_stack_left(
+          [self, core](fluffy::Addr pc) { self->left_stack(core, pc); });
     }
     return FLUFFY_OK;
   });
@@ -1100,6 +1120,33 @@ int fluffy_hook_trap(fluffy_system* f, fluffy_trap_fn hook, void* user, fluffy_h
     }
     f->hooks.push_back({.id = f->next_hook, .kind = HookKind::Trap, .trap_fn = hook, .user = user});
     *out = f->next_hook++;
+    return FLUFFY_OK;
+  });
+}
+
+int fluffy_hook_stack(fluffy_system* f, fluffy_stack_fn hook, void* user, fluffy_hook* out) {
+  return guarded(f, [&]() -> int {
+    if (hook == nullptr || out == nullptr) return f->fail(FLUFFY_ERROR_ARGUMENT, "bad hook");
+    if (f->board->hart() == nullptr) {
+      return f->fail(FLUFFY_ERROR_UNSUPPORTED, "this is for RV32 harts, not Arm cores");
+    }
+    f->hooks.push_back(
+        {.id = f->next_hook, .kind = HookKind::Stack, .stack_fn = hook, .user = user});
+    *out = f->next_hook++;
+    return FLUFFY_OK;
+  });
+}
+
+int fluffy_stack_bounds(fluffy_system* f, uint32_t core, uint32_t lowest, uint32_t highest) {
+  return guarded(f, [&]() -> int {
+    if (f->board->hart() == nullptr) {
+      return f->fail(FLUFFY_ERROR_UNSUPPORTED, "this is for RV32 harts, not Arm cores");
+    }
+    fluffy::riscv::Hart* const hart = f->board->hart(core);
+    if (hart == nullptr || lowest > highest) {
+      return f->fail(FLUFFY_ERROR_ARGUMENT, "no such core, or no address between the bounds");
+    }
+    hart->set_stack_bounds(lowest, highest);
     return FLUFFY_OK;
   });
 }

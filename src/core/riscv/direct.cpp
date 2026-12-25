@@ -135,7 +135,7 @@ bool Hart::wanted(Addr pc) const {
 
 bool Hart::run_direct(Cycle now, Cycle horizon, Action& action) {
   if (direct_ == nullptr || watched_by_csrs() || stepping_ || trace_ || reservation_ ||
-      !watchpoints_.empty() || interrupted()) {
+      !watchpoints_.empty() || interrupted() || outside_stack(x_[kSp])) {
     return false;
   }
   const bool checked = !breakpoints_.empty() || !code_hooks_.empty();
@@ -159,6 +159,10 @@ bool Hart::run_native(const Translated& block, Cycle horizon, Cycle& t, Addr& pc
     start += pipeline_.stall(timing_, block.ops.front(), pc, t).cycles();
   }
   if (start + block.cycles >= horizon) return false;
+  // The bus finds which instruction takes sp outside its bounds.
+  if (block.moves_sp && (outside_stack(x_[kSp] + static_cast<std::uint32_t>(block.sp_lowest)) ||
+                         outside_stack(x_[kSp] + static_cast<std::uint32_t>(block.sp_highest))))
+    return false;
   Arbiter& code = page_->window.arbiters[0];
   if (code.free_at > t) return false;
 
@@ -205,6 +209,8 @@ bool Hart::run_native(const Translated& block, Cycle horizon, Cycle& t, Addr& pc
   results.code_version = page_->current;
   results.code_base = page_->window.base;
   results.dispatch = dispatch_.get();
+  results.stack_limit = stack_lowest_;
+  results.stack_span = stack_span_;
   if constexpr (Pipelined) {
     results.remembered = pipeline_.remembered();
     results.replaced = pipeline_.replaced();
@@ -338,6 +344,8 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
       if (op.kind == OpKind::Slow) break;
       op.extra = Pipelined ? extra_cycles(timing_, op) : 0;
     }
+    // One that may take sp outside its bounds is run over the bus.
+    if (stack_span_ != ~0U && writes(op, kSp)) [[unlikely]] break;
     // When the fetch and any wait end, and the instruction acts.
     const Cycle ready =
         Pipelined ? t + op.fetches * (page->cost - 1) +

@@ -436,6 +436,45 @@ static void check_wait(void) {
   CHECK(timed.timer_called == 500 && timed.trapped > 1000 && timed.trapped < 1050);
 }
 
+static uint32_t left_at[4];
+static unsigned left_count;
+
+static void on_stack(fluffy_system* f, uint32_t core, uint32_t pc, void* user) {
+  CHECK(core == 0 && user == &left_count);
+  if (left_count < 4) left_at[left_count] = pc;
+  if (++left_count == 1) OK(fluffy_stack_bounds(f, 0, kRam + 0x700, kRam + 0x7F0));
+}
+
+/* The bounds of sp: below them, then above others that the hook sets, and then none. */
+static void check_stack(void) {
+  static const uint32_t code[] = {
+      0xFE010113, /* addi sp,sp,-32 */
+      0xFE010113, /* addi sp,sp,-32 */
+      0x02010113, /* addi sp,sp,32 */
+      0x02010113, /* addi sp,sp,32 */
+      0x02010113, /* addi sp,sp,32 */
+      0x0000006F, /* j . */
+  };
+  fluffy_riscv_options riscv = {.size = sizeof riscv, .reset_pc = kRam};
+  const fluffy_options options = options_for(&riscv);
+  fluffy_system* f = NULL;
+  OK(fluffy_open(&options, &f));
+  if (f == NULL) return;
+  OK(fluffy_mem_map(f, kRam, 0x1000, FLUFFY_PERM_ALL));
+  OK(fluffy_mem_write(f, kRam, code, sizeof code));
+  OK(fluffy_reg_write(f, 0, X(2), kRam + 0x7E0));
+  fluffy_hook hook = 0;
+  CHECK(fluffy_hook_stack(f, NULL, NULL, &hook) == FLUFFY_ERROR_ARGUMENT);
+  OK(fluffy_hook_stack(f, on_stack, &left_count, &hook));
+  CHECK(fluffy_stack_bounds(f, 1, 0, 1) == FLUFFY_ERROR_ARGUMENT);
+  CHECK(fluffy_stack_bounds(f, 0, 2, 1) == FLUFFY_ERROR_ARGUMENT);
+  OK(fluffy_stack_bounds(f, 0, kRam + 0x7C0, kRam + 0x7E0));
+  run(f, 100, 0, kRam + 0x14);
+  CHECK(left_count == 2 && left_at[0] == kRam + 4 && left_at[1] == kRam + 0x10);
+  OK(fluffy_hook_remove(f, hook));
+  fluffy_close(f);
+}
+
 /* RV32 functions refuse Arm cores. */
 static void check_arm(void) {
   fluffy_options options;
@@ -447,6 +486,8 @@ static void check_arm(void) {
   fluffy_hook hook = 0;
   uint32_t value = 0;
   CHECK(fluffy_hook_trap(f, on_trap, NULL, &hook) == FLUFFY_ERROR_UNSUPPORTED);
+  CHECK(fluffy_hook_stack(f, on_stack, NULL, &hook) == FLUFFY_ERROR_UNSUPPORTED);
+  CHECK(fluffy_stack_bounds(f, 0, 0, 1) == FLUFFY_ERROR_UNSUPPORTED);
   CHECK(fluffy_set_reset_pc(f, 0, 0) == FLUFFY_ERROR_UNSUPPORTED);
   CHECK(fluffy_reg_read(f, 0, X(1), &value) == FLUFFY_ERROR_ARGUMENT);
   CHECK(fluffy_reg_read(f, 0, CSR(kMstatus), &value) == FLUFFY_ERROR_ARGUMENT);
@@ -515,6 +556,7 @@ int main(int argc, char** argv) {
   check_board(argv[1]);
   check_harts(argv[2]);
   check_wait();
+  check_stack();
   check_arm();
   if (failures != 0) fprintf(stderr, "%d checks failed\n", failures);
   return failures == 0 ? 0 : 1;

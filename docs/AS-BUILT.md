@@ -448,6 +448,13 @@ at an ELF's entry. `fluffy_irq_set` drives a `mip` line, or a source of the C6's
 only Arm cores have returns `FLUFFY_ERROR_UNSUPPORTED`. An instruction limit counts instructions
 that trap, so a trap handler that cannot be fetched does not run for ever.
 
+`fluffy_stack_bounds` and `fluffy_hook_stack` are for a device that watches the stack: the hook is
+called after the first instruction that leaves `sp` outside the bounds. A block has how far it
+moves `sp` down and up from where it begins, so it holds no instruction that sets `sp` to anything
+but `sp` and a constant. One that would leave the bounds is not run, linked or not, and with bounds
+set the interpreter leaves each instruction that writes `sp` to the bus, so the hook comes at the
+instruction and the cycle that it does without direct memory.
+
 ### Several harts
 
 The system's time is the first hart's cycles. A hart with a clock of its own is behind a

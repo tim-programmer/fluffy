@@ -78,6 +78,12 @@ struct Op {
 // needs an extension no hart has (no F or D, and none of Zcb and friends).
 [[nodiscard]] std::uint32_t expand(std::uint32_t compressed);
 
+// Whether it writes x`reg`, which is not 0. Branches and stores have no rd: its bits are of others.
+constexpr bool writes(const Op& op, unsigned reg) {
+  return op.rd == reg && !(op.kind >= OpKind::Beq && op.kind <= OpKind::Bgeu) &&
+         !(op.kind >= OpKind::Sb && op.kind <= OpKind::Sw);
+}
+
 // Decodes an instruction for a hart with these extensions. `bits` has the 16 or 32 bits
 // fetched. Whatever the result is not sure to run without a trap, or needs more than registers
 // and memory, is Slow. Loads, stores and jumps can still find their address misaligned.

@@ -246,6 +246,7 @@ struct Results {
   // FPSCR's N, Z, C and V, in its top bits, which VCMP replaces.
   std::uint32_t fp_status, fp_status_before;
   std::uint32_t stack_limit;  // For the Cortex-M33: a block that takes SP below it may not run.
+  std::uint32_t stack_span;   // For RV32: nor one that takes it above this much more.
 
   // Not an aggregate, which would clear the members above that need not be: with them GCC
   // clears the whole with REP STOS, some 30 cycles at each entry to a block.
@@ -368,9 +369,11 @@ struct Block {
   std::uint8_t m4_needs = 0, m4_from = 0;
   // The blocks for its other entries, by state, each as in Page::entries_.
   mutable std::array<std::uint8_t, 4> others{};
-  // Cortex-M33: it changes SP, and the lowest that it goes, from where it is at entry.
+  // Cortex-M33 and RV32: it changes SP, and the lowest that it goes, from where it is at entry.
   bool moves_sp = false;
   std::int32_t sp_lowest = 0;
+  std::int32_t sp_highest = 0;  // RV32 only.
+  bool for_rv32 = false;        // SP is then x2, and has bounds on both sides.
   std::uint32_t displacement = 0;
   // It ends in BX, BLX or POP {pc}, which leave the address in Results.
   bool indirect = false;

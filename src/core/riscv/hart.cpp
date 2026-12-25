@@ -874,6 +874,11 @@ void Hart::retire(Addr next) {
   phase_ = Phase::Boundary;
   instruction_ = 0;
   length_ = 0;
+  if (outside_stack(x_[kSp])) [[unlikely]] {
+    set_stack_bounds(0, ~0U);
+    called_host_ = true;
+    if (stack_hook_) stack_hook_(instruction_pc_);
+  }
 }
 
 bool Hart::execute(Cycle now) {

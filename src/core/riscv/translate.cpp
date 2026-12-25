@@ -17,6 +17,7 @@ using dbt::Kind;
 using dbt::kNone;
 
 constexpr unsigned kLimit = 16;  // Instructions in a block.
+constexpr unsigned kSp = 2;
 
 // What a register holds, as far as a block's addresses need to know: a sum of values that other
 // registers had when the block began. Nothing if it is more than that.
@@ -77,6 +78,7 @@ const Translated* NativePage::compile(unsigned index) {
   Translated block;
   block.index = static_cast<std::uint16_t>(index);
   block.address = code_.base + 2 * index;
+  block.for_rv32 = true;
   std::array<dbt::Operation, 2 * kLimit> ir{};
   unsigned size = 0;
   const auto emit = [&](Kind kind, unsigned dst, unsigned lhs, unsigned rhs, std::uint32_t imm) {
@@ -109,6 +111,7 @@ const Translated* NativePage::compile(unsigned index) {
     const auto a = op.rs1, b = op.rs2;
     const unsigned rd = op.rd;
     Value value;  // Of rd afterwards.
+    const unsigned before = size;
     const auto alu = [&](Kind kind) {
       if (rd != 0) emit(kind, rd, a, b, 0);
     };
@@ -142,6 +145,9 @@ const Translated* NativePage::compile(unsigned index) {
         (code_.extensions & kC) == 0) {
       break;
     }
+    // A block says how far it moves sp, for its bounds, so it moves it only by constants.
+    if (writes(op, kSp) && (is_flow(op.kind) || (op.kind >= OpKind::Lb && op.kind <= OpKind::Lhu)))
+      break;
     bool ok = true;
     switch (op.kind) {
       case OpKind::Lui:
@@ -305,6 +311,16 @@ const Translated* NativePage::compile(unsigned index) {
         break;
     }
     if (!ok) break;
+    if (writes(op, kSp)) {
+      if (!value || value->base != kSp || value->index != kNone) {
+        size = before;
+        break;
+      }
+      const auto by = static_cast<std::int32_t>(value->offset);
+      block.sp_lowest = std::min(block.sp_lowest, by);
+      block.sp_highest = std::max(block.sp_highest, by);
+      block.moves_sp = true;
+    }
     if (is_flow(op.kind)) {
       block.ends_in_flow = true;
       block.displacement = op.imm - op.length;  // From the instruction after it.

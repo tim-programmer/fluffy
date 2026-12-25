@@ -1306,6 +1306,28 @@ void add(Block& from, unsigned exit, const Writer& w, CodeMemory& memory) {
   // The CPU must not run the page's blocks if this fails, and cannot.
   if (!memory.seal()) std::abort();
 }
+
+// That the block does not take SP outside its limits.
+void check_stack(Writer& w, const Block& block, Fails& fail) {
+  if (!block.moves_sp) return;
+  if (!block.for_rv32) {
+    w.put({0x8b, 0x47, 13 * 4, 0x05});  // mov eax,[rdi+52]; add eax,imm32
+    w.immediate(static_cast<std::uint32_t>(block.sp_lowest));
+    w.put({0x3b, 0x86});  // cmp eax,[rsi+disp32]
+    w.immediate(offsetof(Results, stack_limit));
+    fail(0x82);  // jb
+    return;
+  }
+  for (const std::int32_t by : {block.sp_lowest, block.sp_highest}) {
+    w.put({0x8b, 0x47, 2 * 4, 0x05});  // mov eax,[rdi+8]; add eax,imm32
+    w.immediate(static_cast<std::uint32_t>(by));
+    w.put({0x2b, 0x86});  // sub eax,[rsi+disp32]
+    w.immediate(offsetof(Results, stack_limit));
+    w.put({0x3b, 0x86});  // cmp eax,[rsi+disp32]
+    w.immediate(offsetof(Results, stack_span));
+    fail(0x87);  // ja
+  }
+}
 }  // namespace
 
 // The code added to `from` checks that `to` may run, as Cpu::run_native
@@ -1330,13 +1352,7 @@ void link(Block& from, unsigned exit, bool taken, const Block& to, int delta, Co
     w.put({0x80, 0x7e, 0x48, 0x00});  // cmp byte [rsi+72],0
     fail(0x84);                       // je
   }
-  if (to.moves_sp) {
-    w.put({0x8b, 0x47, 13 * 4, 0x05});  // mov eax,[rdi+52]; add eax,imm32
-    w.immediate(static_cast<std::uint32_t>(to.sp_lowest));
-    w.put({0x3b, 0x86});  // cmp eax,[rsi+disp32]
-    w.immediate(offsetof(Results, stack_limit));
-    fail(0x82);  // jb
-  }
+  check_stack(w, to, fail);
   check_memory(w, to, fail);
   std::size_t undo = 0;
   if (to.fp) {
@@ -1424,6 +1440,7 @@ void enter(Block& block, const Origin& origin, CodeMemory& memory) {
     w.put({0x80, 0x7e, 0x48, 0x00});  // cmp byte [rsi+72],0
     fail(0x84);                       // je
   }
+  if (block.for_rv32) check_stack(w, block, fail);
   check_memory(w, block, fail);
   if (block.fp) {
     w.put({0x48, 0x8b, 0x46, 0x68, 0x48, 0x89, 0x86});  // mov rax,[rsi+104]; mov [rsi+disp32],rax

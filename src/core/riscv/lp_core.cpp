@@ -187,7 +187,8 @@ void Hart::complete_lp(const BusResult& result) {
 bool Hart::lp_seen() const {
   const LpCore& core = *lp_;
   if (called_host_ || stop_next_ || stepping_ || reservation_ || trace_ || trap_hook_ ||
-      !breakpoints_.empty() || !code_hooks_.empty() || !watchpoints_.empty()) {
+      stack_span_ != ~0U || !breakpoints_.empty() || !code_hooks_.empty() ||
+      !watchpoints_.empty()) {
     return true;
   }
   return core.busy && core.stage == 0 && hooks_.ebreak &&
