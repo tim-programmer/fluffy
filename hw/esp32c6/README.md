@@ -1,6 +1,7 @@
 # ESP32-C6 HP CPU probes
 
-Eleven RAM images for the ESP32-C6's high-performance RISC-V CPU: a CPU probe, described
+Eleven RAM images for the ESP32-C6's high-performance RISC-V CPU, and two for it and the
+[low-power core](#lp-core) together: a CPU probe, described
 first, and probes of [atomic instructions](#atomics), [user mode, the PMP and triggers](#privilege),
 the [interrupt controller](#interrupts), the [CLINT](#clint), the [system timer](#system-timer),
 [UART0](#uart0), its [line](#uart0s-line), the [clocks](#clocks) and the CPU's
@@ -138,6 +139,58 @@ access's address, or the instruction for execution, and `tdata1` bit 20 is set.
 cycles, 5 loads, 6 stores, 7 jumps, 8 branches, 9 branches taken, 10 compressed instructions, 12
 mispredicted branches. The rest counted nothing here. A misaligned access counts once for each word.
 Jumps and compressed instructions miss the first instruction after the counter is turned on.
+
+## LP core
+
+`lp.c` and `lpwake.c` are pairs of programs, one for each CPU. The HP CPU's holds the LP core's
+(`lp_start.S` with `lp_core.c` or `lpwake_core.c`), copies it to LP SRAM and starts it once for each
+stage, with a time limit, so a stage that hangs is recorded and the rest still run. Build and capture them with
+`lp` and `lpwake`, to [esp32c6-lp.txt](../captures/esp32c6-lp.txt) and
+[esp32c6-lpwake.txt](../captures/esp32c6-lpwake.txt). Nothing on Fluffy runs them yet. Only the
+following differ from capture to capture: the LP timer's time and rate (`0x2700_0008`,
+`0x2701_0000`), the LP core's rate on the RC oscillator (`0x0301`), its counters while it scans the
+CSRs (`0x2200_0Bxx`, between builds), and what an earlier run left in the PMU (`0x0100` to `0x0105`). Both put back
+the registers they change. On revision v0.1:
+
+**The core** is lowRISC's Ibex, by its `marchid`, 22, with atomics added.
+
+- `misa` is `0x40001105`: RV32 I, M, A and C. `mhartid` is 1. `mvendorid` and `mimpid` are 0.
+- It has `mcycle`, `minstret` and ten more counters, whose events are fixed, and `mcountinhibit`. It
+  has none of Espressif's CSRs. The PMP's registers read zero and ignore writes.
+- `mstatus` is `0x80` at reset. `mie` keeps `0x7FFF0888`. `mtvec` is always vectored, on 256 bytes.
+- `mtval` is 0 for `ECALL` and `EBREAK`, and the instruction for an illegal one.
+- Misaligned loads and stores work. A misaligned atomic traps with `mcause` 6, and `mtval` is then
+  the address of the *last* access before it.
+- An AMO whose `rd` is also `rs1` stores to the address that the old value holds, not to the
+  one it read. One whose `rd` is also `rs2` takes the old value as its operand.
+- It reaches HP SRAM, where it can also run code, and the HP CPU's devices. No address tried gave
+  an access fault.
+  A jump to `0x70000000`, where there is nothing, hung it.
+
+**Starting.** It starts at `0x50000080` with its registers 0. As the
+chip is at reset it does not run: `LP_TEE_M0_MODE` is 3, and the APMs' filters are on. It runs once
+the mode is 0 or the filters are off. LP SRAM's fast mode for the HP CPU does not matter. It ran at 20.0 MHz on the crystal, as at reset, and about 15.9 MHz on the RC
+oscillator. The HP CPU, at its reset clock, sees the first store 660 cycles after its request.
+
+**Sleep and wake.** A wake request stays pending until it is cleared in `PMU_LP_INT_CLR`, so
+the core starts again at once if it sleeps before that. With `SLP_RESET_EN` it wakes through its
+reset address. With neither that nor `SLP_STALL_EN` it goes on where it stopped, and without the
+stall it runs a little longer after asking for sleep. Stall without reset came back running
+garbage, and is not understood.
+
+**Interrupts.** All of the LP core's arrive as 30, and `LPPERI_INTERRUPT_SOURCE` says from which device:
+`0x20` the PMU, for the HP CPU's request, `0x08` the LP timer and `0x04` the LP UART. The LP core's request
+to the HP CPU is bit 29 of `PMU_INT_RAW`, source 13 of the interrupt matrix. A trap on the LP core
+sets bit 27. `WFI` goes on when an interrupt that `mie` has is pending, whatever MIE is, and
+`mcycle` stops in it. An interrupt that `mie` does not have never ends it: the probe's third `WFI`
+test hangs, as expected.
+
+**Atomics between the CPUs.** 20,000 `AMOADD.W`s by each CPU on one word give 40,000, in HP and in LP
+SRAM. `LR.W` locks the word for the other CPU: its AMOs wait until `SC.W`, or until the reservation
+has run out, and no update was lost. `SC.W` works if it starts within 68 bytes after `LR.W` on
+the HP CPU, as above, and within 66 on the LP core.
+
+Not measured yet: how long the LP core's instructions take, and most of the LP UART.
 
 ## Interrupts
 
