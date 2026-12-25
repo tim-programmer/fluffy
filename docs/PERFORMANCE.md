@@ -196,6 +196,10 @@ the code ends up: with `-falign-functions=64` the new version takes 2.6% less
 time than the old one, and with `-falign-loops=32` as well 2.0% less. Medians of
 three alternating runs, five for the 7.6%.
 
+On 2026-12-25, with the last of M14's rules in (cb191ec), seven alternating runs on CPU 3 gave
+medians of 2.690 seconds, and 2.983 for M13. That is 9.8% less host time for the
+same work, which the model now takes to be 114,447,391 cycles.
+
 The separately instrumented mixed image reports the following accumulated
 phase timings. The board column is the median of five captures. The
 instrumentation alters both code layout and instruction count, so this
