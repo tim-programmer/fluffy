@@ -3,7 +3,7 @@
 What exists today, and where it differs from [DESIGN.md](DESIGN.md). Update this with
 every change that affects behaviour, structure, accuracy or known gaps.
 
-Last updated: 2026-12-24
+Last updated: 2026-12-26
 
 ## Status
 
@@ -26,6 +26,7 @@ Last updated: 2026-12-24
 | M14 Cortex-M7 pipeline accuracy and emulator performance | Done. A pipeline model measured on the STM32H723 takes the board's cycles for the mixed benchmark to within 0.001%. The benchmark takes 9.8% less host time than with M13. Every recorded probe is within 1 cycle of the board. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
 | M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing-1). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | Done, and [measured](PERFORMANCE.md#m16-exit). It is off unless built with `FLUFFY_DBT`. The x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
+| M17 The ESP32-C6's low-power core | Done. [boards/esp32c6.toml](../boards/esp32c6.toml) has both CPUs, and the same pairs of images run on both of the chip's and of Fluffy's. In the [exit test](#exit-test-of-m17) each CPU wakes the other, and a counter that both add to with atomic instructions loses nothing. See [the low-power core](#the-esp32-c6s-low-power-core) |
 
 ## Cortex-M4 dynamic translation
 
@@ -503,6 +504,24 @@ APM in the way whether it may: if not, it is awake but does nothing, as on the c
 smaller FIFOs, other field positions and a wake-up condition.
 
 Both CPUs' halves of `lp`, `lpwake`, `lpuart` and `lpline` run on it, and 2,700 of their values are the chip's.
+
+#### Exit test of M17
+
+`Esp32C6.LpWakeProbeMatchesTheChip` runs the `lpwake` pair, one ELF with a program for each CPU, and compares what
+it writes with the [chip's capture](../hw/captures/esp32c6-lpwake.txt). For what the milestone asks, all values must be the same:
+
+- **The HP CPU wakes the LP core** (tags `0x2402` and `0x2403`). The core has asked for sleep and is held in reset, its
+  counter still, until the HP CPU asks for it through the PMU. Then it starts again, and has started twice.
+- **The LP core wakes the HP CPU** (`0x2300`). The HP CPU waits in `WFI` with its interrupts masked, and goes on
+  when the LP core's interrupt arrives through the PMU and the interrupt matrix. This is a wake from `WFI`: deeper
+  sleep of the HP CPU is not modelled.
+- **A shared counter** (`0x2600` and `0x2601`). Each CPU adds 1 to a word 20,000 times with `AMOADD.W`, at the same time,
+  and it ends at 40,000, in HP SRAM and in LP SRAM. The same words also survive `LR.W` and `SC.W` on the LP core against
+  `AMOADD.W` on the HP CPU.
+
+Three more runs on the chip, on 2026-12-26, gave the same values for these. The test passes with the interpreter and with
+[translation](#rv32-translation), which is for the HP CPU only. The test itself says which of the probe's other values are
+left out or have a tolerance, and why.
 
 ### RV32 translation
 
