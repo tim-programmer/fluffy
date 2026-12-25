@@ -597,7 +597,8 @@ handler returns. The cycles are from a read of `DWT_CYCCNT` just before to one j
   a write that has started there. The first line read after a store takes a cycle more. So a store
   some 130 cycles before an exception, which is when it is written, can cost its entry 1 to 4 cycles.
 - A frame in DTCM needs a place in the store buffer like any store there. If four doublewords wait for
-  AXI SRAM it makes the oldest line go, and the first read then waits for that. With code in AXI SRAM,
+  AXI SRAM it makes the oldest line go, and the first read then waits for that. With SP at the very end
+  of DTCM, as many programs start, three are enough: see `STRD` below. With code in AXI SRAM,
   the line after the one that was running has been read by the time the frame is written.
 
 `M7Cycles.ExceptionEntryAndReturn`, `M7Cycles.InterruptsLetInstructionsFinish`,
@@ -688,9 +689,13 @@ issued:
   doubleword a cycle, and make a line go when they take the fourth place, not
   when they need a fifth. A store can join
   any line that still waits. One to a line that was made to go follows it at once
-  until 2 cycles after that line is written, which is when a load could read it. A store that
-  waits a cycle, as it cannot issue with a read of the cycle counter, has asked for its
-  place before that. The memory is busy
+  until 2 cycles after that line is written, which is when a load could read it. A store to
+  DTCM asks for its place as soon as it could issue and its address is there, even if it then
+  waits for its data or cannot issue as the second of two, but only one asks in a cycle.
+  What memory a store goes to is first taken from its base register. If that is outside DTCM, as
+  when it points to its end, an `STRD`, `STM` or `PUSH` to DTCM asks like one to AXI SRAM, so it makes
+  a line go when three doublewords wait. A line that the timer sends sooner goes
+  then. The memory is busy
   for a cycle for each doubleword, or two if only part of it was stored.
 - `VLDR` and `VSTR` go through the same pipeline as `LDR` and `STR`, and `VLDM`, `VSTM`,
   `VPUSH` and `VPOP` as the multiples of core registers. What an instruction calculates
@@ -726,18 +731,15 @@ Probes that match the board in all five sweeps, of 48:
 | Probes | Results and stack in AXI SRAM | In DTCM |
 |---|---:|---:|
 | Batch | 46 | 48 |
-| Split entry and return | 44 | 46 |
-| Exception frames | 41 | 48 |
+| Split entry and return | 46 | 46 |
+| Exception frames | 43 | 48 |
 | Code in ITCM | 44 | 48 |
 | Context, integer | 48, 48 | |
 | Pipeline, flow | | 46, 46 |
 
-Most that differ do so by 1 cycle. The largest difference is 4 cycles in
-`entry_off6`, where data and code share AXI SRAM.
-M14 allows 1 cycle. Two are further off: `entry_off6` by 4, and the second
-pass of `loop2` by 5. A copy of the probe that has
-`entry_off6`, run from the lab, is exact, so what differs in the probe itself is
-not known. The CTest replays hold those of M13 to their known values and fail on any other
+M14 allows 1 cycle, and all that differ but one do so by that. The second
+pass of `loop2` is off by 5. `entry_off6` was off by 4 while copies of it were exact in the
+lab: only the probe's own stack is at the very end of DTCM (`e1.py`). The CTest replays hold those of M13 to their known values and fail on any other
 difference. Also not
 modelled: a return with `LDR PC`, wrong by up to 7 cycles,
 and the time of loads from memories other than TCM and AXI SRAM.
@@ -807,6 +809,13 @@ the board is up to 3 cycles slower in the first passes of a loop of 32-bit
 instructions, and a branch after an `IT` block with a 16-bit `MUL` can take a cycle
 more. Fetching at most a cycle ahead over a taken branch explains about half of the
 former, but made random loops worse, so it is not in the model.
+
+240 random sequences of stores to AXI SRAM and to DTCM, half of those with a base at its end, and an
+`SVC`, half with the stack there, were measured after the rules for that were chosen (`holde.py`). Of
+their 480 entries and returns 390 are exact with code in ITCM and 327 with it in AXI SRAM, off by 137
+and 272 cycles in all. Before it was 384 and 320, off by 174 and 313. Not modelled yet (`e2.py`): two
+single stores with a base at the end of DTCM make a line go too, and a store just after a load from AXI
+SRAM asks for its place while that load still waits.
 
 300 random mixes of code in AXI SRAM, 200 of them with divides, measured after the
 rule for when there is room for the next line, are off by 88 cycles and 223 are

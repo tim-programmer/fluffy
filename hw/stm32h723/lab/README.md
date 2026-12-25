@@ -65,9 +65,11 @@ the stack or the data in AXI SRAM. `fastrun.py` runs both, many images at once i
 `h1.py`, `h2.py` and `h2x.py` (handlers and their returns), `h3.py` to `h7.py` (exceptions while a
 write comes due, or that make a line go), `c1.py` to `c3.py` (loads that meet lines of code, with
 `LABAXI=1`), `c4.py` (which stores follow a line that was made to go), `c5.py` and `c6.py`
-(the samples of `batch.S` as they stand there), `c7.py` (what such a line costs the code after it), and `hold.py` and `holdx.py`
-(random sequences, without and with an exception, to judge a rule by; change the seed once it has been
-used to find one):
+(the samples of `batch.S` as they stand there), `c7.py` (what such a line costs the code after it), `e1.py` (the SVCs
+of `split.inc` with the stack at the end of DTCM, with `LABAXI=1`), `e2.py` (stores to DTCM whose base
+register is there), and `hold.py`, `holdx.py` and `holde.py`
+(random sequences, without and with an exception, and with bases at the end of DTCM, to judge a rule by;
+change the seed once it has been used to find one):
 
 ```sh
 python3 hw/stm32h723/lab/m1.py dry     # Fluffy only: do this first, as a bad sequence can hang the board
@@ -76,7 +78,9 @@ python3 hw/stm32h723/lab/m1.py         # compare Fluffy with what was saved
 ```
 
 `ex.case()` leaves the cycle counter in r12 after each pass, and r1 has the start time. A sequence that
-needs an address of its own can keep it in r7 or r11.
+needs an address of its own can keep it in r7 or r11. The lab's own stack ends where DTCM does, and its
+results are collected at 0x20010000: a sequence that stores there has to put back what it finds. With
+`LABAXI=1` the vectors go to 0x24014000, so an image must end before that.
 
 Do not stop a script while the board runs. A transfer that was cut off leaves the board in the middle of a
 download, and `dfu` reports "DFU device is not idle" until it gets a `DFU_ABORT` request or a reset.
@@ -96,7 +100,8 @@ download, and `dfu` reports "DFU device is not idle" until it gets a `DFU_ABORT`
 - A line that a store makes go is written a cycle later for each doubleword it has, and at least 4
   cycles after the last store to it (`c6.py`, `c7.py`).
 - A store to a line that was made to go follows it until just after it is written (`c4.py`). An
-  exception frame in DTCM makes a line go when four doublewords wait (`h6.py`, `h7.py`).
+  exception frame in DTCM makes a line go when four doublewords wait (`h6.py`, `h7.py`), or three if SP
+  was at the end of DTCM (`e1.py`), as does a store of two words with its base there (`e2.py`).
 
 `score.py board` measures the AXI tables, and `score.py fluffy` compares
 Fluffy with them. Set `FLUFFY` to use another build than `build/gcc`.

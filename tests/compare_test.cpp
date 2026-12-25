@@ -426,6 +426,7 @@ TEST(M7Pipeline, RemembersExactly) {
         x.floating = dual && below(4) == 0;
         x.write = dual ? below(2) == 0 : line.info.kind == m7::Class::Store;
         x.multiple = dual;
+        x.elsewhere = x.write && !x.is_private() && below(4) == 0;
         if (dual) x.addr &= ~3U;
         if (dual && !x.write) x.loaded = static_cast<std::uint16_t>(below(0x2000));
         if (below(4) == 0) x.writeback = static_cast<std::uint8_t>(below(8));
@@ -473,9 +474,11 @@ TEST(M7Pipeline, RemembersExactly) {
       }
       if (below(50) == 0) {  // An exception's read of a vector or a line of code.
         const Cycle now = remembers.cycle() + below(30);
-        const bool last = below(2) == 0, code = below(2) == 0, near_frame = below(2) == 0;
-        remembers.entered(now, near_frame);
-        works_out.entered(now, near_frame);
+        const bool last = below(2) == 0, code = below(2) == 0;
+        const m7::Frame frame{
+            .nearby = below(2) == 0, .at_end = below(2) == 0, .floating = below(2) == 0};
+        remembers.entered(now, frame);
+        works_out.entered(now, frame);
         const Cycle wait = remembers.fetches(now, last, code);
         ASSERT_EQ(wait, works_out.fetches(now, last, code));
         remembers.restart(now + 10 + wait, body[0].pc);
@@ -844,6 +847,34 @@ TEST_F(M7Cycles, StoresFollowTheirLine) {
   for (const unsigned nops : {30U, 32U, 40U}) EXPECT_EQ(cycles({0, 8, 16, 24}, nops), 22U);
 }
 
+// The core first takes from the base register what memory a store goes to. One of two words whose
+// base is at the end of DTCM asks for room among those to AXI SRAM, and makes their line go when
+// three doublewords wait. All as measured on an STM32H723.
+TEST_F(M7Cycles, StoresFromTheEndOfDtcm) {
+  const Code inside{0xF64F, 0x72C0, 0xF2C2, 0x0201};  // MOVW R2, #0xFFC0; MOVT R2, #0x2001
+  const Code end{0xF240, 0x0200, 0xF2C2, 0x0202};     // MOVW R2, #0; MOVT R2, #0x2002
+  const Code word{0xF842, 0x3C40};                    // STR.W R3, [R2, #-64]
+  const Code words{0xE942, 0x3310};                   // STRD R3, R3, [R2, #-64]
+  const auto cycles = [&](const Code& base, unsigned waiting, const Code& store) {
+    Code body = repeat(kNop, 20, base);
+    for (unsigned n = 0; n < waiting; ++n)  // STR.W R3, [R6, #n * 8]
+      body = join(body, {0xF8C6, static_cast<std::uint16_t>(0x3000 | (n * 8))});
+    body = join(repeat(kNop, 8, body), store);
+    return measure(kItcm, join(body, {0xF8D6, 0x3000}));  // LDR.W R3, [R6]
+  };
+  for (const Code& base : {inside, end}) {
+    const unsigned more = base == end ? 1 : 0;
+    EXPECT_EQ(cycles(base, 2, {}), 17U);
+    EXPECT_EQ(cycles(base, 3, {}), 18U);
+    EXPECT_EQ(cycles(base, 2, word), 18 + more);
+    EXPECT_EQ(cycles(base, 3, word), 19 + more);
+    EXPECT_EQ(cycles(base, 4, word), 40U);
+    EXPECT_EQ(cycles(base, 2, words), 19 + more);
+    EXPECT_EQ(cycles(base, 3, words), more == 0 ? 20U : 38U);
+    EXPECT_EQ(cycles(base, 4, words), 40U);
+  }
+}
+
 // M14 is in progress. Require every verified probe to remain exact across
 // all five passes. The host runner reports all differences with --compare.
 TEST(Firmware, Stm32h723Pipeline) {
@@ -887,14 +918,12 @@ TEST(Firmware, Stm32h723Batch) {
 }
 
 TEST(Firmware, Stm32h723Split) {
-  const std::map<std::string, unsigned> pending{
-      {"entry_off6", 27}, {"return_off6", 19}, {"pair6", 7}, {"mul7", 12}};
+  const std::map<std::string, unsigned> pending{{"pair6", 7}, {"mul7", 12}};
   replay_m7("split", pending);
 }
 
 TEST(Firmware, Stm32h723Frames) {
-  const std::map<std::string, unsigned> pending{{"basic_return_off0", 20}, {"basic_entry_off6", 31},
-                                                {"lazy_entry_off10", 30},  {"eager_entry_off2", 28},
+  const std::map<std::string, unsigned> pending{{"basic_return_off0", 20}, {"eager_entry_off2", 28},
                                                 {"eager_return_off2", 22}, {"eager_entry_off4", 28},
                                                 {"eager_return_off4", 22}};
   replay_m7("frames", pending);

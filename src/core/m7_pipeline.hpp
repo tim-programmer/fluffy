@@ -535,6 +535,13 @@ struct Access {
   bool elsewhere = false;  // Not in the memory the base register is in.
 };
 
+// The frame that an exception stores.
+struct Frame {
+  bool nearby = false;    // Not in AXI SRAM.
+  bool at_end = false;    // The stack pointer was not in the frame's memory, but at the end of it.
+  bool floating = false;  // There is room for floating-point registers.
+};
+
 // What gave a register its value, as far as reading it goes.
 enum class From : std::uint8_t { Plain, Word, Narrow, Conditional, Reverse };
 
@@ -877,6 +884,7 @@ class Model {
       first_early_ = false;
       ready_[first_.dest] = cycle_ + 2;
     }
+    const Cycle was = cycle_;
     Cycle latest = 0;
     Cycle t = std::max({cycle_, available, earliest, operands(i, latest)});
     if (i.in_it || i.conditional) t = std::max(t, late_flags_);
@@ -902,6 +910,8 @@ class Model {
         alone = true;
       }
     }
+    if (access.write && (wrote_ != 0 || waiting_ != 0) && !in_lines(access.addr))
+      asks_ = std::min(t, std::max({asks(i, was), available, earliest}));
     if (t != cycle_) slots_ = 0;
     if (i.memory) {
       // If it waits for the store buffer, so does what issued with it.
@@ -950,13 +960,13 @@ class Model {
     static_cast<void>(store_shared(frame, t));
     stores_first_ = false;
   }
-  // An exception comes after the last instruction, and writes its frame at `t`, which
-  // is not in AXI SRAM if it is a `near_frame`.
-  void entered(Cycle t, bool near_frame) {
+  // An exception comes after the last instruction, and writes its frame at `t`.
+  void entered(Cycle t, const Frame& frame) {
     // The line after the one that was running has been read by then.
     if (in_lines(held_ << 5) && held_ == word_ >> 2)
       static_cast<void>(reads_line(std::max(last_, walked_) + kLine));
-    if (near_frame) crowded(t);
+    if (frame.nearby) crowded(t);
+    if (frame.nearby && frame.at_end) crowded(t, 1, frame.floating);
   }
   // Exception entry reads a vector or the handler's first line from AXI SRAM at `at`, and a return
   // the line it goes to. Returns how much longer that takes: until a write that has started is
@@ -1437,6 +1447,18 @@ class Model {
            ((first_addr_ & 4) != 0 || access.addr != first_addr_ + 4);
   }
 
+  // When a store after the instruction that issued at `last` asks for a place in the store buffer:
+  // as soon as its address is there, even if its data is not or it cannot issue as the second.
+  // Only one asks in a cycle.
+  [[nodiscard]] Cycle asks(const Info& i, Cycle last) const {
+    const bool next = slots_ >= 2 || (slots_ == 1 && first_.kind == Class::Store);
+    Cycle t = last + (next ? 1 : 0);
+    for (unsigned n = 0; n < i.source.size() && i.source[n] != Info::kNone; ++n) {
+      if (i.need[n] == 0) t = std::max(t, ready_[i.source[n]]);
+    }
+    return t;
+  }
+
   [[nodiscard]] bool from_load(unsigned reg) const {
     return from_[reg] == From::Word || from_[reg] == From::Narrow;
   }
@@ -1484,7 +1506,7 @@ class Model {
       if (access.write) {
         if (!in_lines(access.addr)) {  // Otherwise store_shared() has done it.
           store(access, t);
-          crowded(t);
+          if (wrote_ != 0 || waiting_ != 0) needs_place(access, t);
         }
       }
       if (!access.write && access.addr < 0x10000) [[unlikely]]
@@ -1887,17 +1909,28 @@ class Model {
     for (const Cycle at : merged_) beats += at + kMerges >= t ? 1U : 0U;
     return beats < 4 ? 4 - beats : 0;
   }
-  // Even a store to other memory needs a place among those that wait for AXI SRAM.
-  void crowded(Cycle t) {
-    if (any_waits(t) && room_left(t) == 0) push_out(t, false);
+  // Even a store to other memory needs a place among those that wait for AXI SRAM, at `t`, and
+  // `more` that stay free.
+  void crowded(Cycle t, unsigned more = 0, bool wide = false) {
+    if (any_waits(t) && room_left(t) <= more) push_out(t, wide, true);
   }
-  // Makes the oldest line go now. One that a store of two words needs room for is slower.
-  void push_out(Cycle t, bool wide) {
+  // What memory it goes to is first taken from its base register. If that is in another one, a
+  // store of two words asks as one to AXI SRAM does until it starts again, a cycle before `t`.
+  void needs_place(const Access& access, Cycle t) {
+    crowded(asks_);
+    if (access.elsewhere && access.size > 4) crowded(t - 1, 1, true);
+  }
+  // Makes the oldest line go now, unless it goes sooner by itself. One that a store of two words
+  // needs room for is slower. A load that issues with a store to other memory that made it go
+  // (`early`) comes too late to read it.
+  void push_out(Cycle t, bool wide, bool early = false) {
     if (!any_waits(t)) tick_ = t;
     const auto due = [&](auto& w, unsigned beats) {
+      const Cycle ready = t + beats + (wide ? 1 : 0);
+      if (w.ready + beats - 1 <= ready) return;
       w.due = true;
-      w.ready = t + beats + (wide ? 1 : 0);
-      leave(w, t);
+      w.ready = ready;
+      leave(w, early ? t - 1 : t);
     };
     for (std::size_t n = 0; n < waiting_; ++n) {
       if (!waits_[n].due && waits_[n].ready > t) {
@@ -2377,6 +2410,7 @@ class Model {
   Leaving before_{};               // Without the last line that was made to go,
   Cycle left_at_ = 0;              // which was then.
   std::array<Cycle, 8> places_{};  // When what is going gives up its place: that line's first.
+  Cycle asks_ = 0;  // When the store that issues asked for a place. Not part of the state.
   bool whole_ = false;             // Whether a 32-bit instruction ended where this line begins.
   std::uint32_t behind_ = 0;       // How many of the next instructions have left the queue already,
   Cycle behind_at_ = 0;            // and when.
@@ -2500,9 +2534,9 @@ class Pipeline {
     note(frame);
     line_ = model_.newest();
   }
-  void entered(Cycle t, bool near_frame) {
+  void entered(Cycle t, const Frame& frame) {
     load();
-    model_.entered(relative(t), near_frame);
+    model_.entered(relative(t), frame);
     settle();
   }
   [[nodiscard]] Cycle fetches(Cycle at, bool last, bool code) {

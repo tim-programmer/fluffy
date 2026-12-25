@@ -1744,7 +1744,11 @@ void Cpu::m7_entered() {
     const Addr frame = regs_[kSp];
     if (m7_pipeline_ != nullptr) {
       const bool shared = m7::in_lines(frame);
-      m7_pipeline_->entered(m7_frame_at_ - kM7Stacked, !shared);
+      const bool floating = (regs_[kLr] & kReturnBasicFrame) == 0;
+      const Addr before = frame + (floating ? 104 : 32);
+      const bool at_end = m7::place_of(before) != m7::place_of(frame);
+      m7_pipeline_->entered(m7_frame_at_ - kM7Stacked,
+                            {.nearby = !shared, .at_end = at_end, .floating = floating});
       if (shared && m7_entry_ == M7Entry::Basic)
         m7_pipeline_->stacked({.addr = frame, .size = 32, .write = true, .multiple = true},
                               m7_frame_at_ - kM7Stacked);
