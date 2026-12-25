@@ -18,6 +18,7 @@ constexpr std::uint32_t kMie = 1U << 3;
 constexpr std::uint32_t kMpie = 1U << 7;
 constexpr unsigned kMppShift = 11;
 constexpr std::uint32_t kMpp = 3U << kMppShift;
+constexpr std::uint32_t kMprv = 1U << 17;
 constexpr std::uint32_t kTw = 1U << 21;
 
 // What the ESP32-C6 lets firmware write, measured by writing all ones: UIE, MIE, UPIE, MPIE,
@@ -81,6 +82,7 @@ Atomic atomic_operation(std::uint32_t funct5) {
 // How far past its LR.W an SC.W can start: the 16 instructions between them that the standard
 // allows for, and the LR.W itself. Measured on the ESP32-C6.
 constexpr std::uint32_t kReservationReach = 68;
+constexpr std::uint32_t kLpReservationReach = 66;
 
 bool is_csr_instruction(const Op& op, std::uint32_t insn) {
   return op.kind == OpKind::ReadCsr ||
@@ -95,11 +97,19 @@ unsigned counter_register(unsigned number) {
 }  // namespace
 
 std::string_view profile_name(Profile profile) {
-  return profile == Profile::Esp32C6Hp ? "esp32-c6-hp" : "generic";
+  switch (profile) {
+    case Profile::Esp32C6Hp:
+      return "esp32-c6-hp";
+    case Profile::Esp32C6Lp:
+      return "esp32-c6-lp";
+    case Profile::Generic:
+      break;
+  }
+  return "generic";
 }
 
 std::optional<Config> profile_named(std::string_view name) {
-  for (const Config& config : {Config{}, esp32c6_hp()}) {
+  for (const Config& config : {Config{}, esp32c6_hp(), esp32c6_lp()}) {
     if (name == profile_name(config.profile)) return config;
   }
   return std::nullopt;
@@ -140,6 +150,9 @@ std::string_view validate(const Config& config) noexcept {
   if (const auto problem = validate(config.vendor); !problem.empty()) return problem;
   if (config.profile == Profile::Esp32C6Hp && config.extensions != (kM | kA | kC)) {
     return "the ESP32-C6 HP CPU is RV32IMAC: its extensions cannot be changed";
+  }
+  if (config.profile == Profile::Esp32C6Lp && config.extensions != (kM | kA | kC)) {
+    return "the ESP32-C6 LP core is RV32IMAC: its extensions cannot be changed";
   }
   if ((config.reset_pc & ((config.extensions & kC) != 0 ? 1U : 3U)) != 0) {
     return "the reset address is not aligned";
@@ -199,6 +212,17 @@ void Hart::reset(Cycle at) {
   mpccr_ = 0;
   mpccr_cycles_ = 0;
   mpccr_retired_ = 0;
+  if (lp_core()) reset_lp(at);
+}
+
+std::uint32_t Hart::reach() const { return lp_core() ? kLpReservationReach : kReservationReach; }
+
+void Hart::end_reservation() {
+  if (!reservation_) return;
+  reservation_.reset();
+  if (!hooks_.unlock) return;
+  hooks_.unlock();
+  called_host_ = true;  // Another master may go on now, before the horizon.
 }
 
 void Hart::set_interrupt(unsigned line, bool level) {
@@ -261,6 +285,10 @@ void Hart::set_pc(Addr pc) {
   pc_ = pc;
   resume_at_.reset();
   hooks_ran_ = false;
+  if (lp_) {
+    refetch_lp();
+    return;
+  }
   switch (phase_) {
     case Phase::Asleep:  // It wakes to run from there.
       phase_ = Phase::Boundary;
@@ -349,6 +377,7 @@ Action Hart::stop(Cycle now) {
 
 Action Hart::advance(Cycle now, Cycle horizon) {
   now_ = now;
+  if (lp_) return advance_lp(now, horizon);
   if (at_ < now) at_ = now;
   Action action;
   called_host_ = false;
@@ -363,6 +392,7 @@ Action Hart::advance(Cycle now, Cycle horizon) {
         break;
       case Phase::Boundary: {
         if (stop_next_) return stop(now);
+        if (past_reservation()) end_reservation();
         if (!called_host_ && run_direct(now, horizon, action)) return action;
         if (take_interrupt()) break;
         if (!code_hooks_.empty() && !hooks_ran_) {
@@ -425,6 +455,10 @@ Action Hart::advance(Cycle now, Cycle horizon) {
 }
 
 void Hart::complete(const BusResult& result) {
+  if (lp_) {
+    complete_lp(result);
+    return;
+  }
   at_ = result.done;
   if (discard_fetch_) {  // The PC has changed since.
     discard_fetch_ = false;
@@ -516,6 +550,7 @@ BusRequest Hart::next_request() const {
     request.size = static_cast<AccessSize>(op.bytes);
     request.write = op.kind != MemoryOp::Kind::Load && op.kind != MemoryOp::Kind::LoadReserved;
     request.atomic = op.atomic;
+    request.locks = op.kind == MemoryOp::Kind::LoadReserved && hooks_.unlock != nullptr;
     request.data = op.bytes == 4 ? op.store : op.store & ((1U << (8 * op.bytes)) - 1);
   } else {
     request.addr = op.addr + op.done;
@@ -550,6 +585,8 @@ bool Hart::take_interrupt() {
     code = hooks_.take_interrupt(pending_bits);
   } else if (esp32c6()) {
     code = static_cast<unsigned>(std::countr_zero(pending_bits));
+  } else if (lp_core() && pending_bits >> 16 != 0) {  // Ibex's fast interrupts go first.
+    code = static_cast<unsigned>(std::countr_zero(pending_bits >> 16)) + 16;
   } else if (pending_bits & 1U << 11) {
     code = 11;
   } else if (pending_bits & 1U << 3) {
@@ -570,7 +607,7 @@ bool Hart::take_interrupt() {
 
 // Takes an interrupt in user mode, which stays in user mode. Trap hooks see machine mode's only.
 void Hart::user_trap(std::uint32_t code) {
-  reservation_.reset();
+  end_reservation();
   end_instruction(false);
   uepc_ = pc_;
   ucause_ = kInterruptBit | code;
@@ -732,7 +769,7 @@ void Hart::count_events(Addr next) {
 }
 
 void Hart::trap(std::uint32_t cause, std::uint32_t value) {
-  reservation_.reset();
+  end_reservation();
   called_host_ = true;
   const Addr epc = instruction_pc_;
   if (trap_hook_) {
@@ -831,7 +868,7 @@ void Hart::retire(Addr next) {
   if (timing_.pipeline) add_time(next);
   if (counts_events()) count_events(next);
   end_instruction(true);
-  if (next <= instruction_pc_) reservation_.reset();
+  if (next <= instruction_pc_) end_reservation();
   pc_ = next;
   phase_ = Phase::Boundary;
   instruction_ = 0;
@@ -868,11 +905,13 @@ bool Hart::start_memory(const MemoryOp& op) {
   const bool load = op.kind == Kind::Load || op.kind == Kind::LoadReserved;
   if (op.addr % op.bytes != 0) {
     // The ESP32-C6 completes misaligned loads and stores, but not atomic operations.
+    const bool chip = esp32c6() || lp_core();
     if (op.kind != Kind::Load && op.kind != Kind::Store) {
-      trap(load && !esp32c6() ? kLoadMisaligned : kStoreMisaligned, op.addr);
+      // The LP core shows its last access instead of this one.
+      trap(load && !chip ? kLoadMisaligned : kStoreMisaligned, lp_core() ? memory_.addr : op.addr);
       return true;
     }
-    if (!esp32c6()) {
+    if (!chip) {
       trap(load ? kLoadMisaligned : kStoreMisaligned, op.addr);
       return true;
     }
@@ -906,7 +945,9 @@ bool Hart::start_memory(const MemoryOp& op) {
       return true;
     }
   }
-  reservation_.reset();
+  // The bus unlocks memory once SC.W has written.
+  if (op.kind == Kind::StoreConditional) reservation_.reset();
+  end_reservation();
   memory_ = op;
   phase_ = Phase::Data;
   return false;
@@ -970,6 +1011,7 @@ bool Hart::execute32(std::uint32_t insn, Cycle now) {
         default:
           return illegal();
       }
+      taken_ = taken;
       if (!taken) {
         retire(next);
         return true;
@@ -1087,7 +1129,7 @@ bool Hart::execute32(std::uint32_t insn, Cycle now) {
     }
     case 0x0F:  // FENCE and FENCE.I. Accesses complete in order, and decoded code follows memory.
       if (funct3 > 1) return illegal();
-      reservation_.reset();
+      end_reservation();
       retire(next);
       return true;
     case 0x2F: {  // Atomics
@@ -1102,12 +1144,11 @@ bool Hart::execute32(std::uint32_t insn, Cycle now) {
       }
       if (funct5 == 0x03) {  // SC.W
         if ((a & 3) != 0) {
-          trap(kStoreMisaligned, a);
+          trap(kStoreMisaligned, lp_core() ? memory_.addr : a);
           return true;
         }
-        if (!reservation_ || *reservation_ != a ||
-            instruction_pc_ - reservation_pc_ > kReservationReach) {
-          reservation_.reset();
+        if (!reservation_ || *reservation_ != a || instruction_pc_ - reservation_pc_ > reach()) {
+          end_reservation();
           extra_ += timing_.store_conditional + (timing_.pipeline ? 1U : 0U);
           return done(rd, 1);
         }
@@ -1135,7 +1176,7 @@ bool Hart::execute32(std::uint32_t insn, Cycle now) {
               retire(next);
               return true;
             }
-            trap(kBreakpoint, esp32c6() ? instruction_ : instruction_pc_);
+            trap(kBreakpoint, esp32c6() ? instruction_ : lp_core() ? 0 : instruction_pc_);
             return true;
           case 0x3020'0073: {  // MRET
             if (privilege_ != Privilege::Machine) return illegal();
@@ -1144,7 +1185,8 @@ bool Hart::execute32(std::uint32_t insn, Cycle now) {
             if (mstatus_ & kMpie) status |= kMie;
             status |= kMpie;
             // MPP becomes the least privileged mode there is.
-            if (!esp32c6()) status |= kMpp;
+            if (!esp32c6() && !lp_core()) status |= kMpp;
+            if (lp_core() && previous != Privilege::Machine) status &= ~kMprv;
             mstatus_ = status;
             tcontrol_ = kMpte | ((tcontrol_ & kMpte) != 0 ? kMte : 0U);
             privilege_ = previous;
@@ -1160,7 +1202,10 @@ bool Hart::execute32(std::uint32_t insn, Cycle now) {
           case 0x1050'0073:  // WFI
             if (privilege_ == Privilege::User && (mstatus_ & kTw) != 0) return illegal();
             retire(next);
-            if (!wakes()) phase_ = Phase::Asleep;
+            if (!wakes()) {
+              end_reservation();
+              phase_ = Phase::Asleep;
+            }
             return phase_ != Phase::Asleep;
           default:
             return illegal();
@@ -1221,7 +1266,7 @@ bool Hart::set_csr(unsigned number, std::uint32_t value, Cycle now) {
   if ((number >> 10) >= 3 || !read_csr(number, now)) return false;
   if (!write_csr(number, value, now)) return false;
   // write_csr() allows for the writing instruction, which has yet to retire. There is none.
-  if (!esp32c6() && (number == 0xB02 || number == 0xB82)) ++instret_offset_;
+  if (!esp32c6() && !lp_core() && (number == 0xB02 || number == 0xB82)) ++instret_offset_;
   return true;
 }
 
@@ -1243,6 +1288,7 @@ void Hart::fold_esp_counter(Cycle now) {
 }
 
 std::optional<std::uint32_t> Hart::read_csr(unsigned number, Cycle now) const {
+  if (lp_core()) return read_lp_csr(number);
   if (esp32c6()) number = counter_register(number);
   const std::uint64_t mcycle = cycles(now) + cycle_offset_;
   const std::uint64_t minstret = retired_ + instret_offset_;
@@ -1350,6 +1396,7 @@ std::optional<std::uint32_t> Hart::read_csr(unsigned number, Cycle now) const {
 }
 
 bool Hart::write_csr(unsigned number, std::uint32_t value, Cycle now) {
+  if (lp_core()) return write_lp_csr(number, value);
   if (esp32c6()) number = counter_register(number);
   const std::uint64_t mcycle = cycles(now) + cycle_offset_;
   // A write to minstret takes effect after the writing instruction retires.

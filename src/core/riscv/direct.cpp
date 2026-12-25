@@ -344,6 +344,8 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
                         pipeline_.stall(timing_, op, pc, t + op.fetches * (page->cost - 1)).cycles()
                   : t + op.fetches * page->cost;
     if (ready >= horizon) break;
+    // Another master may use the memory in the last cycle, and then the bus chooses.
+    if (Pipelined && t + 1 >= horizon) break;
     if (!use(page->window, pc - page->window.base, t)) break;
     if (op.fetches == 2 && !use(page->window, pc + 2 - page->window.base, t)) break;
 

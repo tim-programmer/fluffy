@@ -7,7 +7,7 @@ include(GoogleTest)
 
 add_executable(fluffy_tests
   board_test.cpp clocked_master_test.cpp config_test.cpp cpu_test.cpp elf_test.cpp fpu_test.cpp gdb_test.cpp hooks_test.cpp
-  peripheral_test.cpp riscv_direct_test.cpp riscv_test.cpp system_test.cpp)
+  peripheral_test.cpp riscv_direct_test.cpp riscv_lp_test.cpp riscv_test.cpp system_test.cpp)
 if(FLUFFY_DBT)
   target_sources(fluffy_tests PRIVATE dbt_test.cpp)
 endif()

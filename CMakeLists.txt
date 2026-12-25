@@ -45,7 +45,7 @@ endif()
 add_library(fluffy_core STATIC src/core/config.cpp src/core/cpu.cpp src/core/cpu_v7.cpp
   src/core/cpu_coprocessor.cpp src/core/cpu_fp.cpp src/core/cpu_security.cpp src/core/fpu.cpp
   src/core/thumb.cpp src/core/thumb2.cpp src/core/riscv/decode.cpp src/core/riscv/vendor.cpp
-  src/core/riscv/direct.cpp src/core/riscv/hart.cpp)
+  src/core/riscv/direct.cpp src/core/riscv/hart.cpp src/core/riscv/lp_core.cpp)
 if(FLUFFY_SANITIZE AND CMAKE_BUILD_TYPE STREQUAL "Debug")
   # The cores run every instruction of the comparisons, which take minutes each without it.
   # The checks stay.

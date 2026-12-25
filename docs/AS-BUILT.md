@@ -350,9 +350,12 @@ only hold what is written.
 An atomic instruction is one request, `BusRequest::atomic`, which `System` carries out as a read
 and a write under one grant, so nothing can come between them. It takes as long as two accesses.
 The hart gives up an `LR.W` reservation at any other access, fence, trap or jump back, and after 68
-bytes, as the [C6 does](../hw/esp32c6/README.md#atomics) and the standard allows. `System` notices
-writes by others from the version of the page of memory, which every write changes, however it is
-made. So a write elsewhere in the same 1 KiB by another master also makes an `SC.W` fail.
+bytes, as the [C6 does](../hw/esp32c6/README.md#atomics) and the standard allows. On a board with several
+harts, `LR.W` also locks the memory or its bank (`BusRequest::locks`): the others' accesses wait until the hart's
+next access to data, or until it gives the reservation up and calls `System::unlock()`. That is what the C6
+does between its two CPUs, so there an `SC.W` in reach always succeeds. For a master that does not lock, `System`
+notices writes by others from the version of the page of memory, which every write changes, however it is
+made. So a write elsewhere in the same 1 KiB by another master also makes its `SC.W` fail.
 
 `privileged-only` in a board file makes unprivileged accesses to a memory or peripheral read as
 zero and write nothing. The C6's board uses it for LP SRAM and the peripherals. Such memory is
@@ -471,6 +474,25 @@ trap, is in the system's.
 `tests/clocked_master_test.cpp` runs random programs with interrupts on a hart alone, at eight ratios of
 the clocks and with changes on the way, against the same hart on the system's clock. Each instruction is
 in the same one of its cycles. With four harts on different clocks, where runs end changes nothing.
+
+### The ESP32-C6's low-power core
+
+The `esp32-c6-lp` profile is lowRISC's Ibex with atomics, as [measured](../hw/esp32c6/README.md#lp-core). It
+decodes, executes and traps with the same code as any hart, but `src/core/riscv/lp_core.cpp` times it, cycle by
+cycle: a prefetch buffer of three words, up to two fetches on their way, and one port that instructions and data share.
+None of its accesses are direct, and nothing translates it.
+
+- Each cycle first decides what the port is asked for, then takes the bus's answer. If the bus grants
+  the request later, the cycles until then are run once that is known, since the prefetch buffer goes on meanwhile.
+- An instruction acts in its first cycle, or once its data is there, and holds the stage for as long as the
+  chip's does. So a breakpoint, hook or interrupt always finds it between two instructions.
+- What goes wrong on the chip follows from doing it the same way: an AMO writes `rd` before it reads `rs1` and
+  `rs2` again for its store.
+- Its counters, `mcycle` to `mhpmcounter12`, count what the chip's do.
+
+`tests/riscv_lp_test.cpp` runs the LP core's halves of three probes and compares them with the chip: 630 timed
+sequences, and over 500 CSRs, traps and atomics. It also runs random programs on both CPUs that add to shared words. No addition is lost, and
+the HP CPU's direct path, the bus and short runs all give the same cycles.
 
 ### RV32 translation
 
@@ -1243,6 +1265,8 @@ For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 | 2026-12-22 | The C6's matrix, INTPRI and PLIC block are three peripheral types that a board must combine | Each has its own address and policy for unmodelled registers, but none works alone |
 | 2026-12-25 | The system's time stays the first core's cycles, and a hart on another clock has an adapter | One finer unit of time for all would have changed every board's cycle numbers and cost all of them speed |
 | 2026-12-25 | Wait states that depend on the core belong to its map, not to the device | A device need not know who is asking, and each core has a map of its own already |
+| 2026-12-26 | `LR.W` locks the bank on every board with several harts, whatever their profiles | It is what the C6 does. The standard lets an implementation choose, and code that is right without it stays right |
+| 2026-12-26 | The C6's low-power core has a timing file of its own, cycle by cycle, and shares the rest of the hart | Its fetches run beside its instructions, which the other harts' timing cannot express. It is slow, but runs at 20 MHz and mostly sleeps |
 
 ## Timing status
 
@@ -1874,5 +1898,6 @@ either would wipe the bootloader.
   timing is measured, and [some of it](../hw/esp32c6/README.md#timing) is not modelled.
 - On the ESP32-C6, devices without a probe are not modelled, nor are their clocks, UART0's
   IrDA mode and baud rate detection, or the PMAs and access permission controllers.
-- The ESP32-C6's low-power core is not modelled. A board can have a hart in its place, but with a
-  generic profile and timing, and nothing on the chip starts it.
+- What starts, stops and wakes the ESP32-C6's low-power core is not modelled, nor are the LP timer and
+  LP UART. The `esp32-c6-lp` profile is the core itself, and no board file has it yet. How long it waits
+  for devices on the HP CPU's bus varies on the chip, and is not modelled.

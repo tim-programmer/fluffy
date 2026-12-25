@@ -186,6 +186,9 @@ class System {
   // changed. The next cycle at the earliest. Does nothing if it is asleep, held or due now.
   void retime(PortId port, Cycle at);
 
+  // Lets other masters at the memory that this one's last LoadReserved locked, if it still does.
+  void unlock(PortId port);
+
   // Host access through one master's map. Fails unless the whole range is memory.
   bool debug_read(PortId port, Addr addr, std::span<std::uint8_t> out);
   bool debug_write(PortId port, Addr addr, std::span<const std::uint8_t> in);
@@ -249,6 +252,14 @@ class System {
     // Null if there is none, or if the device is not plain memory.
     const std::uint32_t* reserved = nullptr;
     std::uint32_t reserved_version = 0;
+    // What a LoadReserved locked, or null, and when it is free for this port. Its own free_at is
+    // kNever meanwhile, which keeps all others waiting.
+    Arbiter* locked = nullptr;
+    Cycle locked_free_at = 0;
+    // When the memory that the request is for is free for it.
+    [[nodiscard]] Cycle free_at() const {
+      return arbiter == locked ? locked_free_at : arbiter->free_at;
+    }
   };
 
   void attach(std::unique_ptr<Device> device);

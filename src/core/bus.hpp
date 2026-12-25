@@ -4,6 +4,7 @@
 // and the system that surrounds it.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -36,6 +37,32 @@ enum class Atomic : std::uint8_t {
   MaxU,
 };
 
+// What Swap and those after it write, for the word as it was.
+inline std::uint32_t combine(Atomic operation, std::uint32_t old, std::uint32_t operand) {
+  const auto signed_old = static_cast<std::int32_t>(old);
+  const auto signed_operand = static_cast<std::int32_t>(operand);
+  switch (operation) {
+    case Atomic::Add:
+      return old + operand;
+    case Atomic::Xor:
+      return old ^ operand;
+    case Atomic::And:
+      return old & operand;
+    case Atomic::Or:
+      return old | operand;
+    case Atomic::Min:
+      return signed_old < signed_operand ? old : operand;
+    case Atomic::Max:
+      return signed_old > signed_operand ? old : operand;
+    case Atomic::MinU:
+      return std::min(old, operand);
+    case Atomic::MaxU:
+      return std::max(old, operand);
+    default:
+      return operand;
+  }
+}
+
 struct BusRequest {
   Addr addr = 0;
   std::uint32_t data = 0;  // Writes only, in the low bits.
@@ -51,6 +78,9 @@ struct BusRequest {
   // memory's wait states, and leaves the memory free.
   bool ahead = false;
   Atomic atomic = Atomic::None;
+  // For LoadReserved: keeps the memory, or its bank, from all other masters until this one's next
+  // access to data, or until it calls System::unlock(). A StoreConditional then always writes.
+  bool locks = false;
   std::uint32_t master = 0;  // Which port the request came through. Set by the system.
 };
 

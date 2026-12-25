@@ -202,7 +202,8 @@ void read_riscv_core(Reader& reader, BoardSpec& spec) {
   reader.string("profile", profile);
   const auto config = riscv::profile_named(profile);
   if (!config) {
-    throw BoardFileError(reader.line(), "[core]: profile must be generic or esp32-c6-hp");
+    throw BoardFileError(reader.line(),
+                         "[core]: profile must be generic, esp32-c6-hp or esp32-c6-lp");
   }
   core.config = *config;
   if (const toml::Value* given = reader.get("extensions")) {
@@ -246,7 +247,9 @@ void read_riscv_core(Reader& reader, BoardSpec& spec) {
     throw BoardFileError(reader.line(), "[core]: " + std::string(problem));
   }
   for (unsigned i = 0; i < count; ++i) {
-    core.config.hart_id = static_cast<std::uint32_t>(spec.harts.size());
+    if (core.config.profile != riscv::Profile::Esp32C6Lp) {  // Which has its own.
+      core.config.hart_id = static_cast<std::uint32_t>(spec.harts.size());
+    }
     spec.harts.push_back(core);
   }
   if (spec.harts.size() > 8) throw BoardFileError(reader.line(), "there can be 1 to 8 cores");

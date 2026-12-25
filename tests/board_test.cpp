@@ -708,7 +708,7 @@ TEST(RiscvBoard, RejectsWhatAnRv32CoreCannotHave) {
   EXPECT_EQ(board_message(core + "profile = \"esp32-c6-hp\"\nextensions = [\"m\"]\n"),
             "[core]: the extensions of esp32-c6-hp are fixed, so it takes no extensions key");
   EXPECT_EQ(board_message(core + "profile = \"k210\"\n"),
-            "[core]: profile must be generic or esp32-c6-hp");
+            "[core]: profile must be generic, esp32-c6-hp or esp32-c6-lp");
   EXPECT_EQ(board_message(core + "boot = \"reset-pc\"\n"),
             "[core]: boot = \"reset-pc\" needs reset-pc");
   EXPECT_EQ(board_message(core + "reset-pc = 0\n"), "[core]: reset-pc needs boot = \"reset-pc\"");

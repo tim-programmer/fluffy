@@ -191,7 +191,10 @@ CPU sleeps.
 
 - Allow a board to have more than one hart, each with its own profile, map and clock. Done: see
   [several harts](AS-BUILT.md#several-harts).
-- Probe the LP core's CSRs, reset address, traps and interrupts from the main CPU, writing RAM only.
+- Probe the LP core's CSRs, reset address, traps and interrupts from the main CPU, writing RAM only. Done: see
+  [the probes](../hw/esp32c6/README.md#lp-core).
+- Model the core and its timing. Done: see
+  [the low-power core](AS-BUILT.md#the-esp32-c6s-low-power-core).
 - Model what starts, stops and wakes it, the interrupts between the two, and the LP UART and
   timer.
 

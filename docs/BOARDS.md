@@ -112,7 +112,7 @@ Core-control peripherals and Arm keys are errors.
 ```toml
 [core]
 type = "riscv32"
-profile = "generic"    # Or "esp32-c6-hp", the ESP32-C6's HP CPU, whose extensions are fixed.
+profile = "generic"    # Or "esp32-c6-hp" or "esp32-c6-lp", the ESP32-C6's two CPUs, whose extensions are fixed.
 extensions = ["m", "c", "zicsr", "zifencei"]  # Generic only: "m", "a", "c", "xfluffy". Default m and c.
 boot = "reset-pc"      # Or "elf-entry" (the default): start at the ELF's entry address.
 reset-pc = 0x8000_0000 # Only with boot = "reset-pc".
@@ -146,6 +146,9 @@ held = true            # Kept in reset until something releases it. Default fals
 ```
 
 No peripheral releases a held hart yet. A host can, with `fluffy_core_set_reset`.
+
+A hart's `mhartid` is its place in the list, from 0, but `esp32-c6-lp` always has 1, as on the chip. On a board
+with more than one hart, `LR.W` keeps the others from the memory, or its bank, until `SC.W`.
 
 ### Several cores
 

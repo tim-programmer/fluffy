@@ -124,7 +124,8 @@ typedef struct fluffy_core_options {
  * Everything here is copied. */
 typedef struct fluffy_riscv_options {
   uint32_t size;
-  /* "generic", for machine mode with the standard CSRs, or "esp32-c6-hp". Null means generic. */
+  /* "generic", for machine mode with the standard CSRs, or "esp32-c6-hp" or "esp32-c6-lp", its
+   * low-power core. Null means generic. */
   const char* profile;
   /* What the hart has beyond RV32I: `extension_count` names from "m", "a", "c", "zicsr",
    * "zifencei" and "xfluffy", a sample vendor extension, for the generic profile only. Zicsr and

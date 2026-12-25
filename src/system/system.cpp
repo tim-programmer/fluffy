@@ -4,34 +4,10 @@
 #include <algorithm>
 #include <cassert>
 #include <stdexcept>
+#include <utility>
 
 namespace fluffy {
 namespace {
-
-std::uint32_t combine(Atomic operation, std::uint32_t old, std::uint32_t operand) {
-  const auto signed_old = static_cast<std::int32_t>(old);
-  const auto signed_operand = static_cast<std::int32_t>(operand);
-  switch (operation) {
-    case Atomic::Add:
-      return old + operand;
-    case Atomic::Xor:
-      return old ^ operand;
-    case Atomic::And:
-      return old & operand;
-    case Atomic::Or:
-      return old | operand;
-    case Atomic::Min:
-      return signed_old < signed_operand ? old : operand;
-    case Atomic::Max:
-      return signed_old > signed_operand ? old : operand;
-    case Atomic::MinU:
-      return std::min(old, operand);
-    case Atomic::MaxU:
-      return std::max(old, operand);
-    default:
-      return operand;
-  }
-}
 
 constexpr std::uint64_t kAddressSpace = std::uint64_t{1} << 32;
 
@@ -200,7 +176,10 @@ void System::remove_access_hook(HookId id) {
 // Masters forget what they knew of the map, and requests waiting for the bus are looked up
 // again.
 void System::changed() {
-  for (Port& p : ports_) p.reserved = nullptr;
+  for (std::size_t i = 0; i < ports_.size(); ++i) {
+    unlock(PortId{i});
+    ports_[i].reserved = nullptr;
+  }
   for (Port& p : ports_) {
     if (p.state == State::Requesting) route(p);
     p.master->map_changed();
@@ -367,6 +346,7 @@ void System::wake(PortId id) {
 
 void System::hold(PortId id) {
   Port& target = port(id);
+  unlock(id);
   target.state = State::Held;
   target.at = kNever;
   ++target.holds;
@@ -386,6 +366,18 @@ void System::retime(PortId id, Cycle at) {
   if (target.at <= now_) return;
   if (target.state != State::Ready && target.state != State::Requesting) return;
   target.at = std::max(at, add_saturating(now_, 1));
+}
+
+void System::unlock(PortId id) {
+  Port& owner = port(id);
+  Arbiter* const arbiter = std::exchange(owner.locked, nullptr);
+  if (arbiter == nullptr) return;
+  arbiter->free_at = std::max(owner.locked_free_at, now_);
+  for (Port& p : ports_) {
+    if (p.state == State::Requesting && p.arbiter == arbiter && p.at == kNever) {
+      p.at = arbiter->free_at;
+    }
+  }
 }
 
 void System::set_alarm(Cycle cycle, Alarm alarm, void* user) {
@@ -486,12 +478,13 @@ void System::arbitrate() {
       continue;
     }
     Arbiter* arbiter = ports_[i].arbiter;
-    if (arbiter->free_at > now_) {
-      ports_[i].at = arbiter->free_at;
+    if (ports_[i].free_at() > now_) {
+      ports_[i].at = ports_[i].free_at();
       continue;
     }
     std::size_t winner = i;
-    for (std::size_t j = i + 1; j < ports_.size(); ++j) {
+    // With it locked, there is no contest.
+    for (std::size_t j = i + 1; arbiter->free_at <= now_ && j < ports_.size(); ++j) {
       const Port& other = ports_[j];
       if (other.state == State::Requesting && other.at == now_ && other.device != nullptr &&
           other.arbiter == arbiter && wins_over(j, winner, *arbiter)) {
@@ -532,8 +525,8 @@ DeviceResponse System::access_atomically(Port& p) {
     return response;
   }
   if (request.atomic == Atomic::StoreConditional) {
-    const bool lost =
-        version != nullptr && (p.reserved != version || p.reserved_version != *version);
+    const bool lost = version != nullptr && (p.locked == nullptr || p.locked != p.arbiter) &&
+                      (p.reserved != version || p.reserved_version != *version);
     p.reserved = nullptr;
     if (lost) return {.data = 1, .wait_states = window.wait_states};
     DeviceResponse response = p.device->access(request);
@@ -580,7 +573,7 @@ std::optional<Cycle> System::grant_now(std::size_t index, const BusRequest& requ
   };
   if (stop_requested_ || p.state == State::Held || due(at)) return std::nullopt;
   present(index, request);
-  if (p.device == nullptr || p.arbiter->free_at > at) return std::nullopt;
+  if (p.device == nullptr || p.free_at() > at) return std::nullopt;
   now_ = p.at = at;
   const std::uint64_t holds = p.holds;
   grant(index);
@@ -617,7 +610,7 @@ void System::grant(std::size_t index) {
         // Re-arbitrate against the newly mapped device's busy state and any peer requesters.
         --bus_accesses_;
         p.state = State::Requesting;
-        p.at = std::max(now_, p.arbiter->free_at);
+        p.at = std::max(now_, p.free_at());
         return;
       }
     } else if (resolution == Resolution::Ignore) {
@@ -642,7 +635,7 @@ void System::grant(std::size_t index) {
     result.fault = response.fault;
     const bool ahead = p.request.ahead && !result.fault;
     result.done = add_saturating(now_, Cycle{ahead ? 0U : 1U} + response.wait_states);
-    if (!ahead) p.arbiter->free_at = result.done;
+    if (!ahead) (p.arbiter == p.locked ? p.locked_free_at : p.arbiter->free_at) = result.done;
   }
   if (!hooks_.empty()) {
     const Atomic atomic = p.request.atomic;
@@ -657,6 +650,13 @@ void System::grant(std::size_t index) {
   }
   // A master held by its own access never sees the result, even if already released.
   if (p.holds != holds) return;
+  if (!p.request.instruction) {
+    unlock(PortId{index});
+    if (p.request.locks && p.device != nullptr && !result.fault) {
+      p.locked = p.arbiter;
+      p.locked_free_at = std::exchange(p.arbiter->free_at, kNever);
+    }
+  }
   p.at = p.request.pipelined && result.done > 0 ? result.done - 1 : result.done;
   p.master->complete(result);
 }

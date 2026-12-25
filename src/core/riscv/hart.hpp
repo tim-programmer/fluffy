@@ -61,6 +61,9 @@ class Hart final : public Master {
     // choose from the enabled lines that are pending: at least one bit of `pending` is set, and
     // the result is the number of one that is. Null for the profile's own order.
     std::function<unsigned(std::uint32_t pending)> take_interrupt = {};
+    // Lets other masters at the memory that this hart's LR.W, or an LP core's AMO, locked. With
+    // it, those lock memory, as they do on the ESP32-C6. Null if there are no others.
+    std::function<void()> unlock = {};
   };
   void connect(Hooks hooks) { hooks_ = std::move(hooks); }
 
@@ -180,6 +183,7 @@ class Hart final : public Master {
     return (config_.extensions & extension) != 0;
   }
   [[nodiscard]] bool esp32c6() const { return config_.profile == Profile::Esp32C6Hp; }
+  [[nodiscard]] bool lp_core() const { return config_.profile == Profile::Esp32C6Lp; }
   // Lines that mideleg delegates never interrupt machine mode, or show in mip. On the ESP32-C6
   // user mode would take them, which is not modelled.
   [[nodiscard]] std::uint32_t pending() const { return mip_ & mie_ & ~mideleg_; }
@@ -201,7 +205,9 @@ class Hart final : public Master {
     return privilege_ == Privilege::User || triggers_armed_ || counts_events();
   }
   // Whether the PMP checks accesses made now. User mode needs a matching entry for each.
-  [[nodiscard]] bool pmp_applies() const { return privilege_ == Privilege::User || pmp_locked_; }
+  [[nodiscard]] bool pmp_applies() const {
+    return (privilege_ == Privilege::User && !lp_core()) || pmp_locked_;
+  }
   // Whether the PMP allows the aligned word at `addr` to be accessed. `need` is a pmpcfg's R, W
   // and X bits.
   static constexpr std::uint32_t kPmpRead = 1U << 0;
@@ -218,6 +224,35 @@ class Hart final : public Master {
   [[nodiscard]] bool counts_events() const { return (mpcmr_ & 1) != 0 && (mpcer_ & ~3U) != 0; }
   void count_events(Addr next);
   void user_trap(std::uint32_t code);
+
+  // The hart gives up its reservation, and what LR.W locked.
+  void end_reservation();
+  // How far past its LR.W an SC.W can start.
+  [[nodiscard]] std::uint32_t reach() const;
+  // Whether the next instruction is out of reach of the last LR.W.
+  [[nodiscard]] bool past_reservation() const {
+    return reservation_ && pc_ - reservation_pc_ > reach();
+  }
+
+  // The LP core, in lp_core.cpp. Each cycle has two halves, and what it asks of the bus comes
+  // between them.
+  struct LpCore;
+  Action advance_lp(Cycle now, Cycle horizon);
+  void reset_lp(Cycle at);
+  void refetch_lp();  // From pc_, which something other than an instruction has changed.
+  std::optional<Action> stop_lp(Cycle now);
+  // Whether the next cycle has to wait for the system to come to it, as something outside may see
+  // it.
+  [[nodiscard]] bool lp_seen() const;
+  bool begin_lp_cycle();  // True if it asks for something, as lp_request() has it.
+  void complete_lp(const BusResult& result);
+  void end_lp_cycle(const BusResult* granted);
+  void execute_lp();
+  void start_lp_access();
+  void finish_lp_access();
+  [[nodiscard]] BusRequest lp_request() const;
+  [[nodiscard]] std::optional<std::uint32_t> read_lp_csr(unsigned number) const;
+  bool write_lp_csr(unsigned number, std::uint32_t value);
 
   // A page of code in a window, decoded as it is reached.
   struct CodePage {
@@ -376,9 +411,15 @@ class Hart final : public Master {
   Addr watched_address_ = 0;
   Watch watched_kind_ = Watch::Access;
 
+  bool taken_ = false;  // Whether the last branch was.
+  struct FreeLpCore {
+    void operator()(LpCore* core) const;
+  };
+  std::unique_ptr<LpCore, FreeLpCore> lp_;  // Null for other profiles.
+
   // The word that LR.W reserved, and where that LR.W was. The hart gives it up at any other
   // access, fence, trap or jump back, as the ESP32-C6 does and the standard allows. Writes by
-  // others are for the bus to notice.
+  // others are for the bus to notice, or to keep waiting if LR.W locks the memory.
   std::optional<Addr> reservation_;
   Addr reservation_pc_ = 0;
   std::uint64_t retired_ = 0;

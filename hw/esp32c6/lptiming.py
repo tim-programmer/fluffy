@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Writes the timing probe for the ESP32-C6's LP core, and shows its captures.
 
-  lptiming.py write timing.c            writes the HP CPU's half of the probe, for build.sh
-  lptiming.py show capture.txt [other]  lists the cycles of each sequence, beside another capture
+  lptiming.py write timing FILE.c          writes the HP CPU's half of the probe, for build.sh
+  lptiming.py show timing CAPTURE [OTHER]  lists the cycles of each sequence, beside another capture
+
+With "mixed" for "timing", it is the lpmixed probe: mostly random sequences.
 
 Each case is a short sequence of instructions between two reads of a counter. The HP CPU copies it
 to 0x50001000 in LP SRAM, and lptiming_core.c runs it there, four times for each count. While it
@@ -239,9 +241,83 @@ def cases():
         )
 
 
-def write(path):
+def mix(pick):
+    """Everything else that the rules cover, in any order, with slow and fast memory."""
+    code = NEAR + "li t3,0x40860000;li t4,0x600B0C3C;li a4,0;"
+    code += "".join(f"sw zero,{4 * i}(t3);" for i in range(4))
+    code += "li t0,3;li t1,5;li t2,7;li a1,9;li a2,-4;li a3,0;"
+    regs = ("t0", "t1", "t2", "a1", "a2", "a3")
+    label = 1
+    for _ in range(pick.randrange(8, 22)):
+        rd, rs, rt = (pick.choice(regs) for _ in range(3))
+        near = f"{pick.randrange(32)}(a0)"
+        far = f"{pick.randrange(32, 64)}(a0)"
+        kind = pick.randrange(26)
+        skipped = ""
+        if kind < 4:
+            one = f"{pick.choice(('add', 'sub', 'xor', 'and', 'or', 'sltu'))} {rd},{rs},{rt};"
+        elif kind < 7:
+            one = f"{pick.choice(('lw', 'lh', 'lhu', 'lb', 'lbu'))} {rd},{near};"
+        elif kind < 10:
+            one = f"{pick.choice(('sw', 'sh', 'sb'))} {rs},{far};"
+        elif kind == 10:
+            one = f"{pick.choice(('mul', 'mulh', 'mulhu', 'mulhsu'))} {rd},{rs},{rt};"
+        elif kind == 11:
+            one = f"{pick.choice(('div', 'divu', 'rem', 'remu'))} {rd},{rs},{rt};"
+        elif kind == 12:
+            one = f"csrrw {rd},mscratch,{rs};"
+        elif kind == 13:
+            one = f"csrrci {rd},{pick.choice(('mstatus', 'mie', 'mcause'))},{pick.choice((0, 1))};"
+        elif kind == 14:
+            name = pick.choice(("amoadd.w", "amoswap.w", "amoor.w", "amominu.w"))
+            one = f"{name} {pick.choice(('a4', 'zero'))},{rs},(a0);"
+        elif kind == 15:
+            one = f"lr.w a4,(a0);{pick.choice(('', 'nop;', 'c.nop;'))}sc.w a4,{rs},(a0);"
+        elif kind == 16:
+            one = f"sc.w a4,{rs},(a0);"
+        elif kind == 17:
+            one = pick.choice(("fence;", ".word 0x0000100f;"))
+        elif kind == 18:
+            one = f"lw {rd},{4 * pick.randrange(4)}(t3);"
+        elif kind == 19:
+            one = f"sw {rs},{4 * pick.randrange(4)}(t3);"
+        elif kind == 20:
+            one = f"lw {rd},0(t4);"
+        elif kind == 21:
+            one = "sw zero,0(t4);"
+        elif kind == 22:
+            body = pick.choice(("c.nop;", "nop;", f"lw {rd},0(a0);", f"sw {rs},32(a0);"))
+            one = f"li a4,{pick.randrange(1, 5)};{label}:{body}addi a4,a4,-1;bne a4,zero,{label}b;"
+            label = label % 9 + 1
+        else:
+            jump = pick.choice(("j ", "jal a4,", "beq zero,zero,", "bne zero,zero,",
+                                f"beq {rs},{rs},", f"bltu {rs},{rt},"))
+            one = f"{jump}{label}f;"
+            skipped = "c.nop;" * pick.randrange(4) + f"{label}:"
+            label = label % 9 + 1
+        code += one if pick.randrange(2) or "c.nop" in one else wide(one)
+        code += skipped
+    return code
+
+
+def mixed():
+    # What comes after a slow access, with the prefetch buffer full and not.
+    setup = NEAR + "li a2,9;li t1,5;lui a4,0x40860;sw zero,0(a4);lui a3,0x600b1;addi a3,a3,-0x3c4;"
+    for slow in ("lw a1,0(a3)", "sw zero,0(a3)", "lw a1,0(a4)", "sw zero,0(a4)"):
+        for after in ("lw a2,0(a0)", "sw a2,32(a0)", "beq zero,zero,1f;1:c.nop", "mul t2,t1,t1"):
+            for count in (0, 1):
+                code = setup + "fence;nop;nop;" + "c.nop;" * count
+                yield f"{slow}; {after}; {count}", f"{code}{slow};{after};c.nop;c.nop;"
+    for number in range(260):
+        yield f"mix {number}", mix(random.Random(0xC6A0000 + number))
+
+
+SETS = {"timing": cases, "mixed": mixed}
+
+
+def write(path, chosen):
     code = [".balign 4"]
-    listed = list(cases())
+    listed = list(SETS[chosen]())
     for number, (_, body) in enumerate(listed):
         code += [".balign 256" if "balign 256" in body else ".balign 16", f"case{number}:"]
         code += ["mv a5,ra", ".option norvc", "nop", "nop", "nop"]
@@ -329,19 +405,19 @@ def read(path):
     return [one + two[:3] for one, two in zip(halves[::2], halves[1::2])]
 
 
-def show(paths):
+def show(chosen, paths):
     captures = [read(path) for path in paths]
     print(f"{'':28}" + "   first second fourth   busy  instr  loads  fetch  " * len(captures))
-    for number, (name, _) in enumerate(cases()):
+    for number, (name, _) in enumerate(SETS[chosen]()):
         rows = [capture[number] for capture in captures]
         mark = "" if all(row == rows[0] for row in rows) else "  *"
         print(f"{name:28}" + "".join("".join(f"{v:7}" for v in row) + "  " for row in rows) + mark)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "write":
-        write(sys.argv[2])
-    elif len(sys.argv) >= 3 and sys.argv[1] == "show":
-        show(sys.argv[2:])
+    if len(sys.argv) == 4 and sys.argv[1] == "write" and sys.argv[2] in SETS:
+        write(sys.argv[3], sys.argv[2])
+    elif len(sys.argv) >= 4 and sys.argv[1] == "show" and sys.argv[2] in SETS:
+        show(sys.argv[2], sys.argv[3:])
     else:
         sys.exit(__doc__)

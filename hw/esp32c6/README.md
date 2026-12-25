@@ -146,7 +146,8 @@ Jumps and compressed instructions miss the first instruction after the counter i
 (`lp_start.S` with `lp_core.c` or `lpwake_core.c`), copies it to LP SRAM and starts it once for each
 stage, with a time limit, so a stage that hangs is recorded and the rest still run. Build and capture them with
 `lp` and `lpwake`, to [esp32c6-lp.txt](../captures/esp32c6-lp.txt) and
-[esp32c6-lpwake.txt](../captures/esp32c6-lpwake.txt). Nothing on Fluffy runs them yet. Only the
+[esp32c6-lpwake.txt](../captures/esp32c6-lpwake.txt). `Esp32C6Lp.DoesWhatTheChipDoes` runs the LP
+core's half of `lp` on Fluffy, and compares what it finds. Only the
 following differ from capture to capture: the LP timer's time and rate (`0x2700_0008`,
 `0x2701_0000`), the LP core's rate on the RC oscillator (`0x0301`), its counters while it scans the
 CSRs (`0x2200_0Bxx`, between builds), and what an earlier run left in the PMU (`0x0100` to `0x0105`). Both put back
@@ -155,8 +156,8 @@ the registers they change. On revision v0.1:
 **The core** is lowRISC's Ibex, by its `marchid`, 22, with atomics added.
 
 - `misa` is `0x40001105`: RV32 I, M, A and C. `mhartid` is 1. `mvendorid` and `mimpid` are 0.
-- It has `mcycle`, `minstret` and ten more counters, whose events are fixed, and `mcountinhibit`. It
-  has none of Espressif's CSRs. The PMP's registers read zero and ignore writes.
+- It has `mcycle`, `minstret` and ten more counters, whose events are fixed, and `mcountinhibit`. `FENCE.I`
+  counts as a jump. It has none of Espressif's CSRs. The PMP's registers read zero and ignore writes.
 - `mstatus` is `0x80` at reset. `mie` keeps `0x7FFF0888`. `mtvec` is always vectored, on 256 bytes.
 - `mtval` is 0 for `ECALL` and `EBREAK`, and the instruction for an illegal one.
 - Misaligned loads and stores work. A misaligned atomic traps with `mcause` 6, and `mtval` is then
@@ -186,8 +187,13 @@ sets bit 27. `WFI` goes on when an interrupt that `mie` has is pending, whatever
 test hangs, as expected.
 
 **Atomics between the CPUs.** 20,000 `AMOADD.W`s by each CPU on one word give 40,000, in HP and in LP
-SRAM. `LR.W` locks the word for the other CPU: its AMOs wait until `SC.W`, or until the reservation
-has run out, and no update was lost. `SC.W` works if it starts within 68 bytes after `LR.W` on
+SRAM. `LR.W` on either CPU locks the whole bank of memory that holds the word: every access of the
+other CPU there waits, loads and plain stores too, until `SC.W`, or until the reservation has ended or run out. HP
+SRAM has four banks, which take turns a word at a time, and LP SRAM is one. So `SC.W` never failed because of
+the other CPU, and no store was lost. `lplock.c`, a pair with `lplock_core.c`, measured that with 200
+additions on one CPU for each of five kinds of access and eight distances on the other: 642 pairs, the same in three
+[captures](../captures/esp32c6-lplock.txt). An access of the HP CPU to HP SRAM that takes 17 cycles took up to
+148 in the locked bank, and 17 in the others. `SC.W` works if it starts within 68 bytes after `LR.W` on
 the HP CPU, as above, and within 66 on the LP core.
 
 ### Timing
@@ -198,8 +204,12 @@ Build it with `lptiming`. The capture is [esp32c6-lptiming.txt](../captures/esp3
 this lists it, beside another if one is given:
 
 ```sh
-python3 hw/esp32c6/lptiming.py show hw/captures/esp32c6-lptiming.txt
+python3 hw/esp32c6/lptiming.py show timing hw/captures/esp32c6-lptiming.txt
 ```
+
+`lpmixed` builds the same program with 292 more sequences, mostly random mixtures of all that the rules
+below cover, for [esp32c6-lpmixed.txt](../captures/esp32c6-lpmixed.txt).
+`Esp32C6Lp.TakesTheCyclesOfTheChip` and its `Mixed` twin run both on Fluffy.
 
 A run takes the same cycles each time, but for the "busy" column, where the HP CPU reads LP SRAM
 at the same time, and for devices on the HP CPU's bus. On revision v0.1:
@@ -207,14 +217,15 @@ at the same time, and for devices on the HP CPU's bus. On revision v0.1:
 | Instruction | Cycles |
 |---|---|
 | Most, `CSRR`, `FENCE` and a branch not taken | 1 |
-| `CSRW` of `mstatus` or `mie` | 1, 1 more for the flush, and a fetch |
+| Write of `mstatus` or `mie`, but by `CSRRC` | 2, and 1 with nothing to run. What was fetched stays |
 | Jump | 2 |
 | Branch taken | 2, and a fetch |
-| Load, store, `LR.W`, `SC.W` | 2 |
+| Load, store, `LR.W`, `SC.W` | 2. An `SC.W` that fails does not use the port |
 | AMO | 4 |
 | `MUL` | 3 |
 | `MULH`, `MULHU`, `MULHSU` | 4 |
 | Division | 37, or 2 by zero |
+| `WFI` with an interrupt pending | 4, and 1 with nothing to run |
 
 A fetch is a cycle with nothing to run. Using a result at once costs nothing. The rest follows
 from there being one port for instructions, loads and stores:
@@ -225,6 +236,8 @@ from there being one port for instructions, loads and stores:
   gets it. One that is already waiting goes first.
 - Data comes in the cycle after the request. A write uses the memory in the cycle after its request, so a
   read asked for in that cycle comes one cycle later still, and the port takes nothing until then.
+- After an access to anything slower than LP SRAM, the next one to LP SRAM takes a cycle longer, and
+  holds the port for it, however much later it comes.
 - A misaligned access that crosses a word is two. The second waits for the first's answer.
 - A write of a halfword at an odd address, or of three bytes as part of a misaligned one, is two
   writes to the memory, one straight after the other.
@@ -236,12 +249,12 @@ from there being one port for instructions, loads and stores:
 | Access | Data after the request, load / store | The port is free after |
 |---|---|---|
 | LP SRAM | 1 / 1 | 1, or as above |
-| LP devices, the PMU and LP_AON among them | 3 / 3 | 4 / 4 |
-| HP SRAM | 5 / 6 | 6 / 7 |
+| LP devices, the PMU and LP_AON among them | 3 / 3 | 3 / 3 |
+| HP SRAM | 5 / 6 | 5 / 6 |
 | HP devices | 7 to 9, not the same each time | not measured |
 
-A simulation of these rules gave the exact cycles of every sequence that stays in LP SRAM, traps
-apart, and of those for LP devices and HP SRAM. It also gave those of 260 more random sequences, measured
+Fluffy's core follows these rules, and takes the exact cycles, instructions and waits of every
+sequence but the 27 for HP devices. It also did for 978 more random sequences, measured
 after the rules were chosen. The HP CPU was at its reset clock. HP SRAM's times are probably longer or
 shorter at another. Not measured: code that runs from HP SRAM.
 

@@ -157,6 +157,7 @@ void Board::connect_harts() {
     }
     riscv::Hart::Hooks hooks{.wake = [this, i] { system_.wake(port(i)); },
                              .ebreak = [this, i] { return on_ebreak && on_ebreak(i); }};
+    if (harts_.size() > 1) hooks.unlock = [this, i] { system_.unlock(port(i)); };
     if (i == 0 && intpri_ != nullptr) {
       hooks.take_interrupt = [this](std::uint32_t pending) { return intpri_->take(pending); };
     }

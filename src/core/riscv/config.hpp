@@ -31,6 +31,9 @@ enum class Profile : std::uint8_t {
   // v0.1: see hw/esp32c6. Misaligned accesses complete, ECALL and EBREAK put their own
   // instruction bits in mtval, and there are no standard counters.
   Esp32C6Hp,
+  // The ESP32-C6's low-power core, an Ibex with atomics, as measured on the same chip. It has a
+  // prefetch buffer, and one port for instructions and data: see lp_core.cpp.
+  Esp32C6Lp,
 };
 
 struct Config {
@@ -45,6 +48,14 @@ struct Config {
 // The ESP32-C6 HP CPU's configuration.
 [[nodiscard]] constexpr Config esp32c6_hp(Addr reset_pc = 0x4000'0000) {
   return {.profile = Profile::Esp32C6Hp, .extensions = kM | kA | kC, .reset_pc = reset_pc};
+}
+
+// The ESP32-C6 LP core's.
+[[nodiscard]] constexpr Config esp32c6_lp(Addr reset_pc = 0x5000'0080) {
+  return {.profile = Profile::Esp32C6Lp,
+          .extensions = kM | kA | kC,
+          .reset_pc = reset_pc,
+          .hart_id = 1};
 }
 
 // A profile's configuration, by the name that board files and the C interface use, or nothing if
