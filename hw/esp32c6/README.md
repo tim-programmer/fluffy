@@ -1,7 +1,7 @@
 # ESP32-C6 HP CPU probes
 
-Eleven RAM images for the ESP32-C6's high-performance RISC-V CPU, and two for it and the
-[low-power core](#lp-core) together: a CPU probe, described
+Eleven RAM images for the ESP32-C6's high-performance RISC-V CPU, and five for it and the
+[low-power core](#lp-core) or its UART: a CPU probe, described
 first, and probes of [atomic instructions](#atomics), [user mode, the PMP and triggers](#privilege),
 the [interrupt controller](#interrupts), the [CLINT](#clint), the [system timer](#system-timer),
 [UART0](#uart0), its [line](#uart0s-line), the [clocks](#clocks) and the CPU's
@@ -245,7 +245,59 @@ apart, and of those for LP devices and HP SRAM. It also gave those of 260 more r
 after the rules were chosen. The HP CPU was at its reset clock. HP SRAM's times are probably longer or
 shorter at another. Not measured: code that runs from HP SRAM.
 
-Not measured yet: most of the LP UART.
+### LP UART
+
+`lpuart.c`, a pair with `lpuart_core.c`, measures its registers, clocks, FIFOs, interrupts and how it
+wakes the LP core: 584 pairs, the same in five captures. `lpline` builds [`line.c`](#uart0s-line) for it, at
+the same bit rate: 880 pairs, the same in three. Both loop it back, and `lpuart` also moves
+its receiver's pin, GPIO4, with the pad's own weak resistors. The captures are
+[esp32c6-lpuart.txt](../captures/esp32c6-lpuart.txt) and
+[esp32c6-lpline.txt](../captures/esp32c6-lpline.txt). It is at `0x600B1400`, source 16 of the
+interrupt matrix and `0x04` in `LPPERI_INTERRUPT_SOURCE`. On revision v0.1:
+
+**Like UART0.** It has the same registers. Frames, errors, breaks, both kinds of flow control and
+command characters gave the same results to half a bit, and so do the thresholds, the
+timeout and the FIFO resets in `lpuart.c`.
+
+**Unlike UART0:**
+
+- Each FIFO holds 20 bytes: a ring of 16 and four that have left it. Overflow puts bytes out of place in the same
+  way. After 28 unread bytes, a read gives 1 to 4, 21 to 28, then 13 to 20.
+- Counts and limits in STATUS, CONF1, HWFC_CONF, SWFC_CONF1 and SLEEP_CONF2 are five bits, three
+  bits further up than UART0's fields begin.
+- It has no RS-485 mode. Of RS485_CONF only DL0_EN and DL1_EN exist, and each still adds a bit to a frame. INT_ENA has no
+  bits 15 to 17.
+- LP_CLKRST's `0x28` bit 31 chooses its clock: 1 for half the crystal, 20 MHz, and 0, as at reset, for
+  the LP core's fast clock, which is 20 MHz too on the crystal, and about 15.9 MHz on the RC
+  oscillator. LP_CLK_CONF's divider for LP peripherals does not change it, and neither do the bits of
+  CLK_CONF where other chips have a divider and a choice.
+- With its transmitter's or receiver's clock off, CLK_CONF bits 24 and 25, bytes written are lost.
+  REG_UPDATE still finishes.
+- LPPERI's CLK_EN bit 26 does not stop its registers: they can be read and written. In
+  reset, RESET_EN bit 26, they read 0 and ignore writes. After it, CLKDIV is `0x2B6`, CONF1
+  `0x6060`, SWFC_CONF1 `0x6000`, SLEEP_CONF2 `0x1420F0`, CLK_CONF `0x03701000` and INT_RAW `0x42`.
+- GPIO4 reads low while its input is off. The receiver takes that for a break, and puts a 0
+  in the FIFO, unless loopback is turned on first.
+
+**Waking.** With LPPERI's MEM_CTRL bit 29 set, a condition chosen by SLEEP_CONF2 sets INT_RAW bit 19 and
+bit 1 of MEM_CTRL, and wakes the LP core if bit 1 of PMU's PWR1 is set. The CPUs need not be asleep
+for it to be noticed.
+
+| Mode | Wakes at |
+|---|---|
+| 0 | Rising edges of the pin, one more than ACTIVE_THRESHOLD, or two more the first time after loopback. Loopback and RXD_INV make none. Espressif's driver says three more |
+| 1 | More bytes in the FIFO than RX_WAKE_UP_THRHD |
+| 2 | A start bit, before its frame ends |
+| 3 | WK_CHAR_NUM plus one characters in a row that match WK_CHAR0 on, but for those in WK_CHAR_MASK. They may come after a false start: `wawakeu` has `wakeu`. A number above 4 never matches |
+
+- In mode 3 with the enable set, no byte reaches the FIFO until the characters have come, and they do not
+  either. In the other modes bytes arrive as usual.
+- The condition stays met until bit 29 is cleared. Until then INT_CLR has no lasting effect on
+  INT_RAW, and an LP core that sleeps wakes again at once. Bit 1 of MEM_CTRL is cleared by writing
+  bit 0, and does stay clear.
+- Setting bit 29 again starts the count of edges anew. In mode 1 the bytes that are still there count.
+
+Not measured: its output pins, wake-up while the HP CPU sleeps, and glitch filtering.
 
 ## Interrupts
 

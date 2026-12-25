@@ -7,19 +7,33 @@
 // Each test nn gives 0x10nn_00ff: ff = 0 INT_RAW, 1 the number of bytes received, 2 to 4 the first
 // twelve of them, 5 bytes still to be sent, 6 STATUS's pins, and 0x10 + n when bit n of INT_RAW
 // was first seen set, in UNIT.
+//
+// With LP_UART it runs the same tests on the LP UART, at the same bit rate. Its FIFOs hold fewer
+// bytes, and its counts and limits are three bits further up. Those read are moved to UART0's places.
 #include <stdint.h>
 
 extern uint32_t signature[];
 extern volatile uint32_t trap_record[4];
 
 #define REG(address) (*(volatile uint32_t*)(uintptr_t)(address))
+#ifdef LP_UART
+#define UART(offset) REG(0x600B1400u + (offset))
+#define STATUS line_status()
+#define LIMITS(low, high) ((low) << 3 | (high) << 11)  // As fields of CONF1 and of SWFC_CONF1.
+#define kFar 12u                                       // A limit that no test reaches.
+#define kClocks 200u                                   // In a bit.
+#else
 #define UART(offset) REG(0x60000000u + (offset))
+#define STATUS UART(0x1C)
+#define LIMITS(low, high) ((low) | (high) << 8)
+#define kFar 96u
+#define kClocks 400u
+#endif
 #define FIFO UART(0x00)
 #define INT_RAW UART(0x04)
 #define INT_ENA UART(0x0C)
 #define INT_CLR UART(0x10)
 #define CLKDIV UART(0x14)
-#define STATUS UART(0x1C)
 #define CONF0 UART(0x20)
 #define CONF1 UART(0x24)
 #define HWFC UART(0x2C)
@@ -49,6 +63,13 @@ extern volatile uint32_t trap_record[4];
 #define kRts (1u << 21)
 #define kTxDone (1u << 14)
 #define kBit 160u  // System timer ticks.
+
+#ifdef LP_UART
+static uint32_t line_status(void) {
+  const uint32_t status = UART(0x1C);
+  return (status & 0xE000E000) | (status >> 3 & 0x001F001F);
+}
+#endif
 
 static void put(uint32_t tag, uint32_t value) {
   uint32_t n = signature[0];
@@ -105,11 +126,11 @@ static void wait(uint32_t bits) {
 
 static void configure(uint32_t conf0) {
   INT_ENA = 0;
-  CLKDIV = 400;
-  CONF1 = 96 | 96 << 8;
+  CLKDIV = kClocks;
+  CONF1 = LIMITS(kFar, kFar);
   HWFC = 0;
   SWFC0 = 0x1311;
-  SWFC1 = 0xE000;
+  SWFC1 = LIMITS(0, kFar == 96 ? 0xE0u : kFar);
   TXBRK = 10;
   IDLE = 0x100 | 20 << 10;
   RS485 = 0;
@@ -176,6 +197,10 @@ static void draw(uint32_t conf0, uint32_t levels, uint32_t count, uint32_t halve
 
 int main(void) {
   signature[0] = 0;
+#ifdef LP_UART
+  REG(0x600B2804) = REG(0x600B2804) | 1u << 26;  // LPPERI's reset of it.
+  REG(0x600B2804) = REG(0x600B2804) & ~(1u << 26);
+#endif
   // 00: each length, with no parity, even and odd, eight bytes each. 0C: each number of stop bits.
   for (uint32_t length = 0; length < 4; ++length) {
     for (uint32_t parity = 0; parity < 4; ++parity) {
@@ -264,7 +289,7 @@ int main(void) {
   // 2E: the receiver's own RTS, off at four bytes, and at none. Then the bytes are read.
   for (uint32_t limit = 0; limit < 5; limit += 4) {
     configure(k8N1 | kFlow);
-    HWFC = 1u << 8 | limit;
+    HWFC = 1u << 8 | LIMITS(limit, 0);
     update();
     send("abcdefgh", 200);
     begin();
@@ -273,7 +298,7 @@ int main(void) {
   // 32: DTR.
   configure(k8N1);
   begin();
-  CONF1 = 96 | 96 << 8 | 1u << 20;
+  CONF1 = LIMITS(kFar, kFar) | 1u << 20;
   finish(20);
 
   // 33: software flow control. Forced off, and then on.
@@ -312,7 +337,7 @@ int main(void) {
   finish(120);
   // 3B: XOFF by itself at five bytes, and XON below two.
   configure(k8N1);
-  SWFC1 = 5u << 8 | 2;
+  SWFC1 = LIMITS(2, 5u);
   SWFC0 = 0x1311 | 1u << 17;
   begin();
   update();
@@ -420,7 +445,7 @@ int main(void) {
   for (uint32_t bit = 16; bit < 20; ++bit) {
     configure(k8N1);
     begin();
-    CONF1 = 96 | 96 << 8 | 1u << bit;
+    CONF1 = LIMITS(kFar, kFar) | 1u << bit;
     finish(20);
   }
   configure(k8N1 | kRts | kFlow);
@@ -428,7 +453,7 @@ int main(void) {
   update();
   send("a", 60);
   configure(k8N1 | kFlow);
-  HWFC = 1u << 8 | 4;
+  HWFC = 1u << 8 | LIMITS(4, 0);
   update();
   send("a", 60);
   // 60: XON sent by hand with flow control off, and then with it on, with nothing else to send.
@@ -465,6 +490,10 @@ int main(void) {
     put(0x20000000 | test, SWFC0);
   }
   configure(k8N1);
+#ifdef LP_UART
+  REG(0x600B2804) = REG(0x600B2804) | 1u << 26;
+  REG(0x600B2804) = REG(0x600B2804) & ~(1u << 26);
+#endif
   put(0x7FFFFFFF, 0x600DF00D);
   return 0;
 }

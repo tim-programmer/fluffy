@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# Usage: build.sh output.elf [riscv32-elf-gcc] [cpu|intc|plic|clint|systimer|uart|atomic|priv|clock|line|timing|mix|lp|lpwake|lptiming]
-# Builds the CPU, interrupt, CLINT, system timer, UART, atomics, privilege, clock, second UART, timing or benchmark probe for RV32IMC, which
+# Usage: build.sh output.elf [riscv32-elf-gcc] [cpu|intc|plic|clint|systimer|uart|atomic|priv|clock|line|lpline|timing|mix|lp|lpwake|lpuart|lptiming]
+# Builds the CPU, interrupt, CLINT, system timer, UART, atomics, privilege, clock, second UART (on UART0 or the LP UART), timing or benchmark probe for RV32IMC, which
 # both the ESP32-C6 and Fluffy's hart run.
-# lp, lpwake and lptiming are pairs of programs, for RV32IMAC: one for the HP CPU and one for the LP core.
+# lp, lpwake, lpuart and lptiming are pairs of programs, for RV32IMAC: one for the HP CPU and one for the LP core.
 set -eu
 here=$(dirname "$0")
 compiler=${2:-${RISCV_GCC:-riscv32-esp-elf-gcc}}
@@ -19,10 +19,11 @@ case ${3:-cpu} in
   priv) sources="$here/priv.S $here/priv.c" ;;
   clock) sources="$here/clock.c" ;;
   line) sources="$here/line.c" ;;
+  lpline) sources="-DLP_UART $here/line.c" ;;
   timing) sources=$(mktemp --suffix=.c); trap 'rm -f "$sources"' EXIT
     python3 "$here/timing.py" write "$sources" ;;
   mix) sources="$here/mix.c" ;;
-  lp|lpwake|lptiming)  # Two programs. The LP core's is linked by itself, and the other includes its bytes.
+  lp|lpwake|lpuart|lptiming)  # Two programs. The LP core's is linked by itself, and the other includes its bytes.
     march=rv32imac_zicsr
     parts=$(mktemp -d); trap 'rm -rf "$parts"' EXIT
     "$compiler" -march=$march -mabi=ilp32 -O2 -ffreestanding -fno-builtin -nostdlib \
