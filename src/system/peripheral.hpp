@@ -117,6 +117,8 @@ class Peripheral : public Device {
 
   // The access being handled, for handlers that need to know which master made it, or how.
   [[nodiscard]] const BusRequest& request() const { return request_; }
+  // Makes the access being handled take this many of its master's cycles longer.
+  void wait(std::uint32_t cycles) { more_waits_ += cycles; }
 
  private:
   DeviceResponse miss(const BusRequest& request, DeviceResponse response);
@@ -128,6 +130,7 @@ class Peripheral : public Device {
   std::vector<std::uint8_t> storage_;
   bool silent_ = false;
   BusRequest request_{};
+  std::uint32_t more_waits_ = 0;
 };
 
 // A peripheral whose registers are added from outside, such as from an SVD file. With no

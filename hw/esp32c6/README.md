@@ -5,7 +5,7 @@ Eleven RAM images for the ESP32-C6's high-performance RISC-V CPU, and five for i
 first, and probes of [atomic instructions](#atomics), [user mode, the PMP and triggers](#privilege),
 the [interrupt controller](#interrupts), the [CLINT](#clint), the [system timer](#system-timer),
 [UART0](#uart0), its [line](#uart0s-line), the [clocks](#clocks) and the CPU's
-[timing](#timing), with a small benchmark. Each runs on the chip over its built-in
+[timing](#timing-1), with a small benchmark. Each runs on the chip over its built-in
 USB-Serial/JTAG, and on Fluffy's RV32 hart in a test that compares the two. The CPU probe's
 is `Esp32C6.ProbeMatchesTheChip`. Both sides run the same ELF, kept as
 [esp32c6-probe.elf](../captures/esp32c6-probe.elf) with its signature in
@@ -85,7 +85,7 @@ These are what the hart's `Esp32C6Hp` profile reproduces:
 - `dcsr` traps outside debug mode.
 - `tdata1` reads `0x23E00000`.
 
-How long instructions take is under [Timing](#timing).
+How long instructions take is under [Timing](#timing-1).
 
 ## Atomics
 
@@ -146,8 +146,9 @@ Jumps and compressed instructions miss the first instruction after the counter i
 (`lp_start.S` with `lp_core.c` or `lpwake_core.c`), copies it to LP SRAM and starts it once for each
 stage, with a time limit, so a stage that hangs is recorded and the rest still run. Build and capture them with
 `lp` and `lpwake`, to [esp32c6-lp.txt](../captures/esp32c6-lp.txt) and
-[esp32c6-lpwake.txt](../captures/esp32c6-lpwake.txt). `Esp32C6Lp.DoesWhatTheChipDoes` runs the LP
-core's half of `lp` on Fluffy, and compares what it finds. Only the
+[esp32c6-lpwake.txt](../captures/esp32c6-lpwake.txt). `Esp32C6.LpCoreProbeMatchesTheChip` and
+`Esp32C6.LpWakeProbeMatchesTheChip` run both halves on both of Fluffy's cores, and say which values are not
+compared and why. `Esp32C6Lp.DoesWhatTheChipDoes` runs the LP core's half of `lp` by itself. Only the
 following differ from capture to capture: the LP timer's time and rate (`0x2700_0008`,
 `0x2701_0000`), the LP core's rate on the RC oscillator (`0x0301`), its counters while it scans the
 CSRs (`0x2200_0Bxx`, between builds), and what an earlier run left in the PMU (`0x0100` to `0x0105`). Both put back
@@ -170,7 +171,8 @@ the registers they change. On revision v0.1:
 
 **Starting.** It starts at `0x50000080` with its registers 0. As the
 chip is at reset it does not run: `LP_TEE_M0_MODE` is 3, and the APMs' filters are on. It runs once
-the mode is 0 or the filters are off. LP SRAM's fast mode for the HP CPU does not matter. It ran at 20.0 MHz on the crystal, as at reset, and about 15.9 MHz on the RC
+the mode is 0 or the filters are off. LP SRAM's fast mode for the HP CPU decides which APM refuses it, by their
+status registers: LP_APM0 in that mode, and LP_APM without it. It ran at 20.0 MHz on the crystal, as at reset, and about 15.9 MHz on the RC
 oscillator. The HP CPU, at its reset clock, sees the first store 660 cycles after its request.
 
 **Sleep and wake.** A wake request stays pending until it is cleared in `PMU_LP_INT_CLR`, so
@@ -178,6 +180,7 @@ the core starts again at once if it sleeps before that. With `SLP_RESET_EN` it w
 reset address. With neither that nor `SLP_STALL_EN` it goes on where it stopped, and without the
 stall it runs a little longer after asking for sleep. Stall without reset came back running
 garbage, and is not understood.
+`PWR0` shows a sleep with the stall a few cycles before the core stops: its next store still arrives.
 
 **Interrupts.** All of the LP core's arrive as 30, and `LPPERI_INTERRUPT_SOURCE` says from which device:
 `0x20` the PMU, for the HP CPU's request, `0x08` the LP timer and `0x04` the LP UART. The LP core's request
@@ -258,6 +261,20 @@ sequence but the 27 for HP devices. It also did for 978 more random sequences, m
 after the rules were chosen. The HP CPU was at its reset clock. HP SRAM's times are probably longer or
 shorter at another. Not measured: code that runs from HP SRAM.
 
+`lptimes.c` measures what the HP CPU waits for, in its own cycles, at its reset clock. The capture is
+[esp32c6-lptimes.txt](../captures/esp32c6-lptimes.txt), the same twice to within 2 cycles.
+
+| Its access | Load | Store |
+|---|---:|---:|
+| LP SRAM in its fast mode, as at reset | 2 | 2 |
+| LP SRAM without it: LP_AON's `LPBUS`, bit 31, applied with bit 30 | 16 | 20 |
+| The PMU, LP_CLKRST, the LP timer, LP_AON, LP UART, LPPERI, LP_TEE and LP_APM | 20 | 24 |
+| LP_APM0, as UART0 | 6 | 8 |
+
+While the HP CPU makes such a long access the LP core is hardly held up: the wait is on the HP CPU's way there, not at
+the device. In `lp`, which has LP SRAM in the slow mode, the LP core's `mcycle` goes 54 cycles between two reads while the
+HP CPU reads LP SRAM all the time, and 53 on Fluffy. It was 76 with LP SRAM busy for the whole access.
+
 ### LP UART
 
 `lpuart.c`, a pair with `lpuart_core.c`, measures its registers, clocks, FIFOs, interrupts and how it
@@ -276,6 +293,9 @@ timeout and the FIFO resets in `lpuart.c`.
 
 - Each FIFO holds 20 bytes: a ring of 16 and four that have left it. Overflow puts bytes out of place in the same
   way. After 28 unread bytes, a read gives 1 to 4, 21 to 28, then 13 to 20.
+- A byte written to a full transmit FIFO is not lost. The CPU waits until there is room, for a whole frame
+  if it goes on writing.
+- A frame begins about 13 of the UART's clocks after a write to an idle transmitter, whatever the divider.
 - Counts and limits in STATUS, CONF1, HWFC_CONF, SWFC_CONF1 and SLEEP_CONF2 are five bits, three
   bits further up than UART0's fields begin.
 - It has no RS-485 mode. Of RS485_CONF only DL0_EN and DL1_EN exist, and each still adds a bit to a frame. INT_ENA has no
@@ -309,6 +329,9 @@ for it to be noticed.
   INT_RAW, and an LP core that sleeps wakes again at once. Bit 1 of MEM_CTRL is cleared by writing
   bit 0, and does stay clear.
 - Setting bit 29 again starts the count of edges anew. In mode 1 the bytes that are still there count.
+
+`Esp32C6.LpUartProbeMatchesTheChip` and `Esp32C6.LpLineProbeMatchesTheChip` compare Fluffy with both captures, and
+`Esp32C6.LpDevicesTakeTheTimeOfTheChip` with `lptimes`.
 
 Not measured: its output pins, wake-up while the HP CPU sleeps, and glitch filtering.
 
@@ -399,7 +422,7 @@ out the 6 that count cycles up to the handler.
 At a reset halt, source 43 (UART0) is on line 5 and the rest of the matrix and INTPRI is zero.
 OpenOCD read these. The manual gives 0 for every source, and UART0 is already set for 115200
 baud, so the ROM has probably run before the halt. How long the CPU takes to enter a
-handler is under [Timing](#timing).
+handler is under [Timing](#timing-1).
 
 The [reference manual](https://www.espressif.com/sites/default/files/documentation/esp32-c6_technical_reference_manual_en.pdf),
 version 1.2, sections 1.6, 1.7 and 10, agrees with what was measured of INTPRI, claims and CLEAR.

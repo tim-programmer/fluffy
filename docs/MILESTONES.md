@@ -196,7 +196,7 @@ CPU sleeps.
 - Model the core and its timing. Done: see
   [the low-power core](AS-BUILT.md#the-esp32-c6s-low-power-core).
 - Model what starts, stops and wakes it, the interrupts between the two, and the LP UART and
-  timer.
+  timer. Done: see [the low-power core](AS-BUILT.md#the-esp32-c6s-low-power-core).
 
 **Exit:** the same pair of images gives the same results on both cores of the chip and of Fluffy,
 including a wake of each by the other and a shared counter kept with atomic instructions.

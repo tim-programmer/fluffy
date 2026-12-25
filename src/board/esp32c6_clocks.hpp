@@ -26,6 +26,9 @@ class Clock {
   [[nodiscard]] std::uint64_t now() const;
   // Changes how long a CPU cycle takes, from now on.
   void set_cpu_period(std::uint64_t period);
+  [[nodiscard]] std::uint64_t cpu_period() const { return period_; }
+  // Called when it has changed, for masters on another clock. May be null.
+  std::function<void()> on_cpu_period;
   // Has the event come in the first CPU cycle at or after `time`, whatever becomes of the CPU's
   // clock until then. As with System::schedule, that is never before the next cycle.
   void schedule(Event& event, std::uint64_t time);
@@ -38,6 +41,14 @@ class Clock {
     bool operator==(const Period&) const = default;
   };
   Period uart0{};
+  // The LP domain's fast clock, which the LP core has, and the LP UART's. They start on half the
+  // crystal's.
+  Period lp_fast{.numerator = kMhz / 20};
+  Period lp_uart{.numerator = kMhz / 20};
+  // How long a cycle of one of the CPUs is, by its port.
+  [[nodiscard]] Period cycle_of(std::uint32_t master) const {
+    return master == 0 ? Period{.numerator = period_} : lp_fast;
+  }
   bool timer_runs = true;
 
  private:

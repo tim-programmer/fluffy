@@ -110,6 +110,7 @@ class System {
   }
 
   // Wait states that one master's accesses take beyond the device's own, or, if negative, fewer.
+  // They are on that master's way to it: the device is not busy for those beyond its own.
   struct ExtraWaits {
     int read = 0;
     int write = 0;

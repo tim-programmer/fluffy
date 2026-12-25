@@ -272,7 +272,9 @@ DirectWindow System::PortMemory::window(Addr addr) {
   window.versions += region->offset / kPage;
   if (region->extra != ExtraWaits{}) {
     const int waits = static_cast<int>(window.wait_states) + region->extra.read;
-    if (region->extra.read != region->extra.write || waits < 0) return {};
+    // With more waits than the device's own, it is free before the access ends, which a window
+    // cannot say.
+    if (region->extra.read != region->extra.write || region->extra.read > 0 || waits < 0) return {};
     window.wait_states = static_cast<std::uint32_t>(waits);
   }
   window.size = std::min(window.size - region->offset, region->size);
@@ -635,7 +637,13 @@ void System::grant(std::size_t index) {
     result.fault = response.fault;
     const bool ahead = p.request.ahead && !result.fault;
     result.done = add_saturating(now_, Cycle{ahead ? 0U : 1U} + response.wait_states);
-    if (!ahead) (p.arbiter == p.locked ? p.locked_free_at : p.arbiter->free_at) = result.done;
+    // Extra waits are on this master's way there, and the device is free for others meanwhile.
+    const Cycle away =
+        p.ignored ? 0
+                  : std::min(static_cast<Cycle>(std::max(p.extra_waits, 0)), result.done - now_);
+    if (!ahead) {
+      (p.arbiter == p.locked ? p.locked_free_at : p.arbiter->free_at) = result.done - away;
+    }
   }
   if (!hooks_.empty()) {
     const Atomic atomic = p.request.atomic;

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include "core/bus.hpp"
 #include "system/system.hpp"
@@ -13,9 +14,9 @@ namespace fluffy {
 // the time for it.
 //
 // The time an access takes, with its wait states, is a number of the master's own cycles. The
-// device is busy for as many of the system's, so two masters that compete for one are only timed
-// roughly. So is a master with a faster clock than the system's, which still has at most one
-// access in each of the system's cycles.
+// device is busy for as many of the system's as its own wait states, so two masters that compete
+// for one are only timed roughly. So is a master with a faster clock than the system's, which still
+// has at most one access in each of the system's cycles.
 //
 // The master may not use the system's DirectMemory, whose times are the system's.
 class ClockedMaster final : public Master {
@@ -29,6 +30,10 @@ class ClockedMaster final : public Master {
   // Changes either clock from the system's current cycle on. The master's cycle under way ends
   // when it would have.
   void set_periods(std::uint64_t system_period, std::uint64_t period);
+
+  // Stops the master's clock, and starts it again. What it has asked the bus for still arrives.
+  void pause();
+  void resume();
 
   // The master's cycle under way in one of the system's.
   [[nodiscard]] Cycle own_cycle(Cycle system) const;
@@ -62,6 +67,7 @@ class ClockedMaster final : public Master {
   Clock own_;
   Cycle next_ = 0;  // The master's cycle in which it goes on, or made its request.
   bool asleep_ = false;
+  std::optional<Cycle> paused_;  // While its clock is stopped, the first cycle to come.
 };
 
 }  // namespace fluffy

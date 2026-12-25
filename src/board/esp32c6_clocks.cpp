@@ -107,6 +107,7 @@ void Clock::set_cpu_period(std::uint64_t period) {
   period_ = period;
   std::erase_if(deadlines_, [](const Deadline& d) { return !d.event->pending(); });
   for (const Deadline& deadline : deadlines_) place(deadline);
+  if (on_cpu_period) on_cpu_period();
 }
 
 void Clock::schedule(Event& event, std::uint64_t time) {

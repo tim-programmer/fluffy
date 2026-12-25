@@ -29,6 +29,7 @@ constexpr std::uint32_t kRestDone = 1U << 13;
 constexpr std::uint32_t kTransmitDone = 1U << 14;
 constexpr std::uint32_t kClash = 1U << 17;
 constexpr std::uint32_t kCommandFound = 1U << 18;
+constexpr std::uint32_t kWakeup = 1U << 19;
 // CONF0.
 constexpr std::uint32_t kOddParity = 1U << 0;
 constexpr std::uint32_t kParity = 1U << 1;
@@ -62,13 +63,20 @@ constexpr std::uint32_t kRs485 = 1U << 0;
 constexpr std::uint32_t kHearItself = 1U << 3;
 constexpr std::uint32_t kSendWhileReceiving = 1U << 4;
 constexpr std::uint32_t kReceiveDelay = 1U << 5;
+// The LP UART's CLK_CONF.
+constexpr std::uint32_t kTransmitClock = 1U << 24;
+constexpr std::uint32_t kReceiveClock = 1U << 25;
+// From a write to the LP UART while it is idle to the start bit, in cycles of its clock.
+constexpr std::uint64_t kLpStart = 13;
 
 }  // namespace
 
-Uart::Uart(Clock& clock, std::function<void(char)> output, std::uint32_t wait_states)
+Uart::Uart(Clock& clock, std::function<void(char)> output, std::uint32_t wait_states, Kind kind)
     : Peripheral(wait_states),
       SerialPort(std::move(output)),
       clock_(clock),
+      lp_(kind == Kind::Lp),
+      ring_size_(lp_ ? 16 : 128),
       sent_([this] { advance(); }),
       arrived_([this] { frame_arrived(); }),
       sample_([this] { sample(); }),
@@ -82,7 +90,16 @@ Uart::Uart(Clock& clock, std::function<void(char)> output, std::uint32_t wait_st
       }) {
   const std::vector<Field> read_only = {{.width = 32, .access = FieldAccess::ReadOnly}};
   const std::vector<Field> write_only = {{.width = 32, .access = FieldAccess::WriteOnly}};
-  // The reset values are those of a reset halt, after the ROM has set up 115200 baud.
+  // Limits, and the bits above them.
+  const auto limits = [this](unsigned count, unsigned above) {
+    std::vector<Field> fields;
+    for (unsigned i = 0; i < count; ++i) {
+      fields.push_back(lp_ ? Field{8 * i + 3, 5} : Field{8 * i, 8});
+    }
+    if (above != 0) fields.push_back({8 * count, above});
+    return fields;
+  };
+  // The reset values are those of a reset halt, after the ROM has set UART0 up for 115200 baud.
   add_register({.name = "FIFO", .offset = 0x00})
       .on_read([this](std::uint32_t) { return take(); })
       .on_write([this](std::uint32_t written, std::uint32_t) {
@@ -90,48 +107,63 @@ Uart::Uart(Clock& clock, std::function<void(char)> output, std::uint32_t wait_st
       });
   raw_ = &add_register({.name = "INT_RAW",
                         .offset = 0x04,
-                        .reset = kTransmitDone | kTransmitEmpty,
+                        .reset = lp_ ? kTransmitEmpty | kCtsChange : kTransmitDone | kTransmitEmpty,
                         .fields = read_only});
   add_register({.name = "INT_ST", .offset = 0x08, .fields = read_only})
       .on_read([this](std::uint32_t) { return raw_->value() & enable_->value(); });
-  enable_ =
-      &add_register({.name = "INT_ENA", .offset = 0x0C, .reset = 1, .fields = {{.width = 20}}});
+  enable_ = &add_register(
+      {.name = "INT_ENA",
+       .offset = 0x0C,
+       .reset = lp_ ? 0U : 1U,
+       .fields = lp_ ? std::vector<Field>{{0, 15}, {18, 2}} : std::vector<Field>{{.width = 20}}});
   enable_->on_write([this](std::uint32_t, std::uint32_t) { update_interrupts(); });
   add_register({.name = "INT_CLR", .offset = 0x10, .fields = write_only})
       .on_write([this](std::uint32_t written, std::uint32_t) {
         raw_->set(raw_->value() & ~written);
         update_interrupts();
       });
-  divider_ = &add_register(
-      {.name = "CLKDIV", .offset = 0x14, .reset = 0x0030'015B, .fields = {{0, 12}, {20, 4}}});
+  divider_ = &add_register({.name = "CLKDIV",
+                            .offset = 0x14,
+                            .reset = lp_ ? 0x2B6U : 0x0030'015BU,
+                            .fields = {{0, 12}, {20, 4}}});
   add_register({.name = "RX_FILT", .offset = 0x18, .reset = 8, .fields = {{.width = 9}}});
   add_register({.name = "STATUS", .offset = 0x1C, .fields = read_only})
       .on_read([this](std::uint32_t) {
-        return static_cast<std::uint32_t>(received()) | std::uint32_t{dsr_} << 13 |
+        const unsigned at = lp_ ? 3 : 0;
+        const std::size_t waiting = std::min(transmit_.size(), fifo_size());
+        return static_cast<std::uint32_t>(received()) << at | std::uint32_t{dsr_} << 13 |
                std::uint32_t{cts_} << 14 | std::uint32_t{line_} << 15 |
-               static_cast<std::uint32_t>(transmit_.size()) << 16 |
+               static_cast<std::uint32_t>(waiting) << (16 + at) |
                std::uint32_t{data_terminal_ready()} << 29 | std::uint32_t{request_to_send()} << 30 |
                std::uint32_t{level_} << 31;
       });
-  conf0_ = &add_register(
-      {.name = "CONF0", .offset = 0x20, .reset = 0x0014'001C, .fields = {{.width = 24}}});
-  conf1_ =
-      &add_register({.name = "CONF1", .offset = 0x24, .reset = 0x6001, .fields = {{.width = 22}}});
+  conf0_ = &add_register({.name = "CONF0",
+                          .offset = 0x20,
+                          .reset = lp_ ? 0x0010'001CU : 0x0014'001CU,
+                          .fields = {{.width = 24}}});
+  conf1_ = &add_register(
+      {.name = "CONF1", .offset = 0x24, .reset = lp_ ? 0x6060U : 0x6001U, .fields = limits(2, 6)});
   conf1_->on_write([this](std::uint32_t, std::uint32_t) { update(); });
-  hardware_flow_ = &add_register({.name = "HWFC_CONF", .offset = 0x2C, .fields = {{.width = 9}}});
-  add_register({.name = "SLEEP_CONF0", .offset = 0x30});
-  add_register({.name = "SLEEP_CONF1", .offset = 0x34, .fields = {{.width = 8}}});
-  add_register(
-      {.name = "SLEEP_CONF2", .offset = 0x38, .reset = 0x0014'04F0, .fields = {{.width = 28}}});
+  hardware_flow_ = &add_register({.name = "HWFC_CONF", .offset = 0x2C, .fields = limits(1, 1)});
+  wake_rest_ = &add_register({.name = "SLEEP_CONF0", .offset = 0x30});
+  wake_first_ = &add_register({.name = "SLEEP_CONF1", .offset = 0x34, .fields = {{.width = 8}}});
+  sleep_conf_ = &add_register(
+      {.name = "SLEEP_CONF2",
+       .offset = 0x38,
+       .reset = lp_ ? 0x0014'20F0U : 0x0014'04F0U,
+       .fields = lp_ ? std::vector<Field>{{0, 10}, {13, 15}} : std::vector<Field>{{.width = 28}}});
   software_flow_ = &add_register(
       {.name = "SWFC_CONF0", .offset = 0x3C, .reset = 0x1311, .fields = {{.width = 23}}});
-  flow_limits_ = &add_register(
-      {.name = "SWFC_CONF1", .offset = 0x40, .reset = 0xE000, .fields = {{.width = 16}}});
+  flow_limits_ = &add_register({.name = "SWFC_CONF1",
+                                .offset = 0x40,
+                                .reset = lp_ ? 0x6000U : 0xE000U,
+                                .fields = limits(2, 0)});
   break_bits_ =
       &add_register({.name = "TXBRK_CONF", .offset = 0x44, .reset = 10, .fields = {{.width = 8}}});
   idle_bits_ = &add_register(
       {.name = "IDLE_CONF", .offset = 0x48, .reset = 0x4'0100, .fields = {{.width = 20}}});
-  rs485_ = &add_register({.name = "RS485_CONF", .offset = 0x4C, .fields = {{.width = 10}}});
+  rs485_ = &add_register(
+      {.name = "RS485_CONF", .offset = 0x4C, .fields = {lp_ ? Field{1, 2} : Field{0, 10}}});
   command_before_ = &add_register(
       {.name = "AT_CMD_PRECNT", .offset = 0x50, .reset = 0x901, .fields = {{.width = 16}}});
   command_after_ = &add_register(
@@ -144,16 +176,38 @@ Uart::Uart(Clock& clock, std::function<void(char)> output, std::uint32_t wait_st
   timeout_ = &add_register(
       {.name = "TOUT_CONF", .offset = 0x64, .reset = 0x28, .fields = {{.width = 12}}});
   // These show parts that are not modelled, and stay as they were.
-  const std::pair<std::uint32_t, std::uint32_t> fixed[] = {
-      {0x68, 0},     {0x6C, 0x1'0080}, {0x70, 0}, {0x74, 0xFFF}, {0x78, 0xFFF},
-      {0x7C, 0xFFF}, {0x80, 0xFFF},    {0x84, 0}, {0x90, 0xA}};
+  const std::uint32_t pulses = lp_ ? 0 : 0xFFF;
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> fixed = {
+      {0x70, 0},      {0x74, pulses}, {0x78, pulses}, {0x7C, pulses},
+      {0x80, pulses}, {0x84, 0},      {0x90, 0xA}};
+  if (lp_) {
+    // Where the FIFOs' ends are in their memory, of which each has a half.
+    add_register({.name = "MEM_TX_STATUS", .offset = 0x68, .fields = read_only})
+        .on_read([this](std::uint32_t) {
+          const std::size_t left =
+              written_ - (transmit_.size() - std::min<std::size_t>(4, transmit_.size()));
+          return static_cast<std::uint32_t>(written_ % ring_size_ << 3 | left % ring_size_ << 12);
+        });
+    add_register({.name = "MEM_RX_STATUS", .offset = 0x6C, .fields = read_only})
+        .on_read([this](std::uint32_t) {
+          return static_cast<std::uint32_t>((ring_size_ + read_) << 3 | (ring_size_ + write_)
+                                                                            << 12);
+        });
+    fixed.push_back({0x94, 0});
+  } else {
+    fixed.push_back({0x68, 0});
+    fixed.push_back({0x6C, 0x1'0080});
+  }
   for (const auto& [offset, value] : fixed) {
     add_register({.name = "STATUS" + std::to_string(offset),
                   .offset = offset,
                   .reset = value,
                   .fields = read_only});
   }
-  add_register({.name = "CLK_CONF", .offset = 0x88, .reset = 0x0300'0000, .fields = {{24, 4}}});
+  clocks_ = &add_register({.name = "CLK_CONF",
+                           .offset = 0x88,
+                           .reset = lp_ ? 0x0370'1000U : 0x0300'0000U,
+                           .fields = {lp_ ? Field{0, 28} : Field{24, 4}}});
   add_register({.name = "DATE", .offset = 0x8C, .reset = 0x0220'1260});
   // The chip clears it once done. Here that is at once, if the UART has a clock.
   add_register({.name = "REG_UPDATE", .offset = 0x98, .fields = read_only})
@@ -173,6 +227,7 @@ void Uart::receive(std::string_view text) {
 
 void Uart::start_arrival() {
   if (!incoming_.empty() && !stopped()) {
+    if (wake_mode() == 2 && !looped() && pin_input_) meet_wake();
     clock_.schedule(arrived_, clock_.now() + half_bits(frame_halves()));
   }
 }
@@ -187,6 +242,7 @@ void Uart::clock_changed() {
 
 void Uart::reset_module() {
   reset();
+  if (lp_) return;
   enable_->set(0);
   divider_->set(0x2B6);
   conf0_->set(0x0010'001C);
@@ -197,6 +253,7 @@ void Uart::reset_module() {
 
 void Uart::on_reset() {
   transmit_.clear();
+  written_ = 0;
   held_.reset();
   clear_received();
   incoming_.clear();
@@ -212,10 +269,13 @@ void Uart::on_reset() {
   commands_ = 0;
   last_received_ = 0;
   update_waits_ = false;
+  wake_met_ = wake_skips_edge_ = false;
+  wake_count_ = 0;
   apply();
 }
 
 void Uart::apply() {
+  if (looped() && (conf0_->value() & kLoopback) == 0) wake_skips_edge_ = true;
   now_ = {.divider = divider_->value(),
           .conf0 = conf0_->value(),
           .timeout = timeout_->value(),
@@ -240,13 +300,33 @@ void Uart::apply() {
   if ((now_.conf0 & kReceiveReset) != 0) clear_received();
   // A byte that flow control held back goes out even if the same update resets its FIFO.
   update();
-  if ((now_.conf0 & kTransmitReset) != 0) transmit_.clear();
+  if ((now_.conf0 & kTransmitReset) != 0) {
+    transmit_.clear();
+    written_ = 0;
+  }
   start_timeout();
   update_interrupts();
 }
 
 void Uart::send(std::uint8_t byte) {
-  if (transmit_.size() < kFifoSize && (now_.conf0 & kTransmitReset) == 0) transmit_.push_back(byte);
+  if ((now_.conf0 & kTransmitReset) != 0) return;
+  if (lp_ && (clocks_->value() & kTransmitClock) == 0) return;
+  if (transmit_.size() >= fifo_size()) {
+    if (!lp_ || transmit_.size() > fifo_size() || phase_ != Phase::Frame) return;
+    // It waits for the frame being sent, after which the next byte leaves the FIFO.
+    const std::uint64_t end = phase_began_ + half_bits(frame_halves());
+    const Clock::Period cycle = clock_.cycle_of(request().master);
+    const std::uint64_t left = end - std::min(end, clock_.now());
+    wait(static_cast<std::uint32_t>(left * cycle.denominator / cycle.numerator + 1));
+  }
+  const bool idle = phase_ == Phase::Idle && transmit_.empty() && !held_;
+  transmit_.push_back(byte);
+  ++written_;
+  if (lp_ && idle && !stopped()) {
+    phase_ = Phase::Turn;
+    phase_began_ = clock_.now();
+    clock_.schedule(sent_, phase_began_ + kLpStart * source().numerator / source().denominator);
+  }
   update();
 }
 
@@ -380,7 +460,7 @@ void Uart::frame_arrived() {
   edge_ = clock_.now() - half_bits(frame_halves());
   start_arrival();
   // In loopback the receiver listens to the transmitter instead of the pin.
-  if (!looped()) store(byte);
+  if (!looped() && pin_input_) store(byte);
   update();
 }
 
@@ -391,10 +471,11 @@ void Uart::line_changed() {
       (now_.rs485 & (kRs485 | kHearItself)) == kRs485 && phase_ != Phase::Idle && looped();
   const bool level = deaf       ? true
                      : looped() ? level_ != ((now_.conf0 & kInvertTransmit) != 0)
-                                : (now_.conf0 & kInvertReceive) == 0;
+                                : pin_ != ((now_.conf0 & kInvertReceive) != 0);
   if (level == line_) return;
   line_ = level;
   if (level || sampling_ || stopped()) return;
+  if (wake_mode() == 2) meet_wake();
   sampling_ = true;
   edge_ = clock_.now();
   samples_ = 0;
@@ -444,6 +525,8 @@ void Uart::frame_sampled() {
 
 void Uart::store(std::uint8_t byte) {
   if ((now_.conf0 & kReceiveReset) != 0) return;
+  if (lp_ && (clocks_->value() & kReceiveClock) == 0) return;
+  if (look_for_wake(byte)) return;
   look_for_command(byte);
   if ((now_.software_flow & kSoftwareFlow) != 0) {
     const bool xon = byte == (now_.software_flow & 0xFF);
@@ -455,8 +538,8 @@ void Uart::store(std::uint8_t byte) {
     }
   }
   ring_[write_] = byte;
-  write_ = (write_ + 1) % ring_.size();
-  if (ring_count_ < ring_.size()) {
+  write_ = (write_ + 1) % ring_size_;
+  if (ring_count_ < ring_size_) {
     ++ring_count_;
   } else {
     raise(kOverflow);
@@ -488,9 +571,9 @@ void Uart::look_for_command(std::uint8_t byte) {
 }
 
 void Uart::refill() {
-  while (ring_count_ != 0 && front_.size() < kFifoSize - ring_.size()) {
+  while (ring_count_ != 0 && front_.size() < fifo_size() - ring_size_) {
     front_.push_back(ring_[read_]);
-    read_ = (read_ + 1) % ring_.size();
+    read_ = (read_ + 1) % ring_size_;
     --ring_count_;
   }
 }
@@ -523,10 +606,10 @@ void Uart::start_timeout() {
 
 void Uart::update() {
   if ((now_.software_flow & kSoftwareFlow) != 0) {
-    if (received() < (flow_limits_->value() & 0xFF) && asked_ != Asked::Xon) {
+    if (received() < limit(flow_limits_->value(), 0) && asked_ != Asked::Xon) {
       xon_wanted_ = true;
       asked_ = Asked::Xon;
-    } else if (received() > (flow_limits_->value() >> 8 & 0xFF) && asked_ != Asked::Xoff) {
+    } else if (received() > limit(flow_limits_->value(), 1) && asked_ != Asked::Xoff) {
       xoff_wanted_ = true;
       asked_ = Asked::Xoff;
     }
@@ -545,7 +628,7 @@ bool Uart::looped() const { return (now_.conf0 & kLoopback) != 0; }
 
 bool Uart::request_to_send() const {
   if ((now_.hardware_flow & kReceiverControlsRts) != 0) {
-    return received() >= (now_.hardware_flow & 0xFF);
+    return received() >= limit(now_.hardware_flow, 0);
   }
   return (now_.conf0 & kSoftwareRts) == 0;
 }
@@ -569,11 +652,60 @@ bool Uart::data_set_ready() const {
 void Uart::update_interrupts() {
   // These are set again for as long as they hold.
   std::uint32_t raw = raw_->value();
-  if (received() >= (conf1_->value() & 0xFF)) raw |= kReceiveFull;
-  if (transmit_.size() <= (conf1_->value() >> 8 & 0xFF)) raw |= kTransmitEmpty;
+  if (received() >= limit(conf1_->value(), 0)) raw |= kReceiveFull;
+  if (transmit_.size() <= limit(conf1_->value(), 1)) raw |= kTransmitEmpty;
+  if (wake_enabled_ && wake_mode() == 1 && received() > limit(sleep_conf_->value() >> 13 << 3, 0)) {
+    wake_met_ = true;
+  }
+  if (wake_met_) raw |= kWakeup;
   if (timed_out_) raw |= kTimeout;
   raw_->set(raw);
   interrupt.set((raw & enable_->value()) != 0);
+  wake.set(wake_met_);
+}
+
+void Uart::set_pin(bool input, bool level) {
+  level = level && input;
+  pin_input_ = input;
+  if (level == pin_) return;
+  pin_ = level;
+  if (level && !looped()) {
+    if (wake_skips_edge_) {
+      wake_skips_edge_ = false;
+    } else if (wake_enabled_ && wake_mode() == 0 &&
+               ++wake_count_ > (sleep_conf_->value() & 0x3FF)) {
+      meet_wake();
+    }
+  }
+  line_changed();
+}
+
+void Uart::set_wake_enable(bool on) {
+  if (on == wake_enabled_) return;
+  wake_enabled_ = on;
+  wake_count_ = 0;
+  wake_met_ = false;
+  update_interrupts();
+}
+
+void Uart::meet_wake() {
+  if (!wake_enabled_ || wake_met_) return;
+  wake_met_ = true;
+  update_interrupts();
+}
+
+bool Uart::look_for_wake(std::uint8_t byte) {
+  if (!wake_enabled_ || wake_met_ || wake_mode() != 3) return false;
+  const std::uint32_t conf = sleep_conf_->value();
+  const auto matches = [&](unsigned n) {
+    if (n > 4) return false;
+    if ((conf >> (21 + n) & 1) != 0) return true;
+    const std::uint32_t wanted = n == 0 ? wake_first_->value() : wake_rest_->value() >> 8 * (n - 1);
+    return byte == (wanted & 0xFF);
+  };
+  wake_count_ = matches(wake_count_) ? wake_count_ + 1 : matches(0) ? 1 : 0;
+  if (wake_count_ > (conf >> 18 & 7)) meet_wake();
+  return true;
 }
 
 std::uint64_t Uart::half_bits(std::uint64_t count) const {
@@ -581,7 +713,7 @@ std::uint64_t Uart::half_bits(std::uint64_t count) const {
   const std::uint64_t sixteenths =
       std::uint64_t{now_.divider & 0xFFF} * 16 + (now_.divider >> 20 & 0xF);
   return std::max<std::uint64_t>(
-      1, count * sixteenths * clock_.uart0.numerator / (32 * clock_.uart0.denominator));
+      1, count * sixteenths * source().numerator / (32 * source().denominator));
 }
 
 unsigned Uart::data_bits() const { return 5 + (now_.conf0 >> 2 & 3); }
@@ -590,7 +722,8 @@ unsigned Uart::parity_bits() const { return (now_.conf0 & kParity) != 0 ? 1 : 0;
 std::uint64_t Uart::frame_halves() const {
   std::uint32_t stop = std::max(2U, (now_.conf0 >> 4 & 3) + 1);
   // DL0_EN and DL1_EN each make the stop bit one bit longer.
-  if ((now_.rs485 & kRs485) != 0) stop += 2 * ((now_.rs485 >> 1 & 1) + (now_.rs485 >> 2 & 1));
+  if (lp_ || (now_.rs485 & kRs485) != 0)
+    stop += 2 * ((now_.rs485 >> 1 & 1) + (now_.rs485 >> 2 & 1));
   return 2 * std::uint64_t{1 + data_bits() + parity_bits()} + stop;
 }
 

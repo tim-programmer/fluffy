@@ -16,8 +16,8 @@
 
 namespace fluffy::esp32c6 {
 
-// The ESP32-C6's UART0, at 0x60000000, as a revision v0.1 chip behaves. hw/esp32c6/uart.c and
-// line.c measure it.
+// The ESP32-C6's UART0, at 0x60000000, or its LP UART, at 0x600B1400, as a revision v0.1 chip
+// behaves. hw/esp32c6/uart.c, line.c and lpuart.c measure them.
 //
 // Modelled: the two FIFOs of 132 bytes, the bit rate and frame formats, loopback, parity and
 // framing errors, breaks, the FIFO resets, the receive timeout, hardware and software flow
@@ -28,11 +28,16 @@ namespace fluffy::esp32c6 {
 // The line itself is modelled in loopback only, where the receiver samples each bit. Otherwise
 // whole bytes come and go, CTS and DSR are low, as on a board that leaves them unconnected, and
 // nothing outside sees RTS, DTR or a break.
+//
+// The LP UART has FIFOs of 20 bytes, counts and limits that begin three bits further up, no RS-485
+// mode, and a condition that wakes the LP core. A write to its full FIFO waits for room, where
+// UART0 loses the byte.
 class Uart final : public Peripheral, public SerialPort {
  public:
-  static constexpr std::size_t kFifoSize = 132;
+  enum class Kind : std::uint8_t { Uart0, Lp };
 
-  Uart(Clock& clock, std::function<void(char)> output, std::uint32_t wait_states = 0);
+  Uart(Clock& clock, std::function<void(char)> output, std::uint32_t wait_states = 0,
+       Kind kind = Kind::Uart0);
 
   // Its clock has changed. While there is none, nothing is sent or received, and what
   // REG_UPDATE should apply waits.
@@ -43,11 +48,18 @@ class Uart final : public Peripheral, public SerialPort {
 
   void receive(std::string_view text) override;
 
+  // For the LP UART: its receiver's pin, whether it is an input and its level when nothing is
+  // received, and the enable of its wake-up, in LPPERI. While the pin is no input it reads low, and
+  // bytes from outside are lost.
+  void set_pin(bool input, bool level);
+  void set_wake_enable(bool on);
+
   Signal interrupt;
+  Signal wake;  // The LP UART's condition is met, until its enable is cleared.
 
  private:
-  // What the transmitter is doing. After a break it rests for the idle time, and in RS-485 mode
-  // it may turn to listen between frames.
+  // What the transmitter is doing. After a break it rests for the idle time. It turns between
+  // frames in RS-485 mode, if it is to listen, and the LP UART's does before a frame from idle.
   enum class Phase : std::uint8_t { Idle, Frame, Break, Rest, Turn };
 
   // The registers that REG_UPDATE applies, as last applied.
@@ -92,6 +104,18 @@ class Uart final : public Peripheral, public SerialPort {
   void start_timeout();
   void start_arrival();
 
+  // The wake-up condition: characters, and whether a byte is kept from the FIFO.
+  bool look_for_wake(std::uint8_t byte);
+  void meet_wake();
+  [[nodiscard]] unsigned wake_mode() const { return sleep_conf_->value() >> 26 & 3; }
+
+  // A count or limit in a register, the first or second one there.
+  [[nodiscard]] std::uint32_t limit(std::uint32_t value, unsigned which) const {
+    return value >> (8 * which + (lp_ ? 3 : 0)) & (lp_ ? 0x1F : 0xFF);
+  }
+  [[nodiscard]] std::size_t fifo_size() const { return ring_size_ + 4; }
+  [[nodiscard]] const Clock::Period& source() const { return lp_ ? clock_.lp_uart : clock_.uart0; }
+
   void raise(std::uint32_t interrupts) { raw_->set(raw_->value() | interrupts); }
   // Follows changes of the FIFOs, the settings and the transmitter: the pins, the flow control
   // characters, the next frame and the interrupts.
@@ -102,7 +126,7 @@ class Uart final : public Peripheral, public SerialPort {
   [[nodiscard]] bool clear_to_send() const;
   [[nodiscard]] bool data_set_ready() const;
   void update_interrupts();
-  [[nodiscard]] bool stopped() const { return clock_.uart0.numerator == 0; }
+  [[nodiscard]] bool stopped() const { return source().numerator == 0; }
   // How long a number of half bits take, on `clock_`.
   [[nodiscard]] std::uint64_t half_bits(std::uint64_t count) const;
   [[nodiscard]] unsigned data_bits() const;
@@ -110,8 +134,11 @@ class Uart final : public Peripheral, public SerialPort {
   [[nodiscard]] std::uint64_t frame_halves() const;
 
   Clock& clock_;
+  const bool lp_;
+  const std::size_t ring_size_;  // Of each FIFO, but for the four bytes that have left it.
   bool update_waits_ = false;
 
+  std::size_t written_ = 0;            // To the transmit FIFO, since it was reset.
   std::deque<std::uint8_t> transmit_;  // Waiting, without the byte being sent or held.
   // Taken from the FIFO as the frame before it ended. A FIFO reset does not lose it.
   std::optional<std::uint8_t> held_;
@@ -139,8 +166,16 @@ class Uart final : public Peripheral, public SerialPort {
   bool cts_ = false;
   bool dsr_ = false;
 
-  // The receive FIFO: a ring of 128 bytes, and four more that have left it, next to be read. A
-  // byte that finds the ring full still goes in and moves `write_` on, so it replaces the oldest,
+  bool pin_input_ = true;
+  bool pin_ = true;
+
+  bool wake_enabled_ = false;
+  bool wake_met_ = false;
+  unsigned wake_count_ = 0;       // Edges, or characters that match.
+  bool wake_skips_edge_ = false;  // The first one after loopback is not counted.
+
+  // The receive FIFO: a ring of 128 bytes, or 16, and four more that have left it, next to be read.
+  // A byte that finds the ring full still goes in and moves `write_` on, so it replaces the oldest,
   // and bytes come out late from then on, until the FIFO is reset.
   std::array<std::uint8_t, 128> ring_{};
   std::size_t write_ = 0;
@@ -166,6 +201,10 @@ class Uart final : public Peripheral, public SerialPort {
   Register* command_after_ = nullptr;
   Register* command_gap_ = nullptr;
   Register* command_ = nullptr;
+  Register* sleep_conf_ = nullptr;
+  Register* wake_first_ = nullptr;
+  Register* wake_rest_ = nullptr;
+  Register* clocks_ = nullptr;
   Settings now_{};
 
   Event sent_;

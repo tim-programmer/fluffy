@@ -24,7 +24,7 @@ Last updated: 2026-12-24
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 190/192 timing cases with samples buffered in DTCM, and 179/192 with them in shared AXI SRAM. The others differ by 1 cycle. |
 | M14 Cortex-M7 pipeline accuracy and emulator performance | Done. A pipeline model measured on the STM32H723 takes the board's cycles for the mixed benchmark to within 0.001%. The benchmark takes 9.8% less host time than with M13. Every recorded probe is within 1 cycle of the board. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
-| M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
+| M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing-1). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | Done, and [measured](PERFORMANCE.md#m16-exit). It is off unless built with `FLUFFY_DBT`. The x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
 
 ## Cortex-M4 dynamic translation
@@ -396,7 +396,7 @@ instruction costs beyond one cycle, and `Pipeline` what earlier instructions lea
 that come late, the four remembered jump targets, and landing on a split instruction. Both the bus path and
 the direct path use it, and `tests/riscv_direct_test.cpp` compares them. Its fetches are marked
 `ahead`, since the chip has a separate bus for them: they take only wait states and leave the
-memory free. [Timing](../hw/esp32c6/README.md#timing) has the costs and the comparison with the chip:
+memory free. [Timing](../hw/esp32c6/README.md#timing-1) has the costs and the comparison with the chip:
 0 to 5% too few cycles in pieces of real code.
 
 A vendor extension (`src/core/riscv/vendor.hpp`) is a table of instructions in the four opcodes that
@@ -456,18 +456,20 @@ second clock run the same code as before.
 
 - Both clocks are periods in one unit of any size, counted from a known time, so their ratio is
   exact and nothing drifts. `set_periods()` changes either during a run, and the hart's cycle under way
-  ends when it would have. `System::retime()` then moves its next step. Nothing on a board calls it yet.
+  ends when it would have. `System::retime()` then moves its next step.
+  `pause()` stops the hart's clock, and `resume()` goes on where it was.
 - A hart's cycle belongs to the first of the system's cycles that begins with it or after it. If the
   system is the slower one, several can belong to one.
 - A device's wait states count as the hart's own cycles. A request that had to wait for another master
   is as one made in the hart's first cycle after that.
-- The device or its bank stays busy for as many of the system's cycles as the access has, not for as
-  long as the hart's own take. How harts on different clocks hold each other up is thus approximate.
+- The device or its bank stays busy for as many of the system's cycles as the device's own wait states, not for as
+  long as the hart's own take. What one hart waits beyond those is on its way there, as
+  [measured](../hw/esp32c6/README.md#timing), and holds up nobody else. How harts on different clocks hold each other up is thus approximate.
 - Such a hart has no direct memory, so it runs each instruction over the bus and nothing translates it.
 - `Action::wait()` is a yield that may go past the horizon, as nothing before then can change it.
 
 `System::map()` takes wait states that one master's accesses have beyond the device's own, or fewer. They
-apply to direct memory too, unless reads and writes differ, which leaves that region to the bus.
+apply to direct memory too, unless they are more, or reads and writes differ, which leaves that region to the bus.
 `Board::core_now()` gives a core's own cycle for its counters. What hosts see, such as the cycle of a
 trap, is in the system's.
 
@@ -493,6 +495,14 @@ None of its accesses are direct, and nothing translates it.
 `tests/riscv_lp_test.cpp` runs the LP core's halves of three probes and compares them with the chip: 630 timed
 sequences, and over 500 CSRs, traps and atomics. It also runs random programs on both CPUs that add to shared words. No addition is lost, and
 the HP CPU's direct path, the bus and short runs all give the same cycles.
+
+`src/board/esp32c6_lp.cpp` has what controls it. `LpPower` is the core's sleep: asleep, waking, awake or about to stop.
+The PMU's registers, the LP timer and the LP UART each set a wake-up source in it, whose enables are the PMU's. It holds and
+releases the hart's port, if the sleep resets it, or stops its clock. When it starts from reset it asks LP_TEE's mode and the
+APM in the way whether it may: if not, it is awake but does nothing, as on the chip. The LP UART is the class of UART0 with
+smaller FIFOs, other field positions and a wake-up condition.
+
+Both CPUs' halves of `lp`, `lpwake`, `lpuart` and `lpline` run on it, and 2,700 of their values are the chip's.
 
 ### RV32 translation
 
@@ -1895,9 +1905,12 @@ either would wipe the bootloader.
 - The DWT has only the cycle counter. Its comparators, and the ITM, are not modelled.
 - The licence of any third-party test suite must be checked before use.
 - A generic RV32 hart takes one cycle for each bus access, fetches included. Only the ESP32-C6's
-  timing is measured, and [some of it](../hw/esp32c6/README.md#timing) is not modelled.
+  timing is measured, and [some of it](../hw/esp32c6/README.md#timing-1) is not modelled.
 - On the ESP32-C6, devices without a probe are not modelled, nor are their clocks, UART0's
-  IrDA mode and baud rate detection, or the PMAs and access permission controllers.
-- What starts, stops and wakes the ESP32-C6's low-power core is not modelled, nor are the LP timer and
-  LP UART. The `esp32-c6-lp` profile is the core itself, and no board file has it yet. How long it waits
-  for devices on the HP CPU's bus varies on the chip, and is not modelled.
+  IrDA mode and baud rate detection, or the PMAs and access permission controllers. Of the latter, only
+  whether they let the low-power core start is modelled, not their regions.
+- The ESP32-C6's main CPU cannot sleep, so nothing wakes it from more than `WFI`.
+- A sleep of the low-power core with neither stall nor reset goes on correctly when it wakes. On the chip it lost the
+  load it was making. One with the stall alone, which leaves the chip's core running garbage, goes on correctly too.
+- How long the low-power core waits for devices on the HP CPU's bus varies on the chip. Here it is always 6 cycles more.
+  Where it has nothing, it reads zero and not what was last on the bus.

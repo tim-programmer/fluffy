@@ -122,7 +122,8 @@ reset-pc = 0x8000_0000 # Only with boot = "reset-pc".
 extension, with one instruction that rotates: see `src/core/riscv/vendor.hpp`. A generic hart runs in machine
 mode only, and traps on misaligned accesses. [boards/riscv32.toml](../boards/riscv32.toml) is
 a generic hart with RAM and a UART, and [boards/esp32c6.toml](../boards/esp32c6.toml) the
-ESP32-C6's CPU, SRAM, interrupt controller, CLINT, system timer, UART0 and clock registers. `fluffy run --board` loads a RISC-V ELF on either. Firmware can print
+ESP32-C6's two CPUs, SRAM, interrupt controller, CLINT, system timer, UART0 and clock registers, with
+what controls its low-power core and that core's UART. `fluffy run --board` loads a RISC-V ELF on either. Firmware can print
 and exit through RISC-V semihosting. `--gdb` works with a RISC-V GDB. The C interface opens
 either file, but loads no ELF, so with `boot = "elf-entry"` the caller gives the entry address to
 `fluffy_set_reset_pc`. [Suites](TESTING.md#rv32-suites) and `--terminal` work on either too.
@@ -145,7 +146,8 @@ clock-divider = 4      # Each of its cycles takes four of the first hart's. Defa
 held = true            # Kept in reset until something releases it. Default false.
 ```
 
-No peripheral releases a held hart yet. A host can, with `fluffy_core_set_reset`.
+A held hart is released by a peripheral, as `esp32c6-pmu` does for the ESP32-C6's low-power core, or by a
+host, with `fluffy_core_set_reset`.
 
 A hart's `mhartid` is its place in the list, from 0, but `esp32-c6-lp` always has 1, as on the chip. On a board
 with more than one hart, `LR.W` keeps the others from the memory, or its bank, until `SC.W`.
@@ -161,6 +163,7 @@ name = "lp-ram"
 base = 0x5000_0000
 size = 0x4000
 core-wait-states = [6, 0]  # For each core, in place of wait-states. In that core's own cycles.
+                           # The memory is busy for others for no longer than wait-states.
 
 [[memory]]
 name = "private"
@@ -188,6 +191,15 @@ interrupt lines it drives, whether or not they see its registers.
 | `esp32c6-systimer` | The ESP32-C6's system timer. Outputs: its three alarms, sources 57 to 59. See `src/board/esp32c6_systimer.hpp` | |
 | `esp32c6-uart` | The ESP32-C6's UART0. Output: its interrupt, source 43. See `src/board/esp32c6_uart.hpp` | |
 | `esp32c6-pcr` | The ESP32-C6's clock and reset registers, PCR. They act on the board's `esp32c6-systimer`, `esp32c6-uart` and `esp32c6-intmtx`, if it has them, and on the CPU's speed. See `src/board/esp32c6_clocks.hpp` | |
+| `esp32c6-pmu` | The part of the ESP32-C6's PMU that wakes its low-power core, puts it to sleep, and passes interrupts between the CPUs. Output: source 13. See `src/board/esp32c6_lp.hpp` for this and the next seven | The second hart must have the profile `esp32-c6-lp` and a `clock-divider` |
+| `esp32c6-lpperi` | Which device interrupts the low-power core, and the LP UART's reset and wake-up | As above |
+| `esp32c6-lp-clkrst` | The choice of the clocks of the low-power core, the LP UART and the LP timer | |
+| `esp32c6-lp-timer` | The LP timer. Output: source 15 | |
+| `esp32c6-lp-aon` | LP SRAM's mode for the main CPU, and which pads LP_IO has | |
+| `esp32c6-lp-io` | The pads of GPIO0 to 7. Only GPIO4 acts, as the LP UART's receiver | |
+| `esp32c6-lp-tee` | The low-power core's security mode | |
+| `esp32c6-lp-apm0`, `esp32c6-lp-apm` | The access permission controllers. Only whether their filters let the low-power core start is modelled | |
+| `esp32c6-lp-uart` | The LP UART. Output: source 16. It hears nothing from outside until firmware makes GPIO4 an input, in `esp32c6-lp-aon` and `esp32c6-lp-io` | |
 | `registers` | Plain storage, for a block nothing reads back specially | |
 | `svd` | The registers of one SVD peripheral, with no behaviour | `svd`, `peripheral` |
 | `model` | A model library, see below | `library`, `options`, and optionally `svd`, `peripheral` |

@@ -44,8 +44,8 @@ static void end_stage(uint32_t stage, uint32_t us) {
 static void start_test(uint32_t how) {
   const uint32_t tag = 0x04000000 | how << 16;
   allow(how);
-  REG(0x600998D0) = 1;  // Forget what the APMs refused.
-  REG(0x600B38D0) = 1;
+  REG(0x600998CC) = 1;  // Forget what the APMs refused.
+  REG(0x600B38CC) = 1;
   MAIL->boots = 0;
   start_stage(kNothing);
   wait_us(2000);

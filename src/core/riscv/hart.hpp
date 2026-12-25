@@ -64,6 +64,8 @@ class Hart final : public Master {
     // Lets other masters at the memory that this hart's LR.W, or an LP core's AMO, locked. With
     // it, those lock memory, as they do on the ESP32-C6. Null if there are no others.
     std::function<void()> unlock = {};
+    // Told of each exception, but not of interrupts. May be null.
+    std::function<void()> exception = {};
   };
   void connect(Hooks hooks) { hooks_ = std::move(hooks); }
 
@@ -110,6 +112,8 @@ class Hart final : public Master {
   [[nodiscard]] std::optional<std::uint32_t> csr(unsigned number, Cycle now) const;
   // Writes a CSR as an instruction would. False if there is no such CSR or it is read-only.
   bool set_csr(unsigned number, std::uint32_t value);
+  // Whether it waits in WFI.
+  [[nodiscard]] bool waiting() const { return phase_ == Phase::Asleep; }
   bool set_csr(unsigned number, std::uint32_t value, Cycle now);
   // The last trap taken, if any since reset.
   [[nodiscard]] const std::optional<Trap>& last_trap() const { return last_trap_; }

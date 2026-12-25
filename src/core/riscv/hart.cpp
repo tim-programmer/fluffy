@@ -783,6 +783,7 @@ void Hart::trap(std::uint32_t cause, std::uint32_t value) {
   }
   end_instruction((cause & kInterruptBit) == 0);
   last_trap_ = Trap{cause, epc, value};
+  if (hooks_.exception && (cause & kInterruptBit) == 0) hooks_.exception();
   mepc_ = epc & (has(kC) ? ~1U : ~3U);
   mcause_ = cause;
   mtval_ = value;

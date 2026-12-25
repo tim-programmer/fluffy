@@ -167,6 +167,25 @@ TEST(System, WaitStatesDelayBothMasters) {
   EXPECT_EQ(a.results[1].done, 9U);
 }
 
+TEST(System, WaitsOnOneMastersWayLeaveTheMemoryFree) {
+  // The first waits 10 cycles more than the memory's 2, and the second only for the memory itself.
+  ScriptedMaster far({test::read(0)});
+  ScriptedMaster near({test::read(0), test::read(0)});
+  System system;
+  const PortId a = system.add_master(far);
+  const PortId b = system.add_master(near);
+  auto& memory = system.add_device<Memory>(0x1000, Memory::Options{.wait_states = 2});
+  system.map(a, 0, 0x1000, memory, 0, kPermitAll, {.read = 10, .write = 10});
+  system.map(b, 0, 0x1000, memory);
+  EXPECT_EQ(system.run(), StopReason::Asleep);
+  EXPECT_EQ(far.results.at(0).done, 13U);
+  EXPECT_EQ(near.results.at(0).granted, 3U);
+  EXPECT_EQ(near.results.at(1).granted, 6U);
+  // A direct access would keep it busy to its end, so there is none.
+  EXPECT_EQ(system.direct_memory(a).window(0).data, nullptr);
+  EXPECT_NE(system.direct_memory(b).window(0).data, nullptr);
+}
+
 TEST(System, RunsPrivatelyUpToTheHorizon) {
   ScriptedMaster m({Delay{1'000'000}});
   System system;

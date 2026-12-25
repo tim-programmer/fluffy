@@ -152,6 +152,7 @@ DeviceResponse Peripheral::access(const BusRequest& request) {
   } else {
     response.data = target.read(lanes) >> shift;
   }
+  response.wait_states += std::exchange(more_waits_, 0);
   return response;
 }
 

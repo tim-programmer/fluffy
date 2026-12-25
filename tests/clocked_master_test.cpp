@@ -86,6 +86,32 @@ TEST(ClockedMaster, FollowsAChangeOfEitherClock) {
   }
 }
 
+TEST(ClockedMaster, GoesOnWhereItsClockStopped) {
+  // Its cycles begin at 0, 4, 8... The clock stops at 10 and goes on at 1000, with cycle 3.
+  for (const bool waiting : {false, true}) {
+    // Either it is busy with itself, or it waits for the bus.
+    ScriptedMaster master(waiting ? std::vector<test::Step>{test::read(0), test::read(4), Sleep{}}
+                                  : std::vector<test::Step>{Delay{5}, test::read(4), Sleep{}});
+    System system;
+    ClockedMaster clocked(master, 1, 4);
+    clocked.attach(system, system.add_master(clocked));
+    auto& memory = system.add_device<Memory>(0x100, Memory::Options{.wait_states = 4});
+    system.map_all(0, 0x100, memory);
+    Cycle at = 0;
+    system.add_access_hook(4, 8, kPermitRead, [&](const HookedAccess& a) { at = a.at; });
+    Event stop([&] { clocked.pause(); });
+    Event go([&] { clocked.resume(); });
+    system.schedule(stop, 10);
+    system.schedule(go, 1000);
+    EXPECT_EQ(system.run(900), StopReason::Limit);
+    EXPECT_EQ(clocked.own_cycle(system.now()), 3U);
+    EXPECT_EQ(at, 0U);
+    EXPECT_EQ(system.run(), StopReason::Asleep);
+    EXPECT_EQ(at, 1008U);  // Two cycles later, as cycle 5.
+    EXPECT_EQ(master.results.back().granted, 5U);
+  }
+}
+
 // --- Random programs ---
 
 constexpr Addr kCode = 0x8000'0000;

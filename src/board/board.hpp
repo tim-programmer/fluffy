@@ -13,6 +13,7 @@
 #include "board/esp32c6_clint.hpp"
 #include "board/esp32c6_clocks.hpp"
 #include "board/esp32c6_interrupts.hpp"
+#include "board/esp32c6_lp.hpp"
 #include "board/esp32c6_systimer.hpp"
 #include "board/esp32c6_uart.hpp"
 #include "board/svd.hpp"
@@ -144,6 +145,9 @@ class Board {
   // Makes the ESP32-C6's interrupt devices, which know each other, if the board has them.
   void make_esp32c6_interrupts();
   void connect_esp32c6_clocks();
+  // Makes one of the blocks around its LP core, or nothing if `spec` is something else.
+  MadePeripheral make_esp32c6_lp(const PeripheralSpec& spec);
+  void connect_esp32c6_lp();
   Resolution problem(const AccessProblem& problem);
 
   BoardSpec spec_;
@@ -163,6 +167,17 @@ class Board {
   esp32c6::InterruptController* intpri_ = nullptr;
   esp32c6::Plic* plic_ = nullptr;
   esp32c6::Clint* clint_ = nullptr;
+  std::unique_ptr<esp32c6::LpPower> lp_power_;
+  esp32c6::Pmu* pmu_ = nullptr;
+  esp32c6::LpClocks* lp_clocks_ = nullptr;
+  esp32c6::LpTimer* lp_timer_ = nullptr;
+  esp32c6::LpPeri* lp_peri_ = nullptr;
+  esp32c6::Uart* lp_uart_ = nullptr;
+  esp32c6::LpAon* lp_aon_ = nullptr;
+  esp32c6::LpIo* lp_io_ = nullptr;
+  esp32c6::LpTee* lp_tee_ = nullptr;
+  esp32c6::LpApm* lp_apm0_ = nullptr;
+  esp32c6::LpApm* lp_apm_ = nullptr;
   std::map<std::string, SvdDevice> svds_;
   Event reset_;
 };

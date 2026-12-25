@@ -6,8 +6,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
+#include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -722,7 +725,8 @@ Pairs captured(const std::string& name) {
 
 // Runs the same ELF on the board file for the chip, and gives the signature it writes.
 // `expected_warnings` are the accesses to unmapped addresses.
-void run_probe(const std::string& name, unsigned expected_warnings, Pairs& pairs) {
+void run_probe(const std::string& name, unsigned expected_warnings, Pairs& pairs,
+               Cycle limit = 40'000'000) {
   const auto file = read_file(FLUFFY_SOURCE_DIR "/hw/captures/" + name + ".elf");
   const auto parsed = parse_elf(file, ElfMachine::RiscV);
   ASSERT_TRUE(std::holds_alternative<ElfImage>(parsed));
@@ -744,7 +748,7 @@ void run_probe(const std::string& name, unsigned expected_warnings, Pairs& pairs
   }
   ASSERT_NE(done, 0U);
   hart.add_breakpoint(done);
-  ASSERT_EQ(system.run(40'000'000), StopReason::Stopped);
+  ASSERT_EQ(system.run(limit), StopReason::Stopped);
   ASSERT_EQ(hart.pc(), done);
   EXPECT_EQ(warnings, expected_warnings);
 
@@ -774,6 +778,105 @@ void compare_with_chip(const std::string& name, unsigned expected_warnings,
     if (std::find(not_modelled.begin(), not_modelled.end(), tag) != not_modelled.end()) continue;
     EXPECT_EQ(value, expected[n].second) << "tag 0x" << std::hex << tag;
   }
+}
+
+// The pairs of images for both CPUs. An LP core that goes on after a bad wake can leave out values,
+// so the tags are compared one by one. `allowed` says how far a tag's values may be off, or nothing
+// if they are not compared.
+using Allowed = std::function<std::optional<std::uint32_t>(std::uint32_t tag)>;
+void compare_both(const std::string& name, unsigned expected_warnings, std::size_t least,
+                  const Allowed& allowed) {
+  Pairs pairs;
+  ASSERT_NO_FATAL_FAILURE(run_probe(name, expected_warnings, pairs, 400'000'000));
+  std::map<std::uint32_t, std::vector<std::uint32_t>> chip;
+  std::map<std::uint32_t, std::vector<std::uint32_t>> fluffy;
+  for (const auto& [tag, value] : captured(name)) chip[tag].push_back(value);
+  for (const auto& [tag, value] : pairs) {
+    fluffy[tag].push_back(value);
+    if (!allowed(tag)) continue;
+    EXPECT_TRUE(chip.contains(tag)) << "tag 0x" << std::hex << tag;
+  }
+  std::size_t compared = 0;
+  for (const auto& [tag, values] : chip) {
+    const std::optional<std::uint32_t> off = allowed(tag);
+    if (!off) continue;
+    const std::vector<std::uint32_t>& ours = fluffy[tag];
+    ASSERT_EQ(ours.size(), values.size()) << "tag 0x" << std::hex << tag;
+    for (std::size_t n = 0; n < values.size(); ++n, ++compared) {
+      const std::uint32_t apart = ours[n] > values[n] ? ours[n] - values[n] : values[n] - ours[n];
+      EXPECT_LE(apart, *off) << std::hex << "tag 0x" << tag << ": 0x" << ours[n] << ", chip 0x"
+                             << values[n];
+    }
+  }
+  EXPECT_GE(compared, least);  // So that `allowed` cannot leave out more unnoticed.
+}
+
+TEST(Esp32C6, LpCoreProbeMatchesTheChip) {
+  // The warnings are for the places with nothing that the LP core reads on purpose.
+  compare_both("esp32c6-lp", 15, 830, [](std::uint32_t tag) -> std::optional<std::uint32_t> {
+    // Its clock in 10 ms: the crystal's, by a loop of 61 cycles, and the RC oscillator's, which
+    // drifts.
+    if (tag >> 16 == 0x0300) return 62;
+    if (tag >> 16 == 0x0301) return 0x100;
+    // The HP CPU reads LP SRAM while it counts, so its counters of cycles and waits differ.
+    const std::uint32_t csr = tag & 0xFFF;
+    if ((tag >> 24 == 0x22 || tag >> 24 == 0x24) &&
+        (csr == 0xB00 || csr == 0xB03 || csr == 0xB04)) {
+      return {};
+    }
+    // Places with nothing for it give what was last on the bus.
+    if (tag == 0x2A01'0000 || tag == 0x2A02'0000 || tag == 0x2A0F'0000) return {};
+    return 0;
+  });
+}
+
+TEST(Esp32C6, LpWakeProbeMatchesTheChip) {
+  compare_both("esp32c6-lpwake", 0, 400, [](std::uint32_t tag) -> std::optional<std::uint32_t> {
+    // Sleep with neither stall nor reset. On the chip the LP core loses the load it was making, and
+    // goes on with some other value once it is woken.
+    if (tag >> 16 == 0x2400 && (tag & 0xFF) >= 0x40) return {};
+    // Stall without reset comes back running garbage, and is not modelled. It left a pair behind.
+    if (tag >> 16 == 0x2401 || tag == 0x2501'0000) return {};
+    // How often one CPU got in between the other's accesses, and how long it waited at most.
+    if ((tag >> 16 == 0x2502 || tag >> 16 == 0x2503) && (tag & 0xF) >= 2) return {};
+    // What earlier runs left in the LP UART and the LP timer, and the timer's RC oscillator.
+    if (tag == 0x200F'0008 || tag == 0x2700'0008) return {};
+    if (tag == 0x2701'0000) return 4;
+    // Times, seen by loops of about 25 cycles.
+    if (tag >> 24 == 0x28) return (tag & 0xF) == 2 ? 0 : 25;
+    return 0;
+  });
+}
+
+TEST(Esp32C6, LpUartProbeMatchesTheChip) {
+  // It reads a gap between registers.
+  compare_both("esp32c6-lpuart", 7, 580, [](std::uint32_t tag) -> std::optional<std::uint32_t> {
+    // The states of its machines and of the FIFO between its clocks.
+    if (tag == 0x5000'0070 || tag == 0x5001'0090 || tag == 0x5002'0090) return {};
+    // Times of 100 bits, in steps of 50 ticks.
+    if (tag >> 24 == 0x51 && (tag & 0xFFFF) <= 4) return 1;
+    return 0;
+  });
+}
+
+TEST(Esp32C6, LpLineProbeMatchesTheChip) {
+  // One time, in half bits, falls next to a step.
+  compare_both("esp32c6-lpline", 0, 880, [](std::uint32_t tag) -> std::optional<std::uint32_t> {
+    return tag == 0x1034'001E ? 1 : 0;
+  });
+}
+
+TEST(Esp32C6, LpDevicesTakeTheTimeOfTheChip) {
+  compare_both("esp32c6-lptimes", 0, 140, [](std::uint32_t tag) -> std::optional<std::uint32_t> {
+    // HP SRAM's banks hold up accesses to the same word a little.
+    if (tag >> 4 == 0x710'0000) return 5;
+    // The CPU does not wait for a store until its next one, so it notices the full FIFO one later.
+    if (tag == 0x7200'0015 || tag == 0x7200'0016) return {};
+    // Loops of about 25 cycles see the frames' ends.
+    if (tag >> 24 == 0x73) return 25;
+    if (tag >> 24 == 0x74) return {};
+    return 3;
+  });
 }
 
 TEST(Esp32C6, ProbeMatchesTheChip) {

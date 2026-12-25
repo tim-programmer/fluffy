@@ -111,6 +111,7 @@ Board::Board(const BoardSpec& spec, Options options)
   }
 
   connect_esp32c6_clocks();
+  connect_esp32c6_lp();
 
   for (unsigned i = 0; i < cores.size(); ++i) {
     cpu(i).use_direct_memory(system_.direct_memory(port(i)), options_.direct_memory);
@@ -158,6 +159,7 @@ void Board::connect_harts() {
     riscv::Hart::Hooks hooks{.wake = [this, i] { system_.wake(port(i)); },
                              .ebreak = [this, i] { return on_ebreak && on_ebreak(i); }};
     if (harts_.size() > 1) hooks.unlock = [this, i] { system_.unlock(port(i)); };
+    if (i == 1 && pmu_ != nullptr) hooks.exception = [this] { pmu_->lp_exception(); };
     if (i == 0 && intpri_ != nullptr) {
       hooks.take_interrupt = [this](std::uint32_t pending) { return intpri_->take(pending); };
     }
@@ -257,6 +259,137 @@ void Board::connect_esp32c6_clocks() {
   if (matrix_ != nullptr) pcr_->matrix = {matrix_, [this] { matrix_->clear(); }, {}};
 }
 
+MadePeripheral Board::make_esp32c6_lp(const PeripheralSpec& spec) {
+  const auto make = [&]<typename T>(T*& slot, auto&&... arguments) -> MadePeripheral {
+    if (slot != nullptr) {
+      throw BoardFileError(spec.table.line, "only one " + spec.type + " is allowed");
+    }
+    slot = &system_.add_device<T>(arguments..., spec.wait_states);
+    return {slot, slot, {}};
+  };
+  // Those that act on the LP core.
+  const auto core = [&]() -> riscv::Hart& {
+    if (harts_.size() < 2 || harts_[1]->config().profile != riscv::Profile::Esp32C6Lp ||
+        clocked_[1] == nullptr) {
+      throw BoardFileError(spec.table.line, spec.type +
+                                                " needs a second hart with profile esp32-c6-lp "
+                                                "and a clock-divider");
+    }
+    return *harts_[1];
+  };
+  if (spec.type == "esp32c6-pmu") {
+    lp_power_ = std::make_unique<esp32c6::LpPower>(system_, clock_, core(), *clocked_[1], port(1));
+    MadePeripheral made = make(pmu_, *lp_power_);
+    made.interrupts = {&pmu_->interrupt};
+    return made;
+  }
+  if (spec.type == "esp32c6-lp-clkrst") return make(lp_clocks_, clock_);
+  if (spec.type == "esp32c6-lp-timer") {
+    MadePeripheral made = make(lp_timer_, clock_);
+    made.interrupts = {&lp_timer_->interrupt};
+    return made;
+  }
+  if (spec.type == "esp32c6-lpperi") return make(lp_peri_, core());
+  if (spec.type == "esp32c6-lp-tee") return make(lp_tee_);
+  if (spec.type == "esp32c6-lp-apm0") return make(lp_apm0_, true);
+  if (spec.type == "esp32c6-lp-apm") return make(lp_apm_, false);
+  if (spec.type == "esp32c6-lp-aon") return make(lp_aon_);
+  if (spec.type == "esp32c6-lp-io") return make(lp_io_);
+  if (spec.type == "esp32c6-lp-uart") {
+    if (lp_uart_ != nullptr) {
+      throw BoardFileError(spec.table.line, "only one " + spec.type + " is allowed");
+    }
+    lp_uart_ = &system_.add_device<esp32c6::Uart>(clock_, options_.uart_output, spec.wait_states,
+                                                  esp32c6::Uart::Kind::Lp);
+    return {lp_uart_, lp_uart_, {&lp_uart_->interrupt}};
+  }
+  return {};
+}
+
+void Board::connect_esp32c6_lp() {
+  if (lp_uart_ != nullptr) {
+    if (lp_peri_ != nullptr) {
+      lp_peri_->set_uart(*lp_uart_);
+      lp_uart_->interrupt.connect(
+          [this](bool on) { lp_peri_->set_source(esp32c6::LpPeri::kUart, on); });
+    }
+    if (lp_power_ != nullptr) {
+      lp_uart_->wake.connect(
+          [this](bool on) { lp_power_->set_wake_source(esp32c6::LpPower::kByUart, on); });
+    }
+    if (lp_clocks_ != nullptr) lp_clocks_->on_uart = [this] { lp_uart_->clock_changed(); };
+    if (lp_aon_ != nullptr && lp_io_ != nullptr) {
+      constexpr unsigned kPin = 4;
+      const auto pads = [this] {
+        lp_uart_->set_pin(lp_aon_->has_pad(kPin) && lp_io_->input(kPin), lp_io_->level(kPin));
+      };
+      lp_aon_->on_pads = pads;
+      lp_io_->on_pads = pads;
+    }
+  }
+  if (lp_peri_ != nullptr) {
+    using Source = esp32c6::LpPeri;
+    if (pmu_ != nullptr) {
+      pmu_->lp_interrupt.connect([this](bool on) { lp_peri_->set_source(Source::kPmu, on); });
+    }
+    if (lp_timer_ != nullptr) {
+      lp_timer_->lp_interrupt.connect(
+          [this](bool on) { lp_peri_->set_source(Source::kTimer, on); });
+    }
+  }
+  if (lp_clocks_ != nullptr && lp_timer_ != nullptr) {
+    lp_clocks_->on_slow = [this](std::uint64_t period) { lp_timer_->set_period(period); };
+  }
+  if (lp_aon_ != nullptr && harts_.size() > 1) {
+    // The mode is LP SRAM's, where the LP core starts. Without it the HP CPU reaches it as slowly
+    // as the LP devices.
+    const Addr start = spec_.harts[1].config.reset_pc;
+    const auto sram = std::find_if(
+        spec_.memories.begin(), spec_.memories.end(),
+        [&](const MemorySpec& m) { return start >= m.base && start - m.base < m.size; });
+    const auto seen_by_hp = [](const MemorySpec& m) {
+      return m.visible_to.empty() ||
+             std::find(m.visible_to.begin(), m.visible_to.end(), 0U) != m.visible_to.end();
+    };
+    if (sram != spec_.memories.end() && seen_by_hp(*sram)) {
+      constexpr int kSlowRead = 15;  // Wait states.
+      constexpr int kSlowWrite = 19;
+      lp_aon_->on_sram_mode = [this, sram, fast = true]() mutable {
+        if (lp_aon_->fast_sram() == fast) return;
+        fast = !fast;
+        const auto permissions = static_cast<std::uint8_t>(
+            sram->permissions | (sram->privileged_only ? kPrivilegedOnly : 0));
+        const int own = static_cast<int>(sram->wait_states);
+        const int quick =
+            sram->core_wait_states.empty() ? own : static_cast<int>(sram->core_wait_states[0]);
+        const int read = fast ? quick : kSlowRead;
+        const int write = fast ? quick : kSlowWrite;
+        system_.unmap(port(0), sram->base, sram->size);
+        system_.map(port(0), sram->base, sram->size, *device(sram->name), 0, permissions,
+                    {.read = read - own, .write = write - own});
+      };
+    }
+  }
+  if (lp_power_ == nullptr) return;
+  clock_.on_cpu_period = [this] { lp_power_->clocks_changed(); };
+  if (lp_clocks_ != nullptr) {
+    lp_clocks_->on_fast = [this] { lp_power_->clocks_changed(); };
+  }
+  if (lp_timer_ != nullptr) {
+    lp_timer_->on_wake = [this](bool on) {
+      lp_power_->set_wake_source(esp32c6::LpPower::kByTimer, on);
+    };
+  }
+  lp_power_->allowed = [this] {
+    if (lp_tee_ == nullptr || lp_tee_->mode() == 0) return true;
+    // It fetches from LP SRAM, whose mode says which controller is in the way.
+    esp32c6::LpApm* apm = lp_aon_ != nullptr && !lp_aon_->fast_sram() ? lp_apm_ : lp_apm0_;
+    if (apm == nullptr || !apm->filters()) return true;
+    apm->refuse();
+    return false;
+  };
+}
+
 MadePeripheral Board::make(const PeripheralSpec& spec) {
   if (const auto found = options_.types.find(spec.type); found != options_.types.end()) {
     MadePeripheral made = found->second(*this, spec);
@@ -296,6 +429,7 @@ MadePeripheral Board::make(const PeripheralSpec& spec) {
     uart0_ = &uart;
     return {&uart, &uart, {&uart.interrupt}};
   }
+  if (const MadePeripheral made = make_esp32c6_lp(spec); made.device != nullptr) return made;
   if (spec.type == "model") return make_model(*this, spec);
   if (spec.type == "registers") {
     auto& registers = system_.add_device<RegisterBlock>(spec.wait_states);

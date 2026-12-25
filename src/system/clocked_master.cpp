@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
 
 namespace fluffy {
 
@@ -43,7 +44,21 @@ void ClockedMaster::set_periods(std::uint64_t system_period, std::uint64_t perio
   if (bus_ != nullptr) bus_->retime(port_, system_cycle(next_));
 }
 
+void ClockedMaster::pause() {
+  if (!paused_) paused_ = own_.first_from(system_.start(bus_->now()));
+}
+
+void ClockedMaster::resume() {
+  if (!paused_) return;
+  own_ = {.cycle = *std::exchange(paused_, std::nullopt),
+          .time = system_.start(bus_->now()),
+          .period = own_.period,
+          .past = own_.period};
+  bus_->retime(port_, system_cycle(next_));
+}
+
 Cycle ClockedMaster::own_cycle(Cycle system) const {
+  if (paused_) return *paused_;
   const std::uint64_t time = system_.start(system);
   const Cycle next = own_.first_from(time);
   return next != 0 && own_.start(next) > time ? next - 1 : next;
@@ -57,12 +72,14 @@ Cycle ClockedMaster::first_own(Cycle system) const {
 }
 
 void ClockedMaster::reset(Cycle at) {
+  resume();
   next_ = first_own(at);
   asleep_ = false;
   master_.reset(next_);
 }
 
 Action ClockedMaster::advance(Cycle now, Cycle horizon) {
+  if (paused_) return Action::wait(kNever);
   if (asleep_) next_ = std::max(next_, first_own(now));
   asleep_ = false;
   const Cycle limit = first_own(horizon);
