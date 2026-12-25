@@ -577,9 +577,11 @@ inline constexpr Cycle kMissLate = 6;
 // expected looks up to 18 back for when a line was there, and that can go by an instruction that
 // left 13 before it. What left the queue with a divide can have done so long before, and two lines
 // may have been read since, which have to be there for Model::kThere even so. While the branch
-// target cache changes it is kLong, as that goes by when a branch was fetched.
+// target cache changes it is kLong, as that goes by when a branch was fetched. So it is if a write
+// made a line come more than kLittle later, as what comes with that line is as much later.
 inline constexpr unsigned kShort = 48;
 inline constexpr unsigned kLong = 60;
+inline constexpr unsigned kLittle = 8;
 // How long before a branch issued it can have been fetched, as far as that cache knows. What is
 // left out of a state makes fetching seem later by less than the difference to kLong.
 inline constexpr unsigned kFetched = 40;
@@ -618,7 +620,7 @@ class Branches {
         way.miss = resolved;
         way.wrong = kNowhere;  // Not fetched in time.
       }
-      allocate(last, taken ? next : target_if_direct, taken, now);
+      allocate(last, taken ? next : target_if_direct, taken, now, available);
       return way;
     }
     if (entry->again != kNever) [[unlikely]] {
@@ -703,8 +705,11 @@ class Branches {
     return found;
   }
 
-  // Any branch without an entry gets one, taken or not.
-  void allocate(Addr pc, Addr target, bool taken, Cycle now) {
+  // Any branch without an entry gets one, taken or not. One that runs again before its entry is
+  // there gets a second, which is found from then on. Unless it is not taken then, and was fetched
+  // as soon as the first time was known to have gone another way: a loop within a doubleword that
+  // runs twice.
+  void allocate(Addr pc, Addr target, bool taken, Cycle now, Cycle available) {
     until_ = now + kUpdate + kLong;
     bool twin = false;
     for (std::size_t n = 0; n < pending_; ++n) {
@@ -712,6 +717,7 @@ class Branches {
       if (first.pc != pc) continue;
       twin = true;
       if (taken) first.state = 3;
+      if (!taken && available <= arriving_[n].when - kUpdate + kMissEarly) continue;
       first.again = now + kUpdate;
       first.settled = kNever;
     }
@@ -763,7 +769,7 @@ class Model {
   // long gone is as good as any other, so states that differ by one are the same.
   using Packed = std::array<char, 1024>;
   [[nodiscard]] std::string_view pack(Packed& out, unsigned back) const {
-    Writer writer{out.data(), cycle_, back};
+    Writer writer{out.data(), cycle_, late_ > kLittle ? kLong : back};
     const_cast<Model*>(this)->visit(writer);
     return {out.data(), static_cast<std::size_t>(writer.out - out.data())};
   }
@@ -813,9 +819,9 @@ class Model {
     for (unsigned reg = 0; reg < 16; ++reg) mask |= from_load(reg) ? 1U << reg : 0U;
     return mask;
   }
-  // When the last of what was fetched was there, counted from kNow, and not long before it.
-  [[nodiscard]] Cycle available() const {
-    return std::clamp<Cycle>(available_ + kNow, cycle_ + kNow - kFetched, cycle_ + 255) - cycle_;
+  // How long before the last issue the last of what was fetched was there, if not long before.
+  [[nodiscard]] Cycle fetched() const {
+    return cycle_ - std::clamp<Cycle>(available_, cycle_ - std::min<Cycle>(cycle_, kFetched), cycle_);
   }
   [[nodiscard]] std::uint8_t stores() const {
     std::uint32_t most = 0;
@@ -2367,13 +2373,13 @@ class Model {
       leaving(before_);
       s.time(left_at_, 16);
     }
-    bool places = false;
+    bool places = false;  // The next line can be made to go a cycle before the last issue.
     if constexpr (!S::kReads) {
-      places = std::any_of(places_.begin(), places_.end(), [&](Cycle at) { return at > cycle_; });
+      places = std::any_of(places_.begin(), places_.end(), [&](Cycle at) { return at >= cycle_; });
     }
     small(places);
     if (places) {
-      for (Cycle& at : places_) s.time(at, 0);
+      for (Cycle& at : places_) s.time(at, 1);
     }
     s.time(busy_, 60);
     small(turned_);
@@ -2580,7 +2586,7 @@ class Pipeline {
                       : target_if_direct == kIndirect &&
                             (i.memory || i.late_target || (seen.loaded >> i.source[0] & 1) != 0);
     after(branches_.branched(i, pc, next, target_if_direct, taken, cycle_,
-                             cycle_ + seen.available - kNow, late));
+                             cycle_ - seen.fetched, late));
   }
 
   // Whether a load may have issued with a branch that went another way than expected, and have
@@ -2602,7 +2608,7 @@ class Pipeline {
     explicit Seen(const Model& m)
         : wrong(m.wrong_way()),
           loaded(static_cast<std::uint16_t>(m.loaded())),
-          available(static_cast<std::uint8_t>(m.available())),
+          fetched(static_cast<std::uint8_t>(m.fetched())),
           stores(m.stores()),
           shares(m.shares()),
           nearby(m.nearby()),
@@ -2613,7 +2619,7 @@ class Pipeline {
 
     Addr wrong = 0;
     std::uint16_t loaded = 0;  // Registers with something loaded.
-    std::uint8_t available = 0;
+    std::uint8_t fetched = 0;  // How many cycles ago.
     std::uint8_t stores = 0;  // How many stores back one may still have to be written,
     std::uint8_t shares = 0;  // and one to a line of AXI SRAM that takes more,
     std::uint8_t nearby = 0;  // or that a load has to know of.

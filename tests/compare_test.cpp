@@ -12,7 +12,6 @@
 #include <iterator>
 #include <map>
 #include <random>
-#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -90,9 +89,7 @@ TEST(Firmware, Stm32h723Dfu) {
 // Each pending value is the current model prediction for an unresolved timing.
 // Fail on any new difference or change to an unresolved result. A hardware
 // match is always accepted, and capture.py --compare remains strict.
-void replay_m7(const std::string& name, const std::map<std::string, unsigned>& pending,
-               std::set<std::string> verified = {}) {
-  const bool partial = !verified.empty();
+void replay_m7(const std::string& name, const std::map<std::string, unsigned>& pending) {
   auto spec = load_board(FLUFFY_SOURCE_DIR "/hw/stm32h723/board.toml");
   spec.core.vector_table = 0x2400'8000;
   Board board(spec, {});
@@ -131,7 +128,6 @@ void replay_m7(const std::string& name, const std::map<std::string, unsigned>& p
     std::istringstream row(line);
     std::string label;
     ASSERT_TRUE(row >> label);
-    const bool required = !partial || verified.erase(label) != 0;
     bool matches = true;
     for (unsigned run = 0; run < 5; ++run) {
       unsigned expected = 0;
@@ -140,7 +136,6 @@ void replay_m7(const std::string& name, const std::map<std::string, unsigned>& p
       if (expected != got) {
         if (matches) std::cout << label << ": chip " << expected << ", model " << got << '\n';
         matches = false;
-        if (!required) continue;
         const auto known = pending.find(label);
         EXPECT_EQ(got, known == pending.end() ? expected : known->second)
             << label << " run " << run;
@@ -148,7 +143,6 @@ void replay_m7(const std::string& name, const std::map<std::string, unsigned>& p
     }
   }
   EXPECT_FALSE(std::getline(capture, line));
-  EXPECT_TRUE(verified.empty()) << "Missing a required probe in " << name;
 }
 
 constexpr Addr kItcmHandler = 0x2000;
@@ -875,24 +869,10 @@ TEST_F(M7Cycles, StoresFromTheEndOfDtcm) {
   }
 }
 
-// M14 is in progress. Require every verified probe to remain exact across
-// all five passes. The host runner reports all differences with --compare.
-TEST(Firmware, Stm32h723Pipeline) {
-  replay_m7("pipeline", {},
-            {"empty", "eor_dep", "eor_pair", "logic_pair", "shift_dep", "crc_unrolled", "cmp_pair",
-             "mov_pair", "mla_dep", "dsp_pair", "ldr_pair", "ldr_same", "ldr_use", "ldr_other",
-             "ldr_cmp", "ldrh_pair", "str_pair", "ldr_opposite", "ldr_same_bank"});
-}
+// Every probe has to match in all five passes, or keep its known difference.
+TEST(Firmware, Stm32h723Pipeline) { replay_m7("pipeline", {{"ldr_post", 37}}); }
 
-TEST(Firmware, Stm32h723Flow) {
-  std::set<std::string> verified;
-  for (unsigned count = 1; count <= 8; ++count) {
-    verified.insert("load" + std::to_string(count));
-    verified.insert("store" + std::to_string(count));
-    verified.insert("stack" + std::to_string(count));
-  }
-  replay_m7("flow", {}, verified);
-}
+TEST(Firmware, Stm32h723Flow) { replay_m7("flow", {{"short_pad1", 35}, {"short_pad5", 36}}); }
 
 TEST(Firmware, Stm32h723Context) { replay_m7("context", {}); }
 

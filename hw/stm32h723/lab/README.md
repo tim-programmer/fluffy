@@ -39,6 +39,10 @@ The model that Fluffy uses is `src/core/m7_pipeline.hpp`, which started as
 
 - The branch cache has four sets of 16 ways and replaces the oldest entry,
   however often used. `BPIALL` does not empty it.
+- An entry is there 7 cycles after its branch. A branch that runs again before that gets a second
+  entry (`b3.py`). Which of the two is found shows in short loops from the first time they run
+  (`b1.py`, `b4.py`), and goes by their places in the set (`b2.py`). `holdb.py` has random ones to
+  judge a rule by.
 - `MRS`, `MSR`, `CPS`, `DSB` and `DMB` wait for the instruction before and
   take four cycles by themselves, from either memory (`mrsx.py`,
   `mrsy.py`).

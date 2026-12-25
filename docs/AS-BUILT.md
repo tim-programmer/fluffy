@@ -23,7 +23,7 @@ Last updated: 2026-12-24
 | M11 Firmware testing | Done. All seven cases in `examples/firmware-tests` passed locally and in [CI](https://github.com/tim-programmer/fluffy/actions/runs/50443953109). See [TESTING.md](TESTING.md) |
 | M12 Release 1.0 | [v1.0.0](https://github.com/tim-programmer/fluffy/tree/v1.0.0) includes experimental M7. All six [release CI jobs](https://github.com/tim-programmer/fluffy/actions/runs/50551065338) passed. See [release checks](#release-checks) |
 | M13 Cortex-M7 support | [STM32H723](../hw/stm32h723/README.md) matches 96/96 functional and 192/192 timing cases with samples buffered in DTCM. Shared AXI SRAM still has 24 timing differences. |
-| M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. A pipeline model measured on the STM32H723 takes the board's cycles for the mixed benchmark to within 0.001%. The benchmark takes 8.2% less host time than with M13. Some probes that share AXI SRAM still differ. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
+| M14 Cortex-M7 pipeline accuracy and emulator performance | In progress. A pipeline model measured on the STM32H723 takes the board's cycles for the mixed benchmark to within 0.001%. The benchmark takes 8.2% less host time than with M13. Every recorded probe is within 1 cycle of the board. See [pipeline work](#cortex-m7-pipeline-work) and [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput). |
 | M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | Done, and [measured](PERFORMANCE.md#m16-exit). It is off unless built with `FLUFFY_DBT`. The x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
 
@@ -640,7 +640,11 @@ issued:
   and memories allow it. Each result has a latency, and each operand a
   time at which it is read.
 - The branch target cache has four sets of 16 ways, replaced in order. A
-  wrong prediction costs 4 cycles, or 6 if it was found out late.
+  wrong prediction costs 4 cycles, or 6 if it was found out late. An entry is there 7
+  cycles after its branch. If the branch runs again before that it gets a second one, which
+  takes a place too and is the one found from then on. The exception is a second time that is
+  not taken and was fetched 4 cycles after the first, as soon as it could be: a loop within a
+  doubleword that runs twice keeps to its first entry.
 - DTCM is written through two store buffers, one for each word of a
   doubleword. A load of what is still in them starts again, a cycle later
   for each earlier store that the same buffer still holds, however many words
@@ -735,12 +739,12 @@ Probes that match the board in all five sweeps, of 48:
 | Exception frames | 43 | 48 |
 | Code in ITCM | 44 | 48 |
 | Context, integer | 48, 48 | |
-| Pipeline, flow | | 46, 46 |
+| Pipeline, flow | | 47, 46 |
 
-M14 allows 1 cycle, and all that differ but one do so by that. The second
-pass of `loop2` is off by 5. `entry_off6` was off by 4 while copies of it were exact in the
-lab: only the probe's own stack is at the very end of DTCM (`e1.py`). The CTest replays hold those of M13 to their known values and fail on any other
-difference. Also not
+M14 allows 1 cycle, and all that differ do so by no more than that. The last to be was the second
+pass of `loop2`, which was off by 5: a wrong prediction that the board does not make. `entry_off6` was off by 4 while copies of it were exact in the
+lab: only the probe's own stack is at the very end of DTCM (`e1.py`). The CTest replays hold every probe to the board's value, or to its known difference, and fail on
+any other. Also not
 modelled: a return with `LDR PC`, wrong by up to 7 cycles,
 and the time of loads from memories other than TCM and AXI SRAM.
 
@@ -837,8 +841,15 @@ of another, was put at 18 places in a line, after one to three stores: 316 of 32
 are exact and the others are a cycle off. `pair6` is 1 cycle long since the rule for a line's second
 doubleword.
 
-Loops that run
-twice can be up to 10 cycles off, loops that lie across two doublewords up to
+Of 400 random short loops, some in or after another, measured from the first time they run
+after the rules for that were chosen (`holdb.py`), 391 are exact the first time and 366 the second,
+off by 44 and 162 cycles in all. Before it was 344 and 336, off by 376 and 562. Not modelled: if a
+branch has two entries, their places in the set decide which is found, and for about one in 16 it is
+the other (`b2.py`). The model does not know where in the set the board starts, as its ROM has run
+before. That, and loops with four instructions between the flags and the branch (`b1.py`), can make
+the second time a loop runs up to 11 cycles off.
+
+Loops that lie across two doublewords up to
 2, and the first pass through code after the branch target cache is cleared
 up to 28.
 
