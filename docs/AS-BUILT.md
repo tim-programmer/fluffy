@@ -27,6 +27,7 @@ Last updated: 2026-12-26
 | M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing-1). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | Done, and [measured](PERFORMANCE.md#m16-exit). It is off unless built with `FLUFFY_DBT`. The x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
 | M17 The ESP32-C6's low-power core | Done. [boards/esp32c6.toml](../boards/esp32c6.toml) has both CPUs, and the same pairs of images run on both of the chip's and of Fluffy's. In the [exit test](#exit-test-of-m17) each CPU wakes the other, and a counter that both add to with atomic instructions loses nothing. See [the low-power core](#the-esp32-c6s-low-power-core) |
+| M18 Cortex-M7 caches | Started. The caches' registers and operations are there. Their timing is still to be measured. See [the caches](#cortex-m7-caches) |
 
 ## Cortex-M4 dynamic translation
 
@@ -962,6 +963,34 @@ are kept apart, as they change each time round a loop. Where too little
 repeats, the model runs by itself. The cycles are the same either way, which
 `M7Pipeline.RemembersExactly` tests with random loops. See
 [throughput measurements](PERFORMANCE.md#m14-cortex-m7-throughput).
+
+### Cortex-M7 caches
+
+A board file can give the M7 caches, as the STM32H723's does with 32 KB each. Until M18, a write that turned them on
+was dropped, and the registers that describe them read as zero.
+
+- `CLIDR`, `CTR`, `CCSIDR` and `CSSELR` read what the TRM (DDI 0489F, tables 3-1, 3-5 and 3-7) gives for the sizes.
+  Without caches, `CLIDR` and `CCSIDR` are zero, and `CCR.IC` and `CCR.DC` cannot be set.
+- `CCR.BP`, bit 18, always reads as one on an M7, as on the STM32H723.
+- `CACR` keeps `SIWT`, `ECCDIS` and `FORCEWT`, and is zero at reset, as on the STM32H723. They have no effect.
+- The operations that clean and invalidate are accepted and do nothing. Every master sees what was written at once, so there is never stale data.
+  Firmware that forgets to maintain the data cache works here and can fail on the chip. So does one that
+  invalidates lines it has written, which loses them on the chip.
+- Turning the caches on changes no cycles yet: accesses take what they do with both off.
+
+`tests/firmware/cache_m7.c` finds, turns on, maintains and turns off both caches as vendors' start-up code does.
+The lab's `k1.py` ran three times on the STM32H723 on 2026-12-26, from ITCM, and gave [this capture](../hw/captures/stm32h723-caches.csv).
+The cache registers above read the same on the board. With the data cache on, for data in AXI SRAM:
+
+- A load that hits takes 2 cycles by this measure, and one that misses 7, as every load does with the cache off.
+- The rest of a missed line is there for a load that follows, in whatever order. The sequences wait between loads, so they do not show how soon.
+- A store alone takes 3 cycles whether it hits or misses, as with the cache off. A load of what was stored then hits.
+- `DSB` after a store takes 19 cycles, or 22 after one that hit, against 16 with the cache off. Fluffy takes 14 for the last.
+- Which lines stay in a full set differs between runs, so the replacement is not simply the oldest or the least used.
+- `DCCMVAC` leaves a line in the cache. `DCIMVAC` and `DCCIMVAC` drop it.
+
+The probe also showed that the board's MPU has 16 regions, where Fluffy's always has 8, and that `ITCMCR`, `DTCMCR`, `AHBPCR`, `AHBSCR`, `ACTLR`,
+`ID_MMFR0` and `ID_MMFR2` are not zero, as Fluffy reads them.
 
 ### MPU performance
 
@@ -1905,6 +1934,7 @@ either would wipe the bootloader.
   over eight minutes each. `Firmware.SeveralCoresByEveryMemoryPath` covers that path.
 - Under the sanitizers, the three single-core RP2040 replays take about 140 seconds each,
   and can pass CTest's 300-second limit when every test runs at once.
+- The Cortex-M7's caches can be turned on, but have no timing, and stale data is not shown. See [the caches](#cortex-m7-caches).
 - Cortex-M4 timing is measured only from RAM through the Code RAM alias. Fetches from the
   system bus, flash wait states and caches take no time. Late arrival, preemption, sleep and
   device interrupts use the M0+ rules.

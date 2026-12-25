@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "core/config.hpp"
 
+#include <bit>
+
 namespace fluffy {
 
 std::string_view validate(const CoreConfig& config) noexcept {
@@ -29,6 +31,14 @@ std::string_view validate(const CoreConfig& config) noexcept {
   if (!m0plus && config.priority_bits != 0 &&
       (config.priority_bits < 3 || config.priority_bits > 8)) {
     return "priorities must have 3 to 8 bits";
+  }
+  if (!m7 && (config.instruction_cache != 0 || config.data_cache != 0)) {
+    return "caches require Cortex-M7";
+  }
+  for (const std::uint32_t size : {config.instruction_cache, config.data_cache}) {
+    if (size != 0 && (!std::has_single_bit(size) || size < 0x1000 || size > 0x1'0000)) {
+      return "a cache has 4, 8, 16, 32 or 64 KB";
+    }
   }
   if (!m4 && config.bitband) return "bit-banding requires Cortex-M4";
   if (!m0plus && !config.unprivileged) return "only Cortex-M0+ can omit unprivileged mode";

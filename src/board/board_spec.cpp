@@ -179,6 +179,8 @@ void read_core(Reader& reader, CoreConfig& core, unsigned& count) {
   reader.integer("irqs", core.irq_count, 0, 480);
   reader.integer("priority-bits", core.priority_bits, 2, 8);
   reader.boolean("bitband", core.bitband);
+  reader.integer("instruction-cache", core.instruction_cache);
+  reader.integer("data-cache", core.data_cache);
   reader.integer("vector-table", core.vector_table);
   reader.integer("cpuid", core.cpuid);
   reader.integer("systick-calib", core.systick_calib);

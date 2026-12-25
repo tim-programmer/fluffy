@@ -261,7 +261,8 @@ void Cpu::reset(Cycle at) {
   msplim_ = psplim_ = 0;
   // Armv8-M has CCR bit 0 always set: returning to Thread mode with exceptions still active
   // is allowed.
-  ccr_ = v8_ ? 0x201 : 0x200;
+  // The M7 shows that it predicts branches, in bit 18.
+  ccr_ = v8_ ? 0x201 : config_.type == CoreType::CortexM7 ? 0x4'0200 : 0x200;
   cfsr_ = hfsr_ = dfsr_ = mmfar_ = bfar_ = 0;
   demcr_ = dwt_control_ = cycle_count_ = 0;
   counted_from_ = at;
@@ -273,6 +274,8 @@ void Cpu::reset(Cycle at) {
   if (config_.type == CoreType::CortexM7) {
     m7_pipeline_ = std::make_unique<m7::Pipeline>();
     m7_end_ = m7_waits_at_ = kNever;
+    m7_csselr_ = 0;
+    m7_cacr_ = 0;
   }
   m4_access_stored_ = m4_access_private_ = false;
   m4_pending_ = 0;

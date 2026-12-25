@@ -68,6 +68,16 @@ constexpr Addr kDwtCycles = 0xE000'1004;
 constexpr Addr kCpacr = 0xE000'ED88;
 constexpr Addr kBpiall = 0xE000'EF78;  // Has no effect, as measured on an STM32H723.
 constexpr Addr kFpccr = 0xE000'EF34;
+// The Cortex-M7's caches: what there is, then the maintenance operations and CACR.
+constexpr Addr kClidr = 0xE000'ED78;
+constexpr Addr kCtr = 0xE000'ED7C;
+constexpr Addr kCcsidr = 0xE000'ED80;
+constexpr Addr kCsselr = 0xE000'ED84;
+constexpr Addr kIciallu = 0xE000'EF50;
+constexpr Addr kIcimvau = 0xE000'EF58;  // To DCCISW, 0xE000EF74.
+constexpr Addr kCacr = 0xE000'EF9C;
+constexpr std::uint32_t kCcrDataCache = 1U << 16;
+constexpr std::uint32_t kCcrInstructionCache = 1U << 17;
 constexpr Addr kFpcar = 0xE000'EF38;
 constexpr Addr kFpdscr = 0xE000'EF3C;
 constexpr Addr kMvfr0 = 0xE000'EF40;
@@ -1395,6 +1405,13 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
       return ns_view && !bfhfnmins_ ? 0 : bfar_;
     case kDemcr:
       return demcr_;
+    case kClidr:
+    case kCtr:
+    case kCcsidr:
+    case kCsselr:
+    case kCacr:
+      if (m7_pipeline_ != nullptr) return m7_cache_register(addr);
+      break;
     case kDwtControl:
       return 0x4000'0000U | dwt_control_;  // Four comparators.
     case kDwtCycles:
@@ -1429,6 +1446,30 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
     }
   }
   return unmodelled_read(addr);
+}
+
+std::uint32_t Cpu::m7_cache_register(Addr addr) const {
+  const std::uint32_t instructions = config_.instruction_cache;
+  const std::uint32_t data = config_.data_cache;
+  switch (addr) {
+    case kClidr:  // Level 1 only, so coherent and unified after it.
+      return instructions == 0 && data == 0
+                 ? 0U
+                 : 0x0900'0000U | (instructions != 0 ? 1U : 0U) | (data != 0 ? 2U : 0U);
+    case kCtr:
+      return 0x8303'C003;
+    case kCcsidr: {
+      // Lines of 32 bytes, in two ways for instructions and four for data.
+      const bool of_instructions = m7_csselr_ != 0;
+      const std::uint32_t size = of_instructions ? instructions : data;
+      const std::uint32_t ways = of_instructions ? 2 : 4;
+      return size == 0 ? 0U : 0xF000'0001U | (size / (32 * ways) - 1) << 13 | (ways - 1) << 3;
+    }
+    case kCsselr:
+      return m7_csselr_;
+    default:
+      return m7_cacr_ | (instructions == 0 && data == 0 ? 2U : 0U);  // ECCDIS
+  }
 }
 
 void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
@@ -1550,7 +1591,10 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
       break;
     }
     case kCcr:
-      ccr_ = merge(ccr_, v8_ ? kCcrWritableV8 : kCcrWritable);
+      ccr_ = merge(ccr_, v8_ ? kCcrWritableV8
+                             : kCcrWritable |
+                                   (config_.instruction_cache != 0 ? kCcrInstructionCache : 0) |
+                                   (config_.data_cache != 0 ? kCcrDataCache : 0));
       break;
     case kShcsr: {
       using namespace exception;
@@ -1620,7 +1664,24 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
                  (v8_ && addr >= kIdRegisters && addr < kIdRegistersEnd);
       break;
   }
-  if (addr == kBpiall && m7_pipeline_ != nullptr) modelled = true;
+  if (m7_pipeline_ != nullptr) {
+    if (addr == kCsselr) {
+      m7_csselr_ = merge(m7_csselr_, 1);
+      modelled = true;
+    } else if (addr == kCacr) {
+      // SIWT and FORCEWT, which are the data cache's, and ECCDIS, as on an STM32H723. None of
+      // them does anything here.
+      m7_cacr_ = merge(m7_cacr_, (config_.data_cache != 0 ? 5 : 0) |
+                                     (config_.instruction_cache != 0 ? 2 : 0) |
+                                     (config_.data_cache != 0 ? 2 : 0));
+      modelled = true;
+    } else if (addr == kIciallu || (addr >= kIcimvau && addr <= kBpiall) || addr == kClidr ||
+               addr == kCtr || addr == kCcsidr) {
+      // Memory always has the latest data here, so there is nothing to clean or invalidate, and
+      // the decoded instructions follow what is written. The others are read-only.
+      modelled = true;
+    }
+  }
   if (addr == kCpacr && (config_.fpu || config_.coprocessors != 0)) {
     // Coprocessors 10 and 11 for the FPU, and the coprocessor interface's.
     std::uint32_t writable = config_.fpu ? 0x00F0'0000 : 0;

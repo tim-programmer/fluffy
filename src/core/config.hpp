@@ -41,6 +41,10 @@ struct CoreConfig {
   // M4 only: the bit-band regions at 0x22000000 and 0x42000000, which alias each bit of the
   // first megabyte of SRAM and of peripherals as a word.
   bool bitband = false;
+  // M7 only: the bytes of its caches, 4 to 64 KB each, or zero for none. Firmware can find
+  // them, turn them on and maintain them, but data and cycles are the same as with them off.
+  std::uint32_t instruction_cache = 0;
+  std::uint32_t data_cache = 0;
   std::uint32_t vector_table = 0;  // VTOR at reset.
   std::uint32_t cpuid = 0;         // Non-zero overrides CPUID (0xE000ED00).
   std::uint32_t systick_calib = 0; // Value returned by SYST_CALIB (0xE000E01C).

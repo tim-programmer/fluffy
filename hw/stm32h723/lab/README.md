@@ -107,6 +107,10 @@ download, and `dfu` reports "DFU device is not idle" until it gets a `DFU_ABORT`
   exception frame in DTCM makes a line go when four doublewords wait (`h6.py`, `h7.py`), or three if SP
   was at the end of DTCM (`e1.py`), as does a store of two words with its base there (`e2.py`).
 
+`k1.py` is the first for the caches. It reads their registers and times loads and stores in AXI SRAM with the
+data cache off and on: hits, misses, which lines stay in a set, and lines pushed out. `k1.py board` runs it
+three times and says what differs.
+
 `score.py board` measures the AXI tables, and `score.py fluffy` compares
 Fluffy with them. Set `FLUFFY` to use another build than `build/gcc`.
 

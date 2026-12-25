@@ -1155,6 +1155,54 @@ TEST(Cpu, MpuPermissionCacheTracksRegionChanges) {
   }
 }
 
+// What the TRM's tables 3-5 and 3-7 give for each size, and what a core without them has.
+TEST(Cpu, M7CacheRegisters) {
+  struct Case {
+    std::uint32_t instructions, data, clidr, ccsidr_instructions, ccsidr_data, ccr;
+  };
+  for (const Case& c :
+       {Case{0, 0, 0, 0, 0, 0}, Case{0x1000, 0, 0x0900'0001, 0xF007'E009, 0, 0x2'0000},
+        Case{0, 0x1000, 0x0900'0002, 0, 0xF003'E019, 0x1'0000},
+        Case{0x2000, 0x2000, 0x0900'0003, 0xF00F'E009, 0xF007'E019, 0x3'0000},
+        Case{0x4000, 0x4000, 0x0900'0003, 0xF01F'E009, 0xF00F'E019, 0x3'0000},
+        Case{0x8000, 0x8000, 0x0900'0003, 0xF03F'E009, 0xF01F'E019, 0x3'0000},
+        Case{0x1'0000, 0x1'0000, 0x0900'0003, 0xF07F'E009, 0xF03F'E019, 0x3'0000}}) {
+    Cpu cpu({.type = CoreType::CortexM7,
+             .dsp = true,
+             .instruction_cache = c.instructions,
+             .data_cache = c.data});
+    System system;
+    system.add_master(cpu);
+    ASSERT_TRUE(cpu.skip_reset_vectors());
+    unsigned unmodelled = 0;
+    cpu.on_unmodelled_system_register(
+        [&](Addr, std::uint32_t, bool, std::uint32_t&, Addr, Cycle) { ++unmodelled; });
+    const auto read = [&](Addr addr) {
+      std::uint32_t value = 0;
+      EXPECT_TRUE(cpu.peek_system(addr, value));
+      return value;
+    };
+    EXPECT_EQ(read(0xE000'ED78), c.clidr);
+    EXPECT_EQ(read(0xE000'ED7C), 0x8303'C003U);
+    EXPECT_EQ(read(0xE000'ED80), c.ccsidr_data);
+    EXPECT_TRUE(cpu.poke_system(0xE000'ED84, ~0U));
+    EXPECT_EQ(read(0xE000'ED84), 1U);
+    EXPECT_EQ(read(0xE000'ED80), c.ccsidr_instructions);
+    EXPECT_EQ(read(0xE000'ED14), 0x4'0200U);
+    EXPECT_TRUE(cpu.poke_system(0xE000'ED14, ~0U));
+    EXPECT_EQ(read(0xE000'ED14), 0x4'031BU | c.ccr);
+    EXPECT_TRUE(cpu.poke_system(0xE000'EF9C, ~0U));
+    EXPECT_EQ(read(0xE000'EF9C), c.data != 0 ? 7U : 2U);
+    EXPECT_TRUE(cpu.poke_system(0xE000'EF50, 0));
+    for (Addr addr = 0xE000'EF58; addr <= 0xE000'EF78; addr += 4) {
+      EXPECT_TRUE(cpu.poke_system(addr, 0x2400'0000));
+    }
+    EXPECT_EQ(unmodelled, 0U);
+    EXPECT_TRUE(cpu.poke_system(0xE000'EF54, 0));  // Reserved.
+    EXPECT_EQ(unmodelled, 1U);
+  }
+}
+
 TEST(Cpu, MpuChecksBothHalvesOfWideInstructionAtBoundary) {
   for (const CoreType type : {CoreType::CortexM0Plus, CoreType::CortexM4}) {
     Cpu cpu({.type = type, .mpu = true, .dsp = type == CoreType::CortexM4,

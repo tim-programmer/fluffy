@@ -9,6 +9,8 @@ vector-table = 0x24000000
 mpu = true
 fpu = true
 priority-bits = 4
+instruction-cache = 0x8000
+data-cache = 0x8000
 
 [[memory]]
 name = "AXI SRAM"

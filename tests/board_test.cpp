@@ -170,6 +170,17 @@ TEST(BoardFile, CoreOptions) {
   EXPECT_TRUE(spec.core.bitband);
 }
 
+TEST(BoardFile, Caches) {
+  const BoardSpec spec = parse_board(
+      "[core]\ntype = \"cortex-m7\"\ninstruction-cache = 0x4000\ndata-cache = 0x8000\n");
+  EXPECT_EQ(spec.core.instruction_cache, 0x4000U);
+  EXPECT_EQ(spec.core.data_cache, 0x8000U);
+  EXPECT_THROW((void)parse_board("[core]\ntype = \"cortex-m4\"\ndata-cache = 0x8000\n"),
+               BoardFileError);
+  EXPECT_THROW((void)parse_board("[core]\ntype = \"cortex-m7\"\ndata-cache = 0x5000\n"),
+               BoardFileError);
+}
+
 TEST(BoardFile, SecurityAndCoprocessors) {
   const BoardSpec spec = parse_board(
       "[core]\ntype = \"cortex-m33\"\ntrustzone = true\ncoprocessors = [0, 3]\n"

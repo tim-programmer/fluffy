@@ -559,6 +559,7 @@ class Cpu final : public Master {
   // Private peripherals.
   bool system_access(Addr addr, bool write, std::uint32_t& data);
   std::uint32_t unmodelled_read(Addr addr);
+  [[nodiscard]] std::uint32_t m7_cache_register(Addr addr) const;
   void unmodelled_write(Addr addr, std::uint32_t data, std::uint32_t lanes);
   std::uint32_t system_read(Addr addr);
   void system_write(Addr addr, std::uint32_t data);
@@ -945,6 +946,8 @@ class Cpu final : public Master {
   Cycle m7_frame_at_ = 0;          // When a return can read the frame that was written last.
   std::array<Cycle, 32> m7_s_loaded_at_{};  // When a load of each S register issued.
   Cycle m7_unstacking_ = 0;  // How much longer a return takes as its frame is in AXI SRAM.
+  std::uint32_t m7_csselr_ = 0;  // Which cache CCSIDR describes: 1 for instructions, 0 for data.
+  std::uint32_t m7_cacr_ = 0;
   InstructionTrace trace_;
 };
 

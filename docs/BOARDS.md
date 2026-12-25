@@ -79,6 +79,9 @@ names must be unique. Only those that no core sees both of may share addresses: 
 The experimental Cortex-M7 accepts up to 240 external interrupts, with
 3 to 8 priority bits (default 4), an optional Armv7-M MPU and an optional
 FPv5-D16 FPU with single and double precision. Bit-banding and TrustZone are unavailable.
+`instruction-cache` and `data-cache` give the sizes of its caches in bytes: 4, 8, 16, 32 or 64 KB, or 0, the default, for none.
+Firmware can then find them, turn them on and maintain them, but Fluffy takes the cycles of a chip with them off, and
+never shows stale data. See [the Cortex-M7's caches](AS-BUILT.md#cortex-m7-caches).
 The [STM32H723 probe](../hw/stm32h723/README.md) uses a RAM-only board.
 
 A Cortex-M33 may also have `coprocessors`, the numbers from 0 to 7 its coprocessor interface

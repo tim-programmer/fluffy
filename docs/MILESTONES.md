@@ -207,7 +207,8 @@ After M14. Firmware for these parts often turns on the instruction and data cach
 measured with both off. What a miss costs builds on M14's model of AXI SRAM.
 
 - Find out what Fluffy does today when firmware reads the cache size registers, maintains the caches
-  and turns them on. Then model those registers and operations.
+  and turns them on. Then model those registers and operations. Done: see
+  [the caches](AS-BUILT.md#cortex-m7-caches).
 - Measure hits, misses, replacement, write-back, write-through and the MPU's memory attributes on
   the STM32H723, from RAM and without writing its flash.
 - Decide how flash wait states can be measured, as the board only runs what its flash already holds.

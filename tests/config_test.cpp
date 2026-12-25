@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <utility>
+
 namespace fluffy {
 namespace {
 
@@ -23,6 +25,23 @@ TEST(CoreConfig, M7Options) {
   EXPECT_NE(validate({.type = CoreType::CortexM7}), "");
   EXPECT_NE(validate({.type = CoreType::CortexM7, .dsp = true, .bitband = true}), "");
   EXPECT_NE(validate({.type = CoreType::CortexM7, .dsp = true, .trustzone = true}), "");
+}
+
+TEST(CoreConfig, OnlyM7HasCaches) {
+  CoreConfig c{.type = CoreType::CortexM7, .dsp = true};
+  for (const std::uint32_t size : {0U, 0x1000U, 0x2000U, 0x4000U, 0x8000U, 0x1'0000U}) {
+    c.instruction_cache = c.data_cache = size;
+    EXPECT_EQ(validate(c), "") << size;
+  }
+  for (const std::uint32_t size : {1U, 0x800U, 0x3000U, 0x2'0000U}) {
+    c.instruction_cache = size;
+    c.data_cache = 0;
+    EXPECT_NE(validate(c), "") << size;
+    std::swap(c.instruction_cache, c.data_cache);
+    EXPECT_NE(validate(c), "") << size;
+  }
+  EXPECT_NE(validate({.type = CoreType::CortexM4, .dsp = true, .data_cache = 0x1000}), "");
+  EXPECT_NE(validate({.type = CoreType::CortexM33, .instruction_cache = 0x1000}), "");
 }
 
 TEST(CoreConfig, AcceptsFullAndMinimalM33) {

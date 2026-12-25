@@ -65,6 +65,16 @@ if(ARM_GCC)
   build_m7_timing(frames frames.S)
   add_test(NAME stm32h723 COMMAND fluffy run --board ${m7_dir}/board.toml
     --max-cycles 100000 ${CMAKE_CURRENT_BINARY_DIR}/stm32h723.elf)
+  set(cache_m7 ${CMAKE_CURRENT_BINARY_DIR}/cache_m7.elf)
+  add_custom_command(OUTPUT ${cache_m7}
+    COMMAND ${ARM_GCC} -mcpu=cortex-m7 -mthumb -O2 -ffreestanding -nostdlib -Wall -Wextra
+            -Wl,--no-warn-rwx-segments -Wl,--defsym=image_base=0x24000000 -T ${m7_dir}/probe.ld
+            ${CMAKE_CURRENT_SOURCE_DIR}/firmware/cache_m7.c -o ${cache_m7}
+    DEPENDS ${m7_dir}/probe.ld ${CMAKE_CURRENT_SOURCE_DIR}/firmware/cache_m7.c VERBATIM)
+  add_custom_target(firmware_cache_m7 DEPENDS ${cache_m7})
+  add_dependencies(test_firmware firmware_cache_m7)
+  add_test(NAME cache_m7 COMMAND fluffy run --board ${m7_dir}/board.toml
+    --max-cycles 10000000 ${cache_m7})
   add_test(NAME generic_m7 COMMAND fluffy run --core cortex-m7
     --max-cycles 100000 ${CMAKE_CURRENT_BINARY_DIR}/generic_m7.elf)
 
