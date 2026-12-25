@@ -6,7 +6,7 @@ find_package(GTest REQUIRED)
 include(GoogleTest)
 
 add_executable(fluffy_tests
-  board_test.cpp config_test.cpp cpu_test.cpp elf_test.cpp fpu_test.cpp gdb_test.cpp hooks_test.cpp
+  board_test.cpp clocked_master_test.cpp config_test.cpp cpu_test.cpp elf_test.cpp fpu_test.cpp gdb_test.cpp hooks_test.cpp
   peripheral_test.cpp riscv_direct_test.cpp riscv_test.cpp system_test.cpp)
 if(FLUFFY_DBT)
   target_sources(fluffy_tests PRIVATE dbt_test.cpp)
@@ -633,7 +633,8 @@ if(TARGET fluffy_c)
   if(FLUFFY_SANITIZE)
     target_link_options(c_api_riscv_test PRIVATE -fsanitize=address,undefined)
   endif()
-  add_test(NAME c_api_riscv COMMAND c_api_riscv_test ${PROJECT_SOURCE_DIR}/boards/esp32c6.toml)
+  add_test(NAME c_api_riscv COMMAND c_api_riscv_test ${PROJECT_SOURCE_DIR}/boards/esp32c6.toml
+    ${CMAKE_CURRENT_SOURCE_DIR}/riscv_harts.toml)
 
   # A host that ends each run at its next event and stops it at each register access.
   # Prints its speed: use an optimised build (bench/host-slices.c says how it is called).

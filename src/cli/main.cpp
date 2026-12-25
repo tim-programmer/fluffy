@@ -179,7 +179,8 @@ std::optional<int> debug(std::uint16_t gdb_port, Board& board, Semihosting& semi
                                 },
                             .exit_code = [&] { return semihosting.exit_code(); }};
   for (unsigned i = 0; i < board.core_count(); ++i)
-    target.cores.push_back({board.core(i), board.port(i)});
+    target.cores.push_back(
+        {board.core(i), board.port(i), [&board, i] { return board.core_now(i); }});
   GdbSession session(std::move(target));
   session.reset();
   std::string failure;
@@ -200,7 +201,7 @@ std::optional<int> debug(std::uint16_t gdb_port, Board& board, Semihosting& semi
   return std::nullopt;
 }
 
-// Runs the firmware loaded on a board's RV32 hart.
+// Runs the firmware loaded on a board's RV32 harts, of which `hart` is the first.
 int run_riscv(const Options& options, Board& board, riscv::Hart& hart, Semihosting& semihosting,
               Bench& bench) {
   if (options.gdb_port) {
@@ -216,17 +217,22 @@ int run_riscv(const Options& options, Board& board, riscv::Hart& hart, Semihosti
   const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - started;
   std::fflush(stdout);
   if (options.stats) {
-    const double mips = elapsed.count() > 0.0
-                            ? static_cast<double>(hart.instructions()) / elapsed.count() / 1e6
-                            : 0.0;
+    std::uint64_t instructions = 0;
+    for (unsigned i = 0; i < board.core_count(); ++i) instructions += board.hart(i)->instructions();
+    const double mips =
+        elapsed.count() > 0.0 ? static_cast<double>(instructions) / elapsed.count() / 1e6 : 0.0;
     std::fprintf(stderr, "%llu instructions, %llu cycles, %.1f million instructions per second\n",
-                 static_cast<unsigned long long>(hart.instructions()),
+                 static_cast<unsigned long long>(instructions),
                  static_cast<unsigned long long>(board.system().now()), mips);
 #ifdef FLUFFY_DBT
-    std::fprintf(stderr, "hart translated %llu of %llu guest instructions (%llu word transfers)\n",
-                 static_cast<unsigned long long>(hart.translated_instructions()),
-                 static_cast<unsigned long long>(hart.instructions()),
-                 static_cast<unsigned long long>(hart.translated_words()));
+    for (unsigned i = 0; i < board.core_count(); ++i) {
+      const riscv::Hart& each = *board.hart(i);
+      std::fprintf(stderr,
+                   "hart translated %llu of %llu guest instructions (%llu word transfers)\n",
+                   static_cast<unsigned long long>(each.translated_instructions()),
+                   static_cast<unsigned long long>(each.instructions()),
+                   static_cast<unsigned long long>(each.translated_words()));
+    }
 #endif
   }
   if (reason == RunEnd::Timeout) {

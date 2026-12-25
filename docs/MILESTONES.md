@@ -189,8 +189,8 @@ See the [M16 experiment plan and speed targets](PERFORMANCE.md#m16-future-experi
 After M15. The chip's second RV32IMAC hart, which runs from LP SRAM at up to 20 MHz while the main
 CPU sleeps.
 
-- Allow a board to have more than one hart, each with its own profile, map and clock. Time is one
-  count of cycles today.
+- Allow a board to have more than one hart, each with its own profile, map and clock. Done: see
+  [several harts](AS-BUILT.md#several-harts).
 - Probe the LP core's CSRs, reset address, traps and interrupts from the main CPU, writing RAM only.
 - Model what starts, stops and wakes it, the interrupts between the two, and the LP UART and
   timer.

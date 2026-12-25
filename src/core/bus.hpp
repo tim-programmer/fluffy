@@ -65,6 +65,8 @@ struct BusResult {
 struct Action {
   enum class Kind : std::uint8_t {
     Yield,    // Nothing needed from the bus before `at`.
+    Wait,     // As Yield, but nothing that happens before `at` changes that, so it may be past
+              // the horizon. For a master whose clock is slower than the system's.
     Request,  // Present `request` to the bus in cycle `at`.
     Sleep,    // Stopped in cycle `at` until woken.
     Halt,     // End the run now, in cycle `at`, for a debugger. `at` must be `now`.
@@ -74,6 +76,7 @@ struct Action {
   BusRequest request{};
 
   static Action yield(Cycle at) { return {Kind::Yield, at, {}}; }
+  static Action wait(Cycle at) { return {Kind::Wait, at, {}}; }
   static Action sleep(Cycle at) { return {Kind::Sleep, at, {}}; }
   static Action halt(Cycle at) { return {Kind::Halt, at, {}}; }
   static Action access(Cycle at, const BusRequest& request) { return {Kind::Request, at, request}; }
@@ -146,7 +149,8 @@ class Master {
   // so it should run as far as it can in one call. `horizon` is always above `now`.
   //
   // A Request or Sleep must fall in [now, horizon). A Yield must fall in
-  // (now, horizon]. A Halt leaves everything as it was, and the next run calls again.
+  // (now, horizon], and a Wait after now. A Halt leaves everything as it was, and the next run
+  // calls again.
   virtual Action advance(Cycle now, Cycle horizon) = 0;
 
   // Delivers the result of the last request. The next call to advance() is for

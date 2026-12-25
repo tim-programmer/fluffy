@@ -180,12 +180,12 @@ typedef struct fluffy_options {
   uint32_t core_slice_cycles;
   /* Version 5: needed with a core_type of FLUFFY_RISCV32, and not allowed otherwise. The fields
    * for Arm cores above must then be 0, and `cores` 0 or 1. Null with a board file, which
-   * describes its own hart. */
+   * describes its own harts, of which there can be several. */
   const fluffy_riscv_options* riscv;
 } fluffy_options;
 
 /* Some functions are for Arm cores only, and return FLUFFY_ERROR_UNSUPPORTED on a system with
- * an RV32 hart: those for coprocessors, private registers, exceptions, faults and reset
+ * RV32 harts: those for coprocessors, private registers, exceptions, faults and reset
  * requests. fluffy_hook_trap is for RV32 harts only. */
 
 /* Builds a system. On failure *out is null. */
@@ -199,7 +199,7 @@ FLUFFY_API int fluffy_reset(fluffy_system* f);
  * "elf-entry" needs it. FLUFFY_ERROR_UNSUPPORTED for Arm cores, which read a vector table. */
 FLUFFY_API int fluffy_set_reset_pc(fluffy_system* f, uint32_t core, uint32_t address);
 /* Version 3: holds a core in reset (held != 0) or releases it to start from its reset vector
- * (held == 0). Secondary cores start held in reset. */
+ * (held == 0). Secondary Arm cores start held in reset, and RV32 harts if their board says so. */
 FLUFFY_API int fluffy_core_set_reset(fluffy_system* f, uint32_t core, int held);
 
 /* Makes `handler` coprocessor `number` of a core, which the core must have: see
@@ -535,8 +535,8 @@ FLUFFY_API void fluffy_dbt_profile_print(void);
 /* --- Peripherals --- */
 
 /* Drives an external interrupt line of a core. Version 5: for an RV32 hart, `irq` is a bit of
- * mip, 0 to 31, such as 11 for the external interrupt. On a board with an ESP32-C6's interrupt
- * matrix it is one of the matrix's sources, 0 to 76, instead. */
+ * mip, 0 to 31, such as 11 for the external interrupt. For core 0 of a board with an ESP32-C6's
+ * interrupt matrix it is one of the matrix's sources, 0 to 76, instead. */
 FLUFFY_API int fluffy_irq_set(fluffy_system* f, uint32_t core, uint32_t irq, int level);
 
 #ifdef __cplusplus

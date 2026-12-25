@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+# Two RV32 harts, the second on a clock four times slower and held at first, for the tests.
+name = "riscv-harts"
+
+[[core]]
+type = "riscv32"
+boot = "elf-entry"
+
+[[core]]
+type = "riscv32"
+extensions = ["m", "a", "c"]
+boot = "reset-pc"
+reset-pc = 0x5000_0000
+clock-divider = 4
+held = true
+
+[[memory]]
+name = "ram"
+base = 0x8000_0000
+size = 0x1_0000
+
+[[memory]]
+name = "slow-ram"
+base = 0x5000_0000
+size = 0x4000
+core-wait-states = [1, 0]

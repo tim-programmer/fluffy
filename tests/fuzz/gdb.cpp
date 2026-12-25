@@ -32,7 +32,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
 
   // The same for an RV32 hart.
   BoardSpec spec;
-  spec.riscv = RiscvCoreSpec{};
+  spec.harts = {RiscvCoreSpec{}};
   spec.memories.push_back({.name = "ram", .size = 4096});
   Board riscv(spec, {});
   constexpr std::array<std::uint8_t, 4> wfi{0x73, 0, 0x50, 0x10};

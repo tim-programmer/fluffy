@@ -1274,7 +1274,7 @@ std::optional<std::uint32_t> Hart::read_csr(unsigned number, Cycle now) const {
     case 0xF13:
       return esp32c6() ? 2U : 0U;  // mimpid
     case 0xF14:
-      return 0U;  // mhartid
+      return config_.hart_id;  // mhartid
     default:
       break;
   }

@@ -73,7 +73,8 @@ The other `[core]` keys are `fpu` (the Cortex-M4's FPv4-SP; the M0+ has none), `
 `vtor`, `io-port-base` and `io-port-size`, and for the Cortex-M4 `priority-bits` (3 to 8,
 default 4) and `bitband` (default false), which adds the bit-band aliases at `0x22000000`
 and `0x42000000`. The M4 and M7 always have `dsp`. Memories and peripherals may not overlap, and
-names must be unique.
+names must be unique. Only those that no core sees both of may share addresses: see
+[Several cores](#several-cores).
 
 The experimental Cortex-M7 accepts up to 240 external interrupts, with
 3 to 8 priority bits (default 4), an optional Armv7-M MPU and an optional
@@ -103,10 +104,10 @@ cores with `trustzone`.
 
 ### RV32 harts
 
-A `[core]` with `type = "riscv32"` makes the board's one core an RV32 hart, in place of
+A `[core]` with `type = "riscv32"` gives the board an RV32 hart, in place of
 Arm cores. It has 32 interrupt lines, bits of `mip`, which peripherals' `irqs` drive. On a
-board with an `esp32c6-intmtx`, they drive that matrix's sources instead, 0 to 76.
-Core-control peripherals, `[[core]]` tables and Arm keys are errors.
+board with an `esp32c6-intmtx`, core 0's are that matrix's sources instead, 0 to 76.
+Core-control peripherals and Arm keys are errors.
 
 ```toml
 [core]
@@ -125,6 +126,49 @@ ESP32-C6's CPU, SRAM, interrupt controller, CLINT, system timer, UART0 and clock
 and exit through RISC-V semihosting. `--gdb` works with a RISC-V GDB. The C interface opens
 either file, but loads no ELF, so with `boot = "elf-entry"` the caller gives the entry address to
 `fluffy_set_reset_pc`. [Suites](TESTING.md#rv32-suites) and `--terminal` work on either too.
+
+A board can have up to 8 harts, from `count` or from `[[core]]` tables, but not together with Arm
+cores. `mhartid` is the core's number. Unlike Arm cores, they all start at once, except those with
+`held`. Two keys are for harts after the first:
+
+```toml
+[[core]]
+type = "riscv32"
+profile = "esp32-c6-hp"
+
+[[core]]
+type = "riscv32"
+extensions = ["m", "a", "c"]
+boot = "reset-pc"      # With "elf-entry", it would start where the first does.
+reset-pc = 0x5000_0000
+clock-divider = 4      # Each of its cycles takes four of the first hart's. Default 1.
+held = true            # Kept in reset until something releases it. Default false.
+```
+
+No peripheral releases a held hart yet. A host can, with `fluffy_core_set_reset`.
+
+### Several cores
+
+Memories and peripherals are in every core's map, at the same speed for all, unless they have
+these keys:
+
+```toml
+[[memory]]
+name = "lp-ram"
+base = 0x5000_0000
+size = 0x4000
+core-wait-states = [6, 0]  # For each core, in place of wait-states. In that core's own cycles.
+
+[[memory]]
+name = "private"
+base = 0x1000_0000
+size = 0x1000
+visible-to = [1]           # The cores that have it in their map. Default all.
+```
+
+For a peripheral, `core-wait-states` is for reads and `core-write-wait-states` for writes, which are
+as reads if the peripheral has neither that nor `write-wait-states`. Its `cores` are still those whose
+interrupt lines it drives, whether or not they see its registers.
 
 ### Peripheral types
 

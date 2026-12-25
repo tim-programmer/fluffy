@@ -109,10 +109,21 @@ class System {
     return reference;
   }
 
+  // Wait states that one master's accesses take beyond the device's own, or, if negative, fewer.
+  struct ExtraWaits {
+    int read = 0;
+    int write = 0;
+    bool operator==(const ExtraWaits&) const = default;
+  };
+
   // Makes part of a device visible to one master. Each master has its own map, and
   // a device may appear in any number of places. Allowed during a run.
+  void map(PortId port, Addr base, std::uint64_t size, Device& device, std::uint32_t offset,
+           std::uint8_t permissions, ExtraWaits extra);
   void map(PortId port, Addr base, std::uint64_t size, Device& device, std::uint32_t offset = 0,
-           std::uint8_t permissions = kPermitAll);
+           std::uint8_t permissions = kPermitAll) {
+    map(port, base, size, device, offset, permissions, ExtraWaits{});
+  }
   // The same, for every master added so far.
   void map_all(Addr base, std::uint64_t size, Device& device, std::uint32_t offset = 0,
                std::uint8_t permissions = kPermitAll);
@@ -171,6 +182,9 @@ class System {
   void hold(PortId port);
   // Resets a held master and starts it in the next cycle.
   void release(PortId port);
+  // Moves the next step of a master that waits for cycle `at` instead, because its clock has
+  // changed. The next cycle at the earliest. Does nothing if it is asleep, held or due now.
+  void retime(PortId port, Cycle at);
 
   // Host access through one master's map. Fails unless the whole range is memory.
   bool debug_read(PortId port, Addr addr, std::span<std::uint8_t> out);
@@ -201,6 +215,7 @@ class System {
     Device* device;
     std::uint32_t offset;
     std::uint8_t permissions;
+    ExtraWaits extra;
   };
 
   struct Hook {
@@ -225,6 +240,7 @@ class System {
     Device* device = nullptr;       // Target of the request, or null if unmapped.
     bool forbidden = false;         // Mapped, but not with the needed permission.
     bool ignored = false;           // Unprivileged, where only privileged accesses count.
+    int extra_waits = 0;            // For the request, beyond the device's.
     Arbiter* arbiter = nullptr;     // For the device, or the bank of it.
     std::vector<Region> regions{};  // Sorted by base.
     std::size_t found = 0;          // Where route() last found one.

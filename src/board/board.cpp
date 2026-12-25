@@ -16,11 +16,18 @@ namespace fluffy {
 Board::Board(const BoardSpec& spec, Options options)
     : spec_(spec), options_(std::move(options)), reset_([this] { reset(); }) {
   std::vector<CoreControl::Core> cores;
-  if (spec_.riscv) {
-    hart_ = std::make_unique<riscv::Hart>(spec_.riscv->config);
-    system_.add_master(*hart_);
+  for (const RiscvCoreSpec& core : spec_.harts) {
+    harts_.push_back(std::make_unique<riscv::Hart>(core.config));
+    Master* master = harts_.back().get();
+    clocked_.push_back(core.clock_divider == 1
+                           ? nullptr
+                           : std::make_unique<ClockedMaster>(*master, 1, core.clock_divider));
+    ClockedMaster* clocked = clocked_.back().get();
+    if (clocked != nullptr) master = clocked;
+    const PortId port = system_.add_master(*master, {.held = core.held});
+    if (clocked != nullptr) clocked->attach(system_, port);
   }
-  for (unsigned i = 0; i < (hart_ ? 0 : fluffy::core_count(spec_)); ++i) {
+  for (unsigned i = 0; i < (harts_.empty() ? fluffy::core_count(spec_) : 0); ++i) {
     try {
       cpus_.push_back(std::make_unique<Cpu>(core_config(spec_, i)));
     } catch (const std::invalid_argument& error) {
@@ -37,8 +44,11 @@ Board::Board(const BoardSpec& spec, Options options)
                                                            .banks = m.banks});
     const auto permissions =
         static_cast<std::uint8_t>(m.permissions | (m.privileged_only ? kPrivilegedOnly : 0));
-    system_.map_all(m.base, m.size, memory, 0, permissions);
-    for (const Addr alias : m.aliases) system_.map_all(alias, m.size, memory, 0, permissions);
+    const Waits waits{m.wait_states, m.wait_states, m.core_wait_states, m.core_wait_states};
+    map(m.base, m.size, memory, permissions, m.visible_to, waits);
+    for (const Addr alias : m.aliases) {
+      map(alias, m.size, memory, permissions, m.visible_to, waits);
+    }
     named_.push_back({m.name, m.base, m.size, &memory});
   }
 
@@ -72,15 +82,12 @@ Board::Board(const BoardSpec& spec, Options options)
           throw BoardFileError(p.table.line, p.name + " has a null interrupt output");
         }
         const unsigned irq = p.irqs[i];
-        if (matrix_ != nullptr) {
-          made.interrupts[i]->connect([this, irq](bool level) { matrix_->set_source(irq, level); });
-          continue;
-        }
-        if (hart_) {
-          made.interrupts[i]->connect([this, irq](bool level) { hart_->set_interrupt(irq, level); });
-          continue;
-        }
         for (const unsigned core : p.cores) {
+          if (!harts_.empty()) {
+            made.interrupts[i]->connect(
+                [this, core, irq](bool level) { set_irq(core, irq, level); });
+            continue;
+          }
           made.interrupts[i]->connect(
               [this, core, irq](bool level) { cpu(core).set_irq(irq, level, system_.now()); });
         }
@@ -94,9 +101,11 @@ Board::Board(const BoardSpec& spec, Options options)
     }
     const auto permissions =
         static_cast<std::uint8_t>(kPermitAll | (p.privileged_only ? kPrivilegedOnly : 0));
-    system_.map_all(p.base, p.size, *made.device, 0, permissions);
+    const Waits waits{p.wait_states, p.write_wait_states.value_or(p.wait_states),
+                      p.core_wait_states, p.core_write_wait_states};
+    map(p.base, p.size, *made.device, permissions, p.visible_to, waits);
     for (const Addr alias : p.aliases) {
-      system_.map_all(alias, p.size, *made.device, 0, permissions);
+      map(alias, p.size, *made.device, permissions, p.visible_to, waits);
     }
     named_.push_back({p.name, p.base, p.size, made.device});
   }
@@ -133,33 +142,64 @@ Board::Board(const BoardSpec& spec, Options options)
                           }
                         }});
   }
-  if (hart_) {
-    if (options_.direct_memory != Cpu::Direct::None) {
-      hart_->use_direct_memory(&system_.direct_memory(port(0)));
-    }
-    riscv::Hart::Hooks hooks{.wake = [this] { system_.wake(port(0)); },
-                             .ebreak = [this] { return on_ebreak && on_ebreak(); }};
-    if (intpri_ != nullptr) {
-      hooks.take_interrupt = [this](std::uint32_t pending) { return intpri_->take(pending); };
-    }
-    hart_->connect(std::move(hooks));
-  }
+  connect_harts();
   system_.on_problem([this](const AccessProblem& p) { return problem(p); });
   reset();
 }
 
 Board::~Board() = default;
 
+void Board::connect_harts() {
+  for (unsigned i = 0; i < harts_.size(); ++i) {
+    // The windows of direct memory are timed by the system's clock.
+    if (options_.direct_memory != Cpu::Direct::None && clocked_[i] == nullptr) {
+      harts_[i]->use_direct_memory(&system_.direct_memory(port(i)));
+    }
+    riscv::Hart::Hooks hooks{.wake = [this, i] { system_.wake(port(i)); },
+                             .ebreak = [this, i] { return on_ebreak && on_ebreak(i); }};
+    if (i == 0 && intpri_ != nullptr) {
+      hooks.take_interrupt = [this](std::uint32_t pending) { return intpri_->take(pending); };
+    }
+    harts_[i]->connect(std::move(hooks));
+  }
+}
+
+void Board::map(Addr base, std::uint64_t size, Device& device, std::uint8_t permissions,
+                const std::vector<unsigned>& visible_to, const Waits& waits) {
+  for (unsigned i = 0; i < core_count(); ++i) {
+    if (!visible_to.empty() &&
+        std::find(visible_to.begin(), visible_to.end(), i) == visible_to.end()) {
+      continue;
+    }
+    const auto extra = [i](const std::vector<unsigned>& all, std::uint32_t own) {
+      return all.empty() ? 0 : static_cast<int>(all.at(i)) - static_cast<int>(own);
+    };
+    system_.map(port(i), base, size, device, 0, permissions,
+                {.read = extra(waits.core_read, waits.read),
+                 .write = extra(waits.core_write, waits.write)});
+  }
+}
+
+Cycle Board::core_now(unsigned core) const {
+  const bool own = core < clocked_.size() && clocked_[core] != nullptr;
+  return own ? clocked_[core]->own_cycle(system_.now()) : system_.now();
+}
+
+Cycle Board::system_cycle(unsigned core, Cycle own) const {
+  return core < clocked_.size() && clocked_[core] != nullptr ? clocked_[core]->system_cycle(own)
+                                                             : own;
+}
+
 bool Board::set_irq(unsigned core, unsigned irq, bool level) {
-  if (!hart_) {
+  if (harts_.empty()) {
     cpu(core).set_irq(irq, level, system_.now());
     return true;
   }
-  if (core != 0 || irq >= interrupts()) return false;
-  if (matrix_ != nullptr) {
+  if (core >= harts_.size() || irq >= interrupts(core)) return false;
+  if (core == 0 && matrix_ != nullptr) {
     matrix_->set_source(irq, level);
   } else {
-    hart_->set_interrupt(irq, level);
+    harts_[core]->set_interrupt(irq, level);
   }
   return true;
 }
@@ -186,21 +226,22 @@ void Board::make_esp32c6_interrupts() {
     if (any == nullptr) any = found;
   }
   if (any == nullptr) return;
-  if (!hart_ || hart_->config().profile != riscv::Profile::Esp32C6Hp) {
-    throw BoardFileError(any->table.line, any->type + " needs a hart with profile esp32-c6-hp");
+  if (harts_.empty() || harts_[0]->config().profile != riscv::Profile::Esp32C6Hp) {
+    throw BoardFileError(any->table.line,
+                         any->type + " needs a first hart with profile esp32-c6-hp");
   }
   if (matrix == nullptr || intpri == nullptr) {
     throw BoardFileError(any->table.line, "a board with " + any->type +
                                               " needs both esp32c6-intmtx and esp32c6-intpri");
   }
   matrix_ = &system_.add_device<esp32c6::InterruptMatrix>(matrix->wait_states);
-  intpri_ = &system_.add_device<esp32c6::InterruptController>(*hart_, intpri->wait_states);
+  intpri_ = &system_.add_device<esp32c6::InterruptController>(*harts_[0], intpri->wait_states);
   matrix_->on_lines = [this](std::uint32_t lines) { intpri_->set_lines(lines); };
   if (plic != nullptr) {
-    plic_ = &system_.add_device<esp32c6::Plic>(*hart_, *intpri_, plic->wait_states);
+    plic_ = &system_.add_device<esp32c6::Plic>(*harts_[0], *intpri_, plic->wait_states);
   }
   if (clint != nullptr) {
-    clint_ = &system_.add_device<esp32c6::Clint>(*hart_, clint->wait_states);
+    clint_ = &system_.add_device<esp32c6::Clint>(*harts_[0], clint->wait_states);
   }
 }
 
@@ -308,9 +349,11 @@ void Board::reset() {
   for (Peripheral* peripheral : peripherals_) {
     if (peripheral != control_) peripheral->reset();
   }
-  if (hart_) {
-    system_.hold(port(0));
-    system_.release(port(0));  // Resets the hart, at its reset address.
+  if (!harts_.empty()) {
+    for (unsigned i = 0; i < harts_.size(); ++i) system_.hold(port(i));
+    for (unsigned i = 0; i < harts_.size(); ++i) {
+      if (!spec_.harts[i].held) system_.release(port(i));  // At its reset address.
+    }
     return;
   }
   if (control_ != nullptr) {

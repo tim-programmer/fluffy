@@ -313,7 +313,7 @@ std::string GdbSession::stop_reply() {
 }
 
 std::string GdbSession::read_register(unsigned n) {
-  const auto value = registers_->read(target_.cores[selected_].core, n, target_.system.now());
+  const auto value = registers_->read(target_.cores[selected_].core, n, now());
   if (!value) return std::string(kError);
   std::string hex;
   for (std::size_t i = 0; i < registers_->size(n); i += 4) {
@@ -324,7 +324,7 @@ std::string GdbSession::read_register(unsigned n) {
 
 bool GdbSession::write_register(unsigned n, std::uint64_t value) {
   const CoreView core = target_.cores[selected_].core;
-  return core.between_instructions() && registers_->write(core, n, value, target_.system.now());
+  return core.between_instructions() && registers_->write(core, n, value, now());
 }
 
 std::string GdbSession::read_registers() {

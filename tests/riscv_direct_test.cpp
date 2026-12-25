@@ -58,6 +58,7 @@ struct Shape {
   std::size_t banks = 1;
   bool vendor = false;  // With kXfluffy.
   bool locked = false;  // Locked PMP entries bind machine mode.
+  bool waits = false;   // Each hart waits for memory in its own way.
 };
 
 struct Machine {
@@ -72,10 +73,14 @@ struct Machine {
       harts.back()->connect({.wake = [this, port] { system.wake(port); }});
     }
     ram = &system.add_device<Memory>(kSize, Memory::Options{.banks = setup.banks});
-    system.map_all(kCode, kSize, *ram);
-    system.map_all(kAlias, kSize, *ram);
     slow = &system.add_device<Memory>(kSize, Memory::Options{.wait_states = 2});
-    system.map_all(kSlow, kSize, *slow);
+    for (int i = 0; i < static_cast<int>(setup.harts); ++i) {
+      const PortId port{static_cast<std::size_t>(i)};
+      const int more = setup.waits ? 1 : 0;
+      system.map(port, kCode, kSize, *ram, 0, kPermitAll, {.read = i * more, .write = i * more});
+      system.map(port, kAlias, kSize, *ram, 0, kPermitAll, {.read = 0, .write = more});
+      system.map(port, kSlow, kSize, *slow, 0, kPermitAll, {.read = -more, .write = -more});
+    }
     handler = &system.add_device<Memory>(kSize);
     system.map_all(kHandler, kSize, *handler);
     device = &system.add_device<Counter>(system);
@@ -208,7 +213,7 @@ class Programs {
 };
 
 using Case = std::tuple<int, unsigned>;
-constexpr std::array<Shape, 8> kSetups{{
+constexpr std::array<Shape, 10> kSetups{{
     {},
     {.extensions = kM},
     {.extensions = kM | kA | kC, .profile = Profile::Esp32C6Hp},
@@ -217,6 +222,8 @@ constexpr std::array<Shape, 8> kSetups{{
     {.vendor = true},
     {.extensions = kM | kA | kC, .profile = Profile::Esp32C6Hp, .vendor = true},
     {.extensions = kM | kA | kC, .profile = Profile::Esp32C6Hp, .locked = true},
+    {.extensions = kM | kA | kC, .harts = 2, .waits = true},
+    {.extensions = kM | kA | kC, .profile = Profile::Esp32C6Hp, .waits = true},
 }};
 
 // Locked entries that share pages with other memory: parts of the slow memory and one word of the
@@ -935,7 +942,7 @@ TEST(RiscvLoops, CallWhatTheyHaveJustChanged) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Seeds, RiscvDirect,
-                         testing::Combine(testing::Range(0, 8), testing::Range(1U, 9U)),
+                         testing::Combine(testing::Range(0, 10), testing::Range(1U, 9U)),
                          [](const testing::TestParamInfo<Case>& test) {
                            return "setup" + std::to_string(std::get<0>(test.param)) + "_seed" +
                                   std::to_string(std::get<1>(test.param));

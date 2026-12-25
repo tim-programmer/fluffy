@@ -409,9 +409,9 @@ atomics and for one with `xfluffy`. Each checks that what its hart lacks traps.
 `parse_elf` takes the machine to expect, Arm unless told otherwise, and rejects RISC-V files
 that need a floating-point or RV32E ABI.
 
-A board file's `[core]` with `type = "riscv32"` gives the board one hart, in place of Arm
-cores, with peripheral interrupts on its `mip` lines. `Board::hart()` gives it, and
-`Board::cpu()` throws on such a board. `fluffy run --board` parses the ELF for the board's
+A board file's `[core]` or `[[core]]` tables with `type = "riscv32"` give the board harts, in place of
+Arm cores, with peripheral interrupts on their `mip` lines. `Board::hart(n)` gives one, and
+`Board::cpu()` throws on such a board. See [several harts](#several-harts). `fluffy run --board` parses the ELF for the board's
 architecture, checks its C flag against the hart, and starts at the ELF's entry when the
 board says `boot = "elf-entry"`. Semihosting takes RISC-V's sequence of `slli x0, x0, 0x1f`,
 `EBREAK` and `srai x0, x0, 7` in machine mode, through `Hart::Hooks::ebreak`. The RV32
@@ -443,6 +443,34 @@ are in `fluffy_options.riscv`. `x0` to `x31` and the CSRs have numbers of their 
 at an ELF's entry. `fluffy_irq_set` drives a `mip` line, or a source of the C6's matrix. What
 only Arm cores have returns `FLUFFY_ERROR_UNSUPPORTED`. An instruction limit counts instructions
 that trap, so a trap handler that cannot be fetched does not run for ever.
+
+### Several harts
+
+The system's time is the first hart's cycles. A hart with a clock of its own is behind a
+`ClockedMaster` (`src/system/clocked_master.hpp`), a `Master` that gives the hart its own cycle numbers
+and turns its actions into the system's. A hart on the system's clock has none, so boards without a
+second clock run the same code as before.
+
+- Both clocks are periods in one unit of any size, counted from a known time, so their ratio is
+  exact and nothing drifts. `set_periods()` changes either during a run, and the hart's cycle under way
+  ends when it would have. `System::retime()` then moves its next step. Nothing on a board calls it yet.
+- A hart's cycle belongs to the first of the system's cycles that begins with it or after it. If the
+  system is the slower one, several can belong to one.
+- A device's wait states count as the hart's own cycles. A request that had to wait for another master
+  is as one made in the hart's first cycle after that.
+- The device or its bank stays busy for as many of the system's cycles as the access has, not for as
+  long as the hart's own take. How harts on different clocks hold each other up is thus approximate.
+- Such a hart has no direct memory, so it runs each instruction over the bus and nothing translates it.
+- `Action::wait()` is a yield that may go past the horizon, as nothing before then can change it.
+
+`System::map()` takes wait states that one master's accesses have beyond the device's own, or fewer. They
+apply to direct memory too, unless reads and writes differ, which leaves that region to the bus.
+`Board::core_now()` gives a core's own cycle for its counters. What hosts see, such as the cycle of a
+trap, is in the system's.
+
+`tests/clocked_master_test.cpp` runs random programs with interrupts on a hart alone, at eight ratios of
+the clocks and with changes on the way, against the same hart on the system's clock. Each instruction is
+in the same one of its cycles. With four harts on different clocks, where runs end changes nothing.
 
 ### RV32 translation
 
@@ -1140,7 +1168,7 @@ the same area of code:
 
 For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 
-- A board has either Arm cores or one hart, and `fluffy run` reports the hart's end by a
+- A board has either Arm cores or harts, and `fluffy run` reports the end of a board with harts by a
   separate path.
 - A suite's `irq` action needs an explicit level on a generic hart. Its `mip` lines have no latch,
   so a pulse of one cycle would often be missed.
@@ -1213,6 +1241,8 @@ For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 | 2026-12-22 | RV32 is part of C interface version 5, not a version of its own | Version 5 has not been released: 1.0.0 has version 4 |
 | 2026-12-22 | A decoded RV32 page keeps a copy of its code | Small programs have data in the same 1 KiB as code. Dropping the page at each store left a third of the mixed benchmark to the interpreter |
 | 2026-12-22 | The C6's matrix, INTPRI and PLIC block are three peripheral types that a board must combine | Each has its own address and policy for unmodelled registers, but none works alone |
+| 2026-12-25 | The system's time stays the first core's cycles, and a hart on another clock has an adapter | One finer unit of time for all would have changed every board's cycle numbers and cost all of them speed |
+| 2026-12-25 | Wait states that depend on the core belong to its map, not to the device | A device need not know who is asking, and each core has a map of its own already |
 
 ## Timing status
 
@@ -1844,4 +1874,5 @@ either would wipe the bootloader.
   timing is measured, and [some of it](../hw/esp32c6/README.md#timing) is not modelled.
 - On the ESP32-C6, devices without a probe are not modelled, nor are their clocks, UART0's
   IrDA mode and baud rate detection, or the PMAs and access permission controllers.
-- The ESP32-C6's low-power core is not modelled.
+- The ESP32-C6's low-power core is not modelled. A board can have a hart in its place, but with a
+  generic profile and timing, and nothing on the chip starts it.

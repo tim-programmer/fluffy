@@ -66,7 +66,7 @@ build/gcc/fluffy run --gdb 3333 firmware.elf
 arm-none-eabi-gdb firmware.elf -ex 'target remote localhost:3333'
 ```
 
-GDB shows each core as a thread. A board with an RV32 hart needs a RISC-V GDB. [AS-BUILT.md](docs/AS-BUILT.md) lists what it can do.
+GDB shows each core as a thread. A board with RV32 harts needs a RISC-V GDB. [AS-BUILT.md](docs/AS-BUILT.md) lists what it can do.
 
 ## Firmware suites
 

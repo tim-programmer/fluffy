@@ -326,6 +326,51 @@ TEST_F(GdbRiscv, ReadsAndWritesRegisters) {
   EXPECT_EQ(send("pffffffff"), "E01");
 }
 
+// The second hart has a clock four times slower, and its counters count that.
+TEST(GdbRiscvHarts, ShowsEachAsAThread) {
+  Board board(load_board(FLUFFY_SOURCE_DIR "/tests/riscv_harts.toml"), {});
+  GdbSession session({.system = board.system(),
+                      .cores = {{board.core(0), board.port(0), {}},
+                                {board.core(1), board.port(1), [&] { return board.core_now(1); }}},
+                      .reset = [&] { board.reset(); },
+                      .exit_code = [] { return std::optional<std::uint32_t>(); }});
+  const auto send = [&](std::string_view packet) {
+    return session.handle(packet, [] { return false; });
+  };
+  const auto put = [&](unsigned core, Addr at, const std::vector<std::uint32_t>& words) {
+    std::vector<std::uint8_t> bytes;
+    for (const std::uint32_t word : words) {
+      for (int i = 0; i < 32; i += 8) bytes.push_back(static_cast<std::uint8_t>(word >> i));
+    }
+    ASSERT_TRUE(board.system().debug_write(board.port(core), at, bytes));
+  };
+  put(0, 0x8000'0000, {0x0015'0513, 0xFFDF'F06F});               // addi a0, a0, 1; j .-4
+  put(1, 0x5000'0000, {0xB000'25F3, 0x0015'0513, 0xFF9F'F06F});  // csrr a1, mcycle; the same
+  board.hart(0)->set_reset_pc(0x8000'0000);
+  session.reset();
+  board.system().release(board.port(1));
+
+  EXPECT_EQ(send("qfThreadInfo"), "m1,2");
+  EXPECT_EQ(send("Hg2"), "OK");
+  EXPECT_EQ(send("pf55"), hex_word(1));  // mhartid
+  EXPECT_EQ(send("p20"), hex_word(0x5000'0000));
+  EXPECT_EQ(send("Z0,50000004,2"), "OK");
+  EXPECT_EQ(send("c").substr(0, 13), "T05thread:2;s");
+  EXPECT_EQ(send("p20"), hex_word(0x5000'0004));
+  EXPECT_EQ(send("Pb41=" + hex_word(1000)), "OK");  // mcycle
+  EXPECT_EQ(send("pb41"), hex_word(1000));
+  const Cycle from = board.core_now(1);
+  const Cycle system = board.system().now();
+  EXPECT_EQ(send("c").substr(0, 12), "T05thread:2;");
+  const Cycle cycles = board.core_now(1) - from;
+  EXPECT_NEAR(static_cast<double>(board.system().now() - system), static_cast<double>(4 * cycles),
+              4);
+  EXPECT_EQ(send("pb41"), hex_word(static_cast<std::uint32_t>(1000 + cycles)));
+  EXPECT_EQ(send("pa"), hex_word(1));
+  EXPECT_EQ(send("Hg1"), "OK");
+  EXPECT_EQ(send("pf55"), hex_word(0));
+}
+
 TEST_F(GdbRiscv, StopsStepsAndWatches) {
   EXPECT_EQ(send("Z0,80000001,2"), "E01");
   EXPECT_EQ(send("Z0,8000000c,4"), "OK");

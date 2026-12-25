@@ -37,6 +37,7 @@ struct Config {
   Profile profile = Profile::Generic;
   std::uint32_t extensions = kM | kC;
   Addr reset_pc = 0;
+  std::uint32_t hart_id = 0;  // As mhartid has it.
   // Vendors' extensions, in any order, each of which must outlive the hart. Null for none.
   std::array<const VendorExtension*, 4> vendor{};
 };

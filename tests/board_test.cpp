@@ -674,29 +674,30 @@ std::string board_message(std::string_view text) {
 
 TEST(RiscvBoard, ReadsRv32Cores) {
   const BoardSpec c6 = parse_board("[core]\ntype = \"riscv32\"\nprofile = \"esp32-c6-hp\"\n");
-  ASSERT_TRUE(c6.riscv);
-  EXPECT_EQ(c6.riscv->config.profile, riscv::Profile::Esp32C6Hp);
-  EXPECT_EQ(c6.riscv->config.extensions, riscv::kM | riscv::kA | riscv::kC);
-  EXPECT_TRUE(c6.riscv->elf_entry);
+  ASSERT_EQ(c6.harts.size(), 1U);
+  EXPECT_EQ(c6.harts.at(0).config.profile, riscv::Profile::Esp32C6Hp);
+  EXPECT_EQ(c6.harts.at(0).config.extensions, riscv::kM | riscv::kA | riscv::kC);
+  EXPECT_TRUE(c6.harts.at(0).elf_entry);
 
   const BoardSpec generic = parse_board(
       "[core]\ntype = \"riscv32\"\nextensions = [\"c\", \"zicsr\"]\nboot = \"reset-pc\"\n"
       "reset-pc = 0x8000_0002\n");
-  ASSERT_TRUE(generic.riscv);
-  EXPECT_EQ(generic.riscv->config.profile, riscv::Profile::Generic);
-  EXPECT_EQ(generic.riscv->config.extensions, riscv::kC);
-  EXPECT_FALSE(generic.riscv->elf_entry);
-  EXPECT_EQ(generic.riscv->config.reset_pc, 0x80000002U);
+  ASSERT_EQ(generic.harts.size(), 1U);
+  EXPECT_EQ(generic.harts.at(0).config.profile, riscv::Profile::Generic);
+  EXPECT_EQ(generic.harts.at(0).config.extensions, riscv::kC);
+  EXPECT_FALSE(generic.harts.at(0).elf_entry);
+  EXPECT_EQ(generic.harts.at(0).config.reset_pc, 0x80000002U);
 
   const BoardSpec plain = parse_board("[core]\ntype = \"riscv32\"\n");
-  EXPECT_EQ(plain.riscv->config.extensions, riscv::kM | riscv::kC);
-  EXPECT_EQ(parse_board("[core]\ntype = \"riscv32\"\nextensions = []\n").riscv->config.extensions,
-            0U);
-  EXPECT_EQ(plain.riscv->config.vendor[0], nullptr);
+  EXPECT_EQ(plain.harts.at(0).config.extensions, riscv::kM | riscv::kC);
+  EXPECT_EQ(
+      parse_board("[core]\ntype = \"riscv32\"\nextensions = []\n").harts.at(0).config.extensions,
+      0U);
+  EXPECT_EQ(plain.harts.at(0).config.vendor[0], nullptr);
   const BoardSpec vendor =
       parse_board("[core]\ntype = \"riscv32\"\nextensions = [\"c\", \"xfluffy\"]\n");
-  EXPECT_EQ(vendor.riscv->config.extensions, riscv::kC);
-  EXPECT_EQ(vendor.riscv->config.vendor[0], &riscv::kXfluffy);
+  EXPECT_EQ(vendor.harts.at(0).config.extensions, riscv::kC);
+  EXPECT_EQ(vendor.harts.at(0).config.vendor[0], &riscv::kXfluffy);
 }
 
 TEST(RiscvBoard, RejectsWhatAnRv32CoreCannotHave) {
@@ -714,14 +715,137 @@ TEST(RiscvBoard, RejectsWhatAnRv32CoreCannotHave) {
   EXPECT_EQ(board_message(core + "boot = \"reset-pc\"\nreset-pc = 1\n"),
             "[core]: the reset address is not aligned");
   EXPECT_EQ(board_message(core + "mpu = true\n"), "unknown key 'mpu' in [core]");
-  EXPECT_EQ(board_message("[[core]]\ntype = \"riscv32\"\n"),
-            "an RV32 hart is the board's only core, in one [core] table");
+  const std::string cores = "[[core]]\ntype = \"riscv32\"\n";
+  EXPECT_EQ(board_message(cores + "[[core]]\ntype = \"cortex-m4\"\n"),
+            "a board cannot have both Arm cores and RV32 harts");
+  EXPECT_EQ(board_message("[[core]]\ntype = \"cortex-m4\"\n" + cores),
+            "a board cannot have both Arm cores and RV32 harts");
+  EXPECT_EQ(board_message(core + "held = true\n"), "[core]: the first hart cannot be held");
+  EXPECT_EQ(board_message(core + "clock-divider = 2\n"),
+            "[core]: clock-divider is in cycles of the first hart, so not its own");
+  EXPECT_EQ(board_message(cores + "[[core]]\ntype = \"riscv32\"\ncount = 8\n"),
+            "there can be 1 to 8 cores");
   EXPECT_EQ(board_message(core + "[[peripheral]]\nname = \"c\"\ntype = \"core-control\"\nbase = 0\n"
                                  "irqs = [2]\n"),
-            "core-control starts Arm cores, and this board has an RV32 hart");
+            "core-control starts Arm cores, and this board has RV32 harts");
   EXPECT_EQ(board_message(core + "[[peripheral]]\nname = \"u\"\ntype = \"uart\"\nbase = 0\n"
                                  "irqs = [32]\n"),
             "u uses interrupt 32, but core 0 has 32");
+}
+
+const std::string kTwoHarts =
+    "[[core]]\ntype = \"riscv32\"\nboot = \"reset-pc\"\nreset-pc = 0x8000_0000\n"
+    "[[core]]\ntype = \"riscv32\"\nextensions = [\"a\"]\nboot = \"reset-pc\"\nreset-pc = 0x1000\n"
+    "clock-divider = 4\nheld = true\n"
+    "[[memory]]\nname = \"ram\"\nbase = 0x8000_0000\nsize = 0x1000\nwait-states = 2\n"
+    "core-wait-states = [1, 0]\n"
+    "[[memory]]\nname = \"first\"\nbase = 0x1000\nsize = 0x1000\nvisible-to = [0]\n"
+    "[[memory]]\nname = \"second\"\nbase = 0x1000\nsize = 0x1000\nvisible-to = [1]\n"
+    "[[peripheral]]\nname = \"uart0\"\ntype = \"uart\"\nbase = 0x4000_4000\n"
+    "irqs = [16, 17]\ncores = [1]\n";
+
+TEST(RiscvBoard, ReadsWhoSeesWhat) {
+  const BoardSpec spec = parse_board(kTwoHarts);
+  ASSERT_EQ(spec.harts.size(), 2U);
+  EXPECT_EQ(core_count(spec), 2U);
+  EXPECT_FALSE(spec.harts[0].held);
+  EXPECT_TRUE(spec.harts[1].held);
+  EXPECT_EQ(spec.harts[0].clock_divider, 1U);
+  EXPECT_EQ(spec.harts[1].clock_divider, 4U);
+  EXPECT_EQ(spec.harts[1].config.hart_id, 1U);
+  EXPECT_EQ(spec.harts[1].config.extensions, riscv::kA);
+
+  EXPECT_EQ(parse_board("[core]\ntype = \"riscv32\"\ncount = 3\n").harts.size(), 3U);
+  const std::string memory = "[[memory]]\nname = \"m\"\nbase = 0\nsize = 16\n";
+  const std::string two = "[core]\ncount = 2\n";
+  EXPECT_EQ(board_message(two + memory + "visible-to = [2]\n"),
+            "m is visible to core 2, but there are only 2");
+  EXPECT_EQ(board_message(two + memory + "visible-to = []\n"),
+            "visible-to must hold each core once, and at least one");
+  EXPECT_EQ(board_message(two + memory + "visible-to = [1, 1]\n"),
+            "visible-to must hold each core once, and at least one");
+  EXPECT_EQ(board_message(two + memory + "core-wait-states = [1]\n"),
+            "m needs core-wait-states for each of the 2 cores");
+  EXPECT_EQ(board_message(two + memory + "visible-to = [0]\n" +
+                          "[[memory]]\nname = \"n\"\nbase = 8\nsize = 16\n"),
+            "n overlaps m");
+  const std::string uart = "[[peripheral]]\nname = \"u\"\ntype = \"uart\"\nbase = 0\n";
+  EXPECT_EQ(board_message(two + uart + "write-wait-states = 1\ncore-wait-states = [1, 2]\n"),
+            "core-wait-states and core-write-wait-states must have the same length");
+  const BoardSpec both = parse_board(two + uart + "core-wait-states = [1, 2]\n");
+  EXPECT_EQ(both.peripherals[0].core_write_wait_states, (std::vector<unsigned>{1, 2}));
+}
+
+TEST(RiscvBoard, RunsHartsOnTheirOwnClocksAndMaps) {
+  Board board(parse_board(kTwoHarts), {});
+  System& system = board.system();
+  ASSERT_EQ(board.core_count(), 2U);
+  EXPECT_EQ(board.hart(2), nullptr);
+  const auto put = [&](unsigned core, Addr at, const std::vector<std::uint32_t>& words) {
+    std::vector<std::uint8_t> bytes;
+    for (const std::uint32_t w : words) {
+      for (int i = 0; i < 32; i += 8) bytes.push_back(static_cast<std::uint8_t>(w >> i));
+    }
+    ASSERT_TRUE(system.debug_write(board.port(core), at, bytes));
+  };
+  // Each reads mhartid, and a word at 0x1800, which is not the same memory for both.
+  // csrr x5, mhartid; lui x6, 0x2; lw x8, -0x800(x6), and the second reads mcycle; wfi
+  put(0, 0x8000'0000, {0xF140'22F3, 0x0000'2337, 0x8003'2403, 0x1050'0073});
+  put(1, 0x1000, {0xF140'22F3, 0x0000'2337, 0x8003'2403, 0xB000'24F3, 0x1050'0073});
+  put(0, 0x1800, {0x11});
+  put(1, 0x1800, {0x22});
+  board.hart(0)->set_reset_pc(0x8000'0000);
+  EXPECT_EQ(system.run(1000), StopReason::Asleep);
+  EXPECT_EQ(board.hart(0)->reg(5), 0U);
+  EXPECT_EQ(board.hart(0)->reg(8), 0x11U);
+  EXPECT_EQ(board.hart(1)->instructions(), 0U);  // Held.
+
+  system.release(board.port(1));
+  const Cycle from = system.now();
+  EXPECT_EQ(system.run(from + 1000), StopReason::Asleep);
+  EXPECT_EQ(board.hart(1)->reg(5), 1U);
+  EXPECT_EQ(board.hart(1)->reg(8), 0x22U);
+  // Four instructions and a load, each a cycle of its own, which are four of the system's.
+  EXPECT_NEAR(static_cast<double>(system.now() - from), 24, 4);
+  EXPECT_EQ(board.core_now(0), system.now());
+  EXPECT_EQ(board.core_now(1), system.now() / 4);
+  EXPECT_EQ(board.system_cycle(1, 100), 400U);
+
+  // The UART's interrupt goes to the second only.
+  EXPECT_TRUE(board.set_irq(1, 20, true));
+  EXPECT_FALSE(board.set_irq(1, 32, true));
+  EXPECT_FALSE(board.set_irq(2, 0, true));
+  auto& uart = *static_cast<Uart*>(board.device("uart0"));
+  (void)uart.access({.addr = 0x08, .data = 0x0A, .write = true});
+  uart.receive("x");
+  (void)system.run(system.now() + 10'000);
+  EXPECT_EQ(*board.hart(0)->csr(0x344), 0U);
+  EXPECT_EQ(*board.hart(1)->csr(0x344), 1U << 16 | 1U << 20);
+
+  // A reset holds it again.
+  const std::uint64_t before = board.hart(1)->instructions();
+  board.reset();
+  (void)system.run(system.now() + 1000);
+  EXPECT_EQ(board.hart(1)->instructions(), before);
+}
+
+TEST(RiscvBoard, WaitsAsEachCoreDoes) {
+  // The same loop, on harts with one clock that wait 1 and 3 cycles for each access.
+  Board board(parse_board("[core]\ntype = \"riscv32\"\nextensions = []\ncount = 2\n"
+                          "[[memory]]\nname = \"a\"\nbase = 0\nsize = 0x400\nvisible-to = [0]\n"
+                          "core-wait-states = [1, 0]\n"
+                          "[[memory]]\nname = \"b\"\nbase = 0\nsize = 0x400\nvisible-to = [1]\n"
+                          "core-wait-states = [0, 3]\n"),
+              {});
+  const std::array<std::uint8_t, 8> loop{0x93, 0x80, 0x10, 0x00, 0x6F, 0xF0, 0xDF, 0xFF};
+  for (unsigned core = 0; core < 2; ++core) {
+    ASSERT_TRUE(board.system().debug_write(board.port(core), 0, loop));
+  }
+  board.reset();
+  const Cycle from = board.system().now();
+  (void)board.system().run(from + 4001);
+  EXPECT_NEAR(static_cast<double>(board.hart(0)->instructions()), 2000, 2);
+  EXPECT_NEAR(static_cast<double>(board.hart(1)->instructions()), 1000, 2);
 }
 
 TEST(RiscvBoard, RunsTheHartAndRoutesInterruptsToIt) {

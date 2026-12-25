@@ -23,6 +23,8 @@ class GdbSession {
   struct Core {
     CoreView core;
     PortId port;
+    // The core's own cycle, for its counters. Null if its clock is the system's.
+    std::function<Cycle()> now = {};
   };
   struct Target {
     System& system;
@@ -52,6 +54,10 @@ class GdbSession {
     std::uint32_t size;
   };
 
+  [[nodiscard]] Cycle now() const {  // Of the selected core.
+    const Core& core = target_.cores[selected_];
+    return core.now ? core.now() : target_.system.now();
+  }
   std::string query(std::string_view packet);
   std::string monitor(std::string_view command);
   std::string resume(std::string_view actions, const std::function<bool()>& interrupted);

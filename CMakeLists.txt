@@ -75,7 +75,7 @@ target_include_directories(fluffy_core PUBLIC src)
 target_link_libraries(fluffy_core PRIVATE fluffy_options)
 
 add_library(fluffy_system STATIC
-  src/system/event_queue.cpp src/system/memory.cpp src/system/peripheral.cpp src/system/system.cpp)
+  src/system/clocked_master.cpp src/system/event_queue.cpp src/system/memory.cpp src/system/peripheral.cpp src/system/system.cpp)
 set_target_properties(fluffy_system PROPERTIES INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo})
 target_link_libraries(fluffy_system PUBLIC fluffy_core PRIVATE fluffy_options)
 

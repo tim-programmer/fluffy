@@ -16,8 +16,8 @@ namespace fluffy {
 [[nodiscard]] std::variant<ElfImage, ElfError> parse_firmware(std::span<const std::uint8_t> file,
                                                               const BoardSpec& spec);
 
-// Loads an image into a new board, ready to run, with semihosting for all its cores. An RV32
-// hart then starts at the image's entry, unless its board gives a reset address. Returns an
+// Loads an image into a new board, ready to run, with semihosting for all its cores. RV32
+// harts then start at the image's entry, unless the board gives them a reset address. Returns an
 // empty string, or what is wrong. The semihosting must outlive the board's runs.
 [[nodiscard]] std::string install_firmware(Board& board, const ElfImage& image,
                                            Semihosting& semihosting);

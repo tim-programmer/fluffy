@@ -121,16 +121,19 @@ std::function<void()> hart_interrupt(Board& board, const Value& event) {
   keys(event, {"at", "action", "core", "irq", "level"});
   const unsigned core = event.find("core") ? number(event, "core") : 0;
   const unsigned irq = number(event, "irq");
-  if (core != 0 || irq >= board.interrupts()) throw runtime_error("invalid interrupt or core");
+  if (core >= board.core_count() || irq >= board.interrupts(core))
+    throw runtime_error("invalid interrupt or core");
   for (const PeripheralSpec& p : board.spec().peripherals) {
-    if (std::find(p.irqs.begin(), p.irqs.end(), irq) != p.irqs.end())
+    if (std::find(p.irqs.begin(), p.irqs.end(), irq) != p.irqs.end() &&
+        std::find(p.cores.begin(), p.cores.end(), core) != p.cores.end())
       throw runtime_error("interrupt " + std::to_string(irq) + " belongs to " + p.name);
   }
   if (event.find("level")) {
-    return [&board, irq, level = get<bool>(event, "level")] { board.set_irq(0, irq, level); };
+    return
+        [&board, core, irq, level = get<bool>(event, "level")] { board.set_irq(core, irq, level); };
   }
-  if (!board.has_interrupt_matrix())
-    throw runtime_error("irq needs level on a board without an interrupt matrix");
+  if (core != 0 || !board.has_interrupt_matrix())
+    throw runtime_error("irq needs level on a hart without an interrupt matrix");
   auto end = std::make_shared<Event>([&board, irq] { board.set_irq(0, irq, false); });
   return [&board, irq, end] {
     board.set_irq(0, irq, true);
@@ -299,13 +302,13 @@ Addr resolve(const std::vector<CodeSymbol>& symbols, const string& name) {
 }
 
 // Where an RV32 hart is, and its last trap, which often says why it got there.
-string state(const riscv::Hart& hart) {
+string state(const riscv::Hart& hart, const string& name) {
   const auto hex = [](std::uint32_t value) {
     std::array<char, 16> out{};
     std::snprintf(out.data(), out.size(), "0x%08X", value);
     return string(out.data());
   };
-  string text = " (" + string(riscv::profile_name(hart.config().profile)) + " at pc " +
+  string text = " (" + name + string(riscv::profile_name(hart.config().profile)) + " at pc " +
                 hex(hart.running_or_next());
   if (const auto& trap = hart.last_trap()) {
     const bool interrupt = (trap->cause & riscv::kInterruptBit) != 0;
@@ -402,7 +405,12 @@ void execute(const Test& test, const std::filesystem::path& directory, const Boa
   if (end == RunEnd::Timeout) result.failure = "host timeout";
   if (result.failure.empty() && !matched)
     result.failure = outcome(test, board, host, end, pass, fail);
-  if (!result.failure.empty() && board.hart() != nullptr) result.failure += state(*board.hart());
+  if (!result.failure.empty() && board.hart() != nullptr) {
+    for (unsigned i = 0; i < board.core_count(); ++i) {
+      result.failure +=
+          state(*board.hart(i), board.core_count() > 1 ? "core " + std::to_string(i) + ", " : "");
+    }
+  }
 }
 
 // UART and semihosting output may be arbitrary bytes, including XML control

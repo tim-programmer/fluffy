@@ -453,11 +453,67 @@ static void check_arm(void) {
   fluffy_close(f);
 }
 
+static void count_trap(fluffy_system* f, const fluffy_trap* trap, void* user) {
+  (void)f;
+  *(fluffy_trap*)user = *trap;
+}
+
+/* A board with two harts, of which the second has a slower clock and is held until released. */
+static void check_harts(const char* board_file) {
+  fluffy_options options;
+  memset(&options, 0, sizeof options);
+  options.size = sizeof options;
+  options.board_file = board_file;
+  fluffy_system* f = NULL;
+  OK(fluffy_open(&options, &f));
+  if (f == NULL) return;
+  static const uint32_t first[] = {0x10500073u, 0xFFDFF06Fu}; /* 1: wfi; j 1b */
+  static const uint32_t second[] = {
+      0xF1402573u, /* csrr a0, mhartid */
+      0x00000073u, /* ecall */
+  };
+  OK(fluffy_mem_write(f, 0x80000000u, first, sizeof first));
+  OK(fluffy_mem_write(f, 0x50000000u, second, sizeof second));
+  OK(fluffy_set_reset_pc(f, 0, 0x80000000u));
+  CHECK(fluffy_set_reset_pc(f, 2, 0) == FLUFFY_ERROR_ARGUMENT);
+  OK(fluffy_reset(f));
+  CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_ASLEEP);
+
+  fluffy_trap trap;
+  memset(&trap, 0, sizeof trap);
+  fluffy_hook hook = 0;
+  OK(fluffy_hook_trap(f, count_trap, &trap, &hook));
+  const uint64_t from = fluffy_cycles(f);
+  OK(fluffy_core_set_reset(f, 1, 0));
+  static const uint32_t handler[] = {0xB0002673u, 0x10500073u}; /* csrr a2, mcycle; wfi */
+  OK(fluffy_reg_write(f, 1, FLUFFY_REG_CSR(0x305), 0x50000100u));
+  OK(fluffy_mem_write(f, 0x50000100u, handler, sizeof handler));
+  CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_ASLEEP);
+  CHECK(trap.core == 1 && trap.cause == 11 && trap.pc == 0x50000004u);
+  /* The cycle is one of the system's. Its own counter runs at a quarter of that. */
+  CHECK(trap.cycle > from && trap.cycle <= fluffy_cycles(f) && trap.cycle - from <= 32);
+  uint32_t value = 0;
+  OK(fluffy_reg_read(f, 1, X(10), &value));
+  CHECK(value == 1);
+  OK(fluffy_reg_read(f, 1, X(12), &value));
+  CHECK(value >= 2 && value <= 8);
+  OK(fluffy_reg_read(f, 0, X(10), &value));
+  CHECK(value == 0);
+  OK(fluffy_irq_set(f, 1, 11, 1));
+  CHECK(fluffy_irq_set(f, 2, 11, 1) == FLUFFY_ERROR_ARGUMENT);
+  OK(fluffy_reg_read(f, 1, FLUFFY_REG_CSR(0x344), &value));
+  CHECK(value == 1u << 11);
+  OK(fluffy_reg_read(f, 0, FLUFFY_REG_CSR(0x344), &value));
+  CHECK(value == 0);
+  fluffy_close(f);
+}
+
 int main(int argc, char** argv) {
-  if (argc != 2) return 2;
+  if (argc != 3) return 2;
   check_options(argv[1]);
   check_hart();
   check_board(argv[1]);
+  check_harts(argv[2]);
   check_wait();
   check_arm();
   if (failures != 0) fprintf(stderr, "%d checks failed\n", failures);

@@ -20,6 +20,7 @@
 #include "core/core_view.hpp"
 #include "core/cpu.hpp"
 #include "core/riscv/hart.hpp"
+#include "system/clocked_master.hpp"
 #include "system/peripheral.hpp"
 #include "system/signal.hpp"
 #include "system/system.hpp"
@@ -70,7 +71,7 @@ class Board {
   // Handles BKPT instructions, for semihosting.
   std::function<bool(unsigned core, std::uint32_t comment)> on_breakpoint;
   // Handles EBREAK on an RV32 hart, for semihosting. Returns true if it was handled.
-  std::function<bool()> on_ebreak;
+  std::function<bool(unsigned core)> on_ebreak;
   // Sees problem accesses before the board's policy. Return Resolution::Default to leave
   // them to it.
   System::ProblemHandler on_problem;
@@ -79,24 +80,33 @@ class Board {
   void reset();
 
   [[nodiscard]] System& system() { return system_; }
-  // Arm cores. A board with an RV32 hart has none, and cpu() throws std::out_of_range.
+  // Arm cores. A board with RV32 harts has none, and cpu() throws std::out_of_range.
   [[nodiscard]] Cpu& cpu(unsigned core = 0) { return *cpus_.at(core); }
   [[nodiscard]] unsigned cores() const { return static_cast<unsigned>(cpus_.size()); }
-  // The RV32 hart on port 0, or null on a board of Arm cores.
-  [[nodiscard]] riscv::Hart* hart() { return hart_.get(); }
+  // An RV32 hart, or null on a board of Arm cores or if there is no such hart.
+  [[nodiscard]] riscv::Hart* hart(unsigned core = 0) {
+    return core < harts_.size() ? harts_[core].get() : nullptr;
+  }
   // The cores of either kind, numbered as their ports. core() throws std::out_of_range.
-  [[nodiscard]] unsigned core_count() const { return hart_ ? 1 : cores(); }
+  [[nodiscard]] unsigned core_count() const {
+    return harts_.empty() ? cores() : static_cast<unsigned>(harts_.size());
+  }
   [[nodiscard]] CoreView core(unsigned core = 0) {
-    if (hart_ && core == 0) return hart_.get();
+    if (!harts_.empty()) return harts_.at(core).get();
     return &cpu(core);
   }
+  // The core's own cycle now, for its counters. It differs from the system's for a hart with a
+  // clock of its own.
+  [[nodiscard]] Cycle core_now(unsigned core) const;
+  // The system's cycle in which one of the core's own begins.
+  [[nodiscard]] Cycle system_cycle(unsigned core, Cycle own) const;
   // Drives an external interrupt of a core: on a board with an ESP32-C6's interrupt matrix, one
-  // of its sources, and on another RV32 board, a bit of mip. False if there is no such interrupt
-  // on an RV32 board. Arm cores ignore it.
+  // of its sources if it is core 0, and on another hart, a bit of mip. False if there is no such
+  // interrupt on an RV32 board. Arm cores ignore it.
   bool set_irq(unsigned core, unsigned irq, bool level);
-  // How many of those an RV32 board has.
-  [[nodiscard]] unsigned interrupts() const {
-    return has_interrupt_matrix() ? esp32c6::InterruptMatrix::kSources : 32;
+  // How many of those a hart has.
+  [[nodiscard]] unsigned interrupts(unsigned core = 0) const {
+    return interrupt_count(spec_, core);
   }
   [[nodiscard]] bool has_interrupt_matrix() const { return matrix_ != nullptr; }
   static constexpr PortId port(unsigned core = 0) { return PortId{core}; }
@@ -119,6 +129,17 @@ class Board {
     Device* device;
   };
 
+  // Puts something in the map of each core that sees it. `read` and `write` are its own wait
+  // states, and the lists are empty or hold each core's.
+  struct Waits {
+    std::uint32_t read;
+    std::uint32_t write;
+    const std::vector<unsigned>& core_read;
+    const std::vector<unsigned>& core_write;
+  };
+  void map(Addr base, std::uint64_t size, Device& device, std::uint8_t permissions,
+           const std::vector<unsigned>& visible_to, const Waits& waits);
+  void connect_harts();
   MadePeripheral make(const PeripheralSpec& spec);
   // Makes the ESP32-C6's interrupt devices, which know each other, if the board has them.
   void make_esp32c6_interrupts();
@@ -128,7 +149,8 @@ class Board {
   BoardSpec spec_;
   Options options_;
   std::vector<std::unique_ptr<Cpu>> cpus_;
-  std::unique_ptr<riscv::Hart> hart_;
+  std::vector<std::unique_ptr<riscv::Hart>> harts_;
+  std::vector<std::unique_ptr<ClockedMaster>> clocked_;  // For each hart, or null.
   System system_;
   std::vector<Named> named_;
   std::vector<Peripheral*> peripherals_;

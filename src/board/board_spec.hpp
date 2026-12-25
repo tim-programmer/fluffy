@@ -28,6 +28,8 @@ struct MemorySpec {
   std::uint8_t permissions = kPermitAll;
   bool privileged_only = false;    // See kPrivilegedOnly.
   int line = 0;                    // In the board file.
+  std::vector<unsigned> visible_to = {};  // The cores that have it in their map. Empty for all.
+  std::vector<unsigned> core_wait_states = {};  // For each core, if not all `wait_states`.
   std::vector<Addr> aliases = {};  // Further addresses where the same memory appears.
 };
 
@@ -44,6 +46,10 @@ struct PeripheralSpec {
   std::uint32_t wait_states = 0;
   std::optional<std::uint32_t> write_wait_states{};  // The same, unless given.
   bool privileged_only = false;  // See kPrivilegedOnly.
+  std::vector<unsigned> visible_to{};  // The cores that have it in their map. Empty for all.
+  // For each core, if they differ. Both or neither are given.
+  std::vector<unsigned> core_wait_states{};
+  std::vector<unsigned> core_write_wait_states{};
   // For svd: the file, relative to the board file, and the peripheral's name in it.
   std::string svd;
   std::string svd_peripheral;
@@ -54,12 +60,16 @@ struct PeripheralSpec {
   toml::Value table{toml::Table{}, 0};
 };
 
-// An RV32 hart, from a [core] table with type = "riscv32". It is the board's only core.
+// An RV32 hart, from a [core] table with type = "riscv32".
 struct RiscvCoreSpec {
   riscv::Config config{};
   // Start at the ELF's entry address, which the host gives through Board::set_entry. Otherwise
   // start at config.reset_pc.
   bool elf_entry = true;
+  // Does nothing until something releases it. Not for the first hart.
+  bool held = false;
+  // How many of the first hart's cycles one of this hart's takes. The first's is 1.
+  std::uint32_t clock_divider = 1;
 };
 
 // What a board file describes. See docs/BOARDS.md.
@@ -69,8 +79,8 @@ struct BoardSpec {
   unsigned cores = 1;  // How many have it.
   // Cores after those, each with its own configuration, from further [[core]] tables.
   std::vector<CoreConfig> other_cores;
-  // In place of the Arm cores: one RV32 hart. `core` then only gives its 32 interrupt lines.
-  std::optional<RiscvCoreSpec> riscv;
+  // In place of the Arm cores, RV32 harts. The first one's clock is the system's.
+  std::vector<RiscvCoreSpec> harts;
   std::vector<MemorySpec> memories;
   std::vector<PeripheralSpec> peripherals;
   Unmodelled unmapped = Unmodelled::Fault;    // Storage is not allowed here.
@@ -79,11 +89,16 @@ struct BoardSpec {
 };
 
 [[nodiscard]] inline unsigned core_count(const BoardSpec& spec) {
+  if (!spec.harts.empty()) return static_cast<unsigned>(spec.harts.size());
   return spec.cores + static_cast<unsigned>(spec.other_cores.size());
 }
 [[nodiscard]] inline const CoreConfig& core_config(const BoardSpec& spec, unsigned core) {
   return core < spec.cores ? spec.core : spec.other_cores.at(core - spec.cores);
 }
+
+// How many external interrupts a core has: for an RV32 hart, its mip lines, or for the first hart
+// of a board with an ESP32-C6's interrupt matrix, that matrix's sources.
+[[nodiscard]] unsigned interrupt_count(const BoardSpec& spec, unsigned core);
 
 // A problem in a board file, shown as "file:line: message".
 class BoardFileError : public std::runtime_error {

@@ -79,7 +79,7 @@ void check_range(Addr base, std::uint64_t size) {
 }  // namespace
 
 void System::map(PortId id, Addr base, std::uint64_t size, Device& device, std::uint32_t offset,
-                 std::uint8_t permissions) {
+                 std::uint8_t permissions, ExtraWaits extra) {
   if (device.system_ != this) throw std::invalid_argument("device belongs to another system");
   check_range(base, size);
   if (offset % 4 != 0 || offset > kAddressSpace - size) {
@@ -92,7 +92,7 @@ void System::map(PortId id, Addr base, std::uint64_t size, Device& device, std::
   const bool hits_previous =
       next != regions.begin() && std::prev(next)->base + std::prev(next)->size > base;
   if (hits_next || hits_previous) throw std::invalid_argument("region overlaps another");
-  regions.insert(next, {base, size, &device, offset, permissions});
+  regions.insert(next, {base, size, &device, offset, permissions, extra});
   changed();
 }
 
@@ -151,9 +151,8 @@ void System::protect(PortId id, Addr base, std::uint64_t size, std::uint8_t perm
   for (std::size_t i = 0; i + 1 < regions.size();) {
     Region& a = regions[i];
     const Region& b = regions[i + 1];
-    if (a.device == b.device && a.permissions == b.permissions &&
-        std::uint64_t{a.base} + a.size == b.base &&
-        std::uint64_t{a.offset} + a.size == b.offset) {
+    if (a.device == b.device && a.permissions == b.permissions && a.extra == b.extra &&
+        std::uint64_t{a.base} + a.size == b.base && std::uint64_t{a.offset} + a.size == b.offset) {
       a.size += b.size;
       regions.erase(regions.begin() + static_cast<std::ptrdiff_t>(i + 1));
     } else {
@@ -243,6 +242,8 @@ void System::route(Port& p) {
   }
   p.ignored = (region->permissions & kPrivilegedOnly) != 0 && !p.request.privileged;
   p.device = region->device;
+  p.extra_waits = (reads_too || !p.request.write ? region->extra.read : 0) +
+                  (p.request.write ? region->extra.write : 0);
   p.request.addr = p.addr - region->base + region->offset;
   auto& arbiters = p.device->arbiters_;
   p.arbiter = &arbiters[p.request.addr / 4 & (arbiters.size() - 1)];
@@ -290,6 +291,11 @@ DirectWindow System::PortMemory::window(Addr addr) {
   }
   window.data += region->offset;
   window.versions += region->offset / kPage;
+  if (region->extra != ExtraWaits{}) {
+    const int waits = static_cast<int>(window.wait_states) + region->extra.read;
+    if (region->extra.read != region->extra.write || waits < 0) return {};
+    window.wait_states = static_cast<std::uint32_t>(waits);
+  }
   window.size = std::min(window.size - region->offset, region->size);
   window.base = region->base;
   window.readable = window.readable && (region->permissions & kPermitRead) != 0;
@@ -336,8 +342,9 @@ DirectWindow System::PortMemory::window(Addr addr) {
 bool System::PortMemory::fetches_take_time(bool contended) {
   if (contended && system_.ports_.size() > 1 && system_.slice_ == 0) return true;
   const auto& regions = system_.port(port_).regions;
-  return std::any_of(regions.begin(), regions.end(),
-                     [](const Region& region) { return region.device->direct().wait_states != 0; });
+  return std::any_of(regions.begin(), regions.end(), [](const Region& region) {
+    return region.device->direct().wait_states != 0 || region.extra != ExtraWaits{};
+  });
 }
 
 void System::set_slice(Cycle cycles) {
@@ -372,6 +379,13 @@ void System::release(PortId id) {
   target.at = add_saturating(now_, 1);
   target.wake_at = 0;
   target.master->reset(target.at);
+}
+
+void System::retime(PortId id, Cycle at) {
+  Port& target = port(id);
+  if (target.at <= now_) return;
+  if (target.state != State::Ready && target.state != State::Requesting) return;
+  target.at = std::max(at, add_saturating(now_, 1));
 }
 
 void System::set_alarm(Cycle cycle, Alarm alarm, void* user) {
@@ -426,6 +440,9 @@ StopReason System::run(Cycle until) {
     switch (action.kind) {
       case Action::Kind::Yield:
         assert(action.at > began && action.at <= latest);
+        break;
+      case Action::Kind::Wait:
+        assert(action.at > began);
         break;
       case Action::Kind::Request: {
         assert(action.at >= now_ && action.at < horizon_);
@@ -616,6 +633,10 @@ void System::grant(std::size_t index) {
       const Resolution resolution = problem(AccessProblem::Kind::Unmodelled, response.fault);
       if (resolution == Resolution::Fault) response.fault = true;
       if (resolution == Resolution::Ignore) response = {.wait_states = response.wait_states};
+    }
+    if (p.extra_waits != 0 && !p.ignored) {
+      response.wait_states = static_cast<std::uint32_t>(
+          std::max(static_cast<int>(response.wait_states) + p.extra_waits, 0));
     }
     result.data = response.data;
     result.fault = response.fault;

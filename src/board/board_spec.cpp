@@ -193,7 +193,7 @@ void read_core(Reader& reader, CoreConfig& core, unsigned& count) {
   }
 }
 
-// [core] with type = "riscv32". See docs/BOARDS.md.
+// [core] or [[core]] with type = "riscv32". See docs/BOARDS.md.
 void read_riscv_core(Reader& reader, BoardSpec& spec) {
   std::string type;
   reader.string("type", type);
@@ -230,13 +230,41 @@ void read_riscv_core(Reader& reader, BoardSpec& spec) {
                                             : "[core]: boot = \"reset-pc\" needs reset-pc");
   }
   reader.integer("reset-pc", core.config.reset_pc);
+  const bool first = spec.harts.empty();
+  unsigned count = 1;
+  reader.integer("count", count, 1, 8);
+  reader.boolean("held", core.held);
+  reader.integer("clock-divider", core.clock_divider, 1, 0xFFFF);
+  if (first && core.held)
+    throw BoardFileError(reader.line(), "[core]: the first hart cannot be held");
+  if (first && core.clock_divider != 1) {
+    throw BoardFileError(reader.line(),
+                         "[core]: clock-divider is in cycles of the first hart, so not its own");
+  }
   reader.finish();
   if (const std::string_view problem = riscv::validate(core.config); !problem.empty()) {
     throw BoardFileError(reader.line(), "[core]: " + std::string(problem));
   }
-  spec.riscv = core;
-  spec.cores = 1;
-  spec.core.irq_count = 32;  // The hart's mip lines.
+  for (unsigned i = 0; i < count; ++i) {
+    core.config.hart_id = static_cast<std::uint32_t>(spec.harts.size());
+    spec.harts.push_back(core);
+  }
+  if (spec.harts.size() > 8) throw BoardFileError(reader.line(), "there can be 1 to 8 cores");
+}
+
+// Which cores see a memory or peripheral, and how long each waits for it. The number of cores is
+// checked later.
+void read_visibility(Reader& reader, std::vector<unsigned>& visible_to,
+                     std::vector<unsigned>& waits) {
+  if (const toml::Value* given = reader.get("visible-to")) {
+    reader.integers("visible-to", visible_to, 7);
+    std::vector<unsigned> sorted = visible_to;
+    std::sort(sorted.begin(), sorted.end());
+    if (sorted.empty() || std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
+      throw BoardFileError(given->line, "visible-to must hold each core once, and at least one");
+    }
+  }
+  reader.integers("core-wait-states", waits, 255);
 }
 
 MemorySpec read_memory(const toml::Value& table) {
@@ -250,6 +278,7 @@ MemorySpec read_memory(const toml::Value& table) {
   reader.integer("wait-states", memory.wait_states, 0, 255);
   reader.integer("fill", memory.fill, 0, 255);
   reader.boolean("privileged-only", memory.privileged_only);
+  read_visibility(reader, memory.visible_to, memory.core_wait_states);
   reader.integer("banks", memory.banks, 1, 256);
   if (!std::has_single_bit(memory.banks)) {
     throw BoardFileError(table.line, "[[memory]] banks must be a power of two");
@@ -279,11 +308,12 @@ PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type
   toml::Value checked{toml::Table{}, table.line};
   for (const toml::Entry& entry : std::get<toml::Table>(table.data)) {
     const std::string_view key = entry.key;
-    const bool common = key == "name" || key == "type" || key == "base" || key == "size" ||
-                        key == "irqs" || key == "cores" || key == "unmodelled" ||
-                        key == "wait-states" || key == "write-wait-states" ||
-                        key == "privileged-only" || key == "svd" || key == "peripheral" ||
-                        key == "library" || key == "options" || key == "aliases";
+    const bool common =
+        key == "name" || key == "type" || key == "base" || key == "size" || key == "irqs" ||
+        key == "cores" || key == "unmodelled" || key == "wait-states" ||
+        key == "write-wait-states" || key == "privileged-only" || key == "svd" ||
+        key == "peripheral" || key == "library" || key == "options" || key == "aliases" ||
+        key == "visible-to" || key == "core-wait-states" || key == "core-write-wait-states";
     if (built_in || common) std::get<toml::Table>(checked.data).push_back(entry);
   }
   Reader reader(checked, "[[peripheral]]");
@@ -304,6 +334,15 @@ PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type
     reader.integer("write-wait-states", peripheral.write_wait_states.emplace(), 0, 255);
   }
   reader.boolean("privileged-only", peripheral.privileged_only);
+  read_visibility(reader, peripheral.visible_to, peripheral.core_wait_states);
+  reader.integers("core-write-wait-states", peripheral.core_write_wait_states, 255);
+  if (peripheral.core_wait_states.size() != peripheral.core_write_wait_states.size()) {
+    if (table.find("core-write-wait-states") != nullptr || peripheral.write_wait_states) {
+      throw BoardFileError(table.line,
+                           "core-wait-states and core-write-wait-states must have the same length");
+    }
+    peripheral.core_write_wait_states = peripheral.core_wait_states;
+  }
   reader.string("svd", peripheral.svd);
   reader.string("peripheral", peripheral.svd_peripheral);
   reader.string("library", peripheral.library);
@@ -362,11 +401,15 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
                    return std::holds_alternative<toml::Table>(v.data);
                  })) {
         for (std::size_t i = 0; i < kinds->size(); ++i) {
-          if (riscv((*kinds)[i])) {
-            throw BoardFileError((*kinds)[i].line,
-                                 "an RV32 hart is the board's only core, in one [core] table");
-          }
           Reader core_reader((*kinds)[i], "[[core]]");
+          if (riscv((*kinds)[i]) != riscv(kinds->front())) {
+            throw BoardFileError((*kinds)[i].line,
+                                 "a board cannot have both Arm cores and RV32 harts");
+          }
+          if (riscv((*kinds)[i])) {
+            read_riscv_core(core_reader, spec);
+            continue;
+          }
           if (i == 0) {
             read_core(core_reader, spec.core, spec.cores);
             continue;
@@ -438,42 +481,51 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
     }
     reader.finish();
   }
-  // With the ESP32-C6's interrupt matrix, irqs are its sources rather than the hart's lines.
-  if (spec.riscv &&
-      std::any_of(spec.peripherals.begin(), spec.peripherals.end(),
-                  [](const PeripheralSpec& p) { return p.type == "esp32c6-intmtx"; })) {
-    spec.core.irq_count = esp32c6::InterruptMatrix::kSources;
-  }
-
   // Names are unique, and nothing overlaps.
   struct Placed {
     const std::string* name;
     Addr base;
     std::uint64_t size;
     int line;
+    const std::vector<unsigned>* visible_to;
     bool alias = false;  // Shares its name with the memory it aliases.
   };
   std::vector<Placed> placed;
+  const auto check_cores = [&](const std::string& name, int line,
+                               const std::vector<unsigned>& cores,
+                               const std::vector<unsigned>& waits) {
+    for (const unsigned core : cores) {
+      if (core >= core_count(spec)) {
+        throw BoardFileError(line, name + " is visible to core " + std::to_string(core) +
+                                       ", but there are only " + std::to_string(core_count(spec)));
+      }
+    }
+    if (!waits.empty() && waits.size() != core_count(spec)) {
+      throw BoardFileError(line, name + " needs core-wait-states for each of the " +
+                                     std::to_string(core_count(spec)) + " cores");
+    }
+  };
   for (const MemorySpec& m : spec.memories) {
-    placed.push_back({&m.name, m.base, m.size, m.line});
+    check_cores(m.name, m.line, m.visible_to, m.core_wait_states);
+    placed.push_back({&m.name, m.base, m.size, m.line, &m.visible_to});
     for (const Addr alias : m.aliases) {
-      placed.push_back(
-          {.name = &m.name, .base = alias, .size = m.size, .line = m.line, .alias = true});
+      placed.push_back({&m.name, alias, m.size, m.line, &m.visible_to, true});
     }
   }
   for (std::size_t i = 0; i < spec.peripherals.size(); ++i) {
     const PeripheralSpec& p = spec.peripherals[i];
-    placed.push_back({&p.name, p.base, p.size, p.table.line});
+    check_cores(p.name, p.table.line, p.visible_to, p.core_wait_states);
+    placed.push_back({&p.name, p.base, p.size, p.table.line, &p.visible_to});
     for (const Addr alias : p.aliases) {
-      placed.push_back(
-          {.name = &p.name, .base = alias, .size = p.size, .line = p.table.line, .alias = true});
+      placed.push_back({&p.name, alias, p.size, p.table.line, &p.visible_to, true});
     }
-    if (spec.riscv && (p.type == "core-control" || p.type == "mcxn-cpu-control")) {
-      throw BoardFileError(p.table.line, p.type + " starts Arm cores, and this board has an RV32 hart");
+    if (!spec.harts.empty() && (p.type == "core-control" || p.type == "mcxn-cpu-control")) {
+      throw BoardFileError(p.table.line,
+                           p.type + " starts Arm cores, and this board has RV32 harts");
     }
     if (p.type == "core-control") {
       for (unsigned core = 0; core < core_count(spec); ++core) {
-        const unsigned irqs = core_config(spec, core).irq_count;
+        const unsigned irqs = interrupt_count(spec, core);
         for (const unsigned irq : p.irqs) {
           if (irq >= irqs) {
             throw BoardFileError(p.table.line, p.name + " uses interrupt " + std::to_string(irq) +
@@ -489,7 +541,7 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
                                                ", but there are only " +
                                                std::to_string(core_count(spec)));
       }
-      const unsigned irqs = core_config(spec, core).irq_count;
+      const unsigned irqs = interrupt_count(spec, core);
       for (const unsigned irq : p.irqs) {
         if (irq >= irqs) {
           throw BoardFileError(p.table.line, p.name + " uses interrupt " + std::to_string(irq) +
@@ -508,12 +560,29 @@ BoardSpec parse_board(std::string_view text, std::filesystem::path directory) {
       const Placed& b = placed[j];
       if (*a.name == *b.name && !a.alias)
         throw BoardFileError(a.line, "the name " + *a.name + " is used twice");
-      if (overlap(a.base, a.size, b.base, b.size)) {
+      // Cores that see only one of them each do not mind.
+      const auto shared = [&](unsigned core) {
+        const auto sees = [&](const std::vector<unsigned>& cores) {
+          return cores.empty() || std::find(cores.begin(), cores.end(), core) != cores.end();
+        };
+        return sees(*a.visible_to) && sees(*b.visible_to);
+      };
+      bool both = false;
+      for (unsigned core = 0; core < core_count(spec); ++core) both |= shared(core);
+      if (both && overlap(a.base, a.size, b.base, b.size)) {
         throw BoardFileError(a.line, *a.name + " overlaps " + *b.name);
       }
     }
   }
   return spec;
+}
+
+unsigned interrupt_count(const BoardSpec& spec, unsigned core) {
+  if (spec.harts.empty()) return core_config(spec, core).irq_count;
+  const bool matrix =
+      core == 0 && std::any_of(spec.peripherals.begin(), spec.peripherals.end(),
+                               [](const PeripheralSpec& p) { return p.type == "esp32c6-intmtx"; });
+  return matrix ? esp32c6::InterruptMatrix::kSources : 32;
 }
 
 BoardSpec load_board(const std::filesystem::path& file) {
