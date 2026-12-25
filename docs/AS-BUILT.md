@@ -323,6 +323,7 @@ the same cycles, under the rules of `DirectWindow`. It keeps pages of decoded in
 memory's version changes, it compares the two and drops only the instructions whose bytes
 changed, so data beside code costs little. A store by the hart to the page it is running drops
 the instructions it touches.
+A CSR instruction that only reads runs here too, so a wait on the cycle counter is not slow. Other
 `SYSTEM` instructions, atomics, whatever may trap, and instructions that go on past a page are
 left to the bus path, as is everything while tracing, stepping or watching data. A callback can stop the
 system or bring its next event closer, so the fetch after one always goes over the bus.

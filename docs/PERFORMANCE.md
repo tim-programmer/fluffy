@@ -2163,6 +2163,20 @@ builds, with `mixed_rv32.elf` in the images' directory:
 taskset -c 3 python3 bench/measure.py --rv32 /tmp/fluffy-before build/gcc/fluffy
 ```
 
+A CSR read went over the bus until 2026-12-25, with all the system does for
+each access. Firmware waits in loops that read the cycle counter, so those
+ran at a small part of the speed of other code. `Hart::run_direct` now runs
+such reads. For real ESP32-C6 firmware with `FLUFFY_DBT`, in a program built
+around Fluffy on a Core i7-11850H, in seconds for each run:
+
+| What the firmware does | Its own time | Before | After |
+| --- | --- | --- | --- |
+| Starts | 3 s | 8.1, 9.2, 9.3 | 4.1, 6.7, 4.5 |
+| Writes a core dump to its flash | 10.5 s | 160, 130 | 48, 42 |
+
+Both wrote the same text and took the same time of their own. Blocks still
+end at a CSR read, which the interpreter runs.
+
 ### RV32 translation
 
 With `FLUFFY_DBT` the RV32 hart runs translated blocks. See

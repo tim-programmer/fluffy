@@ -220,6 +220,12 @@ Op decode(std::uint32_t bits, std::uint32_t extensions) {
     case 0x0F:
       if (funct3 < 2) op.kind = OpKind::Fence;
       break;
+    case 0x73:
+      if ((funct3 & 2) != 0 && op.rs1 == 0) {
+        op.kind = OpKind::ReadCsr;
+        op.imm = insn >> 20;
+      }
+      break;
     default:
       break;
   }

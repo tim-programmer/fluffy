@@ -282,6 +282,9 @@ class Hart final : public Master {
   bool vendor_instruction();
   bool csr_instruction(std::uint32_t insn, Cycle now);
   [[nodiscard]] std::optional<std::uint32_t> read_csr(unsigned number, Cycle now) const;
+  // The same once `count` more instructions have retired than retired_ has.
+  [[nodiscard]] std::optional<std::uint32_t> read_csr_after(std::uint64_t count, unsigned number,
+                                                            Cycle now);
   bool write_csr(unsigned number, std::uint32_t value, Cycle now);
   void fold_esp_counter(Cycle now);
   [[nodiscard]] std::uint32_t esp_counter(Cycle now) const;

@@ -2,7 +2,7 @@
 //
 // Runs decoded instructions from plain memory. Hart::advance() does the same over the bus, one
 // access at a time, and is the reference: tests/riscv_direct_test.cpp compares the two. What is
-// rare or needs the system, such as traps, CSRs, atomics and devices, is left to it.
+// rare or needs the system, such as traps, writes of CSRs, atomics and devices, is left to it.
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -581,6 +581,14 @@ bool Hart::run_decoded(Cycle now, Cycle horizon, Action& action) {
           ++uncounted_;
         }
         break;
+      case OpKind::ReadCsr: {  // Machine mode, which is all that runs here, may read each.
+        const auto value = read_csr_after(count, op.imm, ready);
+        if (!value) goto out;
+        x[op.rd] = *value;
+        if constexpr (Pipelined)
+          pipeline_.produce(op.rd, done + op.extra, 0, timing_.late_to_address);
+        break;
+      }
     }
 #undef FLUFFY_LOAD
 #undef FLUFFY_STORE

@@ -103,7 +103,7 @@ const Translated* NativePage::compile(unsigned index) {
     const unsigned at = 2 * index + block.bytes;
     if (at + 2 > code_.bytes || (block.count != 0 && splits_[at / 2])) break;
     Op op = decode(left(at), code_.extensions);
-    if (op.kind <= OpKind::Slow || op.kind == OpKind::Fence || at + op.length > code_.bytes) break;
+    if (op.kind <= OpKind::Slow || op.kind >= OpKind::Fence || at + op.length > code_.bytes) break;
     op.extra = code_.timing.pipeline ? extra_cycles(code_.timing, op) : 0;
     const Addr pc = code_.base + at;
     const auto a = op.rs1, b = op.rs2;
@@ -300,6 +300,7 @@ const Translated* NativePage::compile(unsigned index) {
       case OpKind::NotDecoded:
       case OpKind::Slow:
       case OpKind::Fence:
+      case OpKind::ReadCsr:
         ok = false;
         break;
     }

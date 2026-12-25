@@ -55,6 +55,14 @@ inline constexpr Timing kEsp32C6Timing{
     .slow_csr = 3,
 };
 
+// mstatus and mideleg, user mode's ustatus and uepc, and those of the PMP, PMA and triggers, as
+// measured on the ESP32-C6.
+[[nodiscard]] constexpr bool is_slow_csr(unsigned number) {
+  return number == 0x300 || number == 0x303 || number == 0x000 || number == 0x041 ||
+         (number >= 0x3A0 && number < 0x3C0) || (number >= 0x7A1 && number <= 0x7A5) ||
+         (number >= 0xBC0 && number < 0xBE0);
+}
+
 // What an instruction always adds to its one cycle.
 [[nodiscard]] constexpr std::uint8_t extra_cycles(const Timing& timing, const Op& op) {
   switch (op.kind) {
@@ -69,6 +77,8 @@ inline constexpr Timing kEsp32C6Timing{
       return timing.divide;
     case OpKind::Fence:
       return timing.fence;
+    case OpKind::ReadCsr:
+      return is_slow_csr(op.imm) ? timing.slow_csr : 0;
     default:
       return 0;
   }

@@ -145,7 +145,7 @@ class Programs {
       case 14:
         return below(8) == 0 ? 0x1050'0073 : 0x0000'000F;  // WFI, FENCE
       case 15:
-        return below(4) == 0 ? 0x73 : 0x0000'2073 | 0xB00U << 20 | rd() << 7;  // ECALL, mcycle
+        return below(4) == 0 ? 0x73 : 0x0000'2073 | csr() << 20 | rd() << 7;  // ECALL, a CSR read
       case 16:  // Atomics, for a hart with them
         return below(4) << 27 | reg() << 20 | base() << 15 | 2 << 12 | rd() << 7 | 0x2F;
       case 17:
@@ -180,6 +180,12 @@ class Programs {
   }
 
  private:
+  // The counters, some with a time of their own, and one that no hart has.
+  std::uint32_t csr() {
+    if (setup_.profile == Profile::Esp32C6Hp)
+      return std::array{0x7E2U, 0x802U, 0x7E2U, 0x802U, 0x300U, 0x341U, 0x3A0U, 0xB00U}[below(8)];
+    return std::array{0xB00U, 0xB02U, 0xC00U, 0xB80U, 0x300U, 0x341U, 0x344U, 0x7E2U}[below(8)];
+  }
   static std::uint32_t scale(std::uint32_t size) { return 1U << (size & 3) % 3; }
   // Mostly.
   std::uint32_t aligned(std::uint32_t size, std::uint32_t value) {
@@ -230,6 +236,13 @@ void lock_code(Hart& hart) {
   EXPECT_TRUE(hart.set_csr(0x3A1, 0x9B9A));
 }
 
+// The ESP32-C6's counter counts nothing until told what: 1 for cycles, 2 for instructions.
+void count(Hart& hart, const Shape& setup, std::uint32_t events) {
+  if (setup.profile == Profile::Esp32C6Hp) {
+    EXPECT_TRUE(hart.set_csr(0x7E0, events));
+  }
+}
+
 class RiscvDirect : public testing::TestWithParam<Case> {};
 
 TEST_P(RiscvDirect, MatchesTheBus) {
@@ -263,6 +276,7 @@ TEST_P(RiscvDirect, MatchesTheBus) {
       EXPECT_TRUE(hart.set_csr(0x305, kHandler));
       EXPECT_TRUE(hart.set_csr(0x304, 1U << 11));
       EXPECT_TRUE(hart.set_csr(0x300, 0x1888));
+      count(hart, setup, 1 + std::get<1>(GetParam()) % 3);
       hart.set_pc(pc);
     }
   };
@@ -737,6 +751,10 @@ class LoopingProgram {
         const std::uint32_t alternate = (f3 == 0 || f3 == 5) && pick(2) == 0 ? 0x20U << 25 : 0;
         return word(alternate | b << 20 | a << 15 | f3 << 12 | rd << 7 | 0x33);
       }
+      case 12:
+        if (pick(3) == 0)
+          return word((atomics_ ? 0x7E2U : 0xB00U) << 20 | 2 << 12 | rd << 7 | 0x73);
+        [[fallthrough]];
       default:
         if (f3 % 4 == 1) {
           return word((f3 == 5 && pick(2) == 0 ? 0x400U : 0U) << 20 | pick(32) << 20 | a << 15 |
@@ -799,6 +817,7 @@ TEST(RiscvLoops, MatchTheBusAtRandomStops) {
       ASSERT_TRUE(hart.set_csr(0x305, kHandler));
       ASSERT_TRUE(hart.set_csr(0x304, 1U << 11));
       ASSERT_TRUE(hart.set_csr(0x300, 0x1888));
+      count(hart, setup, 1 + seed % 3);
       hart.set_pc(kCode + program.start);
       if (seed % 4 == 3) lock_unused(hart);
     }
@@ -836,6 +855,37 @@ TEST(RiscvLoops, MatchTheBusAtRandomStops) {
   RecordProperty("translated_percent", static_cast<int>(100 * translated / instructions));
   EXPECT_GT(translated * 100, instructions * 60);
 #endif
+}
+
+// The wait that firmware makes for a time to pass.
+TEST(RiscvLoops, WaitForTheCycleCounterWithoutTheBus) {
+  for (const auto& [setup, counter] :
+       {std::pair{Shape{}, 0xB00U}, std::pair{Shape{}, 0xC00U},
+        std::pair{Shape{.extensions = kM | kA | kC, .profile = Profile::Esp32C6Hp}, 0x7E2U},
+        std::pair{Shape{.extensions = kM | kA | kC, .profile = Profile::Esp32C6Hp}, 0x802U}}) {
+    Machine direct(setup, true);
+    Machine bus(setup, false);
+    for (Machine* m : {&direct, &bus}) {
+      write_words(*m->ram, {
+                               counter << 20 | 0x2373,  // CSRR x6,counter
+                               counter << 20 | 0x23F3,  // CSRR x7,counter
+                               0x4063'83B3,             // SUB x7,x7,x6
+                               0xFE83'ECE3,             // BLTU x7,x8,-8
+                               0x0000'006F,             // J .
+                           });
+      count(*m->harts[0], setup, 1);
+      m->harts[0]->set_reg(8, 20'000);
+      m->harts[0]->set_pc(kCode);
+    }
+    for (Cycle until = 997; until < 25'000; until += 997) {
+      ASSERT_EQ(direct.system.run(until), bus.system.run(until));
+      for (unsigned r = 6; r < 8; ++r) ASSERT_EQ(direct.harts[0]->reg(r), bus.harts[0]->reg(r));
+      ASSERT_EQ(direct.harts[0]->instructions(), bus.harts[0]->instructions());
+    }
+    EXPECT_EQ(direct.harts[0]->pc(), kCode + 16);
+    EXPECT_GE(direct.harts[0]->reg(7), 20'000U);
+    EXPECT_LT(direct.system.bus_accesses() * 20, bus.system.bus_accesses());
+  }
 }
 
 // A loop that stores an instruction of a function on another page, a new one every 64 turns, and

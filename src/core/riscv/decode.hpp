@@ -56,6 +56,7 @@ enum class OpKind : std::uint8_t {
   Rem,
   Remu,
   Fence,
+  ReadCsr,  // One that writes nothing. The immediate is the CSR's number, which may not exist.
 };
 
 struct Op {

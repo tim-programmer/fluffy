@@ -83,15 +83,8 @@ Atomic atomic_operation(std::uint32_t funct5) {
 constexpr std::uint32_t kReservationReach = 68;
 
 bool is_csr_instruction(const Op& op, std::uint32_t insn) {
-  return op.kind == OpKind::Slow && (insn & 0x7F) == 0x73 && (insn >> 12 & 3) != 0;
-}
-
-// mstatus and mideleg, user mode's ustatus and uepc, and those of the PMP, PMA and triggers, as
-// measured on the ESP32-C6.
-bool is_slow_csr(unsigned number) {
-  return number == 0x300 || number == 0x303 || number == 0x000 || number == 0x041 ||
-         (number >= 0x3A0 && number < 0x3C0) || (number >= 0x7A1 && number <= 0x7A5) ||
-         (number >= 0xBC0 && number < 0xBE0);
+  return op.kind == OpKind::ReadCsr ||
+         (op.kind == OpKind::Slow && (insn & 0x7F) == 0x73 && (insn >> 12 & 3) != 0);
 }
 
 // The counter's registers from 0x7E0 are also at 0x800, where user mode reaches them.
@@ -1201,10 +1194,18 @@ bool Hart::csr_instruction(std::uint32_t insn, Cycle now) {
     const std::uint32_t value = op == 1 ? source : op == 2 ? (*old | source) : (*old & ~source);
     if (!write_csr(number, value, now)) return illegal();
   }
-  if (is_slow_csr(number)) extra_ += timing_.slow_csr;
+  // Of one that only reads, add_time() knows.
+  if (op_.kind != OpKind::ReadCsr && is_slow_csr(number)) extra_ += timing_.slow_csr;
   set_reg(rd, *old);
   retire(instruction_pc_ + length_);
   return true;
+}
+
+std::optional<std::uint32_t> Hart::read_csr_after(std::uint64_t count, unsigned number, Cycle now) {
+  retired_ += count;
+  const auto value = read_csr(number, now);
+  retired_ -= count;
+  return value;
 }
 
 std::optional<std::uint32_t> Hart::csr(unsigned number) const { return csr(number, now_); }
