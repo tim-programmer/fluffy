@@ -72,6 +72,11 @@ there and another begun. It may be set from an MMIO callback because
 those run between two of a core's `advance` calls. It does not keep a
 run going once every core is asleep.
 
+`fluffy_mmio_wait` makes an access to a host's register take longer, by the
+wait states that every device's answer has. A host whose firmware waits for
+a busy flag in a loop can answer each read of it late, and so run fewer
+turns of the loop, with every timer still counting.
+
 A core's own registers that Fluffy has no model of, in the private space,
 read as zero and ignore writes, as before, unless a host takes them with
 `fluffy_on_unmodelled_system_register`: the trace blocks' and any others

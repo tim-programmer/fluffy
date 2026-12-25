@@ -247,6 +247,11 @@ FLUFFY_API int fluffy_mmio_map(fluffy_system* f, uint32_t address, uint64_t size
 /* Inside an MMIO read or write callback: makes this access fail with a bus error.
  * Returns FLUFFY_ERROR_STATE if called outside an MMIO callback. */
 FLUFFY_API int fluffy_mmio_fault(fluffy_system* f);
+/* Version 5: inside an MMIO read or write callback, makes this access take `cycles` more. The
+ * core waits for it, and takes no interrupt meanwhile, as with a slow device, and another core's
+ * access to the device waits too; all else, and the host's timer, go on. 0 undoes it.
+ * Returns FLUFFY_ERROR_STATE if called outside an MMIO callback. */
+FLUFFY_API int fluffy_mmio_wait(fluffy_system* f, uint32_t cycles);
 
 /* Unmaps any part of the range that is mapped. */
 FLUFFY_API int fluffy_mem_unmap(fluffy_system* f, uint32_t address, uint64_t size);

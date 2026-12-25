@@ -14,6 +14,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "board/board.hpp"
@@ -90,7 +91,7 @@ struct fluffy_system {
   int dispatching = 0;               // Hooks are being called, so removed ones stay until it ends.
   bool running = false;              // Inside fluffy_run(); blocks re-entrant run/reset.
   int in_code_hook = 0;              // Inside a code hook: fluffy_stop() finishes the instruction first.
-  bool* active_mmio_fault = nullptr;  // Set during an MMIO callback for fluffy_mmio_fault().
+  fluffy::DeviceResponse* active_mmio = nullptr;  // An MMIO callback's, while it runs.
   fluffy_timer_fn timer_fn = nullptr;
   void* timer_user = nullptr;
   bool in_timer = false;
@@ -753,21 +754,17 @@ int fluffy_mmio_map(fluffy_system* f, uint32_t address, uint64_t size, fluffy_mm
                     write_user](const fluffy::BusRequest& req) -> fluffy::DeviceResponse {
       fluffy::DeviceResponse response{};
       const auto bytes = static_cast<std::uint32_t>(req.size);
-      bool fault = false;
-      bool* prev = f->active_mmio_fault;
-      f->active_mmio_fault = &fault;
       struct Guard {
         fluffy_system* self;
-        bool* previous;
-        ~Guard() { self->active_mmio_fault = previous; }
+        fluffy::DeviceResponse* previous;
+        ~Guard() { self->active_mmio = previous; }
       };
-      const Guard guard{f, prev};
+      const Guard guard{f, std::exchange(f->active_mmio, &response)};
       if (req.write) {
         if (write != nullptr) write(f, req.addr, bytes, req.data, write_user);
       } else if (read != nullptr) {
         response.data = read(f, req.addr, bytes, read_user);
       }
-      response.fault = fault;
       return response;
     };
     auto& device = f->system().add_device<fluffy::CallbackDevice>(std::move(handler));
@@ -778,10 +775,20 @@ int fluffy_mmio_map(fluffy_system* f, uint32_t address, uint64_t size, fluffy_mm
 
 int fluffy_mmio_fault(fluffy_system* f) {
   return guarded(f, [&]() -> int {
-    if (f->active_mmio_fault == nullptr) {
+    if (f->active_mmio == nullptr) {
       return f->fail(FLUFFY_ERROR_STATE, "fluffy_mmio_fault is allowed only in an MMIO callback");
     }
-    *f->active_mmio_fault = true;
+    f->active_mmio->fault = true;
+    return FLUFFY_OK;
+  });
+}
+
+int fluffy_mmio_wait(fluffy_system* f, uint32_t cycles) {
+  return guarded(f, [&]() -> int {
+    if (f->active_mmio == nullptr) {
+      return f->fail(FLUFFY_ERROR_STATE, "fluffy_mmio_wait is allowed only in an MMIO callback");
+    }
+    f->active_mmio->wait_states = cycles;
     return FLUFFY_OK;
   });
 }
@@ -850,7 +857,7 @@ int fluffy_sysreg_read(fluffy_system* f, uint32_t core, uint32_t address, uint32
 int fluffy_sysreg_write(fluffy_system* f, uint32_t core, uint32_t address, uint32_t value) {
   return guarded(f, [&]() -> int {
     if (const int error = f->arm_only(); error != FLUFFY_OK) return error;
-    if (f->running && f->active_mmio_fault == nullptr && !f->in_timer) {
+    if (f->running && f->active_mmio == nullptr && !f->in_timer) {
       return f->fail(FLUFFY_ERROR_STATE,
                      "in a run, fluffy_sysreg_write is allowed only in an MMIO or timer callback");
     }
@@ -1258,7 +1265,7 @@ int fluffy_stop(fluffy_system* f) {
 
 int fluffy_set_timer(fluffy_system* f, uint64_t cycle, fluffy_timer_fn timer, void* user) {
   return guarded(f, [&]() -> int {
-    if (f->running && f->active_mmio_fault == nullptr && !f->in_timer) {
+    if (f->running && f->active_mmio == nullptr && !f->in_timer) {
       return f->fail(FLUFFY_ERROR_STATE,
                      "in a run, fluffy_set_timer is allowed only in an MMIO or timer callback");
     }

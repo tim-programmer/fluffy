@@ -49,6 +49,7 @@ typedef struct device {
   int stop_after; /* Reads; 0 for never. */
   int fault_read;
   int fault_write;
+  uint32_t wait;
   uint32_t last_read_pc;
   uint32_t last_write_pc;
 } device;
@@ -62,6 +63,7 @@ static uint32_t device_read(fluffy_system* f, uint32_t offset, uint32_t bytes, v
     OK(fluffy_mmio_fault(f));
     return 0;
   }
+  if (d->wait != 0) OK(fluffy_mmio_wait(f, d->wait));
   if (d->stop_after != 0 && d->reads == (uint32_t)d->stop_after) OK(fluffy_stop(f));
   return 100 + d->reads;
 }
@@ -1272,6 +1274,20 @@ int main(int argc, char** argv) {
     CHECK(flog.count == 1 && flog.cause == FLUFFY_FAULT_DATA_BUS && flog.address == kDevice + 4 &&
           flog.pc == kLoop + 2);
     fluffy_close(f);
+  }
+
+  /* Version 5: a read that waits 300 cycles takes 300 more. */
+  {
+    uint64_t cycles[2];
+    for (int waits = 0; waits < 2; ++waits) {
+      device d = {.wait = waits ? 300 : 0};
+      fluffy_system* f = open_system(&d);
+      while (d.reads < 5) CHECK(run(f, 0, 1, 0) == FLUFFY_STOP_INSTRUCTIONS);
+      cycles[waits] = stats(f).cycles;
+      CHECK(fluffy_mmio_wait(f, 1) == FLUFFY_ERROR_STATE);
+      fluffy_close(f);
+    }
+    CHECK(cycles[1] - cycles[0] == 5 * 300);
   }
 
   /* Version 3: custom CPUID, SYST_CALIB, slow multiplier, NO_VTOR, wait states, I/O port. */

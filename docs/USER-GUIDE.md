@@ -118,7 +118,7 @@ Internal C++ classes have no ABI guarantee.
 
 The shared library has SONAME libfluffy.so.1. The CLI version names the
 release. `fluffy_version()` returns C feature level 5, which includes
-`FLUFFY_CORTEX_M7` (level 4) and `fluffy_set_timer`, `fluffy_cycles`, `fluffy_sysreg_write` and
+`FLUFFY_CORTEX_M7` (level 4) and `fluffy_set_timer`, `fluffy_cycles`, `fluffy_sysreg_write`, `fluffy_mmio_wait` and
 `fluffy_on_unmodelled_system_register` (level 5). RV32 harts are in level 5 too: `FLUFFY_RISCV32` with
 `fluffy_options.riscv`, `FLUFFY_REG_X0`, `FLUFFY_REG_CSR`, `fluffy_hook_trap` and
 `fluffy_set_reset_pc`. Model hosts advertise level 2. A model exports

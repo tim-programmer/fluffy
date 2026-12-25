@@ -356,6 +356,86 @@ static void check_board(const char* board_file) {
   fluffy_close(f);
 }
 
+typedef struct waiting {
+  uint32_t wait;
+  uint64_t timer_at, timer_called;
+  uint64_t trapped;
+} waiting;
+
+static uint32_t waiting_read(fluffy_system* f, uint32_t offset, uint32_t bytes, void* user) {
+  (void)offset;
+  (void)bytes;
+  OK(fluffy_mmio_wait(f, ((waiting*)user)->wait));
+  return 0xCAFE;
+}
+
+static void waiting_write(fluffy_system* f, uint32_t offset, uint32_t bytes, uint32_t value,
+                          void* user) {
+  (void)offset;
+  (void)bytes;
+  (void)value;
+  OK(fluffy_mmio_wait(f, ((waiting*)user)->wait));
+}
+
+static void waiting_timer(fluffy_system* f, void* user) {
+  waiting* w = user;
+  w->timer_called = fluffy_cycles(f);
+  OK(fluffy_irq_set(f, 0, 11, 1));
+}
+
+static void waiting_trap(fluffy_system* f, const fluffy_trap* trap, void* user) {
+  (void)f;
+  ((waiting*)user)->trapped = trap->cycle;
+}
+
+/* The cycles of a load from a device and a store to it, with an interrupt while the load waits
+ * if there is a time for it. A run may end in the wait. */
+static uint64_t waiting_cycles(waiting* w, uint64_t slice) {
+  static const uint32_t code[] = {
+      0x400002B7u, /* 00: lui t0, 0x40000 */
+      0x0002A383u, /* 04: lw t2, 0(t0) */
+      0x0072A023u, /* 08: sw t2, 0(t0) */
+      0x0002A383u, /* 0c: lw t2, 0(t0) */
+      0x0000006Fu, /* 10: j . */
+      0x00160613u, /* 14: addi a2, a2, 1: the interrupt's */
+      0x30401073u, /* 18: csrw mie, zero */
+      0x30200073u, /* 1c: mret */
+  };
+  const fluffy_riscv_options riscv = generic(kRam);
+  const fluffy_options options = options_for(&riscv);
+  fluffy_system* f = NULL;
+  OK(fluffy_open(&options, &f));
+  if (f == NULL) return 0;
+  OK(fluffy_mem_map(f, kRam, 0x1000, FLUFFY_PERM_ALL));
+  OK(fluffy_mmio_map(f, kDevice, 0x1000, waiting_read, w, waiting_write, w));
+  OK(fluffy_mem_write(f, kRam, code, sizeof code));
+  CHECK(fluffy_mmio_wait(f, 1) == FLUFFY_ERROR_STATE);
+  OK(fluffy_reg_write(f, 0, CSR(0x305), kRam + 0x14));
+  OK(fluffy_reg_write(f, 0, CSR(kMie), 1u << 11));
+  OK(fluffy_reg_write(f, 0, CSR(kMstatus), 8));
+  fluffy_hook hook = 0;
+  OK(fluffy_hook_trap(f, waiting_trap, w, &hook));
+  if (w->timer_at != 0) OK(fluffy_set_timer(f, w->timer_at, waiting_timer, w));
+  while (run(f, slice, 0, kRam + 0x10) == FLUFFY_STOP_CYCLES) {
+  }
+  CHECK(reg(f, FLUFFY_REG_PC) == kRam + 0x10 && reg(f, X(7)) == 0xCAFE);
+  CHECK(reg(f, X(12)) == (w->timer_at != 0));
+  const uint64_t cycles = fluffy_cycles(f);
+  if (w->timer_at != 0) CHECK(reg(f, CSR(kMepc)) == kRam + 8); /* Only after the load. */
+  fluffy_close(f);
+  return cycles;
+}
+
+static void check_wait(void) {
+  waiting none = {0}, some = {.wait = 1000};
+  const uint64_t expected = waiting_cycles(&none, 0) + 3 * 1000;
+  CHECK(waiting_cycles(&some, 0) == expected);
+  CHECK(waiting_cycles(&some, 7) == expected); /* In runs that end while it waits. */
+  waiting timed = {.wait = 1000, .timer_at = 500};
+  waiting_cycles(&timed, 0);
+  CHECK(timed.timer_called == 500 && timed.trapped > 1000 && timed.trapped < 1050);
+}
+
 /* RV32 functions refuse Arm cores. */
 static void check_arm(void) {
   fluffy_options options;
@@ -378,6 +458,7 @@ int main(int argc, char** argv) {
   check_options(argv[1]);
   check_hart();
   check_board(argv[1]);
+  check_wait();
   check_arm();
   if (failures != 0) fprintf(stderr, "%d checks failed\n", failures);
   return failures == 0 ? 0 : 1;
