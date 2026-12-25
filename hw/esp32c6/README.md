@@ -190,7 +190,62 @@ SRAM. `LR.W` locks the word for the other CPU: its AMOs wait until `SC.W`, or un
 has run out, and no update was lost. `SC.W` works if it starts within 68 bytes after `LR.W` on
 the HP CPU, as above, and within 66 on the LP core.
 
-Not measured yet: how long the LP core's instructions take, and most of the LP UART.
+### Timing
+
+`lptiming.py` writes the LP core's timing probe, a pair with `lptiming_core.c`: 365 short sequences,
+which the HP CPU copies to LP SRAM one by one and the LP core runs between two reads of `mcycle`.
+Build it with `lptiming`. The capture is [esp32c6-lptiming.txt](../captures/esp32c6-lptiming.txt), and
+this lists it, beside another if one is given:
+
+```sh
+python3 hw/esp32c6/lptiming.py show hw/captures/esp32c6-lptiming.txt
+```
+
+A run takes the same cycles each time, but for the "busy" column, where the HP CPU reads LP SRAM
+at the same time, and for devices on the HP CPU's bus. On revision v0.1:
+
+| Instruction | Cycles |
+|---|---|
+| Most, `CSRR`, `FENCE` and a branch not taken | 1 |
+| `CSRW` of `mstatus` or `mie` | 1, 1 more for the flush, and a fetch |
+| Jump | 2 |
+| Branch taken | 2, and a fetch |
+| Load, store, `LR.W`, `SC.W` | 2 |
+| AMO | 4 |
+| `MUL` | 3 |
+| `MULH`, `MULHU`, `MULHSU` | 4 |
+| Division | 37, or 2 by zero |
+
+A fetch is a cycle with nothing to run. Using a result at once costs nothing. The rest follows
+from there being one port for instructions, loads and stores:
+
+- The core has a prefetch buffer of three words, as Ibex has. It asks for the next word whenever there is room for it
+  and for those on their way, of which there can be two. A 32-bit instruction that crosses a word needs both words.
+- If a fetch and a load or store ask in the same cycle, the one that did not have the port last
+  gets it. One that is already waiting goes first.
+- Data comes in the cycle after the request. A write uses the memory in the cycle after its request, so a
+  read asked for in that cycle comes one cycle later still, and the port takes nothing until then.
+- A misaligned access that crosses a word is two. The second waits for the first's answer.
+- A write of a halfword at an odd address, or of three bytes as part of a misaligned one, is two
+  writes to the memory, one straight after the other.
+- A jump gives up what is in the buffer or on its way. A fetch that is still waiting for the port is
+  made all the same, before the jump's own.
+- An exception takes 2 cycles and a fetch to its vector, and so does `MRET` to go back. An
+  interrupt is taken between instructions, in 2 cycles and a fetch. A division is not cut short.
+
+| Access | Data after the request, load / store | The port is free after |
+|---|---|---|
+| LP SRAM | 1 / 1 | 1, or as above |
+| LP devices, the PMU and LP_AON among them | 3 / 3 | 4 / 4 |
+| HP SRAM | 5 / 6 | 6 / 7 |
+| HP devices | 7 to 9, not the same each time | not measured |
+
+A simulation of these rules gave the exact cycles of every sequence that stays in LP SRAM, traps
+apart, and of those for LP devices and HP SRAM. It also gave those of 260 more random sequences, measured
+after the rules were chosen. The HP CPU was at its reset clock. HP SRAM's times are probably longer or
+shorter at another. Not measured: code that runs from HP SRAM.
+
+Not measured yet: most of the LP UART.
 
 ## Interrupts
 

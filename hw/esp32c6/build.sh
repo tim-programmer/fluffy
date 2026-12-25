@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# Usage: build.sh output.elf [riscv32-elf-gcc] [cpu|intc|plic|clint|systimer|uart|atomic|priv|clock|line|timing|mix|lp|lpwake]
+# Usage: build.sh output.elf [riscv32-elf-gcc] [cpu|intc|plic|clint|systimer|uart|atomic|priv|clock|line|timing|mix|lp|lpwake|lptiming]
 # Builds the CPU, interrupt, CLINT, system timer, UART, atomics, privilege, clock, second UART, timing or benchmark probe for RV32IMC, which
 # both the ESP32-C6 and Fluffy's hart run.
-# lp and lpwake are pairs of programs, for RV32IMAC: one for the HP CPU and one for the LP core.
+# lp, lpwake and lptiming are pairs of programs, for RV32IMAC: one for the HP CPU and one for the LP core.
 set -eu
 here=$(dirname "$0")
 compiler=${2:-${RISCV_GCC:-riscv32-esp-elf-gcc}}
@@ -22,14 +22,19 @@ case ${3:-cpu} in
   timing) sources=$(mktemp --suffix=.c); trap 'rm -f "$sources"' EXIT
     python3 "$here/timing.py" write "$sources" ;;
   mix) sources="$here/mix.c" ;;
-  lp|lpwake)  # Two programs. The LP core's is linked by itself, and the other includes its bytes.
+  lp|lpwake|lptiming)  # Two programs. The LP core's is linked by itself, and the other includes its bytes.
     march=rv32imac_zicsr
     parts=$(mktemp -d); trap 'rm -rf "$parts"' EXIT
     "$compiler" -march=$march -mabi=ilp32 -O2 -ffreestanding -fno-builtin -nostdlib \
         -nostartfiles -mno-relax -fwrapv -Wl,--no-warn-rwx-segments -Wall -Wextra \
         -T "$here/lp.ld" "$here/lp_start.S" "$here/$3_core.c" -o "$parts/lp_core.elf"
     "${compiler%gcc}objcopy" -O binary "$parts/lp_core.elf" "$parts/lp_core.bin"
-    sources="-I$parts -Wa,-I$parts $here/$3.c" ;;
+    half="$here/$3.c"
+    if [ "$3" = lptiming ]; then
+      half="$parts/$3.c"
+      python3 "$here/lptiming.py" write "$half"
+    fi
+    sources="-I$here -I$parts -Wa,-I$parts $half" ;;
   *) echo "unknown probe ${3}" >&2; exit 2 ;;
 esac
 "$compiler" -march=$march -mabi=ilp32 -O2 -ffreestanding -fno-builtin -nostdlib \
