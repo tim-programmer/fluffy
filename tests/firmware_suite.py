@@ -93,6 +93,40 @@ events = [{{at=0, action="gpio", value=7}}]
     run("test", "invalid.toml", status=125)
 
 
+def stale_data():
+    """Firmware that does not maintain its data cache around DMA runs, with warnings."""
+    board = (source / "hw/stm32h723/board-dma.toml").read_text()
+    Path("dma.toml").write_text(board.replace("vector-table = 0x24000000",
+                                              "vector-table = 0x24008000"))
+    elf = images / "stm32h723_stale.elf"
+    Path("stale.toml").write_text(f"""
+board = 'dma.toml'
+firmware = '{elf}'
+[[test]]
+name = "allowed"
+pass-symbol = "batch_done"
+[[test]]
+name = "not allowed"
+pass-symbol = "batch_done"
+fail-on-stale-data = true
+""")
+    run("test", "stale.toml", "--junit", "stale.xml", status=1)
+    allowed, failed = ET.parse("stale.xml").getroot()
+    assert allowed.find("failure") is None
+    assert "not maintained" in failed.find("failure").get("message")
+    for case in allowed, failed:
+        text = case.findtext("system-out")
+        # All that stale.c does wrong, but not a line for each of the 97 cache lines.
+        assert 6 <= text.count("warning: ") < 20, text
+        assert "the core reads 0x24011000 (AXI SRAM+0x11000) at pc" in text
+        assert text.count("dma1 stream 0 reads 0x24010000") == 2 and "more cache lines" in text
+        assert "both write to the cache line" in text and "without a clean" in text
+    # At the end it returns to the boot ROM, which is not there.
+    result = subprocess.run([fluffy, "run", "--board", "dma.toml", "--max-cycles", "3000000", elf],
+                            capture_output=True, timeout=60)
+    assert 6 <= result.stderr.count(b"fluffy: warning: ") < 20, result.stderr
+
+
 def bench():
     board = images / "board.toml"
     elf = images / "bench_test.elf"
@@ -149,5 +183,6 @@ with tempfile.TemporaryDirectory() as temp:
     os.chdir(temp)
     reports()
     failures()
+    stale_data()
     bench()
     timing()

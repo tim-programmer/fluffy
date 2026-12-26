@@ -80,8 +80,8 @@ The experimental Cortex-M7 accepts up to 240 external interrupts, with
 3 to 8 priority bits (default 4), an optional Armv7-M MPU with `mpu-regions` of 8, the default, or 16, and an optional
 FPv5-D16 FPU with single and double precision. Bit-banding and TrustZone are unavailable.
 `instruction-cache` and `data-cache` give the sizes of its caches in bytes: 4, 8, 16, 32 or 64 KB, or 0, the default, for none.
-Firmware can then find them, turn them on and maintain them. They change the cycles of code and data in AXI SRAM, at `0x24000000`, and in flash, only. Fluffy
-never shows stale data. `flash-wait-states`, 0 to 15, times what the core reads from flash at `0x08000000`, as
+Firmware can then find them, turn them on and maintain them. They change the cycles of code and data in AXI SRAM, at `0x24000000`, and in flash, only. The
+program never gets stale data, but on a board with `stm32-dma` Fluffy [reports](AS-BUILT.md#stale-data) firmware that could get it on the chip. `flash-wait-states`, 0 to 15, times what the core reads from flash at `0x08000000`, as
 [measured](AS-BUILT.md#flash-wait-states) on an STM32H723. Without it, as by default, flash takes no time of its own. Do not give that memory `wait-states` as well.
 `bus-divider = 2` is for firmware that runs the core at twice the clock of the AXI bus, as an STM32H723 has to above 275 MHz. The default is 1. Fluffy does not find this out from the clock registers. It is less exact
 than 1, see [other clocks](AS-BUILT.md#other-clocks). See [the Cortex-M7's caches](AS-BUILT.md#cortex-m7-caches).
@@ -206,6 +206,7 @@ interrupt lines it drives, whether or not they see its registers.
 | `esp32c6-lp-tee` | The low-power core's security mode | |
 | `esp32c6-lp-apm0`, `esp32c6-lp-apm` | The access permission controllers. Only whether their filters let the low-power core start is modelled | |
 | `esp32c6-lp-uart` | The LP UART. Output: source 16. It hears nothing from outside until firmware makes GPIO4 an input, in `esp32c6-lp-aon` and `esp32c6-lp-io` | |
+| `stm32-dma` | DMA1 or DMA2 of an STM32F2, F4, F7 or H7, from memory to memory. Outputs: its eight streams. It sees what the first core does, except a Cortex-M7's ITCM and DTCM. See [the DMA controller](AS-BUILT.md#the-stm32s-dma-controller) and [a board](../hw/stm32h723/board-dma.toml) | |
 | `registers` | Plain storage, for a block nothing reads back specially | |
 | `svd` | The registers of one SVD peripheral, with no behaviour | `svd`, `peripheral` |
 | `model` | A model library, see below | `library`, `options`, and optionally `svd`, `peripheral` |

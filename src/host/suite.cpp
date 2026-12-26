@@ -26,6 +26,7 @@
 #include "host/elf.hpp"
 #include "host/firmware.hpp"
 #include "host/semihosting.hpp"
+#include "host/stale.hpp"
 
 namespace fluffy {
 namespace {
@@ -78,13 +79,14 @@ struct Test {
   Cycle limit = 100000000;
   unsigned timeout = 10000;
   std::uint32_t exit_code = 0;
+  bool fail_on_stale = false;
   string uart, pass_uart, fail_uart, pass_symbol, fail_symbol;
   toml::Array events;
 };
 
 Test parse_case(const Value& root, const Value& table) {
   keys(table, {"name", "firmware", "max-cycles", "timeout-ms", "exit", "uart", "pass-uart",
-               "fail-uart", "pass-symbol", "fail-symbol", "events"});
+               "fail-uart", "pass-symbol", "fail-symbol", "events", "fail-on-stale-data"});
   Test test;
   test.name = text(table, "name");
   for (const Value* source : {&root, &table}) {
@@ -104,6 +106,7 @@ Test parse_case(const Value& root, const Value& table) {
   if ((!test.pass_symbol.empty() && !test.pass_uart.empty()) ||
       (table.find("exit") && (!test.pass_symbol.empty() || !test.pass_uart.empty())))
     throw runtime_error("choose one of exit, pass-symbol and pass-uart");
+  if (table.find("fail-on-stale-data")) test.fail_on_stale = get<bool>(table, "fail-on-stale-data");
   if (table.find("events")) test.events = get<toml::Array>(table, "events");
   return test;
 }
@@ -358,6 +361,7 @@ void execute(const Test& test, const std::filesystem::path& directory, const Boa
   bool matched = false;
   string recent;
   Board board(spec, {});
+  StaleWarnings stale(board, [&](const string& text) { result.log("warning: " + text + "\n"); });
   auto& system = board.system();
   for (const PeripheralSpec& p : spec.peripherals) {
     auto* uart = dynamic_cast<SerialPort*>(board.device(p.name));
@@ -402,9 +406,12 @@ void execute(const Test& test, const std::filesystem::path& directory, const Boa
   const RunEnd end = bench.run(board, test.limit);
   result.cycles = system.now();
   analysis.finish(symbols);
+  stale.finish();
   if (end == RunEnd::Timeout) result.failure = "host timeout";
   if (result.failure.empty() && !matched)
     result.failure = outcome(test, board, host, end, pass, fail);
+  if (result.failure.empty() && test.fail_on_stale && stale.any())
+    result.failure = "the data cache was not maintained, see the warnings";
   if (!result.failure.empty() && board.hart() != nullptr) {
     for (unsigned i = 0; i < board.core_count(); ++i) {
       result.failure +=

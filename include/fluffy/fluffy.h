@@ -40,7 +40,8 @@ extern "C" {
  * access hooks and reads, instruction PC on access/problem reports, MMIO bus faults, per-core
  * options and sliced multi-core execution. Version 4 adds
  * the experimental Cortex-M7 core type. Version 5 adds the host's timer,
- * private registers that Fluffy has no model of, and RV32 harts. */
+ * private registers that Fluffy has no model of, RV32 harts and the hook for
+ * stale data. */
 #define FLUFFY_API_VERSION 5u
 
 typedef struct fluffy_system fluffy_system;
@@ -451,6 +452,31 @@ typedef struct fluffy_fault {
 typedef void (*fluffy_fault_fn)(fluffy_system* f, const fluffy_fault* fault, void* user);
 FLUFFY_API int fluffy_hook_fault(fluffy_system* f, fluffy_fault_fn hook, void* user,
                                  fluffy_hook* out);
+
+/* Version 5: firmware on a Cortex-M7 with a data cache does not maintain it around a DMA
+ * controller, of the board file's type stm32-dma. It gets the right data in Fluffy, but on the
+ * chip it can get old data, or lose some. */
+typedef enum fluffy_stale_kind {
+  FLUFFY_STALE_CORE_READS = 0,  /* The core reads what DMA wrote after the core cached it. */
+  FLUFFY_STALE_OTHER_READS = 1, /* DMA reads what the core wrote and has not cleaned. */
+  FLUFFY_STALE_BOTH_WROTE = 2,  /* Both write to a cache line, so one can undo the other. */
+  FLUFFY_STALE_DROPPED = 3,     /* One reads what the core wrote, invalidated and did not clean. */
+} fluffy_stale_kind;
+
+typedef struct fluffy_stale_data {
+  uint32_t size;
+  uint32_t kind;     /* A fluffy_stale_kind. */
+  uint32_t address;  /* The first byte concerned. */
+  uint32_t pc;       /* The core's load, or if DMA read or wrote, the core's last store. */
+  const char* other; /* Such as "dma1 stream 0", or "" if only the core had a part. Valid in the
+                      * hook. */
+  uint64_t cycle;
+} fluffy_stale_data;
+
+/* Called once for each cache line and mistake, until the line is maintained or stored to again. */
+typedef void (*fluffy_stale_fn)(fluffy_system* f, const fluffy_stale_data* stale, void* user);
+FLUFFY_API int fluffy_hook_stale_data(fluffy_system* f, fluffy_stale_fn hook, void* user,
+                                      fluffy_hook* out);
 
 /* Version 5: called as an RV32 hart takes each trap, an exception or an interrupt, before its
  * registers change. They cannot be written in the hook. */

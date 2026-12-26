@@ -79,6 +79,11 @@ void System::map_all(Addr base, std::uint64_t size, Device& device, std::uint32_
   }
 }
 
+void System::copy_map(PortId from, PortId to) {
+  port(to).regions = port(from).regions;
+  changed();
+}
+
 std::pair<std::size_t, std::size_t> System::split(std::vector<Region>& regions, Addr base,
                                                   std::uint64_t size) {
   const std::uint64_t end = base + size;

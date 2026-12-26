@@ -1464,9 +1464,20 @@ void Cpu::m7_maintain(Addr operation, std::uint32_t value) {
     }
     m7_instructions_->forget();
   }
-  if (m7_data_ == nullptr || operation < kDcimvac || operation > kDccisw) return;
-  m7_data_->settle();
+  if (operation < kDcimvac || operation > kDccisw) return;
   const bool by_set = operation == kDcisw || operation == kDccsw || operation == kDccisw;
+  if (stale_ != nullptr) {
+    const bool cleans = operation != kDcimvac && operation != kDcisw;
+    const bool invalidates =
+        operation != kDccmvau && operation != kDccmvac && operation != kDccsw;
+    if (by_set) {
+      stale_->maintain_way(value, cleans, invalidates);
+    } else {
+      stale_->maintain(value, cleans, invalidates);
+    }
+  }
+  if (m7_data_ == nullptr) return;
+  m7_data_->settle();
   m7::Tags::Line* const line =
       by_set ? m7_data_->tags().at(value) : m7_data_->tags().find(value >> 5);
   if (operation == kDccmvau || operation == kDccmvac || operation == kDccsw) {

@@ -597,9 +597,29 @@ static void record_sys_access(fluffy_system* f, const fluffy_access* access, voi
   log->cycle = access->cycle;
 }
 
+typedef struct stale_log {
+  unsigned count;
+  uint32_t kind[4];
+  uint32_t address[4];
+  uint32_t pc[4];
+  int named;
+} stale_log;
+
+static void record_stale(fluffy_system* f, const fluffy_stale_data* stale, void* user) {
+  stale_log* log = user;
+  (void)f;
+  if (log->count < 4) {
+    log->kind[log->count] = stale->kind;
+    log->address[log->count] = stale->address;
+    log->pc[log->count] = stale->pc;
+  }
+  ++log->count;
+  log->named += strcmp(stale->other, "dma1 stream 0") == 0 && stale->cycle != 0;
+}
+
 int main(int argc, char** argv) {
-  if (argc != 2) {
-    fprintf(stderr, "usage: c_api_test <board.toml>\n");
+  if (argc != 3) {
+    fprintf(stderr, "usage: c_api_test <board.toml> <dma-board.toml>\n");
     return 2;
   }
   CHECK(fluffy_version() >= FLUFFY_API_VERSION);
@@ -931,6 +951,44 @@ int main(int argc, char** argv) {
       CHECK(word == 0xFFFFFFFFu); /* Erased flash. */
       fluffy_close(f);
     }
+  }
+
+  /* Version 5: a data cache that is not maintained around DMA. */
+  {
+    fluffy_options options;
+    memset(&options, 0, sizeof options);
+    options.size = sizeof options;
+    options.board_file = argv[2];
+    fluffy_system* f = NULL;
+    OK(fluffy_open(&options, &f));
+    /* 0x100: turns the data cache on. 0x112: stores to 0x24000400. 0x122: loads from 0x24000420.
+     * Has DMA1 copy the first to the second, waits, and 0x132: loads that again. 0x134: b . */
+    static const uint16_t program[] = {0x480D, 0x6801, 0xF441, 0x3180, 0x6001, 0xF3BF, 0x8F4F,
+                                       0xF3BF, 0x8F6F, 0x4C0A, 0x6024, 0x480A, 0x2101, 0x6141,
+                                       0x6184, 0xF104, 0x0520, 0x682A, 0x61C5, 0xF245, 0x6181,
+                                       0x6101, 0x6901, 0x07C9, 0xD1FC, 0x682A, 0xE7FE, 0x0000,
+                                       0xED14, 0xE000, 0x0400, 0x2400, 0x0000, 0x4002};
+    const uint32_t vectors[2] = {0x20020000u, 0x24000101u};
+    OK(fluffy_mem_write(f, 0x24000000u, vectors, sizeof vectors));
+    OK(fluffy_mem_write(f, 0x24000100u, program, sizeof program));
+    stale_log slog;
+    fluffy_hook shook = 0;
+    CHECK(fluffy_hook_stale_data(f, NULL, NULL, &shook) == FLUFFY_ERROR_ARGUMENT);
+    OK(fluffy_hook_stale_data(f, record_stale, &slog, &shook));
+    memset(&slog, 0, sizeof slog);
+    OK(fluffy_reset(f));
+    CHECK(run(f, 5000, 0, 0) == FLUFFY_STOP_CYCLES);
+    CHECK(reg(f, 2) == 0x24000400u); /* The right data all the same. */
+    CHECK(slog.count == 2 && slog.named == 2);
+    CHECK(slog.kind[0] == FLUFFY_STALE_OTHER_READS && slog.address[0] == 0x24000400u &&
+          slog.pc[0] == 0x24000114u);
+    CHECK(slog.kind[1] == FLUFFY_STALE_CORE_READS && slog.address[1] == 0x24000420u &&
+          slog.pc[1] == 0x24000132u);
+    OK(fluffy_hook_remove(f, shook));
+    OK(fluffy_reset(f));
+    CHECK(run(f, 5000, 0, 0) == FLUFFY_STOP_CYCLES);
+    CHECK(slog.count == 2);
+    fluffy_close(f);
   }
 
   /* 64-bit range wraparound must be rejected cleanly. */

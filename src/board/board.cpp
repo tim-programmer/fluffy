@@ -112,6 +112,7 @@ Board::Board(const BoardSpec& spec, Options options)
 
   connect_esp32c6_clocks();
   connect_esp32c6_lp();
+  connect_dmas();
 
   for (unsigned i = 0; i < cores.size(); ++i) {
     cpu(i).use_direct_memory(system_.direct_memory(port(i)), options_.direct_memory);
@@ -180,6 +181,38 @@ void Board::map(Addr base, std::uint64_t size, Device& device, std::uint8_t perm
     system_.map(port(i), base, size, device, 0, permissions,
                 {.read = extra(waits.core_read, waits.read),
                  .write = extra(waits.core_write, waits.write)});
+  }
+}
+
+// They see what the first core does, but for the memory that is tightly coupled to a Cortex-M7.
+void Board::connect_dmas() {
+  if (!dmas_.empty() && !cpus_.empty() && cpu(0).config().data_cache != 0) {
+    stale_ = std::make_unique<m7::StaleLines>(cpu(0).config().data_cache);
+    stale_->report = [this](const m7::StaleData& stale) {
+      if (on_stale) on_stale(stale);
+    };
+    cpu(0).watch_stale(stale_.get());
+  }
+  for (Stm32Dma* dma : dmas_) {
+    const PortId own = system_.add_master(dma->master(), {.held = true});
+    dma->attach(own);
+    system_.copy_map(port(0), own);
+    if (stale_ != nullptr) {
+      dma->on_transfer = [this](const Stm32Dma::Transfer& t) {
+        stale_->other(t.addr, t.size, t.write, t.by);
+      };
+    }
+    if (cpus_.empty() || cpu(0).config().type != CoreType::CortexM7) continue;
+    system_.unmap(own, 0, 0x10000);
+    system_.unmap(own, 0x2000'0000, 0x20000);
+  }
+}
+
+void Board::log(const std::string& message) const {
+  if (options_.log) {
+    options_.log(message);
+  } else {
+    std::fprintf(stderr, "fluffy: %s\n", message.c_str());
   }
 }
 
@@ -404,6 +437,14 @@ MadePeripheral Board::make(const PeripheralSpec& spec) {
     auto& uart = system_.add_device<Uart>(options_.uart_output, spec.wait_states);
     return {&uart, &uart, {&uart.receive_irq, &uart.transmit_irq}};
   }
+  if (spec.type == "stm32-dma") {
+    auto& dma = system_.add_device<Stm32Dma>(spec.name, spec.wait_states);
+    dma.log = [this](const std::string& message) { log(message); };
+    dmas_.push_back(&dma);
+    MadePeripheral made{&dma, &dma, {}};
+    for (Signal& signal : dma.interrupts) made.interrupts.push_back(&signal);
+    return made;
+  }
   if (spec.type == "esp32c6-intmtx") return {matrix_, matrix_, {}};
   if (spec.type == "esp32c6-intpri") {
     MadePeripheral made{intpri_, intpri_, {}};
@@ -520,6 +561,34 @@ std::string Board::describe(Addr addr) const {
     }
   }
   return "nothing";
+}
+
+std::string Board::describe(const m7::StaleData& stale) const {
+  using Kind = m7::StaleData::Kind;
+  const auto hex = [](Addr value) {
+    std::array<char, 12> text{};
+    std::snprintf(text.data(), text.size(), "0x%08X", value);
+    return std::string(text.data());
+  };
+  const std::string what = hex(stale.addr) + " (" + describe(stale.addr) + ")";
+  const std::string at = " at pc " + hex(stale.pc);
+  switch (stale.kind) {
+    case Kind::CoreReads:
+      return "the core reads " + what + at + ", which " + stale.by +
+             " wrote while the data cache could have it: it has to be invalidated first";
+    case Kind::OtherReads:
+      return stale.by + " reads " + what + ", which the core wrote" + at +
+             " and did not clean from the data cache";
+    case Kind::BothWrote:
+      return stale.by + " and the core" + at + " both write to the cache line of " + what +
+             ", so one can undo what the other wrote";
+    default:
+      if (stale.by.empty())
+        return "the core reads " + what + at +
+               ", which it wrote and then invalidated without a clean";
+      return stale.by + " reads " + what + ", which the core wrote" + at +
+             " and then invalidated without a clean";
+  }
 }
 
 BoardSpec GenericBoard::describe(const Options& options) {

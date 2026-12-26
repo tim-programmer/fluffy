@@ -91,6 +91,9 @@ Choose one pass condition per test.
 | `pass-symbol` | Stop before a core executes the named ELF code symbol. Keep the ELF symbol table. |
 | `pass-uart` | Stop on a literal substring of transmitted bytes. Set `uart` to select a device, default `uart0`. |
 
+With `fail-on-stale-data = true` a test also fails if firmware on a Cortex-M7 does not maintain its data cache around
+DMA. See [stale data](AS-BUILT.md#stale-data). Without it that only gives warnings in the test's output.
+
 Optional `fail-symbol` and `fail-uart` stop the test on failure. The first condition
 reached wins, with failure first on a simultaneous match. An exit before a required
 UART or symbol match fails. A timeout, lockup or sleep with nothing to wake the

@@ -133,6 +133,17 @@ are of the image beside them, which the test `stm32h723_mixed_cached` runs in Fl
 The caches are off and cleaned before the image returns to DFU. The captures end in `_cached.csv`. Their first sweep has empty caches, and `--compare` is strict, so it
 reports [the known differences](../../docs/AS-BUILT.md#the-recorded-probes-with-the-caches-on).
 
+### Stale data and DMA
+
+```sh
+hw/stm32h723/build-dfu.sh stale
+hw/stm32h723/stale.py SERIAL > stale.csv
+```
+
+[stale.c](stale.c) leaves out each step of the data cache's maintenance around DMA1, and then does it right. It also has DMA1 do what the reference
+manual leaves open, and times it. [Three runs](../captures/stm32h723-stale.csv) on 2026-12-27 gave the same. `board-dma.toml` is the board for it in Fluffy.
+See [stale data](../../docs/AS-BUILT.md#stale-data).
+
 ### Extend the batch
 
 Edit batch.S or split.inc. The sample arguments are a unique label, repeat

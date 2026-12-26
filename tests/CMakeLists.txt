@@ -6,7 +6,7 @@ find_package(GTest REQUIRED)
 include(GoogleTest)
 
 add_executable(fluffy_tests
-  board_test.cpp clocked_master_test.cpp config_test.cpp cpu_test.cpp elf_test.cpp fpu_test.cpp gdb_test.cpp hooks_test.cpp
+  board_test.cpp clocked_master_test.cpp config_test.cpp cpu_test.cpp dma_test.cpp elf_test.cpp fpu_test.cpp gdb_test.cpp hooks_test.cpp
   peripheral_test.cpp riscv_direct_test.cpp riscv_lp_test.cpp riscv_test.cpp system_test.cpp)
 if(FLUFFY_DBT)
   target_sources(fluffy_tests PRIVATE dbt_test.cpp)
@@ -29,7 +29,7 @@ if(ARM_GCC)
               ${ARGN} -T ${m7_dir}/probe.ld ${m7_dir}/probe.S -o ${elf}
       DEPENDS ${m7_dir}/probe.ld ${m7_dir}/probe.S ${m7_dir}/batch.S ${m7_dir}/split.inc
               ${m7_dir}/context.S ${m7_dir}/integer.S ${m7_dir}/frames.S
-              ${m7_dir}/results.inc ${m7_dir}/flow.inc ${m7_dir}/pipeline.inc VERBATIM)
+              ${m7_dir}/stale.c ${m7_dir}/results.inc ${m7_dir}/flow.inc ${m7_dir}/pipeline.inc VERBATIM)
     add_custom_target(firmware_${name} DEPENDS ${elf})
     add_dependencies(test_firmware firmware_${name})
   endfunction()
@@ -80,6 +80,8 @@ if(ARM_GCC)
   build_m7_timing(split batch.S -DPROBE_SPLIT)
   build_m7_timing(itcm batch.S -DPROBE_ITCM)
   build_m7_timing(frames frames.S)
+  build_m7_probe(stm32h723_stale 0x24008000 -DPROBE_DFU -DPROBE_BATCH -Os -ffreestanding -Wall
+                 -Wextra -Werror ${m7_dir}/stale.c)
   add_test(NAME stm32h723 COMMAND fluffy run --board ${m7_dir}/board.toml
     --max-cycles 100000 ${CMAKE_CURRENT_BINARY_DIR}/stm32h723.elf)
   set(cache_m7 ${CMAKE_CURRENT_BINARY_DIR}/cache_m7.elf)
@@ -649,7 +651,8 @@ if(TARGET fluffy_c)
   if(FLUFFY_SANITIZE)
     target_link_options(c_api_test PRIVATE -fsanitize=address,undefined)
   endif()
-  add_test(NAME c_api COMMAND c_api_test ${PROJECT_SOURCE_DIR}/boards/generic.toml)
+  add_test(NAME c_api COMMAND c_api_test ${PROJECT_SOURCE_DIR}/boards/generic.toml
+    ${PROJECT_SOURCE_DIR}/hw/stm32h723/board-dma.toml)
 
   add_executable(c_api_riscv_test c_api_riscv_test.c)
   set_target_properties(c_api_riscv_test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
@@ -713,7 +716,8 @@ if(TARGET fluffy_c_static)
   if(FLUFFY_SANITIZE)
     target_link_options(c_api_static_test PRIVATE -fsanitize=address,undefined)
   endif()
-  add_test(NAME c_api_static COMMAND c_api_static_test ${PROJECT_SOURCE_DIR}/boards/generic.toml)
+  add_test(NAME c_api_static COMMAND c_api_static_test ${PROJECT_SOURCE_DIR}/boards/generic.toml
+    ${PROJECT_SOURCE_DIR}/hw/stm32h723/board-dma.toml)
 endif()
 
 if(TARGET fluffy)

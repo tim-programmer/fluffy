@@ -16,6 +16,7 @@
 #include "core/debug.hpp"
 #include "core/m7_cache.hpp"
 #include "core/m7_pipeline.hpp"
+#include "core/m7_stale.hpp"
 #include "core/mpu.hpp"
 #include "core/nvic.hpp"
 #include "core/systick.hpp"
@@ -128,6 +129,9 @@ class Cpu final : public Master {
   void remove_breakpoint(Addr addr);
   void add_watchpoint(Addr addr, std::uint32_t size, Watch kind);
   void remove_watchpoint(Addr addr, std::uint32_t size, Watch kind);
+  // Tells `lines` what a Cortex-M7's data cache may hold, while it is on. Null for none. It must
+  // outlive the core's last run.
+  void watch_stale(m7::StaleLines* lines);
 
   // Ends the system's run before the next instruction starts.
   void halt() { stop_next_ = attention_ = true; }
@@ -568,6 +572,10 @@ class Cpu final : public Master {
   bool ignores_stack_limit();
   void bit_band(Addr addr, std::uint32_t size, bool write, unsigned reg);
   void watch(Addr addr, std::uint32_t size, bool write);
+  [[gnu::noinline]] void watch(After after, Addr addr, unsigned count, bool write);
+  void update_watching();
+  [[gnu::noinline]] void note_stale(Addr addr, std::uint32_t size, bool write, bool preload);
+  [[nodiscard]] m7::Cacheable m7_cacheable_data(Addr addr) const;
   void forget_decoded();
   void begin(After after, Addr addr, unsigned count, bool write);
   bool transfer(Cycle horizon, Action& action);
@@ -745,7 +753,7 @@ class Cpu final : public Master {
   bool attention_ = false;  // Something may need handling before the next instruction.
   bool yield_ = false;      // Return to the system after this instruction.
   bool stepping_ = false;
-  bool watching_ = false;       // There are watchpoints.
+  bool watching_ = false;       // There are watchpoints, or stale_ has to know.
   bool refill_fetch_ = false;   // The instruction at `pc_` has yet to be fetched.
   bool fetched_ahead_ = false;  // The word after this instruction has been fetched.
   bool refilled_ = false;       // The last fetch refilled the pipeline, so nothing is decoded yet.
@@ -981,6 +989,7 @@ class Cpu final : public Master {
   bool m7_careful_ = false;  // The loop that looks at them runs.
   Addr m7_stored_by_ = 0;    // What comes after the last store to the data cache.
   InstructionTrace trace_;
+  m7::StaleLines* stale_ = nullptr;
 };
 
 }  // namespace fluffy

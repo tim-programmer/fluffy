@@ -19,6 +19,7 @@
 #include "host/firmware.hpp"
 #include "host/gdb_session.hpp"
 #include "host/semihosting.hpp"
+#include "host/stale.hpp"
 #include "host/suite.hpp"
 
 namespace {
@@ -302,6 +303,10 @@ int run(const Options& options) {
   }
   Board& board = *created;
   described = &board;
+  StaleWarnings stale(board, [](const std::string& text) {
+    std::fflush(stdout);
+    std::fprintf(stderr, "fluffy: warning: %s\n", text.c_str());
+  });
   bench.connect(board);
   const auto parsed = parse_firmware(file, board.spec());
   if (const auto* error = std::get_if<ElfError>(&parsed)) {
@@ -333,6 +338,7 @@ int run(const Options& options) {
   const RunEnd reason = bench.run(board, until);
   const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - started;
   std::fflush(stdout);
+  stale.finish();
 
   const Cpu& cpu = board.cpu();
   if (options.stats) {

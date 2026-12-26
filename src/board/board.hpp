@@ -16,6 +16,7 @@
 #include "board/esp32c6_lp.hpp"
 #include "board/esp32c6_systimer.hpp"
 #include "board/esp32c6_uart.hpp"
+#include "board/stm32_dma.hpp"
 #include "board/svd.hpp"
 #include "board/uart.hpp"
 #include "core/core_view.hpp"
@@ -73,6 +74,9 @@ class Board {
   std::function<bool(unsigned core, std::uint32_t comment)> on_breakpoint;
   // Handles EBREAK on an RV32 hart, for semihosting. Returns true if it was handled.
   std::function<bool(unsigned core)> on_ebreak;
+  // Told when firmware on a Cortex-M7 does not maintain its data cache around a DMA controller, so
+  // that what it does can go wrong on the chip. Once for each cache line.
+  std::function<void(const m7::StaleData&)> on_stale;
   // Sees problem accesses before the board's policy. Return Resolution::Default to leave
   // them to it.
   System::ProblemHandler on_problem;
@@ -116,6 +120,8 @@ class Board {
   [[nodiscard]] Device* device(std::string_view name);
   // The name of whatever is at an address, with the offset into it, such as "uart0+0x10".
   [[nodiscard]] std::string describe(Addr addr) const;
+  // What went wrong with the data cache, in words.
+  [[nodiscard]] std::string describe(const m7::StaleData& stale) const;
   // For factories.
   [[nodiscard]] const Options& options() const { return options_; }
   // The registers of the SVD peripheral that `spec` names with its svd and peripheral keys.
@@ -148,6 +154,8 @@ class Board {
   // Makes one of the blocks around its LP core, or nothing if `spec` is something else.
   MadePeripheral make_esp32c6_lp(const PeripheralSpec& spec);
   void connect_esp32c6_lp();
+  void connect_dmas();
+  void log(const std::string& message) const;
   Resolution problem(const AccessProblem& problem);
 
   BoardSpec spec_;
@@ -159,6 +167,8 @@ class Board {
   std::vector<Named> named_;
   std::vector<Peripheral*> peripherals_;
   CoreControl* control_ = nullptr;
+  std::vector<Stm32Dma*> dmas_;
+  std::unique_ptr<m7::StaleLines> stale_;
   esp32c6::Clock clock_{system_};
   esp32c6::Pcr* pcr_ = nullptr;
   esp32c6::SystemTimer* timer_ = nullptr;

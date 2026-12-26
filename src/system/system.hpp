@@ -128,6 +128,8 @@ class System {
   // The same, for every master added so far.
   void map_all(Addr base, std::uint64_t size, Device& device, std::uint32_t offset = 0,
                std::uint8_t permissions = kPermitAll);
+  // Gives a master the map that another has now.
+  void copy_map(PortId from, PortId to);
   // Removes whatever is mapped in a range, splitting regions that lie partly inside it.
   void unmap(PortId port, Addr base, std::uint64_t size);
   void unmap_all(Addr base, std::uint64_t size);

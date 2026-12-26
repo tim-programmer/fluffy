@@ -26,7 +26,17 @@
 
 namespace {
 
-enum class HookKind : std::uint8_t { Code, Access, Problem, Exception, ResetRequest, Fault, Trap, Stack };
+enum class HookKind : std::uint8_t {
+  Code,
+  Access,
+  Problem,
+  Exception,
+  ResetRequest,
+  Fault,
+  Trap,
+  Stack,
+  Stale
+};
 
 struct Hook {
   fluffy_hook id;
@@ -42,6 +52,7 @@ struct Hook {
   fluffy_exception_fn exception = nullptr;
   fluffy_reset_request_fn reset_request = nullptr;
   fluffy_fault_fn fault_fn = nullptr;
+  fluffy_stale_fn stale_fn = nullptr;
   fluffy_trap_fn trap_fn = nullptr;
   fluffy_stack_fn stack_fn = nullptr;
   void* user = nullptr;
@@ -226,6 +237,31 @@ struct fluffy_system {
     for (std::size_t i = 0; i < count; ++i) {
       const Hook& hook = hooks[i];
       if (hook.kind == HookKind::Fault && !hook.removed) hook.fault_fn(this, &out, hook.user);
+    }
+  }
+
+  void stale_found(const fluffy::m7::StaleData& stale) {
+    const fluffy_stale_data out{
+        .size = sizeof(fluffy_stale_data),
+        .kind = static_cast<std::uint32_t>(stale.kind),
+        .address = stale.addr,
+        .pc = stale.pc,
+        .other = stale.by.c_str(),
+        .cycle = system().now(),
+    };
+    struct Guard {
+      fluffy_system& self;
+      ~Guard() {
+        --self.dispatching;
+        self.forget_removed();
+      }
+    };
+    ++dispatching;
+    const Guard guard{*this};
+    const std::size_t count = hooks.size();
+    for (std::size_t i = 0; i < count; ++i) {
+      const Hook& hook = hooks[i];
+      if (hook.kind == HookKind::Stale && !hook.removed) hook.stale_fn(this, &out, hook.user);
     }
   }
 
@@ -1185,6 +1221,17 @@ int fluffy_hook_fault(fluffy_system* f, fluffy_fault_fn hook, void* user, fluffy
     f->hooks.push_back(
         {.id = f->next_hook, .kind = HookKind::Fault, .fault_fn = hook, .user = user});
     f->update_fault_hooks();
+    *out = f->next_hook++;
+    return FLUFFY_OK;
+  });
+}
+
+int fluffy_hook_stale_data(fluffy_system* f, fluffy_stale_fn hook, void* user, fluffy_hook* out) {
+  return guarded(f, [&]() -> int {
+    if (hook == nullptr || out == nullptr) return f->fail(FLUFFY_ERROR_ARGUMENT, "bad hook");
+    f->hooks.push_back(
+        {.id = f->next_hook, .kind = HookKind::Stale, .stale_fn = hook, .user = user});
+    f->board->on_stale = [f](const fluffy::m7::StaleData& stale) { f->stale_found(stale); };
     *out = f->next_hook++;
     return FLUFFY_OK;
   });

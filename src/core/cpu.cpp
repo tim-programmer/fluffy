@@ -323,6 +323,7 @@ void Cpu::reset(Cycle at) {
     m7_cacr_ = 0;
     m7_instructions_.reset();
     m7_data_.reset();
+    if (stale_ != nullptr) stale_->forget();
     m7_caches_changed();
   }
   m4_access_stored_ = m4_access_private_ = false;
@@ -493,7 +494,7 @@ void Cpu::remove_watchpoint(Addr addr, std::uint32_t size, Watch kind) {
   const auto found =
       std::find(watchpoints_.begin(), watchpoints_.end(), Watchpoint{addr, size, kind});
   if (found != watchpoints_.end()) watchpoints_.erase(found);
-  watching_ = !watchpoints_.empty();
+  update_watching();
 }
 
 void Cpu::resume(bool only_after_breakpoint) {
@@ -503,7 +504,51 @@ void Cpu::resume(bool only_after_breakpoint) {
 }
 
 // Stops after this instruction if a watchpoint covers the access.
+// The same for a transfer of `count` words. Watchpoints do not see an exception's frame.
+void Cpu::watch(After after, Addr addr, unsigned count, bool write) {
+  if (after == After::LoadMultiple || after == After::StoreMultiple || after == After::Pop) {
+    watch(addr, count * 4, write);
+  } else if (after == After::Stack || after == After::Unstack || after == After::LazyStack) {
+    note_stale(addr, count * 4, write, false);
+  }
+}
+
+void Cpu::update_watching() {
+  watching_ = !watchpoints_.empty() || (stale_ != nullptr && m7_data_on_);
+}
+
+void Cpu::watch_stale(m7::StaleLines* lines) {
+  stale_ = lines;
+  update_watching();
+}
+
+// How the data at `addr` is cached, wherever it is.
+m7::Cacheable Cpu::m7_cacheable_data(Addr addr) const {
+  if (m7_tightly_coupled(addr) || addr >= 0xE000'0000) return {};
+  if (mpu_.memory_type(addr) >= 0) return m7_cacheable(addr);
+  // The default memory map: written through, written back, or not cached, 512 MB each.
+  const bool back = (m7_cacr_ & kM7ForceWriteThrough) == 0;
+  switch (addr >> 29) {
+    case 0:
+    case 4:
+      return {.reads = true, .writes = false, .back = false};
+    case 1:
+    case 3:
+      return {.reads = true, .writes = true, .back = back};
+    default:
+      return {};
+  }
+}
+
+// Tells the record of what the data cache may hold about an access.
+void Cpu::note_stale(Addr addr, std::uint32_t size, bool write, bool preload) {
+  if (stale_ == nullptr || !m7_data_on_) return;
+  const m7::Cacheable how = m7_cacheable_data(addr);
+  if (how.reads) stale_->core(addr, size, write, preload, how, instruction_);
+}
+
 void Cpu::watch(Addr addr, std::uint32_t size, bool write) {
+  note_stale(addr, size, write, false);
   const Watch kind = write ? Watch::Write : Watch::Read;
   for (const Watchpoint& w : watchpoints_) {
     const bool overlaps =
@@ -943,10 +988,7 @@ void Cpu::begin(After after, Addr addr, unsigned count, bool write) {
   phase_ = Phase::Transferring;
   // On the Cortex-M33, loads and stores of several words overlap others as single ones do.
   if (v8_ && is_data(after) && m4_pipelines(addr)) --t_;
-  if (watching_ &&
-      (after == After::LoadMultiple || after == After::StoreMultiple || after == After::Pop)) {
-    watch(addr, count * 4, write);
-  }
+  if (watching_) watch(after, addr, count, write);
 }
 
 // DTCM and the data cache give two words in a cycle. If the word at `addr` of the current transfer
@@ -2391,6 +2433,7 @@ template <bool Careful>
   Cycle earliest = t_ == m7_end_ && m7_measured(pc_) ? 0 : t_;
   if (info.memory) {
     m7_access_ = m7_access(op, info, pc_);
+    if (info.preload && watching_) note_stale(m7_access_.addr, 1, false, true);
     if (op.kind == OpKind::VStr || op.kind == OpKind::VStm)
       earliest = std::max(earliest, m7_fp_stored(op));
     const Addr addr = m7_access_.addr;
@@ -2468,6 +2511,7 @@ m7::Cacheable Cpu::m7_cacheable(Addr addr) const {
 
 // CCR has turned them on or off. What is in them stays.
 void Cpu::m7_caches_changed() {
+  const bool was_on = m7_data_on_;
   m7_instructions_on_ =
       m7_pipeline_ != nullptr && config_.instruction_cache != 0 && (ccr_ >> 17 & 1) != 0;
   m7_data_on_ = m7_pipeline_ != nullptr && config_.data_cache != 0 && (ccr_ >> 16 & 1) != 0;
@@ -2477,6 +2521,9 @@ void Cpu::m7_caches_changed() {
     m7_data_ = std::make_unique<m7::DataCache>(config_.data_cache, config_.flash_wait_states,
                                                config_.bus_divider);
   if (m7_instructions_ != nullptr) m7_instructions_->forget();
+  // What was noted before the data cache was off says nothing about it now.
+  if (stale_ != nullptr && m7_data_on_ != was_on) stale_->turned(m7_data_on_);
+  update_watching();
   m7_cached_ = m7_instructions_on_ || m7_data_on_ || config_.flash_wait_states >= 0;
   attention_ = true;
 }

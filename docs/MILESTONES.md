@@ -231,7 +231,14 @@ Done, with two known gaps: the first exceptions with cold caches, and storing to
 
 After M18.
 
-- Consider reproducing or reporting stale data, where firmware does not maintain the data cache
-  around another bus master. That needs a board model with DMA.
+- Report stale data, where firmware does not maintain the data cache around another bus master. It is not
+  reproduced: the program still gets the right data. Done: see [stale data](AS-BUILT.md#stale-data).
+- That needs a board model with DMA. Done for the STM32's DMA1 and DMA2, from memory to memory: see
+  [the DMA controller](AS-BUILT.md#the-stm32s-dma-controller).
 
-**Exit:** to be set once it is decided whether stale data is reproduced, reported or both.
+**Exit:** one firmware leaves out each step of the maintenance, and also does it right. On the board the
+mistakes give wrong data. In Fluffy each is reported, and nothing is where it is done right. Firmware on a board
+without DMA keeps its cycles and its speed.
+
+Done. Not covered: transfers that a peripheral asks for, old code in the instruction cache, and lines that the core
+reads ahead by itself.

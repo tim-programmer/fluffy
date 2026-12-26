@@ -12,6 +12,7 @@
 #include <iterator>
 #include <map>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -1256,6 +1257,73 @@ TEST(Firmware, Stm32h723FlowCached) {
       {"stack4", 21},     {"stack6", 29},     {"stack8", 36}, {"store3", 14}, {"store4", 13},
       {"store5", 15},     {"store6", 18},     {"store7", 26}, {"store8", 23}, {"load3", 9}};
   replay_m7("flow_cached", pending, 6);
+}
+
+// Each mistake in how the data cache is maintained around DMA1 gives wrong data on the board. Here
+// the data is right, and it is reported. What DMA1's registers read is as on the board, and how
+// long it takes is close.
+TEST(Firmware, Stm32h723Stale) {
+  using Kind = m7::StaleData::Kind;
+  std::map<unsigned, std::set<Kind>> found;
+  std::map<unsigned, unsigned> lines;
+  auto spec = load_board(FLUFFY_SOURCE_DIR "/hw/stm32h723/board-dma.toml");
+  spec.core.vector_table = 0x2400'8000;
+  Board board(spec, {.log = [](const std::string&) {}});
+  board.on_stale = [&](const m7::StaleData& s) {
+    std::array<std::uint8_t, 4> step{};
+    ASSERT_TRUE(board.system().debug_read(board.port(), 0x2000'0000, step));
+    found[step[0]].insert(s.kind);
+    ++lines[step[0]];
+    EXPECT_GE(s.pc, 0x2400'8000U);
+    EXPECT_LT(s.pc, 0x2400'9000U);
+    EXPECT_EQ(s.by, s.kind == Kind::Dropped ? "" : "dma1 stream 0");
+  };
+  const auto file = load(FLUFFY_TEST_FIRMWARE "/stm32h723_stale.elf");
+  const auto parsed = parse_elf(file);
+  ASSERT_TRUE(std::holds_alternative<ElfImage>(parsed));
+  ASSERT_EQ(load_elf(std::get<ElfImage>(parsed), board.system(), board.port()), "");
+  board.cpu().set_special(20, 4);
+  const auto symbols = code_symbols(file);
+  const auto done = std::find_if(symbols.begin(), symbols.end(),
+                                 [](const auto& s) { return s.name == "batch_done"; });
+  ASSERT_NE(done, symbols.end());
+  board.cpu().add_breakpoint(done->address);
+  ASSERT_EQ(board.system().run(20'000'000), StopReason::Stopped);
+
+  // Twice the case, and 1 more where it is done right.
+  const std::map<unsigned, std::set<Kind>> expected{{0, {Kind::CoreReads}},
+                                                    {2, {Kind::OtherReads}},
+                                                    {4, {Kind::OtherReads}},
+                                                    {6, {Kind::BothWrote}},
+                                                    {8, {Kind::Dropped}}};
+  EXPECT_EQ(found, expected);
+  for (const auto& [step, count] : lines) EXPECT_EQ(count, step == 0 ? 64U : 8U) << step;
+
+  std::array<std::uint32_t, 256> r{};
+  std::array<std::uint8_t, sizeof r> bytes{};
+  ASSERT_TRUE(board.system().debug_read(board.port(), 0x2400'9000, bytes));
+  std::memcpy(r.data(), bytes.data(), bytes.size());
+  ASSERT_EQ(r[10], 0x4d37524dU);
+  std::ifstream capture(FLUFFY_CAPTURES "/stm32h723-stale.csv");
+  std::string line;
+  ASSERT_TRUE(std::getline(capture, line));
+  unsigned n = 16;
+  for (; std::getline(capture, line); ++n) {
+    std::replace(line.begin(), line.end(), ',', ' ');
+    std::istringstream row(line);
+    std::string name;
+    std::uint32_t measured = 0;
+    ASSERT_TRUE(row >> name >> measured);
+    if (n < 26) {
+      EXPECT_EQ(r[n], 0U) << name;
+      EXPECT_EQ(measured != 0, name.ends_with("_wrong")) << name;
+    } else if (name.starts_with("cycles_")) {
+      EXPECT_NEAR(r[n], measured, measured * 0.1 + 20) << name;
+    } else {
+      EXPECT_EQ(r[n], measured) << name;
+    }
+  }
+  EXPECT_EQ(n, 79U);
 }
 
 // The same firmware as the exceptions test, which checks itself, by every route to memory.

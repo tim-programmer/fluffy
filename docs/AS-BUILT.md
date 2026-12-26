@@ -28,6 +28,7 @@ Last updated: 2026-12-26
 | M16 Dynamic binary translation | Done, and [measured](PERFORMANCE.md#m16-exit). It is off unless built with `FLUFFY_DBT`. The x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
 | M17 The ESP32-C6's low-power core | Done. [boards/esp32c6.toml](../boards/esp32c6.toml) has both CPUs, and the same pairs of images run on both of the chip's and of Fluffy's. In the [exit test](#exit-test-of-m17) each CPU wakes the other, and a counter that both add to with atomic instructions loses nothing. See [the low-power core](#the-esp32-c6s-low-power-core) |
 | M18 Cortex-M7 caches | Done, with [two known gaps](#exit-of-m18). The caches' registers, operations and timing in AXI SRAM are there, exceptions included. With code, data and stack in AXI SRAM and both caches on, the mixed benchmark takes 0.09% more cycles than the board, and 220 of 240 timing probes repeat exactly once the caches are filled. Flash is timed too, for wait states that the board file gives, as measured at 64 MHz. The board's cycles are the same at 84 MHz, but not once the core runs at twice the clock of its bus, as it does above 85 to 275 MHz depending on the voltage. `bus-divider` in the board file times that, and the benchmark is as close with it. See [the caches](#cortex-m7-caches) |
+| M19 Cortex-M7 stale data | Done. On a board with the STM32's DMA controller, Fluffy reports firmware that does not maintain the data cache around it. Five mistakes that give wrong data on the STM32H723 are each found, and nothing is where they are put right. See [stale data](#stale-data) |
 
 ## Cortex-M4 dynamic translation
 
@@ -976,7 +977,7 @@ was dropped, and the registers that describe them read as zero.
   cached and written back.
 - The operations that clean and invalidate only change what is in the caches in time. No data is kept there: every master sees what was written at once, so there is never stale data.
   Firmware that forgets to maintain the data cache works here and can fail on the chip. So does one that
-  invalidates lines it has written, which loses them on the chip.
+  invalidates lines it has written, which loses them on the chip. On a board with DMA both are reported: see [stale data](#stale-data).
 - A cache that is on changes the cycles of code and data in AXI SRAM, and in flash if the board file gives its wait states, and of no other memory: see [below](#the-caches-in-time).
 
 `tests/firmware/cache_m7.c` finds, turns on, maintains and turns off both caches as vendors' start-up code does.
@@ -1160,6 +1161,56 @@ Flash is not part of the exit. Its repeated sequences are off by up to 5.5% in t
 
 The probe also showed that the board's MPU has 16 regions, as `mpu-regions` in its board file now says, and that `ITCMCR`, `DTCMCR`, `AHBPCR`, `AHBSCR`, `ACTLR`,
 `ID_MMFR0` and `ID_MMFR2` are not zero, as Fluffy reads them.
+
+### Stale data
+
+On a board with a Cortex-M7 that has a data cache, and with a [DMA controller](#the-stm32s-dma-controller), Fluffy reports firmware that
+does not maintain the cache around DMA. The program still gets the right data. What is reported can go wrong on the chip, but does not have to:
+
+| What the firmware does | What can happen on the chip |
+|---|---|
+| Reads what DMA wrote after the core cached the line | The core gets the old data |
+| Has DMA read what the core wrote and did not clean | DMA gets the old data |
+| Writes to a cache line that DMA writes to as well, before the line is maintained | One undoes what the other wrote |
+| Writes, invalidates without a clean, and reads that again or has DMA read it | What was written is lost |
+
+`fluffy run` prints a warning for each instruction and DMA stream, and at the end how many more cache lines there were. `fluffy test` has them
+in the test's output, and `fail-on-stale-data` makes them a failure. In C there is `fluffy_hook_stale_data`, and in C++ `Board::on_stale`.
+
+`src/core/m7_stale.hpp` keeps, for each byte of each line, whether the core wrote it and has not cleaned it, whether DMA has written it since the line was
+cached, and whether it was written and then dropped. This is apart from the caches in time, and is for all memory that the MPU or the default memory map has cached.
+A line that was cached stays so until it is maintained, as the chip does not always push out the same one. Maintenance by set and way counts once all four ways
+of a set have been done. The core only looks at this while its data cache is on, where a debugger's watchpoints are checked, so nothing else pays for it. With both,
+the cached mixed benchmark takes 6% more host instructions.
+
+[stale.c](../hw/stm32h723/stale.c) makes each mistake and then does it right. It ran three times on the STM32H723 on 2026-12-27, with
+[the same results](../hw/captures/stm32h723-stale.csv): wrong data after every mistake, and none where it was done right. The test `Stm32h723Stale` runs it in Fluffy, which
+reports each mistake and nothing else.
+
+What it does not find:
+
+- Firmware that invalidates before a transfer but not after it. The M7 can read ahead and cache the old data again, which Fluffy does not model.
+- Old code in the instruction cache.
+- What a host does to memory through the C interface, as a model of another DMA controller may.
+
+It can also report what does no harm, such as a copy that reads a few bytes beyond a buffer.
+
+### The STM32's DMA controller
+
+`stm32-dma` is the controller with eight streams that ST calls DMA1 and DMA2, in the STM32F2, F4, F7 and H7. The registers are from RM0433, the STM32H743's manual. ST's header files
+give the STM32H723's the same ones.
+Only transfers from memory to memory are modelled, with every width, increment, priority, FIFO threshold and burst, the early stop, flags and interrupts. A stream that waits for a
+peripheral's request waits for good, with a message.
+
+It sees what the first core sees, but not the ITCM and DTCM of a Cortex-M7, as on the H7. `stale.c` also asked the board what the manual leaves open:
+
+- A stream with nothing to transfer stays enabled, and sets no flag until it is stopped.
+- The low bits of an address that is not a multiple of the width do not count.
+- `CIRC` works from memory to memory, though the manual does not allow it, and can be changed while the stream is enabled.
+- An item whose read fails is counted.
+
+How long it takes is only about right: a read takes 7 cycles and a write 9, or 2 after the first of a burst, one after the other. `stale.c`'s 16 transfers take the board's cycles to within 10%
+and 20 cycles more, with the core and the buses at one clock. `bus-divider` does not change it.
 
 ### MPU performance
 
@@ -1364,7 +1415,7 @@ limits.
     `fluffy_core_set_reset`, which holds or releases a core.
   - `core_slice_cycles`, which runs several cores in slices of cycles. See Performance.
 
-  Version 5 adds RV32 harts. See [RV32 hart](#rv32-hart-and-the-esp32-c6).
+  Version 5 adds RV32 harts. See [RV32 hart](#rv32-hart-and-the-esp32-c6). It also adds `fluffy_hook_stale_data`, see [stale data](#stale-data).
 - `libfluffy_static.a` (`fluffy::c_static`): the same C interface as a static library. The
   tests, the benchmark and the `fluffy` program are built only when Fluffy is the top-level
   project (`FLUFFY_BUILD_TESTS`, `FLUFFY_BUILD_CLI`), and `FLUFFY_BUILD_MODELS=OFF` leaves
@@ -1502,6 +1553,7 @@ For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 | 2026-12-26 | `LR.W` locks the bank on every board with several harts, whatever their profiles | It is what the C6 does. The standard lets an implementation choose, and code that is right without it stays right |
 | 2026-12-26 | The C6's low-power core has a timing file of its own, cycle by cycle, and shares the rest of the hart | Its fetches run beside its instructions, which the other harts' timing cannot express. It is slow, but runs at 20 MHz and mostly sleeps |
 | 2026-12-26 | Flash wait states are a `[core]` key of the board file, not a register | How long a line takes depends on the core's bus and buffer, which its pipeline model has. Following `FLASH_ACR` would need a vendor's device |
+| 2026-12-27 | Stale data in a Cortex-M7's data cache is reported, not reproduced | A report says where the mistake is. Reproducing it needs the cache to hold data, and cannot be exact, as the lines that the chip pushes out differ from run to run |
 
 ## Timing status
 
