@@ -67,6 +67,47 @@ reset:
     movs r1, #7
     str r1, [r0]
     cpsie i
+.ifdef CLOCK
+    // CLOCK=1: the core at 64 MHz, the buses at 32. 2: both at 84. 3: the core at 168, the buses at 84, which
+    // is within what the default core voltage allows (DS13313, table 12). The voltage is not touched.
+    ldr r0, =0x58024400    // RCC
+.if CLOCK > 1
+    ldr r1, =0x02020100    // PLL1 takes HSI/16 = 4 MHz.
+    str r1, [r0, #0x28]
+    ldr r1, =0x00010008    // Input 4-8 MHz, wide VCO, only output P.
+    str r1, [r0, #0x2c]
+    ldr r1, =0x01010000+((CLOCK==3)&1)*0x200+((CLOCK==2)&1)*0x600+83
+    str r1, [r0, #0x30]    // 336 MHz, divided by 2 or 4.
+    ldr r1, [r0]
+    orr r1, r1, #0x01000000
+    str r1, [r0]
+4:  ldr r1, [r0]
+    tst r1, #0x02000000
+    beq 4b
+.endif
+    movw r1, #0x40         // The peripheral buses at half of AHB.
+    str r1, [r0, #0x20]
+    movw r1, #0x440
+    str r1, [r0, #0x1c]
+.if CLOCK == 2
+    movs r1, #0x40
+.else
+    movs r1, #0x48         // AXI and AHB at half the core clock.
+.endif
+    str r1, [r0, #0x18]
+    ldr r1, [r0, #0x18]
+    dsb
+.if CLOCK > 1
+    movs r1, #3
+    str r1, [r0, #0x10]
+4:  ldr r1, [r0, #0x10]
+    and r1, r1, #0x38
+    cmp r1, #0x18
+    bne 4b
+.endif
+    dsb
+    isb
+.endif
     ldr r0, =run
     blx r0
     cpsid i
@@ -113,6 +154,31 @@ batch_done:
     str r1, [r0]
     ldr r0, =0xe000edfc
     str r1, [r0]
+.ifdef CLOCK
+    ldr r0, =0x58024400    // Back to HSI first, then all as the bootloader left it.
+    movs r1, #0
+    str r1, [r0, #0x10]
+4:  ldr r1, [r0, #0x10]
+    tst r1, #0x38
+    bne 4b
+    movs r1, #0
+    str r1, [r0, #0x18]
+    str r1, [r0, #0x1c]
+    str r1, [r0, #0x20]
+    ldr r1, [r0]
+    bic r1, r1, #0x01000000
+    str r1, [r0]
+4:  ldr r1, [r0]
+    tst r1, #0x02000000
+    bne 4b
+    ldr r1, =0x02020200
+    str r1, [r0, #0x28]
+    ldr r1, =0x01ff0000
+    str r1, [r0, #0x2c]
+    ldr r1, =0x01010280
+    str r1, [r0, #0x30]
+    dsb
+.endif
     ldr r0, =0x1ff09800
     ldr r2, [r0]
     ldr r3, [r0, #4]

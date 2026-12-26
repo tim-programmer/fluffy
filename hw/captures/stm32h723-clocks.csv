@@ -1,0 +1,1893 @@
+core_mhz,axi_mhz,from,flash_acr,caches_id,sequence,run1,run2,run3
+64,64,data AXI SRAM,,00,"1 loads, a line each",8,7,7
+64,64,data AXI SRAM,,00,"2 loads, a line each",13,13,13
+64,64,data AXI SRAM,,00,"3 loads, a line each",19,19,19
+64,64,data AXI SRAM,,00,"4 loads, a line each",25,25,25
+64,64,data AXI SRAM,,00,"8 loads, a line each",49,49,49
+64,64,data AXI SRAM,,00,"16 loads, a line each",97,97,97
+64,64,data AXI SRAM,,00,"2 loads, a word each",7,7,7
+64,64,data AXI SRAM,,00,"4 loads, a word each",13,13,13
+64,64,data AXI SRAM,,00,"8 loads, a word each",25,25,25
+64,64,data AXI SRAM,,00,"16 loads, a word each",49,49,49
+64,64,data AXI SRAM,,00,"32 loads, a word each",97,97,97
+64,64,data AXI SRAM,,00,"4 loads, a doubleword each",25,25,25
+64,64,data AXI SRAM,,00,"8 loads, a doubleword each",49,49,49
+64,64,data AXI SRAM,,00,2 loads of one word,13,13,13
+64,64,data AXI SRAM,,00,4 loads of one word,25,25,25
+64,64,data AXI SRAM,,00,8 loads of one word,49,49,49
+64,64,data AXI SRAM,,00,"2 loads, a line each, 4 NOP.W between",14,14,14
+64,64,data AXI SRAM,,00,"2 loads, a line each, 8 NOP.W between",16,16,16
+64,64,data AXI SRAM,,00,"2 loads, a line each, 16 NOP.W between",21,21,21
+64,64,data AXI SRAM,,00,"2 loads, a line each, 32 NOP.W between",29,29,29
+64,64,data AXI SRAM,,01,"1 loads, a line each",7,2,2
+64,64,data AXI SRAM,,01,"2 loads, a line each",13,3,3
+64,64,data AXI SRAM,,01,"3 loads, a line each",19,4,4
+64,64,data AXI SRAM,,01,"4 loads, a line each",25,5,5
+64,64,data AXI SRAM,,01,"8 loads, a line each",49,9,9
+64,64,data AXI SRAM,,01,"16 loads, a line each",97,17,17
+64,64,data AXI SRAM,,01,"2 loads, a word each",7,2,2
+64,64,data AXI SRAM,,01,"4 loads, a word each",8,3,3
+64,64,data AXI SRAM,,01,"8 loads, a word each",10,5,5
+64,64,data AXI SRAM,,01,"16 loads, a word each",19,9,9
+64,64,data AXI SRAM,,01,"32 loads, a word each",37,17,17
+64,64,data AXI SRAM,,01,"4 loads, a doubleword each",10,5,5
+64,64,data AXI SRAM,,01,"8 loads, a doubleword each",19,9,9
+64,64,data AXI SRAM,,01,2 loads of one word,8,3,3
+64,64,data AXI SRAM,,01,4 loads of one word,10,5,5
+64,64,data AXI SRAM,,01,8 loads of one word,15,9,9
+64,64,data AXI SRAM,,01,"2 loads, a line each, 4 NOP.W between",14,4,4
+64,64,data AXI SRAM,,01,"2 loads, a line each, 8 NOP.W between",16,6,6
+64,64,data AXI SRAM,,01,"2 loads, a line each, 16 NOP.W between",21,10,10
+64,64,data AXI SRAM,,01,"2 loads, a line each, 32 NOP.W between",29,18,18
+64,64,code AXI SRAM,,00,0 NOP,1,1,1
+64,64,code AXI SRAM,,00,8 NOP,4,4,4
+64,64,code AXI SRAM,,00,16 NOP,9,9,9
+64,64,code AXI SRAM,,00,32 NOP,17,17,17
+64,64,code AXI SRAM,,00,64 NOP,34,34,34
+64,64,code AXI SRAM,,00,128 NOP,68,68,68
+64,64,code AXI SRAM,,00,256 NOP,136,136,136
+64,64,code AXI SRAM,,00,8 NOP.W,8,8,8
+64,64,code AXI SRAM,,00,16 NOP.W,16,16,16
+64,64,code AXI SRAM,,00,32 NOP.W,32,32,32
+64,64,code AXI SRAM,,00,64 NOP.W,64,64,64
+64,64,code AXI SRAM,,00,128 NOP.W,128,128,128
+64,64,code AXI SRAM,,00,256 NOP.W,256,256,256
+64,64,code AXI SRAM,,00,"8 ADDS, each needs the last",7,7,7
+64,64,code AXI SRAM,,00,"16 ADDS, each needs the last",15,15,15
+64,64,code AXI SRAM,,00,"32 ADDS, each needs the last",31,31,31
+64,64,code AXI SRAM,,00,"64 ADDS, each needs the last",63,63,63
+64,64,code AXI SRAM,,00,8 pairs of ADD.W,16,16,16
+64,64,code AXI SRAM,,00,32 pairs of ADD.W,64,64,64
+64,64,code AXI SRAM,,00,64 pairs of ADD.W,128,128,128
+64,64,code AXI SRAM,,00,"4 UDIV, then 16 NOP.W, twice",149,98,71
+64,64,code AXI SRAM,,00,"8 UDIV, then 16 NOP.W, twice",227,128,138
+64,64,code AXI SRAM,,00,1 branches to the next line,9,7,7
+64,64,code AXI SRAM,,00,2 branches to the next line,17,15,15
+64,64,code AXI SRAM,,00,4 branches to the next line,33,31,31
+64,64,code AXI SRAM,,00,8 branches to the next line,65,63,63
+64,64,code AXI SRAM,,00,1 branches over a line,9,7,7
+64,64,code AXI SRAM,,00,2 branches over a line,17,15,15
+64,64,code AXI SRAM,,00,4 branches over a line,33,31,31
+64,64,code AXI SRAM,,00,8 branches over a line,67,63,63
+64,64,code AXI SRAM,,00,"loop of 2 NOP.W, 10 times",54,32,32
+64,64,code AXI SRAM,,00,"loop of 6 NOP.W, 10 times",64,52,52
+64,64,code AXI SRAM,,00,"loop of 14 NOP.W, 10 times",183,175,175
+64,64,code AXI SRAM,,00,"loop of 30 NOP.W, 10 times",343,335,335
+64,64,code AXI SRAM,,00,"4 loads from DTCM, a line each",5,5,5
+64,64,code AXI SRAM,,00,"16 loads from DTCM, a line each",18,18,18
+64,64,code AXI SRAM,,00,"4 stores to DTCM, 3 NOP.W after each",15,15,15
+64,64,code AXI SRAM,,00,"16 stores to DTCM, 3 NOP.W after each",63,63,63
+64,64,code AXI SRAM,,00,"8 times a load from DTCM, 7 NOP.W",64,64,64
+64,64,code AXI SRAM,,00,"4 loads from AXI SRAM, a line each",28,31,31
+64,64,code AXI SRAM,,00,"16 loads from AXI SRAM, a line each",106,106,106
+64,64,code AXI SRAM,,00,"4 stores to AXI SRAM, 3 NOP.W after each",15,15,15
+64,64,code AXI SRAM,,00,"16 stores to AXI SRAM, 3 NOP.W after each",67,67,67
+64,64,code AXI SRAM,,00,"8 times a load from AXI SRAM, 7 NOP.W",76,76,76
+64,64,code AXI SRAM,,10,0 NOP,1,1,1
+64,64,code AXI SRAM,,10,8 NOP,4,4,4
+64,64,code AXI SRAM,,10,16 NOP,9,8,8
+64,64,code AXI SRAM,,10,32 NOP,19,16,16
+64,64,code AXI SRAM,,10,64 NOP,41,32,32
+64,64,code AXI SRAM,,10,128 NOP,85,64,64
+64,64,code AXI SRAM,,10,256 NOP,173,128,128
+64,64,code AXI SRAM,,10,8 NOP.W,8,4,4
+64,64,code AXI SRAM,,10,16 NOP.W,19,8,8
+64,64,code AXI SRAM,,10,32 NOP.W,41,16,16
+64,64,code AXI SRAM,,10,64 NOP.W,85,32,32
+64,64,code AXI SRAM,,10,128 NOP.W,173,64,64
+64,64,code AXI SRAM,,10,256 NOP.W,349,128,128
+64,64,code AXI SRAM,,10,"8 ADDS, each needs the last",7,7,7
+64,64,code AXI SRAM,,10,"16 ADDS, each needs the last",15,15,15
+64,64,code AXI SRAM,,10,"32 ADDS, each needs the last",31,31,31
+64,64,code AXI SRAM,,10,"64 ADDS, each needs the last",63,63,63
+64,64,code AXI SRAM,,10,8 pairs of ADD.W,19,8,8
+64,64,code AXI SRAM,,10,32 pairs of ADD.W,85,32,32
+64,64,code AXI SRAM,,10,64 pairs of ADD.W,173,64,64
+64,64,code AXI SRAM,,10,"4 UDIV, then 16 NOP.W, twice",149,93,64
+64,64,code AXI SRAM,,10,"8 UDIV, then 16 NOP.W, twice",227,120,130
+64,64,code AXI SRAM,,10,1 branches to the next line,9,1,1
+64,64,code AXI SRAM,,10,2 branches to the next line,20,2,2
+64,64,code AXI SRAM,,10,4 branches to the next line,42,4,4
+64,64,code AXI SRAM,,10,8 branches to the next line,86,11,8
+64,64,code AXI SRAM,,10,1 branches over a line,9,1,1
+64,64,code AXI SRAM,,10,2 branches over a line,20,2,2
+64,64,code AXI SRAM,,10,4 branches over a line,42,4,4
+64,64,code AXI SRAM,,10,8 branches over a line,86,8,8
+64,64,code AXI SRAM,,10,"loop of 2 NOP.W, 10 times",46,29,29
+64,64,code AXI SRAM,,10,"loop of 6 NOP.W, 10 times",56,49,49
+64,64,code AXI SRAM,,10,"loop of 14 NOP.W, 10 times",103,89,89
+64,64,code AXI SRAM,,10,"loop of 30 NOP.W, 10 times",197,169,169
+64,64,code AXI SRAM,,10,"4 loads from DTCM, a line each",5,5,5
+64,64,code AXI SRAM,,10,"16 loads from DTCM, a line each",21,17,17
+64,64,code AXI SRAM,,10,"4 stores to DTCM, 3 NOP.W after each",18,9,9
+64,64,code AXI SRAM,,10,"16 stores to DTCM, 3 NOP.W after each",84,33,33
+64,64,code AXI SRAM,,10,"8 times a load from DTCM, 7 NOP.W",85,33,33
+64,64,code AXI SRAM,,10,"4 loads from AXI SRAM, a line each",28,25,25
+64,64,code AXI SRAM,,10,"16 loads from AXI SRAM, a line each",107,97,97
+64,64,code AXI SRAM,,10,"4 stores to AXI SRAM, 3 NOP.W after each",18,9,9
+64,64,code AXI SRAM,,10,"16 stores to AXI SRAM, 3 NOP.W after each",85,33,33
+64,64,code AXI SRAM,,10,"8 times a load from AXI SRAM, 7 NOP.W",89,73,73
+64,64,code AXI SRAM,,11,0 NOP,1,1,1
+64,64,code AXI SRAM,,11,8 NOP,4,4,4
+64,64,code AXI SRAM,,11,16 NOP,9,8,8
+64,64,code AXI SRAM,,11,32 NOP,19,16,16
+64,64,code AXI SRAM,,11,64 NOP,41,32,32
+64,64,code AXI SRAM,,11,128 NOP,85,64,64
+64,64,code AXI SRAM,,11,256 NOP,173,128,128
+64,64,code AXI SRAM,,11,8 NOP.W,8,4,4
+64,64,code AXI SRAM,,11,16 NOP.W,19,8,8
+64,64,code AXI SRAM,,11,32 NOP.W,41,16,16
+64,64,code AXI SRAM,,11,64 NOP.W,85,32,32
+64,64,code AXI SRAM,,11,128 NOP.W,173,64,64
+64,64,code AXI SRAM,,11,256 NOP.W,349,128,128
+64,64,code AXI SRAM,,11,"8 ADDS, each needs the last",7,7,7
+64,64,code AXI SRAM,,11,"16 ADDS, each needs the last",15,15,15
+64,64,code AXI SRAM,,11,"32 ADDS, each needs the last",31,31,31
+64,64,code AXI SRAM,,11,"64 ADDS, each needs the last",63,63,63
+64,64,code AXI SRAM,,11,8 pairs of ADD.W,19,8,8
+64,64,code AXI SRAM,,11,32 pairs of ADD.W,85,32,32
+64,64,code AXI SRAM,,11,64 pairs of ADD.W,173,64,64
+64,64,code AXI SRAM,,11,"4 UDIV, then 16 NOP.W, twice",149,93,64
+64,64,code AXI SRAM,,11,"8 UDIV, then 16 NOP.W, twice",227,120,130
+64,64,code AXI SRAM,,11,1 branches to the next line,9,1,1
+64,64,code AXI SRAM,,11,2 branches to the next line,20,2,2
+64,64,code AXI SRAM,,11,4 branches to the next line,42,4,4
+64,64,code AXI SRAM,,11,8 branches to the next line,86,8,8
+64,64,code AXI SRAM,,11,1 branches over a line,9,1,1
+64,64,code AXI SRAM,,11,2 branches over a line,20,2,2
+64,64,code AXI SRAM,,11,4 branches over a line,42,4,4
+64,64,code AXI SRAM,,11,8 branches over a line,86,8,8
+64,64,code AXI SRAM,,11,"loop of 2 NOP.W, 10 times",46,29,29
+64,64,code AXI SRAM,,11,"loop of 6 NOP.W, 10 times",56,49,49
+64,64,code AXI SRAM,,11,"loop of 14 NOP.W, 10 times",103,89,89
+64,64,code AXI SRAM,,11,"loop of 30 NOP.W, 10 times",197,169,169
+64,64,code AXI SRAM,,11,"4 loads from DTCM, a line each",5,5,5
+64,64,code AXI SRAM,,11,"16 loads from DTCM, a line each",21,17,17
+64,64,code AXI SRAM,,11,"4 stores to DTCM, 3 NOP.W after each",18,9,9
+64,64,code AXI SRAM,,11,"16 stores to DTCM, 3 NOP.W after each",84,33,33
+64,64,code AXI SRAM,,11,"8 times a load from DTCM, 7 NOP.W",85,33,33
+64,64,code AXI SRAM,,11,"4 loads from AXI SRAM, a line each",28,5,5
+64,64,code AXI SRAM,,11,"16 loads from AXI SRAM, a line each",112,17,17
+64,64,code AXI SRAM,,11,"4 stores to AXI SRAM, 3 NOP.W after each",22,9,9
+64,64,code AXI SRAM,,11,"16 stores to AXI SRAM, 3 NOP.W after each",89,33,33
+64,64,code AXI SRAM,,11,"8 times a load from AXI SRAM, 7 NOP.W",97,33,33
+64,32,data AXI SRAM,,00,"1 loads, a line each",11,11,10
+64,32,data AXI SRAM,,00,"2 loads, a line each",21,21,20
+64,32,data AXI SRAM,,00,"3 loads, a line each",31,31,30
+64,32,data AXI SRAM,,00,"4 loads, a line each",41,41,40
+64,32,data AXI SRAM,,00,"8 loads, a line each",81,81,80
+64,32,data AXI SRAM,,00,"16 loads, a line each",161,161,160
+64,32,data AXI SRAM,,00,"2 loads, a word each",11,11,10
+64,32,data AXI SRAM,,00,"4 loads, a word each",21,21,20
+64,32,data AXI SRAM,,00,"8 loads, a word each",41,41,40
+64,32,data AXI SRAM,,00,"16 loads, a word each",81,81,80
+64,32,data AXI SRAM,,00,"32 loads, a word each",161,161,160
+64,32,data AXI SRAM,,00,"4 loads, a doubleword each",41,41,40
+64,32,data AXI SRAM,,00,"8 loads, a doubleword each",81,81,80
+64,32,data AXI SRAM,,00,2 loads of one word,21,21,20
+64,32,data AXI SRAM,,00,4 loads of one word,41,41,40
+64,32,data AXI SRAM,,00,8 loads of one word,81,81,80
+64,32,data AXI SRAM,,00,"2 loads, a line each, 4 NOP.W between",21,21,20
+64,32,data AXI SRAM,,00,"2 loads, a line each, 8 NOP.W between",23,23,22
+64,32,data AXI SRAM,,00,"2 loads, a line each, 16 NOP.W between",29,29,28
+64,32,data AXI SRAM,,00,"2 loads, a line each, 32 NOP.W between",37,37,36
+64,32,data AXI SRAM,,01,"1 loads, a line each",11,2,2
+64,32,data AXI SRAM,,01,"2 loads, a line each",21,3,3
+64,32,data AXI SRAM,,01,"3 loads, a line each",31,4,4
+64,32,data AXI SRAM,,01,"4 loads, a line each",41,5,5
+64,32,data AXI SRAM,,01,"8 loads, a line each",81,9,9
+64,32,data AXI SRAM,,01,"16 loads, a line each",161,17,17
+64,32,data AXI SRAM,,01,"2 loads, a word each",11,2,2
+64,32,data AXI SRAM,,01,"4 loads, a word each",13,3,3
+64,32,data AXI SRAM,,01,"8 loads, a word each",17,5,5
+64,32,data AXI SRAM,,01,"16 loads, a word each",33,9,9
+64,32,data AXI SRAM,,01,"32 loads, a word each",65,17,17
+64,32,data AXI SRAM,,01,"4 loads, a doubleword each",17,5,5
+64,32,data AXI SRAM,,01,"8 loads, a doubleword each",33,9,9
+64,32,data AXI SRAM,,01,2 loads of one word,12,3,3
+64,32,data AXI SRAM,,01,4 loads of one word,14,5,5
+64,32,data AXI SRAM,,01,8 loads of one word,18,9,9
+64,32,data AXI SRAM,,01,"2 loads, a line each, 4 NOP.W between",21,4,4
+64,32,data AXI SRAM,,01,"2 loads, a line each, 8 NOP.W between",23,6,6
+64,32,data AXI SRAM,,01,"2 loads, a line each, 16 NOP.W between",29,10,10
+64,32,data AXI SRAM,,01,"2 loads, a line each, 32 NOP.W between",37,18,18
+64,32,code AXI SRAM,,00,0 NOP,1,1,1
+64,32,code AXI SRAM,,00,8 NOP,4,4,4
+64,32,code AXI SRAM,,00,16 NOP,14,14,14
+64,32,code AXI SRAM,,00,32 NOP,28,28,28
+64,32,code AXI SRAM,,00,64 NOP,56,56,56
+64,32,code AXI SRAM,,00,128 NOP,112,112,112
+64,32,code AXI SRAM,,00,256 NOP,224,224,224
+64,32,code AXI SRAM,,00,8 NOP.W,14,14,14
+64,32,code AXI SRAM,,00,16 NOP.W,28,28,28
+64,32,code AXI SRAM,,00,32 NOP.W,56,56,56
+64,32,code AXI SRAM,,00,64 NOP.W,112,112,112
+64,32,code AXI SRAM,,00,128 NOP.W,224,224,224
+64,32,code AXI SRAM,,00,256 NOP.W,448,448,448
+64,32,code AXI SRAM,,00,"8 ADDS, each needs the last",7,7,7
+64,32,code AXI SRAM,,00,"16 ADDS, each needs the last",15,15,15
+64,32,code AXI SRAM,,00,"32 ADDS, each needs the last",31,31,31
+64,32,code AXI SRAM,,00,"64 ADDS, each needs the last",63,63,63
+64,32,code AXI SRAM,,00,8 pairs of ADD.W,28,28,28
+64,32,code AXI SRAM,,00,32 pairs of ADD.W,112,112,112
+64,32,code AXI SRAM,,00,64 pairs of ADD.W,224,224,224
+64,32,code AXI SRAM,,00,"4 UDIV, then 16 NOP.W, twice",154,104,78
+64,32,code AXI SRAM,,00,"8 UDIV, then 16 NOP.W, twice",236,138,148
+64,32,code AXI SRAM,,00,1 branches to the next line,12,12,12
+64,32,code AXI SRAM,,00,2 branches to the next line,26,26,26
+64,32,code AXI SRAM,,00,4 branches to the next line,54,54,54
+64,32,code AXI SRAM,,00,8 branches to the next line,110,110,110
+64,32,code AXI SRAM,,00,1 branches over a line,12,12,12
+64,32,code AXI SRAM,,00,2 branches over a line,26,26,26
+64,32,code AXI SRAM,,00,4 branches over a line,54,54,54
+64,32,code AXI SRAM,,00,8 branches over a line,110,110,110
+64,32,code AXI SRAM,,00,"loop of 2 NOP.W, 10 times",70,38,38
+64,32,code AXI SRAM,,00,"loop of 6 NOP.W, 10 times",84,60,60
+64,32,code AXI SRAM,,00,"loop of 14 NOP.W, 10 times",320,306,306
+64,32,code AXI SRAM,,00,"loop of 30 NOP.W, 10 times",600,586,586
+64,32,code AXI SRAM,,00,"4 loads from DTCM, a line each",5,5,5
+64,32,code AXI SRAM,,00,"16 loads from DTCM, a line each",29,29,29
+64,32,code AXI SRAM,,00,"4 stores to DTCM, 3 NOP.W after each",27,27,27
+64,32,code AXI SRAM,,00,"16 stores to DTCM, 3 NOP.W after each",111,111,111
+64,32,code AXI SRAM,,00,"8 times a load from DTCM, 7 NOP.W",112,112,112
+64,32,code AXI SRAM,,00,"4 loads from AXI SRAM, a line each",51,59,59
+64,32,code AXI SRAM,,00,"16 loads from AXI SRAM, a line each",187,187,187
+64,32,code AXI SRAM,,00,"4 stores to AXI SRAM, 3 NOP.W after each",27,27,27
+64,32,code AXI SRAM,,00,"16 stores to AXI SRAM, 3 NOP.W after each",117,117,117
+64,32,code AXI SRAM,,00,"8 times a load from AXI SRAM, 7 NOP.W",156,156,156
+64,32,code AXI SRAM,,10,0 NOP,1,1,1
+64,32,code AXI SRAM,,10,8 NOP,4,4,4
+64,32,code AXI SRAM,,10,16 NOP,19,8,8
+64,32,code AXI SRAM,,10,32 NOP,37,16,16
+64,32,code AXI SRAM,,10,64 NOP,73,32,32
+64,32,code AXI SRAM,,10,128 NOP,145,64,64
+64,32,code AXI SRAM,,10,256 NOP,289,128,128
+64,32,code AXI SRAM,,10,8 NOP.W,13,4,4
+64,32,code AXI SRAM,,10,16 NOP.W,31,8,8
+64,32,code AXI SRAM,,10,32 NOP.W,67,16,16
+64,32,code AXI SRAM,,10,64 NOP.W,139,32,32
+64,32,code AXI SRAM,,10,128 NOP.W,283,64,64
+64,32,code AXI SRAM,,10,256 NOP.W,571,128,128
+64,32,code AXI SRAM,,10,"8 ADDS, each needs the last",7,7,7
+64,32,code AXI SRAM,,10,"16 ADDS, each needs the last",20,15,15
+64,32,code AXI SRAM,,10,"32 ADDS, each needs the last",38,31,31
+64,32,code AXI SRAM,,10,"64 ADDS, each needs the last",74,63,63
+64,32,code AXI SRAM,,10,8 pairs of ADD.W,31,8,8
+64,32,code AXI SRAM,,10,32 pairs of ADD.W,139,32,32
+64,32,code AXI SRAM,,10,64 pairs of ADD.W,283,64,64
+64,32,code AXI SRAM,,10,"4 UDIV, then 16 NOP.W, twice",153,93,64
+64,32,code AXI SRAM,,10,"8 UDIV, then 16 NOP.W, twice",235,120,130
+64,32,code AXI SRAM,,10,1 branches to the next line,13,1,1
+64,32,code AXI SRAM,,10,2 branches to the next line,29,2,2
+64,32,code AXI SRAM,,10,4 branches to the next line,61,4,4
+64,32,code AXI SRAM,,10,8 branches to the next line,125,11,8
+64,32,code AXI SRAM,,10,1 branches over a line,13,1,1
+64,32,code AXI SRAM,,10,2 branches over a line,29,2,2
+64,32,code AXI SRAM,,10,4 branches over a line,61,4,4
+64,32,code AXI SRAM,,10,8 branches over a line,125,8,8
+64,32,code AXI SRAM,,10,"loop of 2 NOP.W, 10 times",51,29,29
+64,32,code AXI SRAM,,10,"loop of 6 NOP.W, 10 times",63,49,49
+64,32,code AXI SRAM,,10,"loop of 14 NOP.W, 10 times",117,89,89
+64,32,code AXI SRAM,,10,"loop of 30 NOP.W, 10 times",225,169,169
+64,32,code AXI SRAM,,10,"4 loads from DTCM, a line each",5,5,5
+64,32,code AXI SRAM,,10,"16 loads from DTCM, a line each",32,17,17
+64,32,code AXI SRAM,,10,"4 stores to DTCM, 3 NOP.W after each",30,9,9
+64,32,code AXI SRAM,,10,"16 stores to DTCM, 3 NOP.W after each",138,33,33
+64,32,code AXI SRAM,,10,"8 times a load from DTCM, 7 NOP.W",139,33,33
+64,32,code AXI SRAM,,10,"4 loads from AXI SRAM, a line each",50,41,40
+64,32,code AXI SRAM,,10,"16 loads from AXI SRAM, a line each",186,161,160
+64,32,code AXI SRAM,,10,"4 stores to AXI SRAM, 3 NOP.W after each",30,9,9
+64,32,code AXI SRAM,,10,"16 stores to AXI SRAM, 3 NOP.W after each",140,33,33
+64,32,code AXI SRAM,,10,"8 times a load from AXI SRAM, 7 NOP.W",149,97,98
+64,32,code AXI SRAM,,11,0 NOP,1,1,1
+64,32,code AXI SRAM,,11,8 NOP,4,4,4
+64,32,code AXI SRAM,,11,16 NOP,19,8,8
+64,32,code AXI SRAM,,11,32 NOP,37,16,16
+64,32,code AXI SRAM,,11,64 NOP,73,32,32
+64,32,code AXI SRAM,,11,128 NOP,145,64,64
+64,32,code AXI SRAM,,11,256 NOP,289,128,128
+64,32,code AXI SRAM,,11,8 NOP.W,13,4,4
+64,32,code AXI SRAM,,11,16 NOP.W,31,8,8
+64,32,code AXI SRAM,,11,32 NOP.W,67,16,16
+64,32,code AXI SRAM,,11,64 NOP.W,139,32,32
+64,32,code AXI SRAM,,11,128 NOP.W,283,64,64
+64,32,code AXI SRAM,,11,256 NOP.W,571,128,128
+64,32,code AXI SRAM,,11,"8 ADDS, each needs the last",7,7,7
+64,32,code AXI SRAM,,11,"16 ADDS, each needs the last",20,15,15
+64,32,code AXI SRAM,,11,"32 ADDS, each needs the last",38,31,31
+64,32,code AXI SRAM,,11,"64 ADDS, each needs the last",74,63,63
+64,32,code AXI SRAM,,11,8 pairs of ADD.W,31,8,8
+64,32,code AXI SRAM,,11,32 pairs of ADD.W,139,32,32
+64,32,code AXI SRAM,,11,64 pairs of ADD.W,283,64,64
+64,32,code AXI SRAM,,11,"4 UDIV, then 16 NOP.W, twice",153,93,64
+64,32,code AXI SRAM,,11,"8 UDIV, then 16 NOP.W, twice",235,120,130
+64,32,code AXI SRAM,,11,1 branches to the next line,13,1,1
+64,32,code AXI SRAM,,11,2 branches to the next line,29,2,2
+64,32,code AXI SRAM,,11,4 branches to the next line,61,4,4
+64,32,code AXI SRAM,,11,8 branches to the next line,125,8,8
+64,32,code AXI SRAM,,11,1 branches over a line,13,1,1
+64,32,code AXI SRAM,,11,2 branches over a line,29,2,2
+64,32,code AXI SRAM,,11,4 branches over a line,61,4,4
+64,32,code AXI SRAM,,11,8 branches over a line,125,8,8
+64,32,code AXI SRAM,,11,"loop of 2 NOP.W, 10 times",51,29,29
+64,32,code AXI SRAM,,11,"loop of 6 NOP.W, 10 times",63,49,49
+64,32,code AXI SRAM,,11,"loop of 14 NOP.W, 10 times",117,89,89
+64,32,code AXI SRAM,,11,"loop of 30 NOP.W, 10 times",225,169,169
+64,32,code AXI SRAM,,11,"4 loads from DTCM, a line each",5,5,5
+64,32,code AXI SRAM,,11,"16 loads from DTCM, a line each",32,17,17
+64,32,code AXI SRAM,,11,"4 stores to DTCM, 3 NOP.W after each",30,9,9
+64,32,code AXI SRAM,,11,"16 stores to DTCM, 3 NOP.W after each",138,33,33
+64,32,code AXI SRAM,,11,"8 times a load from DTCM, 7 NOP.W",139,33,33
+64,32,code AXI SRAM,,11,"4 loads from AXI SRAM, a line each",56,5,5
+64,32,code AXI SRAM,,11,"16 loads from AXI SRAM, a line each",224,17,17
+64,32,code AXI SRAM,,11,"4 stores to AXI SRAM, 3 NOP.W after each",36,9,9
+64,32,code AXI SRAM,,11,"16 stores to AXI SRAM, 3 NOP.W after each",150,33,33
+64,32,code AXI SRAM,,11,"8 times a load from AXI SRAM, 7 NOP.W",191,33,33
+84,84,data AXI SRAM,,00,"1 loads, a line each",7,7,7
+84,84,data AXI SRAM,,00,"2 loads, a line each",13,13,13
+84,84,data AXI SRAM,,00,"3 loads, a line each",19,19,19
+84,84,data AXI SRAM,,00,"4 loads, a line each",25,25,25
+84,84,data AXI SRAM,,00,"8 loads, a line each",49,49,49
+84,84,data AXI SRAM,,00,"16 loads, a line each",97,97,97
+84,84,data AXI SRAM,,00,"2 loads, a word each",7,7,7
+84,84,data AXI SRAM,,00,"4 loads, a word each",13,13,13
+84,84,data AXI SRAM,,00,"8 loads, a word each",25,25,25
+84,84,data AXI SRAM,,00,"16 loads, a word each",49,49,49
+84,84,data AXI SRAM,,00,"32 loads, a word each",97,97,97
+84,84,data AXI SRAM,,00,"4 loads, a doubleword each",25,25,25
+84,84,data AXI SRAM,,00,"8 loads, a doubleword each",49,49,49
+84,84,data AXI SRAM,,00,2 loads of one word,13,13,13
+84,84,data AXI SRAM,,00,4 loads of one word,25,25,25
+84,84,data AXI SRAM,,00,8 loads of one word,49,49,49
+84,84,data AXI SRAM,,00,"2 loads, a line each, 4 NOP.W between",14,14,14
+84,84,data AXI SRAM,,00,"2 loads, a line each, 8 NOP.W between",16,16,16
+84,84,data AXI SRAM,,00,"2 loads, a line each, 16 NOP.W between",21,21,21
+84,84,data AXI SRAM,,00,"2 loads, a line each, 32 NOP.W between",29,29,29
+84,84,data AXI SRAM,,01,"1 loads, a line each",7,2,2
+84,84,data AXI SRAM,,01,"2 loads, a line each",13,3,3
+84,84,data AXI SRAM,,01,"3 loads, a line each",19,4,4
+84,84,data AXI SRAM,,01,"4 loads, a line each",25,5,5
+84,84,data AXI SRAM,,01,"8 loads, a line each",49,9,9
+84,84,data AXI SRAM,,01,"16 loads, a line each",97,17,17
+84,84,data AXI SRAM,,01,"2 loads, a word each",7,2,2
+84,84,data AXI SRAM,,01,"4 loads, a word each",8,3,3
+84,84,data AXI SRAM,,01,"8 loads, a word each",10,5,5
+84,84,data AXI SRAM,,01,"16 loads, a word each",19,9,9
+84,84,data AXI SRAM,,01,"32 loads, a word each",37,17,17
+84,84,data AXI SRAM,,01,"4 loads, a doubleword each",10,5,5
+84,84,data AXI SRAM,,01,"8 loads, a doubleword each",19,9,9
+84,84,data AXI SRAM,,01,2 loads of one word,8,3,3
+84,84,data AXI SRAM,,01,4 loads of one word,10,5,5
+84,84,data AXI SRAM,,01,8 loads of one word,15,9,9
+84,84,data AXI SRAM,,01,"2 loads, a line each, 4 NOP.W between",14,4,4
+84,84,data AXI SRAM,,01,"2 loads, a line each, 8 NOP.W between",16,6,6
+84,84,data AXI SRAM,,01,"2 loads, a line each, 16 NOP.W between",21,10,10
+84,84,data AXI SRAM,,01,"2 loads, a line each, 32 NOP.W between",29,18,18
+84,84,code AXI SRAM,,00,0 NOP,1,1,1
+84,84,code AXI SRAM,,00,8 NOP,4,4,4
+84,84,code AXI SRAM,,00,16 NOP,9,9,9
+84,84,code AXI SRAM,,00,32 NOP,17,17,17
+84,84,code AXI SRAM,,00,64 NOP,34,34,34
+84,84,code AXI SRAM,,00,128 NOP,68,68,68
+84,84,code AXI SRAM,,00,256 NOP,136,136,136
+84,84,code AXI SRAM,,00,8 NOP.W,8,8,8
+84,84,code AXI SRAM,,00,16 NOP.W,16,16,16
+84,84,code AXI SRAM,,00,32 NOP.W,32,32,32
+84,84,code AXI SRAM,,00,64 NOP.W,64,64,64
+84,84,code AXI SRAM,,00,128 NOP.W,128,128,128
+84,84,code AXI SRAM,,00,256 NOP.W,256,256,256
+84,84,code AXI SRAM,,00,"8 ADDS, each needs the last",7,7,7
+84,84,code AXI SRAM,,00,"16 ADDS, each needs the last",15,15,15
+84,84,code AXI SRAM,,00,"32 ADDS, each needs the last",31,31,31
+84,84,code AXI SRAM,,00,"64 ADDS, each needs the last",63,63,63
+84,84,code AXI SRAM,,00,8 pairs of ADD.W,16,16,16
+84,84,code AXI SRAM,,00,32 pairs of ADD.W,64,64,64
+84,84,code AXI SRAM,,00,64 pairs of ADD.W,128,128,128
+84,84,code AXI SRAM,,00,"4 UDIV, then 16 NOP.W, twice",149,98,71
+84,84,code AXI SRAM,,00,"8 UDIV, then 16 NOP.W, twice",227,128,138
+84,84,code AXI SRAM,,00,1 branches to the next line,9,7,7
+84,84,code AXI SRAM,,00,2 branches to the next line,17,15,15
+84,84,code AXI SRAM,,00,4 branches to the next line,33,31,31
+84,84,code AXI SRAM,,00,8 branches to the next line,65,63,63
+84,84,code AXI SRAM,,00,1 branches over a line,9,7,7
+84,84,code AXI SRAM,,00,2 branches over a line,17,15,15
+84,84,code AXI SRAM,,00,4 branches over a line,33,31,31
+84,84,code AXI SRAM,,00,8 branches over a line,67,63,63
+84,84,code AXI SRAM,,00,"loop of 2 NOP.W, 10 times",54,32,32
+84,84,code AXI SRAM,,00,"loop of 6 NOP.W, 10 times",64,52,52
+84,84,code AXI SRAM,,00,"loop of 14 NOP.W, 10 times",183,175,175
+84,84,code AXI SRAM,,00,"loop of 30 NOP.W, 10 times",343,335,335
+84,84,code AXI SRAM,,00,"4 loads from DTCM, a line each",5,5,5
+84,84,code AXI SRAM,,00,"16 loads from DTCM, a line each",18,18,18
+84,84,code AXI SRAM,,00,"4 stores to DTCM, 3 NOP.W after each",15,15,15
+84,84,code AXI SRAM,,00,"16 stores to DTCM, 3 NOP.W after each",63,63,63
+84,84,code AXI SRAM,,00,"8 times a load from DTCM, 7 NOP.W",64,64,64
+84,84,code AXI SRAM,,00,"4 loads from AXI SRAM, a line each",28,31,31
+84,84,code AXI SRAM,,00,"16 loads from AXI SRAM, a line each",106,106,106
+84,84,code AXI SRAM,,00,"4 stores to AXI SRAM, 3 NOP.W after each",15,15,15
+84,84,code AXI SRAM,,00,"16 stores to AXI SRAM, 3 NOP.W after each",67,67,67
+84,84,code AXI SRAM,,00,"8 times a load from AXI SRAM, 7 NOP.W",76,76,76
+84,84,code AXI SRAM,,10,0 NOP,1,1,1
+84,84,code AXI SRAM,,10,8 NOP,4,4,4
+84,84,code AXI SRAM,,10,16 NOP,9,8,8
+84,84,code AXI SRAM,,10,32 NOP,19,16,16
+84,84,code AXI SRAM,,10,64 NOP,41,32,32
+84,84,code AXI SRAM,,10,128 NOP,85,64,64
+84,84,code AXI SRAM,,10,256 NOP,173,128,128
+84,84,code AXI SRAM,,10,8 NOP.W,8,4,4
+84,84,code AXI SRAM,,10,16 NOP.W,19,8,8
+84,84,code AXI SRAM,,10,32 NOP.W,41,16,16
+84,84,code AXI SRAM,,10,64 NOP.W,85,32,32
+84,84,code AXI SRAM,,10,128 NOP.W,173,64,64
+84,84,code AXI SRAM,,10,256 NOP.W,349,128,128
+84,84,code AXI SRAM,,10,"8 ADDS, each needs the last",7,7,7
+84,84,code AXI SRAM,,10,"16 ADDS, each needs the last",15,15,15
+84,84,code AXI SRAM,,10,"32 ADDS, each needs the last",31,31,31
+84,84,code AXI SRAM,,10,"64 ADDS, each needs the last",63,63,63
+84,84,code AXI SRAM,,10,8 pairs of ADD.W,19,8,8
+84,84,code AXI SRAM,,10,32 pairs of ADD.W,85,32,32
+84,84,code AXI SRAM,,10,64 pairs of ADD.W,173,64,64
+84,84,code AXI SRAM,,10,"4 UDIV, then 16 NOP.W, twice",149,93,64
+84,84,code AXI SRAM,,10,"8 UDIV, then 16 NOP.W, twice",227,120,130
+84,84,code AXI SRAM,,10,1 branches to the next line,9,1,1
+84,84,code AXI SRAM,,10,2 branches to the next line,20,2,2
+84,84,code AXI SRAM,,10,4 branches to the next line,42,4,4
+84,84,code AXI SRAM,,10,8 branches to the next line,86,11,8
+84,84,code AXI SRAM,,10,1 branches over a line,9,1,1
+84,84,code AXI SRAM,,10,2 branches over a line,20,2,2
+84,84,code AXI SRAM,,10,4 branches over a line,42,4,4
+84,84,code AXI SRAM,,10,8 branches over a line,86,8,8
+84,84,code AXI SRAM,,10,"loop of 2 NOP.W, 10 times",46,29,29
+84,84,code AXI SRAM,,10,"loop of 6 NOP.W, 10 times",56,49,49
+84,84,code AXI SRAM,,10,"loop of 14 NOP.W, 10 times",103,89,89
+84,84,code AXI SRAM,,10,"loop of 30 NOP.W, 10 times",197,169,169
+84,84,code AXI SRAM,,10,"4 loads from DTCM, a line each",5,5,5
+84,84,code AXI SRAM,,10,"16 loads from DTCM, a line each",21,17,17
+84,84,code AXI SRAM,,10,"4 stores to DTCM, 3 NOP.W after each",18,9,9
+84,84,code AXI SRAM,,10,"16 stores to DTCM, 3 NOP.W after each",84,33,33
+84,84,code AXI SRAM,,10,"8 times a load from DTCM, 7 NOP.W",85,33,33
+84,84,code AXI SRAM,,10,"4 loads from AXI SRAM, a line each",28,25,25
+84,84,code AXI SRAM,,10,"16 loads from AXI SRAM, a line each",107,97,97
+84,84,code AXI SRAM,,10,"4 stores to AXI SRAM, 3 NOP.W after each",18,9,9
+84,84,code AXI SRAM,,10,"16 stores to AXI SRAM, 3 NOP.W after each",85,33,33
+84,84,code AXI SRAM,,10,"8 times a load from AXI SRAM, 7 NOP.W",89,73,73
+84,84,code AXI SRAM,,11,0 NOP,1,1,1
+84,84,code AXI SRAM,,11,8 NOP,4,4,4
+84,84,code AXI SRAM,,11,16 NOP,9,8,8
+84,84,code AXI SRAM,,11,32 NOP,19,16,16
+84,84,code AXI SRAM,,11,64 NOP,41,32,32
+84,84,code AXI SRAM,,11,128 NOP,85,64,64
+84,84,code AXI SRAM,,11,256 NOP,173,128,128
+84,84,code AXI SRAM,,11,8 NOP.W,8,4,4
+84,84,code AXI SRAM,,11,16 NOP.W,19,8,8
+84,84,code AXI SRAM,,11,32 NOP.W,41,16,16
+84,84,code AXI SRAM,,11,64 NOP.W,85,32,32
+84,84,code AXI SRAM,,11,128 NOP.W,173,64,64
+84,84,code AXI SRAM,,11,256 NOP.W,349,128,128
+84,84,code AXI SRAM,,11,"8 ADDS, each needs the last",7,7,7
+84,84,code AXI SRAM,,11,"16 ADDS, each needs the last",15,15,15
+84,84,code AXI SRAM,,11,"32 ADDS, each needs the last",31,31,31
+84,84,code AXI SRAM,,11,"64 ADDS, each needs the last",63,63,63
+84,84,code AXI SRAM,,11,8 pairs of ADD.W,19,8,8
+84,84,code AXI SRAM,,11,32 pairs of ADD.W,85,32,32
+84,84,code AXI SRAM,,11,64 pairs of ADD.W,173,64,64
+84,84,code AXI SRAM,,11,"4 UDIV, then 16 NOP.W, twice",149,93,64
+84,84,code AXI SRAM,,11,"8 UDIV, then 16 NOP.W, twice",227,120,130
+84,84,code AXI SRAM,,11,1 branches to the next line,9,1,1
+84,84,code AXI SRAM,,11,2 branches to the next line,20,2,2
+84,84,code AXI SRAM,,11,4 branches to the next line,42,4,4
+84,84,code AXI SRAM,,11,8 branches to the next line,86,8,8
+84,84,code AXI SRAM,,11,1 branches over a line,9,1,1
+84,84,code AXI SRAM,,11,2 branches over a line,20,2,2
+84,84,code AXI SRAM,,11,4 branches over a line,42,4,4
+84,84,code AXI SRAM,,11,8 branches over a line,86,8,8
+84,84,code AXI SRAM,,11,"loop of 2 NOP.W, 10 times",46,29,29
+84,84,code AXI SRAM,,11,"loop of 6 NOP.W, 10 times",56,49,49
+84,84,code AXI SRAM,,11,"loop of 14 NOP.W, 10 times",103,89,89
+84,84,code AXI SRAM,,11,"loop of 30 NOP.W, 10 times",197,169,169
+84,84,code AXI SRAM,,11,"4 loads from DTCM, a line each",5,5,5
+84,84,code AXI SRAM,,11,"16 loads from DTCM, a line each",21,17,17
+84,84,code AXI SRAM,,11,"4 stores to DTCM, 3 NOP.W after each",18,9,9
+84,84,code AXI SRAM,,11,"16 stores to DTCM, 3 NOP.W after each",84,33,33
+84,84,code AXI SRAM,,11,"8 times a load from DTCM, 7 NOP.W",85,33,33
+84,84,code AXI SRAM,,11,"4 loads from AXI SRAM, a line each",28,5,5
+84,84,code AXI SRAM,,11,"16 loads from AXI SRAM, a line each",112,17,17
+84,84,code AXI SRAM,,11,"4 stores to AXI SRAM, 3 NOP.W after each",22,9,9
+84,84,code AXI SRAM,,11,"16 stores to AXI SRAM, 3 NOP.W after each",89,33,33
+84,84,code AXI SRAM,,11,"8 times a load from AXI SRAM, 7 NOP.W",97,33,33
+168,84,data AXI SRAM,,00,"1 loads, a line each",11,11,10
+168,84,data AXI SRAM,,00,"2 loads, a line each",21,21,20
+168,84,data AXI SRAM,,00,"3 loads, a line each",31,31,30
+168,84,data AXI SRAM,,00,"4 loads, a line each",41,41,40
+168,84,data AXI SRAM,,00,"8 loads, a line each",81,81,80
+168,84,data AXI SRAM,,00,"16 loads, a line each",161,161,160
+168,84,data AXI SRAM,,00,"2 loads, a word each",11,11,10
+168,84,data AXI SRAM,,00,"4 loads, a word each",21,21,20
+168,84,data AXI SRAM,,00,"8 loads, a word each",41,41,40
+168,84,data AXI SRAM,,00,"16 loads, a word each",81,81,80
+168,84,data AXI SRAM,,00,"32 loads, a word each",161,161,160
+168,84,data AXI SRAM,,00,"4 loads, a doubleword each",41,41,40
+168,84,data AXI SRAM,,00,"8 loads, a doubleword each",81,81,80
+168,84,data AXI SRAM,,00,2 loads of one word,21,21,20
+168,84,data AXI SRAM,,00,4 loads of one word,41,41,40
+168,84,data AXI SRAM,,00,8 loads of one word,81,81,80
+168,84,data AXI SRAM,,00,"2 loads, a line each, 4 NOP.W between",21,21,20
+168,84,data AXI SRAM,,00,"2 loads, a line each, 8 NOP.W between",23,23,22
+168,84,data AXI SRAM,,00,"2 loads, a line each, 16 NOP.W between",29,29,28
+168,84,data AXI SRAM,,00,"2 loads, a line each, 32 NOP.W between",37,37,36
+168,84,data AXI SRAM,,01,"1 loads, a line each",11,2,2
+168,84,data AXI SRAM,,01,"2 loads, a line each",21,3,3
+168,84,data AXI SRAM,,01,"3 loads, a line each",31,4,4
+168,84,data AXI SRAM,,01,"4 loads, a line each",41,5,5
+168,84,data AXI SRAM,,01,"8 loads, a line each",81,9,9
+168,84,data AXI SRAM,,01,"16 loads, a line each",161,17,17
+168,84,data AXI SRAM,,01,"2 loads, a word each",11,2,2
+168,84,data AXI SRAM,,01,"4 loads, a word each",13,3,3
+168,84,data AXI SRAM,,01,"8 loads, a word each",17,5,5
+168,84,data AXI SRAM,,01,"16 loads, a word each",33,9,9
+168,84,data AXI SRAM,,01,"32 loads, a word each",65,17,17
+168,84,data AXI SRAM,,01,"4 loads, a doubleword each",17,5,5
+168,84,data AXI SRAM,,01,"8 loads, a doubleword each",33,9,9
+168,84,data AXI SRAM,,01,2 loads of one word,12,3,3
+168,84,data AXI SRAM,,01,4 loads of one word,14,5,5
+168,84,data AXI SRAM,,01,8 loads of one word,18,9,9
+168,84,data AXI SRAM,,01,"2 loads, a line each, 4 NOP.W between",21,4,4
+168,84,data AXI SRAM,,01,"2 loads, a line each, 8 NOP.W between",23,6,6
+168,84,data AXI SRAM,,01,"2 loads, a line each, 16 NOP.W between",29,10,10
+168,84,data AXI SRAM,,01,"2 loads, a line each, 32 NOP.W between",37,18,18
+168,84,code AXI SRAM,,00,0 NOP,1,1,1
+168,84,code AXI SRAM,,00,8 NOP,4,4,4
+168,84,code AXI SRAM,,00,16 NOP,14,14,14
+168,84,code AXI SRAM,,00,32 NOP,28,28,28
+168,84,code AXI SRAM,,00,64 NOP,56,56,56
+168,84,code AXI SRAM,,00,128 NOP,112,112,112
+168,84,code AXI SRAM,,00,256 NOP,224,224,224
+168,84,code AXI SRAM,,00,8 NOP.W,14,14,14
+168,84,code AXI SRAM,,00,16 NOP.W,28,28,28
+168,84,code AXI SRAM,,00,32 NOP.W,56,56,56
+168,84,code AXI SRAM,,00,64 NOP.W,112,112,112
+168,84,code AXI SRAM,,00,128 NOP.W,224,224,224
+168,84,code AXI SRAM,,00,256 NOP.W,448,448,448
+168,84,code AXI SRAM,,00,"8 ADDS, each needs the last",7,7,7
+168,84,code AXI SRAM,,00,"16 ADDS, each needs the last",15,15,15
+168,84,code AXI SRAM,,00,"32 ADDS, each needs the last",31,31,31
+168,84,code AXI SRAM,,00,"64 ADDS, each needs the last",63,63,63
+168,84,code AXI SRAM,,00,8 pairs of ADD.W,28,28,28
+168,84,code AXI SRAM,,00,32 pairs of ADD.W,112,112,112
+168,84,code AXI SRAM,,00,64 pairs of ADD.W,224,224,224
+168,84,code AXI SRAM,,00,"4 UDIV, then 16 NOP.W, twice",154,104,78
+168,84,code AXI SRAM,,00,"8 UDIV, then 16 NOP.W, twice",236,138,148
+168,84,code AXI SRAM,,00,1 branches to the next line,12,12,12
+168,84,code AXI SRAM,,00,2 branches to the next line,26,26,26
+168,84,code AXI SRAM,,00,4 branches to the next line,54,54,54
+168,84,code AXI SRAM,,00,8 branches to the next line,110,110,110
+168,84,code AXI SRAM,,00,1 branches over a line,12,12,12
+168,84,code AXI SRAM,,00,2 branches over a line,26,26,26
+168,84,code AXI SRAM,,00,4 branches over a line,54,54,54
+168,84,code AXI SRAM,,00,8 branches over a line,110,110,110
+168,84,code AXI SRAM,,00,"loop of 2 NOP.W, 10 times",70,38,38
+168,84,code AXI SRAM,,00,"loop of 6 NOP.W, 10 times",84,60,60
+168,84,code AXI SRAM,,00,"loop of 14 NOP.W, 10 times",320,306,306
+168,84,code AXI SRAM,,00,"loop of 30 NOP.W, 10 times",600,586,586
+168,84,code AXI SRAM,,00,"4 loads from DTCM, a line each",5,5,5
+168,84,code AXI SRAM,,00,"16 loads from DTCM, a line each",29,29,29
+168,84,code AXI SRAM,,00,"4 stores to DTCM, 3 NOP.W after each",27,27,27
+168,84,code AXI SRAM,,00,"16 stores to DTCM, 3 NOP.W after each",111,111,111
+168,84,code AXI SRAM,,00,"8 times a load from DTCM, 7 NOP.W",112,112,112
+168,84,code AXI SRAM,,00,"4 loads from AXI SRAM, a line each",51,59,59
+168,84,code AXI SRAM,,00,"16 loads from AXI SRAM, a line each",187,187,187
+168,84,code AXI SRAM,,00,"4 stores to AXI SRAM, 3 NOP.W after each",27,27,27
+168,84,code AXI SRAM,,00,"16 stores to AXI SRAM, 3 NOP.W after each",117,117,117
+168,84,code AXI SRAM,,00,"8 times a load from AXI SRAM, 7 NOP.W",156,156,156
+168,84,code AXI SRAM,,10,0 NOP,1,1,1
+168,84,code AXI SRAM,,10,8 NOP,4,4,4
+168,84,code AXI SRAM,,10,16 NOP,19,8,8
+168,84,code AXI SRAM,,10,32 NOP,37,16,16
+168,84,code AXI SRAM,,10,64 NOP,73,32,32
+168,84,code AXI SRAM,,10,128 NOP,145,64,64
+168,84,code AXI SRAM,,10,256 NOP,289,128,128
+168,84,code AXI SRAM,,10,8 NOP.W,13,4,4
+168,84,code AXI SRAM,,10,16 NOP.W,31,8,8
+168,84,code AXI SRAM,,10,32 NOP.W,67,16,16
+168,84,code AXI SRAM,,10,64 NOP.W,139,32,32
+168,84,code AXI SRAM,,10,128 NOP.W,283,64,64
+168,84,code AXI SRAM,,10,256 NOP.W,571,128,128
+168,84,code AXI SRAM,,10,"8 ADDS, each needs the last",7,7,7
+168,84,code AXI SRAM,,10,"16 ADDS, each needs the last",20,15,15
+168,84,code AXI SRAM,,10,"32 ADDS, each needs the last",38,31,31
+168,84,code AXI SRAM,,10,"64 ADDS, each needs the last",74,63,63
+168,84,code AXI SRAM,,10,8 pairs of ADD.W,31,8,8
+168,84,code AXI SRAM,,10,32 pairs of ADD.W,139,32,32
+168,84,code AXI SRAM,,10,64 pairs of ADD.W,283,64,64
+168,84,code AXI SRAM,,10,"4 UDIV, then 16 NOP.W, twice",153,93,64
+168,84,code AXI SRAM,,10,"8 UDIV, then 16 NOP.W, twice",235,120,130
+168,84,code AXI SRAM,,10,1 branches to the next line,13,1,1
+168,84,code AXI SRAM,,10,2 branches to the next line,29,2,2
+168,84,code AXI SRAM,,10,4 branches to the next line,61,4,4
+168,84,code AXI SRAM,,10,8 branches to the next line,125,11,8
+168,84,code AXI SRAM,,10,1 branches over a line,13,1,1
+168,84,code AXI SRAM,,10,2 branches over a line,29,2,2
+168,84,code AXI SRAM,,10,4 branches over a line,61,4,4
+168,84,code AXI SRAM,,10,8 branches over a line,125,8,8
+168,84,code AXI SRAM,,10,"loop of 2 NOP.W, 10 times",51,29,29
+168,84,code AXI SRAM,,10,"loop of 6 NOP.W, 10 times",63,49,49
+168,84,code AXI SRAM,,10,"loop of 14 NOP.W, 10 times",117,89,89
+168,84,code AXI SRAM,,10,"loop of 30 NOP.W, 10 times",225,169,169
+168,84,code AXI SRAM,,10,"4 loads from DTCM, a line each",5,5,5
+168,84,code AXI SRAM,,10,"16 loads from DTCM, a line each",32,17,17
+168,84,code AXI SRAM,,10,"4 stores to DTCM, 3 NOP.W after each",30,9,9
+168,84,code AXI SRAM,,10,"16 stores to DTCM, 3 NOP.W after each",138,33,33
+168,84,code AXI SRAM,,10,"8 times a load from DTCM, 7 NOP.W",139,33,33
+168,84,code AXI SRAM,,10,"4 loads from AXI SRAM, a line each",50,41,40
+168,84,code AXI SRAM,,10,"16 loads from AXI SRAM, a line each",186,161,160
+168,84,code AXI SRAM,,10,"4 stores to AXI SRAM, 3 NOP.W after each",30,9,9
+168,84,code AXI SRAM,,10,"16 stores to AXI SRAM, 3 NOP.W after each",140,33,33
+168,84,code AXI SRAM,,10,"8 times a load from AXI SRAM, 7 NOP.W",149,97,98
+168,84,code AXI SRAM,,11,0 NOP,1,1,1
+168,84,code AXI SRAM,,11,8 NOP,4,4,4
+168,84,code AXI SRAM,,11,16 NOP,19,8,8
+168,84,code AXI SRAM,,11,32 NOP,37,16,16
+168,84,code AXI SRAM,,11,64 NOP,73,32,32
+168,84,code AXI SRAM,,11,128 NOP,145,64,64
+168,84,code AXI SRAM,,11,256 NOP,289,128,128
+168,84,code AXI SRAM,,11,8 NOP.W,13,4,4
+168,84,code AXI SRAM,,11,16 NOP.W,31,8,8
+168,84,code AXI SRAM,,11,32 NOP.W,67,16,16
+168,84,code AXI SRAM,,11,64 NOP.W,139,32,32
+168,84,code AXI SRAM,,11,128 NOP.W,283,64,64
+168,84,code AXI SRAM,,11,256 NOP.W,571,128,128
+168,84,code AXI SRAM,,11,"8 ADDS, each needs the last",7,7,7
+168,84,code AXI SRAM,,11,"16 ADDS, each needs the last",20,15,15
+168,84,code AXI SRAM,,11,"32 ADDS, each needs the last",38,31,31
+168,84,code AXI SRAM,,11,"64 ADDS, each needs the last",74,63,63
+168,84,code AXI SRAM,,11,8 pairs of ADD.W,31,8,8
+168,84,code AXI SRAM,,11,32 pairs of ADD.W,139,32,32
+168,84,code AXI SRAM,,11,64 pairs of ADD.W,283,64,64
+168,84,code AXI SRAM,,11,"4 UDIV, then 16 NOP.W, twice",153,93,64
+168,84,code AXI SRAM,,11,"8 UDIV, then 16 NOP.W, twice",235,120,130
+168,84,code AXI SRAM,,11,1 branches to the next line,13,1,1
+168,84,code AXI SRAM,,11,2 branches to the next line,29,2,2
+168,84,code AXI SRAM,,11,4 branches to the next line,61,4,4
+168,84,code AXI SRAM,,11,8 branches to the next line,125,8,8
+168,84,code AXI SRAM,,11,1 branches over a line,13,1,1
+168,84,code AXI SRAM,,11,2 branches over a line,29,2,2
+168,84,code AXI SRAM,,11,4 branches over a line,61,4,4
+168,84,code AXI SRAM,,11,8 branches over a line,125,8,8
+168,84,code AXI SRAM,,11,"loop of 2 NOP.W, 10 times",51,29,29
+168,84,code AXI SRAM,,11,"loop of 6 NOP.W, 10 times",63,49,49
+168,84,code AXI SRAM,,11,"loop of 14 NOP.W, 10 times",117,89,89
+168,84,code AXI SRAM,,11,"loop of 30 NOP.W, 10 times",225,169,169
+168,84,code AXI SRAM,,11,"4 loads from DTCM, a line each",5,5,5
+168,84,code AXI SRAM,,11,"16 loads from DTCM, a line each",32,17,17
+168,84,code AXI SRAM,,11,"4 stores to DTCM, 3 NOP.W after each",30,9,9
+168,84,code AXI SRAM,,11,"16 stores to DTCM, 3 NOP.W after each",138,33,33
+168,84,code AXI SRAM,,11,"8 times a load from DTCM, 7 NOP.W",139,33,33
+168,84,code AXI SRAM,,11,"4 loads from AXI SRAM, a line each",56,5,5
+168,84,code AXI SRAM,,11,"16 loads from AXI SRAM, a line each",224,17,17
+168,84,code AXI SRAM,,11,"4 stores to AXI SRAM, 3 NOP.W after each",36,9,9
+168,84,code AXI SRAM,,11,"16 stores to AXI SRAM, 3 NOP.W after each",150,33,33
+168,84,code AXI SRAM,,11,"8 times a load from AXI SRAM, 7 NOP.W",191,33,33
+64,32,code flash,0x22,00,0 NOP,1,1,1
+64,32,code flash,0x22,00,8 NOP,4,4,4
+64,32,code flash,0x22,00,16 NOP,16,16,16
+64,32,code flash,0x22,00,32 NOP,32,32,32
+64,32,code flash,0x22,00,64 NOP,64,64,64
+64,32,code flash,0x22,00,128 NOP,128,128,128
+64,32,code flash,0x22,00,256 NOP,256,256,256
+64,32,code flash,0x22,00,8 NOP.W,16,16,16
+64,32,code flash,0x22,00,16 NOP.W,32,32,32
+64,32,code flash,0x22,00,32 NOP.W,64,64,64
+64,32,code flash,0x22,00,64 NOP.W,128,128,128
+64,32,code flash,0x22,00,128 NOP.W,256,256,256
+64,32,code flash,0x22,00,256 NOP.W,542,512,512
+64,32,code flash,0x22,00,"8 ADDS, each needs the last",7,7,7
+64,32,code flash,0x22,00,"16 ADDS, each needs the last",17,17,17
+64,32,code flash,0x22,00,"32 ADDS, each needs the last",33,33,33
+64,32,code flash,0x22,00,"64 ADDS, each needs the last",65,65,65
+64,32,code flash,0x22,00,8 pairs of ADD.W,32,32,32
+64,32,code flash,0x22,00,32 pairs of ADD.W,128,128,128
+64,32,code flash,0x22,00,64 pairs of ADD.W,282,256,256
+64,32,code flash,0x22,00,"4 UDIV, then 16 NOP.W, twice",156,108,86
+64,32,code flash,0x22,00,"8 UDIV, then 16 NOP.W, twice",240,142,152
+64,32,code flash,0x22,00,1 branches to the next line,14,14,14
+64,32,code flash,0x22,00,2 branches to the next line,35,30,30
+64,32,code flash,0x22,00,4 branches to the next line,62,62,62
+64,32,code flash,0x22,00,8 branches to the next line,156,126,126
+64,32,code flash,0x22,00,1 branches over a line,14,14,14
+64,32,code flash,0x22,00,2 branches over a line,30,30,30
+64,32,code flash,0x22,00,4 branches over a line,62,62,62
+64,32,code flash,0x22,00,8 branches over a line,186,126,126
+64,32,code flash,0x22,00,"loop of 2 NOP.W, 10 times",106,40,40
+64,32,code flash,0x22,00,"loop of 6 NOP.W, 10 times",90,62,62
+64,32,code flash,0x22,00,"loop of 14 NOP.W, 10 times",396,350,350
+64,32,code flash,0x22,00,"loop of 30 NOP.W, 10 times",716,670,670
+64,32,code flash,0x22,00,"4 loads from DTCM, a line each",5,5,5
+64,32,code flash,0x22,00,"16 loads from DTCM, a line each",33,33,33
+64,32,code flash,0x22,00,"4 stores to DTCM, 3 NOP.W after each",31,31,31
+64,32,code flash,0x22,00,"16 stores to DTCM, 3 NOP.W after each",127,127,127
+64,32,code flash,0x22,00,"8 times a load from DTCM, 7 NOP.W",128,128,128
+64,32,code flash,0x22,00,"4 loads from AXI SRAM, a line each",41,41,41
+64,32,code flash,0x22,00,"16 loads from AXI SRAM, a line each",169,171,171
+64,32,code flash,0x22,00,"4 stores to AXI SRAM, 3 NOP.W after each",31,31,31
+64,32,code flash,0x22,00,"16 stores to AXI SRAM, 3 NOP.W after each",127,127,127
+64,32,code flash,0x22,00,"8 times a load from AXI SRAM, 7 NOP.W",144,144,144
+64,32,code flash,0x22,10,0 NOP,1,1,1
+64,32,code flash,0x22,10,8 NOP,4,4,4
+64,32,code flash,0x22,10,16 NOP,19,8,8
+64,32,code flash,0x22,10,32 NOP,39,16,16
+64,32,code flash,0x22,10,64 NOP,79,32,32
+64,32,code flash,0x22,10,128 NOP,159,64,64
+64,32,code flash,0x22,10,256 NOP,319,128,128
+64,32,code flash,0x22,10,8 NOP.W,15,4,4
+64,32,code flash,0x22,10,16 NOP.W,35,8,8
+64,32,code flash,0x22,10,32 NOP.W,75,16,16
+64,32,code flash,0x22,10,64 NOP.W,155,32,32
+64,32,code flash,0x22,10,128 NOP.W,315,64,64
+64,32,code flash,0x22,10,256 NOP.W,657,128,128
+64,32,code flash,0x22,10,"8 ADDS, each needs the last",7,7,7
+64,32,code flash,0x22,10,"16 ADDS, each needs the last",20,15,15
+64,32,code flash,0x22,10,"32 ADDS, each needs the last",44,31,31
+64,32,code flash,0x22,10,"64 ADDS, each needs the last",80,63,63
+64,32,code flash,0x22,10,8 pairs of ADD.W,39,8,8
+64,32,code flash,0x22,10,32 pairs of ADD.W,155,32,32
+64,32,code flash,0x22,10,64 pairs of ADD.W,313,64,64
+64,32,code flash,0x22,10,"4 UDIV, then 16 NOP.W, twice",159,93,64
+64,32,code flash,0x22,10,"8 UDIV, then 16 NOP.W, twice",239,120,130
+64,32,code flash,0x22,10,1 branches to the next line,15,1,1
+64,32,code flash,0x22,10,2 branches to the next line,33,2,2
+64,32,code flash,0x22,10,4 branches to the next line,69,4,4
+64,32,code flash,0x22,10,8 branches to the next line,141,8,8
+64,32,code flash,0x22,10,1 branches over a line,21,1,1
+64,32,code flash,0x22,10,2 branches over a line,33,2,2
+64,32,code flash,0x22,10,4 branches over a line,69,4,4
+64,32,code flash,0x22,10,8 branches over a line,141,8,8
+64,32,code flash,0x22,10,"loop of 2 NOP.W, 10 times",53,29,29
+64,32,code flash,0x22,10,"loop of 6 NOP.W, 10 times",65,49,49
+64,32,code flash,0x22,10,"loop of 14 NOP.W, 10 times",121,89,89
+64,32,code flash,0x22,10,"loop of 30 NOP.W, 10 times",233,169,169
+64,32,code flash,0x22,10,"4 loads from DTCM, a line each",5,5,5
+64,32,code flash,0x22,10,"16 loads from DTCM, a line each",36,17,17
+64,32,code flash,0x22,10,"4 stores to DTCM, 3 NOP.W after each",34,9,9
+64,32,code flash,0x22,10,"16 stores to DTCM, 3 NOP.W after each",154,33,33
+64,32,code flash,0x22,10,"8 times a load from DTCM, 7 NOP.W",155,33,33
+64,32,code flash,0x22,10,"4 loads from AXI SRAM, a line each",40,48,40
+64,32,code flash,0x22,10,"16 loads from AXI SRAM, a line each",170,165,160
+64,32,code flash,0x22,10,"4 stores to AXI SRAM, 3 NOP.W after each",34,9,9
+64,32,code flash,0x22,10,"16 stores to AXI SRAM, 3 NOP.W after each",154,33,33
+64,32,code flash,0x22,10,"8 times a load from AXI SRAM, 7 NOP.W",157,97,97
+64,32,code flash,0x22,11,0 NOP,1,1,1
+64,32,code flash,0x22,11,8 NOP,4,4,4
+64,32,code flash,0x22,11,16 NOP,19,8,8
+64,32,code flash,0x22,11,32 NOP,39,16,16
+64,32,code flash,0x22,11,64 NOP,79,32,32
+64,32,code flash,0x22,11,128 NOP,159,64,64
+64,32,code flash,0x22,11,256 NOP,319,128,128
+64,32,code flash,0x22,11,8 NOP.W,15,4,4
+64,32,code flash,0x22,11,16 NOP.W,35,8,8
+64,32,code flash,0x22,11,32 NOP.W,75,16,16
+64,32,code flash,0x22,11,64 NOP.W,155,32,32
+64,32,code flash,0x22,11,128 NOP.W,315,64,64
+64,32,code flash,0x22,11,256 NOP.W,657,128,128
+64,32,code flash,0x22,11,"8 ADDS, each needs the last",7,7,7
+64,32,code flash,0x22,11,"16 ADDS, each needs the last",20,15,15
+64,32,code flash,0x22,11,"32 ADDS, each needs the last",40,31,31
+64,32,code flash,0x22,11,"64 ADDS, each needs the last",80,63,63
+64,32,code flash,0x22,11,8 pairs of ADD.W,35,8,8
+64,32,code flash,0x22,11,32 pairs of ADD.W,173,32,32
+64,32,code flash,0x22,11,64 pairs of ADD.W,335,64,64
+64,32,code flash,0x22,11,"4 UDIV, then 16 NOP.W, twice",161,93,64
+64,32,code flash,0x22,11,"8 UDIV, then 16 NOP.W, twice",247,120,130
+64,32,code flash,0x22,11,1 branches to the next line,15,1,1
+64,32,code flash,0x22,11,2 branches to the next line,33,2,2
+64,32,code flash,0x22,11,4 branches to the next line,69,4,4
+64,32,code flash,0x22,11,8 branches to the next line,141,8,8
+64,32,code flash,0x22,11,1 branches over a line,15,1,1
+64,32,code flash,0x22,11,2 branches over a line,33,2,2
+64,32,code flash,0x22,11,4 branches over a line,69,4,4
+64,32,code flash,0x22,11,8 branches over a line,141,8,8
+64,32,code flash,0x22,11,"loop of 2 NOP.W, 10 times",53,29,29
+64,32,code flash,0x22,11,"loop of 6 NOP.W, 10 times",65,49,49
+64,32,code flash,0x22,11,"loop of 14 NOP.W, 10 times",121,89,89
+64,32,code flash,0x22,11,"loop of 30 NOP.W, 10 times",233,169,169
+64,32,code flash,0x22,11,"4 loads from DTCM, a line each",5,5,5
+64,32,code flash,0x22,11,"16 loads from DTCM, a line each",36,17,17
+64,32,code flash,0x22,11,"4 stores to DTCM, 3 NOP.W after each",34,9,9
+64,32,code flash,0x22,11,"16 stores to DTCM, 3 NOP.W after each",154,33,33
+64,32,code flash,0x22,11,"8 times a load from DTCM, 7 NOP.W",155,33,33
+64,32,code flash,0x22,11,"4 loads from AXI SRAM, a line each",50,5,5
+64,32,code flash,0x22,11,"16 loads from AXI SRAM, a line each",208,17,17
+64,32,code flash,0x22,11,"4 stores to AXI SRAM, 3 NOP.W after each",42,9,9
+64,32,code flash,0x22,11,"16 stores to AXI SRAM, 3 NOP.W after each",162,33,33
+64,32,code flash,0x22,11,"8 times a load from AXI SRAM, 7 NOP.W",177,33,33
+64,32,data flash,0x22,00,"1 loads, a line each",13,9,8
+64,32,data flash,0x22,00,"2 loads, a line each",20,24,25
+64,32,data flash,0x22,00,"3 loads, a line each",36,36,37
+64,32,data flash,0x22,00,"4 loads, a line each",48,48,49
+64,32,data flash,0x22,00,"8 loads, a line each",96,96,97
+64,32,data flash,0x22,00,"16 loads, a line each",192,192,193
+64,32,data flash,0x22,00,"2 loads, a word each",13,9,8
+64,32,data flash,0x22,00,"4 loads, a word each",16,16,17
+64,32,data flash,0x22,00,"8 loads, a word each",32,32,33
+64,32,data flash,0x22,00,"16 loads, a word each",94,98,99
+64,32,data flash,0x22,00,"32 loads, a word each",218,218,219
+64,32,data flash,0x22,00,"4 loads, a doubleword each",36,32,33
+64,32,data flash,0x22,00,"8 loads, a doubleword each",68,72,73
+64,32,data flash,0x22,00,2 loads of one word,20,16,17
+64,32,data flash,0x22,00,4 loads of one word,32,32,33
+64,32,data flash,0x22,00,8 loads of one word,64,64,65
+64,32,data flash,0x22,00,"2 loads, a line each, 4 NOP.W between",25,25,24
+64,32,data flash,0x22,00,"2 loads, a line each, 8 NOP.W between",27,27,26
+64,32,data flash,0x22,00,"2 loads, a line each, 16 NOP.W between",33,33,32
+64,32,data flash,0x22,00,"2 loads, a line each, 32 NOP.W between",41,41,40
+64,32,data flash,0x22,01,"1 loads, a line each",12,2,2
+64,32,data flash,0x22,01,"2 loads, a line each",21,3,3
+64,32,data flash,0x22,01,"3 loads, a line each",37,4,4
+64,32,data flash,0x22,01,"4 loads, a line each",49,5,5
+64,32,data flash,0x22,01,"8 loads, a line each",96,9,9
+64,32,data flash,0x22,01,"16 loads, a line each",193,21,21
+64,32,data flash,0x22,01,"2 loads, a word each",12,2,2
+64,32,data flash,0x22,01,"4 loads, a word each",11,3,3
+64,32,data flash,0x22,01,"8 loads, a word each",15,5,5
+64,32,data flash,0x22,01,"16 loads, a word each",34,14,14
+64,32,data flash,0x22,01,"32 loads, a word each",73,30,30
+64,32,data flash,0x22,01,"4 loads, a doubleword each",19,5,5
+64,32,data flash,0x22,01,"8 loads, a doubleword each",33,9,9
+64,32,data flash,0x22,01,2 loads of one word,14,3,3
+64,32,data flash,0x22,01,4 loads of one word,12,5,5
+64,32,data flash,0x22,01,8 loads of one word,16,9,9
+64,32,data flash,0x22,01,"2 loads, a line each, 4 NOP.W between",20,4,4
+64,32,data flash,0x22,01,"2 loads, a line each, 8 NOP.W between",26,7,7
+64,32,data flash,0x22,01,"2 loads, a line each, 16 NOP.W between",32,11,11
+64,32,data flash,0x22,01,"2 loads, a line each, 32 NOP.W between",55,19,19
+64,32,code flash,0x33,00,0 NOP,1,1,1
+64,32,code flash,0x33,00,8 NOP,4,4,4
+64,32,code flash,0x33,00,16 NOP,18,18,18
+64,32,code flash,0x33,00,32 NOP,36,36,36
+64,32,code flash,0x33,00,64 NOP,72,72,72
+64,32,code flash,0x33,00,128 NOP,144,144,144
+64,32,code flash,0x33,00,256 NOP,288,288,288
+64,32,code flash,0x33,00,8 NOP.W,18,18,18
+64,32,code flash,0x33,00,16 NOP.W,36,36,36
+64,32,code flash,0x33,00,32 NOP.W,72,72,72
+64,32,code flash,0x33,00,64 NOP.W,144,144,144
+64,32,code flash,0x33,00,128 NOP.W,288,288,288
+64,32,code flash,0x33,00,256 NOP.W,610,576,576
+64,32,code flash,0x33,00,"8 ADDS, each needs the last",7,7,7
+64,32,code flash,0x33,00,"16 ADDS, each needs the last",19,19,19
+64,32,code flash,0x33,00,"32 ADDS, each needs the last",37,37,37
+64,32,code flash,0x33,00,"64 ADDS, each needs the last",73,73,73
+64,32,code flash,0x33,00,8 pairs of ADD.W,36,36,36
+64,32,code flash,0x33,00,32 pairs of ADD.W,144,144,144
+64,32,code flash,0x33,00,64 pairs of ADD.W,288,288,288
+64,32,code flash,0x33,00,"4 UDIV, then 16 NOP.W, twice",158,112,94
+64,32,code flash,0x33,00,"8 UDIV, then 16 NOP.W, twice",244,146,156
+64,32,code flash,0x33,00,1 branches to the next line,16,16,16
+64,32,code flash,0x33,00,2 branches to the next line,34,34,34
+64,32,code flash,0x33,00,4 branches to the next line,70,70,70
+64,32,code flash,0x33,00,8 branches to the next line,142,142,142
+64,32,code flash,0x33,00,1 branches over a line,16,16,16
+64,32,code flash,0x33,00,2 branches over a line,34,34,34
+64,32,code flash,0x33,00,4 branches over a line,70,70,70
+64,32,code flash,0x33,00,8 branches over a line,142,142,142
+64,32,code flash,0x33,00,"loop of 2 NOP.W, 10 times",82,42,42
+64,32,code flash,0x33,00,"loop of 6 NOP.W, 10 times",96,64,64
+64,32,code flash,0x33,00,"loop of 14 NOP.W, 10 times",412,394,394
+64,32,code flash,0x33,00,"loop of 30 NOP.W, 10 times",772,754,754
+64,32,code flash,0x33,00,"4 loads from DTCM, a line each",5,5,5
+64,32,code flash,0x33,00,"16 loads from DTCM, a line each",37,37,37
+64,32,code flash,0x33,00,"4 stores to DTCM, 3 NOP.W after each",35,35,35
+64,32,code flash,0x33,00,"16 stores to DTCM, 3 NOP.W after each",143,143,143
+64,32,code flash,0x33,00,"8 times a load from DTCM, 7 NOP.W",144,144,144
+64,32,code flash,0x33,00,"4 loads from AXI SRAM, a line each",41,43,43
+64,32,code flash,0x33,00,"16 loads from AXI SRAM, a line each",173,179,179
+64,32,code flash,0x33,00,"4 stores to AXI SRAM, 3 NOP.W after each",35,35,35
+64,32,code flash,0x33,00,"16 stores to AXI SRAM, 3 NOP.W after each",143,143,143
+64,32,code flash,0x33,00,"8 times a load from AXI SRAM, 7 NOP.W",160,158,158
+64,32,code flash,0x33,10,0 NOP,1,1,1
+64,32,code flash,0x33,10,8 NOP,4,4,4
+64,32,code flash,0x33,10,16 NOP,21,8,8
+64,32,code flash,0x33,10,32 NOP,43,16,16
+64,32,code flash,0x33,10,64 NOP,87,32,32
+64,32,code flash,0x33,10,128 NOP,175,64,64
+64,32,code flash,0x33,10,256 NOP,351,128,128
+64,32,code flash,0x33,10,8 NOP.W,17,4,4
+64,32,code flash,0x33,10,16 NOP.W,39,8,8
+64,32,code flash,0x33,10,32 NOP.W,83,16,16
+64,32,code flash,0x33,10,64 NOP.W,171,32,32
+64,32,code flash,0x33,10,128 NOP.W,347,64,64
+64,32,code flash,0x33,10,256 NOP.W,723,128,128
+64,32,code flash,0x33,10,"8 ADDS, each needs the last",7,7,7
+64,32,code flash,0x33,10,"16 ADDS, each needs the last",22,15,15
+64,32,code flash,0x33,10,"32 ADDS, each needs the last",44,31,31
+64,32,code flash,0x33,10,"64 ADDS, each needs the last",88,63,63
+64,32,code flash,0x33,10,8 pairs of ADD.W,39,8,8
+64,32,code flash,0x33,10,32 pairs of ADD.W,171,32,32
+64,32,code flash,0x33,10,64 pairs of ADD.W,347,64,64
+64,32,code flash,0x33,10,"4 UDIV, then 16 NOP.W, twice",157,93,64
+64,32,code flash,0x33,10,"8 UDIV, then 16 NOP.W, twice",243,120,130
+64,32,code flash,0x33,10,1 branches to the next line,17,1,1
+64,32,code flash,0x33,10,2 branches to the next line,37,2,2
+64,32,code flash,0x33,10,4 branches to the next line,77,4,4
+64,32,code flash,0x33,10,8 branches to the next line,157,8,8
+64,32,code flash,0x33,10,1 branches over a line,17,1,1
+64,32,code flash,0x33,10,2 branches over a line,37,2,2
+64,32,code flash,0x33,10,4 branches over a line,77,4,4
+64,32,code flash,0x33,10,8 branches over a line,157,8,8
+64,32,code flash,0x33,10,"loop of 2 NOP.W, 10 times",55,29,29
+64,32,code flash,0x33,10,"loop of 6 NOP.W, 10 times",67,49,49
+64,32,code flash,0x33,10,"loop of 14 NOP.W, 10 times",125,89,89
+64,32,code flash,0x33,10,"loop of 30 NOP.W, 10 times",241,169,169
+64,32,code flash,0x33,10,"4 loads from DTCM, a line each",5,5,5
+64,32,code flash,0x33,10,"16 loads from DTCM, a line each",40,17,17
+64,32,code flash,0x33,10,"4 stores to DTCM, 3 NOP.W after each",38,9,9
+64,32,code flash,0x33,10,"16 stores to DTCM, 3 NOP.W after each",170,33,33
+64,32,code flash,0x33,10,"8 times a load from DTCM, 7 NOP.W",171,33,33
+64,32,code flash,0x33,10,"4 loads from AXI SRAM, a line each",40,40,40
+64,32,code flash,0x33,10,"16 loads from AXI SRAM, a line each",164,165,160
+64,32,code flash,0x33,10,"4 stores to AXI SRAM, 3 NOP.W after each",38,9,9
+64,32,code flash,0x33,10,"16 stores to AXI SRAM, 3 NOP.W after each",170,33,33
+64,32,code flash,0x33,10,"8 times a load from AXI SRAM, 7 NOP.W",173,97,97
+64,32,code flash,0x33,11,0 NOP,1,1,1
+64,32,code flash,0x33,11,8 NOP,4,4,4
+64,32,code flash,0x33,11,16 NOP,21,8,8
+64,32,code flash,0x33,11,32 NOP,43,16,16
+64,32,code flash,0x33,11,64 NOP,87,32,32
+64,32,code flash,0x33,11,128 NOP,175,64,64
+64,32,code flash,0x33,11,256 NOP,351,128,128
+64,32,code flash,0x33,11,8 NOP.W,17,4,4
+64,32,code flash,0x33,11,16 NOP.W,39,8,8
+64,32,code flash,0x33,11,32 NOP.W,83,16,16
+64,32,code flash,0x33,11,64 NOP.W,171,32,32
+64,32,code flash,0x33,11,128 NOP.W,347,64,64
+64,32,code flash,0x33,11,256 NOP.W,723,128,128
+64,32,code flash,0x33,11,"8 ADDS, each needs the last",7,7,7
+64,32,code flash,0x33,11,"16 ADDS, each needs the last",22,15,15
+64,32,code flash,0x33,11,"32 ADDS, each needs the last",44,31,31
+64,32,code flash,0x33,11,"64 ADDS, each needs the last",88,63,63
+64,32,code flash,0x33,11,8 pairs of ADD.W,39,8,8
+64,32,code flash,0x33,11,32 pairs of ADD.W,171,32,32
+64,32,code flash,0x33,11,64 pairs of ADD.W,347,64,64
+64,32,code flash,0x33,11,"4 UDIV, then 16 NOP.W, twice",157,93,64
+64,32,code flash,0x33,11,"8 UDIV, then 16 NOP.W, twice",243,120,130
+64,32,code flash,0x33,11,1 branches to the next line,17,1,1
+64,32,code flash,0x33,11,2 branches to the next line,37,2,2
+64,32,code flash,0x33,11,4 branches to the next line,77,4,4
+64,32,code flash,0x33,11,8 branches to the next line,157,8,8
+64,32,code flash,0x33,11,1 branches over a line,17,1,1
+64,32,code flash,0x33,11,2 branches over a line,37,2,2
+64,32,code flash,0x33,11,4 branches over a line,77,4,4
+64,32,code flash,0x33,11,8 branches over a line,157,8,8
+64,32,code flash,0x33,11,"loop of 2 NOP.W, 10 times",55,29,29
+64,32,code flash,0x33,11,"loop of 6 NOP.W, 10 times",67,49,49
+64,32,code flash,0x33,11,"loop of 14 NOP.W, 10 times",125,89,89
+64,32,code flash,0x33,11,"loop of 30 NOP.W, 10 times",241,169,169
+64,32,code flash,0x33,11,"4 loads from DTCM, a line each",5,5,5
+64,32,code flash,0x33,11,"16 loads from DTCM, a line each",40,17,17
+64,32,code flash,0x33,11,"4 stores to DTCM, 3 NOP.W after each",38,9,9
+64,32,code flash,0x33,11,"16 stores to DTCM, 3 NOP.W after each",170,33,33
+64,32,code flash,0x33,11,"8 times a load from DTCM, 7 NOP.W",171,33,33
+64,32,code flash,0x33,11,"4 loads from AXI SRAM, a line each",50,5,5
+64,32,code flash,0x33,11,"16 loads from AXI SRAM, a line each",210,17,17
+64,32,code flash,0x33,11,"4 stores to AXI SRAM, 3 NOP.W after each",46,9,9
+64,32,code flash,0x33,11,"16 stores to AXI SRAM, 3 NOP.W after each",184,33,33
+64,32,code flash,0x33,11,"8 times a load from AXI SRAM, 7 NOP.W",179,33,33
+64,32,data flash,0x33,00,"1 loads, a line each",15,9,8
+64,32,data flash,0x33,00,"2 loads, a line each",22,28,29
+64,32,data flash,0x33,00,"3 loads, a line each",42,42,43
+64,32,data flash,0x33,00,"4 loads, a line each",56,56,57
+64,32,data flash,0x33,00,"8 loads, a line each",112,112,113
+64,32,data flash,0x33,00,"16 loads, a line each",224,224,225
+64,32,data flash,0x33,00,"2 loads, a word each",15,9,8
+64,32,data flash,0x33,00,"4 loads, a word each",16,16,17
+64,32,data flash,0x33,00,"8 loads, a word each",32,32,33
+64,32,data flash,0x33,00,"16 loads, a word each",96,102,103
+64,32,data flash,0x33,00,"32 loads, a word each",226,226,227
+64,32,data flash,0x33,00,"4 loads, a doubleword each",38,32,33
+64,32,data flash,0x33,00,"8 loads, a doubleword each",70,76,77
+64,32,data flash,0x33,00,2 loads of one word,22,16,17
+64,32,data flash,0x33,00,4 loads of one word,32,32,33
+64,32,data flash,0x33,00,8 loads of one word,64,64,65
+64,32,data flash,0x33,00,"2 loads, a line each, 4 NOP.W between",23,29,28
+64,32,data flash,0x33,00,"2 loads, a line each, 8 NOP.W between",31,31,30
+64,32,data flash,0x33,00,"2 loads, a line each, 16 NOP.W between",37,37,36
+64,32,data flash,0x33,00,"2 loads, a line each, 32 NOP.W between",45,45,44
+64,32,data flash,0x33,01,"1 loads, a line each",14,2,2
+64,32,data flash,0x33,01,"2 loads, a line each",23,3,3
+64,32,data flash,0x33,01,"3 loads, a line each",43,4,4
+64,32,data flash,0x33,01,"4 loads, a line each",57,5,5
+64,32,data flash,0x33,01,"8 loads, a line each",113,9,9
+64,32,data flash,0x33,01,"16 loads, a line each",225,21,21
+64,32,data flash,0x33,01,"2 loads, a word each",14,2,2
+64,32,data flash,0x33,01,"4 loads, a word each",11,3,3
+64,32,data flash,0x33,01,"8 loads, a word each",15,5,5
+64,32,data flash,0x33,01,"16 loads, a word each",36,14,14
+64,32,data flash,0x33,01,"32 loads, a word each",82,30,30
+64,32,data flash,0x33,01,"4 loads, a doubleword each",21,5,5
+64,32,data flash,0x33,01,"8 loads, a doubleword each",35,9,9
+64,32,data flash,0x33,01,2 loads of one word,16,3,3
+64,32,data flash,0x33,01,4 loads of one word,12,5,5
+64,32,data flash,0x33,01,8 loads of one word,16,9,9
+64,32,data flash,0x33,01,"2 loads, a line each, 4 NOP.W between",28,4,4
+64,32,data flash,0x33,01,"2 loads, a line each, 8 NOP.W between",30,7,7
+64,32,data flash,0x33,01,"2 loads, a line each, 16 NOP.W between",36,11,11
+64,32,data flash,0x33,01,"2 loads, a line each, 32 NOP.W between",44,19,19
+84,84,code flash,0x22,00,0 NOP,1,1,1
+84,84,code flash,0x22,00,8 NOP,4,4,4
+84,84,code flash,0x22,00,16 NOP,10,10,10
+84,84,code flash,0x22,00,32 NOP,19,19,19
+84,84,code flash,0x22,00,64 NOP,38,38,38
+84,84,code flash,0x22,00,128 NOP,76,76,76
+84,84,code flash,0x22,00,256 NOP,152,152,152
+84,84,code flash,0x22,00,8 NOP.W,9,9,9
+84,84,code flash,0x22,00,16 NOP.W,18,18,18
+84,84,code flash,0x22,00,32 NOP.W,36,36,36
+84,84,code flash,0x22,00,64 NOP.W,72,72,72
+84,84,code flash,0x22,00,128 NOP.W,144,144,144
+84,84,code flash,0x22,00,256 NOP.W,309,288,288
+84,84,code flash,0x22,00,"8 ADDS, each needs the last",7,7,7
+84,84,code flash,0x22,00,"16 ADDS, each needs the last",15,15,15
+84,84,code flash,0x22,00,"32 ADDS, each needs the last",31,31,31
+84,84,code flash,0x22,00,"64 ADDS, each needs the last",63,63,63
+84,84,code flash,0x22,00,8 pairs of ADD.W,18,18,18
+84,84,code flash,0x22,00,32 pairs of ADD.W,72,72,72
+84,84,code flash,0x22,00,64 pairs of ADD.W,160,144,144
+84,84,code flash,0x22,00,"4 UDIV, then 16 NOP.W, twice",150,99,73
+84,84,code flash,0x22,00,"8 UDIV, then 16 NOP.W, twice",229,130,140
+84,84,code flash,0x22,00,1 branches to the next line,10,8,8
+84,84,code flash,0x22,00,2 branches to the next line,24,17,17
+84,84,code flash,0x22,00,4 branches to the next line,37,35,35
+84,84,code flash,0x22,00,8 branches to the next line,92,71,71
+84,84,code flash,0x22,00,1 branches over a line,10,10,10
+84,84,code flash,0x22,00,2 branches over a line,19,17,17
+84,84,code flash,0x22,00,4 branches over a line,37,35,35
+84,84,code flash,0x22,00,8 branches over a line,111,71,71
+84,84,code flash,0x22,00,"loop of 2 NOP.W, 10 times",76,33,33
+84,84,code flash,0x22,00,"loop of 6 NOP.W, 10 times",67,53,53
+84,84,code flash,0x22,00,"loop of 14 NOP.W, 10 times",225,197,197
+84,84,code flash,0x22,00,"loop of 30 NOP.W, 10 times",405,377,377
+84,84,code flash,0x22,00,"4 loads from DTCM, a line each",5,5,5
+84,84,code flash,0x22,00,"16 loads from DTCM, a line each",20,20,20
+84,84,code flash,0x22,00,"4 stores to DTCM, 3 NOP.W after each",17,17,17
+84,84,code flash,0x22,00,"16 stores to DTCM, 3 NOP.W after each",71,71,71
+84,84,code flash,0x22,00,"8 times a load from DTCM, 7 NOP.W",72,72,72
+84,84,code flash,0x22,00,"4 loads from AXI SRAM, a line each",25,25,25
+84,84,code flash,0x22,00,"16 loads from AXI SRAM, a line each",99,101,101
+84,84,code flash,0x22,00,"4 stores to AXI SRAM, 3 NOP.W after each",17,17,17
+84,84,code flash,0x22,00,"16 stores to AXI SRAM, 3 NOP.W after each",71,71,71
+84,84,code flash,0x22,00,"8 times a load from AXI SRAM, 7 NOP.W",80,80,80
+84,84,code flash,0x22,10,0 NOP,1,1,1
+84,84,code flash,0x22,10,8 NOP,4,4,4
+84,84,code flash,0x22,10,16 NOP,8,8,8
+84,84,code flash,0x22,10,32 NOP,19,16,16
+84,84,code flash,0x22,10,64 NOP,43,32,32
+84,84,code flash,0x22,10,128 NOP,91,64,64
+84,84,code flash,0x22,10,256 NOP,187,128,128
+84,84,code flash,0x22,10,8 NOP.W,7,4,4
+84,84,code flash,0x22,10,16 NOP.W,19,8,8
+84,84,code flash,0x22,10,32 NOP.W,43,16,16
+84,84,code flash,0x22,10,64 NOP.W,91,32,32
+84,84,code flash,0x22,10,128 NOP.W,187,64,64
+84,84,code flash,0x22,10,256 NOP.W,397,128,128
+84,84,code flash,0x22,10,"8 ADDS, each needs the last",7,7,7
+84,84,code flash,0x22,10,"16 ADDS, each needs the last",15,15,15
+84,84,code flash,0x22,10,"32 ADDS, each needs the last",31,31,31
+84,84,code flash,0x22,10,"64 ADDS, each needs the last",63,63,63
+84,84,code flash,0x22,10,8 pairs of ADD.W,21,8,8
+84,84,code flash,0x22,10,32 pairs of ADD.W,91,32,32
+84,84,code flash,0x22,10,64 pairs of ADD.W,188,64,64
+84,84,code flash,0x22,10,"4 UDIV, then 16 NOP.W, twice",155,93,64
+84,84,code flash,0x22,10,"8 UDIV, then 16 NOP.W, twice",229,120,130
+84,84,code flash,0x22,10,1 branches to the next line,8,1,1
+84,84,code flash,0x22,10,2 branches to the next line,20,2,2
+84,84,code flash,0x22,10,4 branches to the next line,44,4,4
+84,84,code flash,0x22,10,8 branches to the next line,92,8,8
+84,84,code flash,0x22,10,1 branches over a line,10,1,1
+84,84,code flash,0x22,10,2 branches over a line,22,2,2
+84,84,code flash,0x22,10,4 branches over a line,46,4,4
+84,84,code flash,0x22,10,8 branches over a line,94,8,8
+84,84,code flash,0x22,10,"loop of 2 NOP.W, 10 times",45,29,29
+84,84,code flash,0x22,10,"loop of 6 NOP.W, 10 times",55,49,49
+84,84,code flash,0x22,10,"loop of 14 NOP.W, 10 times",103,89,89
+84,84,code flash,0x22,10,"loop of 30 NOP.W, 10 times",199,169,169
+84,84,code flash,0x22,10,"4 loads from DTCM, a line each",5,5,5
+84,84,code flash,0x22,10,"16 loads from DTCM, a line each",21,17,17
+84,84,code flash,0x22,10,"4 stores to DTCM, 3 NOP.W after each",18,9,9
+84,84,code flash,0x22,10,"16 stores to DTCM, 3 NOP.W after each",90,33,33
+84,84,code flash,0x22,10,"8 times a load from DTCM, 7 NOP.W",91,33,33
+84,84,code flash,0x22,10,"4 loads from AXI SRAM, a line each",25,25,25
+84,84,code flash,0x22,10,"16 loads from AXI SRAM, a line each",99,100,97
+84,84,code flash,0x22,10,"4 stores to AXI SRAM, 3 NOP.W after each",18,9,9
+84,84,code flash,0x22,10,"16 stores to AXI SRAM, 3 NOP.W after each",90,33,33
+84,84,code flash,0x22,10,"8 times a load from AXI SRAM, 7 NOP.W",93,73,73
+84,84,code flash,0x22,11,0 NOP,1,1,1
+84,84,code flash,0x22,11,8 NOP,4,4,4
+84,84,code flash,0x22,11,16 NOP,8,8,8
+84,84,code flash,0x22,11,32 NOP,19,16,16
+84,84,code flash,0x22,11,64 NOP,43,32,32
+84,84,code flash,0x22,11,128 NOP,91,64,64
+84,84,code flash,0x22,11,256 NOP,187,128,128
+84,84,code flash,0x22,11,8 NOP.W,7,4,4
+84,84,code flash,0x22,11,16 NOP.W,19,8,8
+84,84,code flash,0x22,11,32 NOP.W,43,16,16
+84,84,code flash,0x22,11,64 NOP.W,91,32,32
+84,84,code flash,0x22,11,128 NOP.W,187,64,64
+84,84,code flash,0x22,11,256 NOP.W,397,128,128
+84,84,code flash,0x22,11,"8 ADDS, each needs the last",7,7,7
+84,84,code flash,0x22,11,"16 ADDS, each needs the last",15,15,15
+84,84,code flash,0x22,11,"32 ADDS, each needs the last",31,31,31
+84,84,code flash,0x22,11,"64 ADDS, each needs the last",63,63,63
+84,84,code flash,0x22,11,8 pairs of ADD.W,19,8,8
+84,84,code flash,0x22,11,32 pairs of ADD.W,105,32,32
+84,84,code flash,0x22,11,64 pairs of ADD.W,203,64,64
+84,84,code flash,0x22,11,"4 UDIV, then 16 NOP.W, twice",155,93,64
+84,84,code flash,0x22,11,"8 UDIV, then 16 NOP.W, twice",230,120,130
+84,84,code flash,0x22,11,1 branches to the next line,8,1,1
+84,84,code flash,0x22,11,2 branches to the next line,20,2,2
+84,84,code flash,0x22,11,4 branches to the next line,44,4,4
+84,84,code flash,0x22,11,8 branches to the next line,92,8,8
+84,84,code flash,0x22,11,1 branches over a line,10,1,1
+84,84,code flash,0x22,11,2 branches over a line,22,2,2
+84,84,code flash,0x22,11,4 branches over a line,46,4,4
+84,84,code flash,0x22,11,8 branches over a line,94,8,8
+84,84,code flash,0x22,11,"loop of 2 NOP.W, 10 times",45,29,29
+84,84,code flash,0x22,11,"loop of 6 NOP.W, 10 times",55,49,49
+84,84,code flash,0x22,11,"loop of 14 NOP.W, 10 times",103,89,89
+84,84,code flash,0x22,11,"loop of 30 NOP.W, 10 times",199,169,169
+84,84,code flash,0x22,11,"4 loads from DTCM, a line each",5,5,5
+84,84,code flash,0x22,11,"16 loads from DTCM, a line each",21,17,17
+84,84,code flash,0x22,11,"4 stores to DTCM, 3 NOP.W after each",18,9,9
+84,84,code flash,0x22,11,"16 stores to DTCM, 3 NOP.W after each",90,33,33
+84,84,code flash,0x22,11,"8 times a load from DTCM, 7 NOP.W",91,33,33
+84,84,code flash,0x22,11,"4 loads from AXI SRAM, a line each",25,5,5
+84,84,code flash,0x22,11,"16 loads from AXI SRAM, a line each",103,17,17
+84,84,code flash,0x22,11,"4 stores to AXI SRAM, 3 NOP.W after each",20,9,9
+84,84,code flash,0x22,11,"16 stores to AXI SRAM, 3 NOP.W after each",97,33,33
+84,84,code flash,0x22,11,"8 times a load from AXI SRAM, 7 NOP.W",93,33,33
+84,84,data flash,0x22,00,"1 loads, a line each",8,6,6
+84,84,data flash,0x22,00,"2 loads, a line each",13,15,15
+84,84,data flash,0x22,00,"3 loads, a line each",22,22,22
+84,84,data flash,0x22,00,"4 loads, a line each",29,29,29
+84,84,data flash,0x22,00,"8 loads, a line each",57,57,57
+84,84,data flash,0x22,00,"16 loads, a line each",114,114,114
+84,84,data flash,0x22,00,"2 loads, a word each",8,6,6
+84,84,data flash,0x22,00,"4 loads, a word each",11,11,11
+84,84,data flash,0x22,00,"8 loads, a word each",21,21,21
+84,84,data flash,0x22,00,"16 loads, a word each",58,60,60
+84,84,data flash,0x22,00,"32 loads, a word each",130,130,130
+84,84,data flash,0x22,00,"4 loads, a doubleword each",23,21,21
+84,84,data flash,0x22,00,"8 loads, a doubleword each",43,45,45
+84,84,data flash,0x22,00,2 loads of one word,13,11,11
+84,84,data flash,0x22,00,4 loads of one word,21,21,21
+84,84,data flash,0x22,00,8 loads of one word,41,41,41
+84,84,data flash,0x22,00,"2 loads, a line each, 4 NOP.W between",16,16,16
+84,84,data flash,0x22,00,"2 loads, a line each, 8 NOP.W between",18,18,18
+84,84,data flash,0x22,00,"2 loads, a line each, 16 NOP.W between",23,23,23
+84,84,data flash,0x22,00,"2 loads, a line each, 32 NOP.W between",31,31,31
+84,84,data flash,0x22,01,"1 loads, a line each",8,2,2
+84,84,data flash,0x22,01,"2 loads, a line each",13,3,3
+84,84,data flash,0x22,01,"3 loads, a line each",22,4,4
+84,84,data flash,0x22,01,"4 loads, a line each",29,5,5
+84,84,data flash,0x22,01,"8 loads, a line each",57,9,9
+84,84,data flash,0x22,01,"16 loads, a line each",114,21,21
+84,84,data flash,0x22,01,"2 loads, a word each",8,2,2
+84,84,data flash,0x22,01,"4 loads, a word each",7,3,3
+84,84,data flash,0x22,01,"8 loads, a word each",9,5,5
+84,84,data flash,0x22,01,"16 loads, a word each",22,14,14
+84,84,data flash,0x22,01,"32 loads, a word each",49,30,30
+84,84,data flash,0x22,01,"4 loads, a doubleword each",11,5,5
+84,84,data flash,0x22,01,"8 loads, a doubleword each",19,9,9
+84,84,data flash,0x22,01,2 loads of one word,9,3,3
+84,84,data flash,0x22,01,4 loads of one word,9,5,5
+84,84,data flash,0x22,01,8 loads of one word,14,9,9
+84,84,data flash,0x22,01,"2 loads, a line each, 4 NOP.W between",14,4,4
+84,84,data flash,0x22,01,"2 loads, a line each, 8 NOP.W between",18,7,7
+84,84,data flash,0x22,01,"2 loads, a line each, 16 NOP.W between",23,11,11
+84,84,data flash,0x22,01,"2 loads, a line each, 32 NOP.W between",46,19,19
+84,84,code flash,0x33,00,0 NOP,1,1,1
+84,84,code flash,0x33,00,8 NOP,4,4,4
+84,84,code flash,0x33,00,16 NOP,11,11,11
+84,84,code flash,0x33,00,32 NOP,21,21,21
+84,84,code flash,0x33,00,64 NOP,42,42,42
+84,84,code flash,0x33,00,128 NOP,84,84,84
+84,84,code flash,0x33,00,256 NOP,168,168,168
+84,84,code flash,0x33,00,8 NOP.W,10,10,10
+84,84,code flash,0x33,00,16 NOP.W,20,20,20
+84,84,code flash,0x33,00,32 NOP.W,40,40,40
+84,84,code flash,0x33,00,64 NOP.W,80,80,80
+84,84,code flash,0x33,00,128 NOP.W,160,160,160
+84,84,code flash,0x33,00,256 NOP.W,343,320,320
+84,84,code flash,0x33,00,"8 ADDS, each needs the last",7,7,7
+84,84,code flash,0x33,00,"16 ADDS, each needs the last",15,15,15
+84,84,code flash,0x33,00,"32 ADDS, each needs the last",31,31,31
+84,84,code flash,0x33,00,"64 ADDS, each needs the last",63,63,63
+84,84,code flash,0x33,00,8 pairs of ADD.W,20,20,20
+84,84,code flash,0x33,00,32 pairs of ADD.W,80,80,80
+84,84,code flash,0x33,00,64 pairs of ADD.W,160,160,160
+84,84,code flash,0x33,00,"4 UDIV, then 16 NOP.W, twice",151,100,75
+84,84,code flash,0x33,00,"8 UDIV, then 16 NOP.W, twice",231,132,142
+84,84,code flash,0x33,00,1 branches to the next line,11,9,9
+84,84,code flash,0x33,00,2 branches to the next line,21,19,19
+84,84,code flash,0x33,00,4 branches to the next line,41,39,39
+84,84,code flash,0x33,00,8 branches to the next line,81,79,79
+84,84,code flash,0x33,00,1 branches over a line,11,9,9
+84,84,code flash,0x33,00,2 branches over a line,21,19,19
+84,84,code flash,0x33,00,4 branches over a line,41,41,41
+84,84,code flash,0x33,00,8 branches over a line,81,79,79
+84,84,code flash,0x33,00,"loop of 2 NOP.W, 10 times",60,34,34
+84,84,code flash,0x33,00,"loop of 6 NOP.W, 10 times",70,54,54
+84,84,code flash,0x33,00,"loop of 14 NOP.W, 10 times",229,219,219
+84,84,code flash,0x33,00,"loop of 30 NOP.W, 10 times",429,419,419
+84,84,code flash,0x33,00,"4 loads from DTCM, a line each",5,5,5
+84,84,code flash,0x33,00,"16 loads from DTCM, a line each",22,22,22
+84,84,code flash,0x33,00,"4 stores to DTCM, 3 NOP.W after each",19,19,19
+84,84,code flash,0x33,00,"16 stores to DTCM, 3 NOP.W after each",79,79,79
+84,84,code flash,0x33,00,"8 times a load from DTCM, 7 NOP.W",80,80,80
+84,84,code flash,0x33,00,"4 loads from AXI SRAM, a line each",25,25,25
+84,84,code flash,0x33,00,"16 loads from AXI SRAM, a line each",102,105,105
+84,84,code flash,0x33,00,"4 stores to AXI SRAM, 3 NOP.W after each",19,19,19
+84,84,code flash,0x33,00,"16 stores to AXI SRAM, 3 NOP.W after each",79,79,79
+84,84,code flash,0x33,00,"8 times a load from AXI SRAM, 7 NOP.W",88,88,88
+84,84,code flash,0x33,10,0 NOP,1,1,1
+84,84,code flash,0x33,10,8 NOP,4,4,4
+84,84,code flash,0x33,10,16 NOP,8,8,8
+84,84,code flash,0x33,10,32 NOP,20,16,16
+84,84,code flash,0x33,10,64 NOP,46,32,32
+84,84,code flash,0x33,10,128 NOP,98,64,64
+84,84,code flash,0x33,10,256 NOP,202,128,128
+84,84,code flash,0x33,10,8 NOP.W,8,4,4
+84,84,code flash,0x33,10,16 NOP.W,21,8,8
+84,84,code flash,0x33,10,32 NOP.W,47,16,16
+84,84,code flash,0x33,10,64 NOP.W,99,32,32
+84,84,code flash,0x33,10,128 NOP.W,203,64,64
+84,84,code flash,0x33,10,256 NOP.W,430,128,128
+84,84,code flash,0x33,10,"8 ADDS, each needs the last",7,7,7
+84,84,code flash,0x33,10,"16 ADDS, each needs the last",15,15,15
+84,84,code flash,0x33,10,"32 ADDS, each needs the last",31,31,31
+84,84,code flash,0x33,10,"64 ADDS, each needs the last",63,63,63
+84,84,code flash,0x33,10,8 pairs of ADD.W,21,8,8
+84,84,code flash,0x33,10,32 pairs of ADD.W,99,32,32
+84,84,code flash,0x33,10,64 pairs of ADD.W,203,64,64
+84,84,code flash,0x33,10,"4 UDIV, then 16 NOP.W, twice",151,93,64
+84,84,code flash,0x33,10,"8 UDIV, then 16 NOP.W, twice",231,120,130
+84,84,code flash,0x33,10,1 branches to the next line,8,1,1
+84,84,code flash,0x33,10,2 branches to the next line,21,2,2
+84,84,code flash,0x33,10,4 branches to the next line,47,4,4
+84,84,code flash,0x33,10,8 branches to the next line,99,8,8
+84,84,code flash,0x33,10,1 branches over a line,11,1,1
+84,84,code flash,0x33,10,2 branches over a line,24,2,2
+84,84,code flash,0x33,10,4 branches over a line,50,4,4
+84,84,code flash,0x33,10,8 branches over a line,102,8,8
+84,84,code flash,0x33,10,"loop of 2 NOP.W, 10 times",46,29,29
+84,84,code flash,0x33,10,"loop of 6 NOP.W, 10 times",56,49,49
+84,84,code flash,0x33,10,"loop of 14 NOP.W, 10 times",105,89,89
+84,84,code flash,0x33,10,"loop of 30 NOP.W, 10 times",203,169,169
+84,84,code flash,0x33,10,"4 loads from DTCM, a line each",5,5,5
+84,84,code flash,0x33,10,"16 loads from DTCM, a line each",23,17,17
+84,84,code flash,0x33,10,"4 stores to DTCM, 3 NOP.W after each",20,9,9
+84,84,code flash,0x33,10,"16 stores to DTCM, 3 NOP.W after each",98,33,33
+84,84,code flash,0x33,10,"8 times a load from DTCM, 7 NOP.W",99,33,33
+84,84,code flash,0x33,10,"4 loads from AXI SRAM, a line each",25,25,25
+84,84,code flash,0x33,10,"16 loads from AXI SRAM, a line each",102,99,97
+84,84,code flash,0x33,10,"4 stores to AXI SRAM, 3 NOP.W after each",20,9,9
+84,84,code flash,0x33,10,"16 stores to AXI SRAM, 3 NOP.W after each",98,33,33
+84,84,code flash,0x33,10,"8 times a load from AXI SRAM, 7 NOP.W",101,73,73
+84,84,code flash,0x33,11,0 NOP,1,1,1
+84,84,code flash,0x33,11,8 NOP,4,4,4
+84,84,code flash,0x33,11,16 NOP,8,8,8
+84,84,code flash,0x33,11,32 NOP,20,16,16
+84,84,code flash,0x33,11,64 NOP,46,32,32
+84,84,code flash,0x33,11,128 NOP,98,64,64
+84,84,code flash,0x33,11,256 NOP,202,128,128
+84,84,code flash,0x33,11,8 NOP.W,8,4,4
+84,84,code flash,0x33,11,16 NOP.W,21,8,8
+84,84,code flash,0x33,11,32 NOP.W,47,16,16
+84,84,code flash,0x33,11,64 NOP.W,99,32,32
+84,84,code flash,0x33,11,128 NOP.W,203,64,64
+84,84,code flash,0x33,11,256 NOP.W,430,128,128
+84,84,code flash,0x33,11,"8 ADDS, each needs the last",7,7,7
+84,84,code flash,0x33,11,"16 ADDS, each needs the last",15,15,15
+84,84,code flash,0x33,11,"32 ADDS, each needs the last",31,31,31
+84,84,code flash,0x33,11,"64 ADDS, each needs the last",63,63,63
+84,84,code flash,0x33,11,8 pairs of ADD.W,21,8,8
+84,84,code flash,0x33,11,32 pairs of ADD.W,99,32,32
+84,84,code flash,0x33,11,64 pairs of ADD.W,203,64,64
+84,84,code flash,0x33,11,"4 UDIV, then 16 NOP.W, twice",151,93,64
+84,84,code flash,0x33,11,"8 UDIV, then 16 NOP.W, twice",231,120,130
+84,84,code flash,0x33,11,1 branches to the next line,8,1,1
+84,84,code flash,0x33,11,2 branches to the next line,21,2,2
+84,84,code flash,0x33,11,4 branches to the next line,47,4,4
+84,84,code flash,0x33,11,8 branches to the next line,99,8,8
+84,84,code flash,0x33,11,1 branches over a line,11,1,1
+84,84,code flash,0x33,11,2 branches over a line,24,2,2
+84,84,code flash,0x33,11,4 branches over a line,50,4,4
+84,84,code flash,0x33,11,8 branches over a line,102,8,8
+84,84,code flash,0x33,11,"loop of 2 NOP.W, 10 times",46,29,29
+84,84,code flash,0x33,11,"loop of 6 NOP.W, 10 times",56,49,49
+84,84,code flash,0x33,11,"loop of 14 NOP.W, 10 times",105,89,89
+84,84,code flash,0x33,11,"loop of 30 NOP.W, 10 times",203,169,169
+84,84,code flash,0x33,11,"4 loads from DTCM, a line each",5,5,5
+84,84,code flash,0x33,11,"16 loads from DTCM, a line each",23,17,17
+84,84,code flash,0x33,11,"4 stores to DTCM, 3 NOP.W after each",20,9,9
+84,84,code flash,0x33,11,"16 stores to DTCM, 3 NOP.W after each",98,33,33
+84,84,code flash,0x33,11,"8 times a load from DTCM, 7 NOP.W",99,33,33
+84,84,code flash,0x33,11,"4 loads from AXI SRAM, a line each",25,5,5
+84,84,code flash,0x33,11,"16 loads from AXI SRAM, a line each",104,17,17
+84,84,code flash,0x33,11,"4 stores to AXI SRAM, 3 NOP.W after each",20,9,9
+84,84,code flash,0x33,11,"16 stores to AXI SRAM, 3 NOP.W after each",103,33,33
+84,84,code flash,0x33,11,"8 times a load from AXI SRAM, 7 NOP.W",101,33,33
+84,84,data flash,0x33,00,"1 loads, a line each",9,6,6
+84,84,data flash,0x33,00,"2 loads, a line each",14,17,17
+84,84,data flash,0x33,00,"3 loads, a line each",25,25,25
+84,84,data flash,0x33,00,"4 loads, a line each",33,33,33
+84,84,data flash,0x33,00,"8 loads, a line each",65,65,65
+84,84,data flash,0x33,00,"16 loads, a line each",130,130,130
+84,84,data flash,0x33,00,"2 loads, a word each",9,6,6
+84,84,data flash,0x33,00,"4 loads, a word each",11,11,11
+84,84,data flash,0x33,00,"8 loads, a word each",21,21,21
+84,84,data flash,0x33,00,"16 loads, a word each",59,62,62
+84,84,data flash,0x33,00,"32 loads, a word each",134,134,134
+84,84,data flash,0x33,00,"4 loads, a doubleword each",24,21,21
+84,84,data flash,0x33,00,"8 loads, a doubleword each",44,47,47
+84,84,data flash,0x33,00,2 loads of one word,14,11,11
+84,84,data flash,0x33,00,4 loads of one word,21,21,21
+84,84,data flash,0x33,00,8 loads of one word,41,41,41
+84,84,data flash,0x33,00,"2 loads, a line each, 4 NOP.W between",15,18,18
+84,84,data flash,0x33,00,"2 loads, a line each, 8 NOP.W between",20,20,20
+84,84,data flash,0x33,00,"2 loads, a line each, 16 NOP.W between",25,25,25
+84,84,data flash,0x33,00,"2 loads, a line each, 32 NOP.W between",33,33,33
+84,84,data flash,0x33,01,"1 loads, a line each",9,2,2
+84,84,data flash,0x33,01,"2 loads, a line each",14,3,3
+84,84,data flash,0x33,01,"3 loads, a line each",25,4,4
+84,84,data flash,0x33,01,"4 loads, a line each",33,5,5
+84,84,data flash,0x33,01,"8 loads, a line each",65,9,9
+84,84,data flash,0x33,01,"16 loads, a line each",130,21,21
+84,84,data flash,0x33,01,"2 loads, a word each",9,2,2
+84,84,data flash,0x33,01,"4 loads, a word each",7,3,3
+84,84,data flash,0x33,01,"8 loads, a word each",9,5,5
+84,84,data flash,0x33,01,"16 loads, a word each",23,14,14
+84,84,data flash,0x33,01,"32 loads, a word each",53,30,30
+84,84,data flash,0x33,01,"4 loads, a doubleword each",12,5,5
+84,84,data flash,0x33,01,"8 loads, a doubleword each",20,9,9
+84,84,data flash,0x33,01,2 loads of one word,10,3,3
+84,84,data flash,0x33,01,4 loads of one word,9,5,5
+84,84,data flash,0x33,01,8 loads of one word,14,9,9
+84,84,data flash,0x33,01,"2 loads, a line each, 4 NOP.W between",18,4,4
+84,84,data flash,0x33,01,"2 loads, a line each, 8 NOP.W between",20,7,7
+84,84,data flash,0x33,01,"2 loads, a line each, 16 NOP.W between",25,11,11
+84,84,data flash,0x33,01,"2 loads, a line each, 32 NOP.W between",33,19,19
+168,84,code flash,0x22,00,0 NOP,1,1,1
+168,84,code flash,0x22,00,8 NOP,4,4,4
+168,84,code flash,0x22,00,16 NOP,16,16,16
+168,84,code flash,0x22,00,32 NOP,32,32,32
+168,84,code flash,0x22,00,64 NOP,64,64,64
+168,84,code flash,0x22,00,128 NOP,128,128,128
+168,84,code flash,0x22,00,256 NOP,256,256,256
+168,84,code flash,0x22,00,8 NOP.W,16,16,16
+168,84,code flash,0x22,00,16 NOP.W,32,32,32
+168,84,code flash,0x22,00,32 NOP.W,64,64,64
+168,84,code flash,0x22,00,64 NOP.W,128,128,128
+168,84,code flash,0x22,00,128 NOP.W,256,256,256
+168,84,code flash,0x22,00,256 NOP.W,542,512,512
+168,84,code flash,0x22,00,"8 ADDS, each needs the last",7,7,7
+168,84,code flash,0x22,00,"16 ADDS, each needs the last",17,17,17
+168,84,code flash,0x22,00,"32 ADDS, each needs the last",33,33,33
+168,84,code flash,0x22,00,"64 ADDS, each needs the last",65,65,65
+168,84,code flash,0x22,00,8 pairs of ADD.W,32,32,32
+168,84,code flash,0x22,00,32 pairs of ADD.W,128,128,128
+168,84,code flash,0x22,00,64 pairs of ADD.W,282,256,256
+168,84,code flash,0x22,00,"4 UDIV, then 16 NOP.W, twice",156,108,86
+168,84,code flash,0x22,00,"8 UDIV, then 16 NOP.W, twice",240,142,152
+168,84,code flash,0x22,00,1 branches to the next line,14,14,14
+168,84,code flash,0x22,00,2 branches to the next line,35,30,30
+168,84,code flash,0x22,00,4 branches to the next line,62,62,62
+168,84,code flash,0x22,00,8 branches to the next line,156,126,126
+168,84,code flash,0x22,00,1 branches over a line,14,14,14
+168,84,code flash,0x22,00,2 branches over a line,30,30,30
+168,84,code flash,0x22,00,4 branches over a line,62,62,62
+168,84,code flash,0x22,00,8 branches over a line,186,126,126
+168,84,code flash,0x22,00,"loop of 2 NOP.W, 10 times",106,40,40
+168,84,code flash,0x22,00,"loop of 6 NOP.W, 10 times",90,62,62
+168,84,code flash,0x22,00,"loop of 14 NOP.W, 10 times",396,350,350
+168,84,code flash,0x22,00,"loop of 30 NOP.W, 10 times",716,670,670
+168,84,code flash,0x22,00,"4 loads from DTCM, a line each",5,5,5
+168,84,code flash,0x22,00,"16 loads from DTCM, a line each",33,33,33
+168,84,code flash,0x22,00,"4 stores to DTCM, 3 NOP.W after each",31,31,31
+168,84,code flash,0x22,00,"16 stores to DTCM, 3 NOP.W after each",127,127,127
+168,84,code flash,0x22,00,"8 times a load from DTCM, 7 NOP.W",128,128,128
+168,84,code flash,0x22,00,"4 loads from AXI SRAM, a line each",41,41,41
+168,84,code flash,0x22,00,"16 loads from AXI SRAM, a line each",169,171,171
+168,84,code flash,0x22,00,"4 stores to AXI SRAM, 3 NOP.W after each",31,31,31
+168,84,code flash,0x22,00,"16 stores to AXI SRAM, 3 NOP.W after each",127,127,127
+168,84,code flash,0x22,00,"8 times a load from AXI SRAM, 7 NOP.W",144,144,144
+168,84,code flash,0x22,10,0 NOP,1,1,1
+168,84,code flash,0x22,10,8 NOP,4,4,4
+168,84,code flash,0x22,10,16 NOP,19,8,8
+168,84,code flash,0x22,10,32 NOP,39,16,16
+168,84,code flash,0x22,10,64 NOP,79,32,32
+168,84,code flash,0x22,10,128 NOP,159,64,64
+168,84,code flash,0x22,10,256 NOP,319,128,128
+168,84,code flash,0x22,10,8 NOP.W,15,4,4
+168,84,code flash,0x22,10,16 NOP.W,35,8,8
+168,84,code flash,0x22,10,32 NOP.W,75,16,16
+168,84,code flash,0x22,10,64 NOP.W,155,32,32
+168,84,code flash,0x22,10,128 NOP.W,315,64,64
+168,84,code flash,0x22,10,256 NOP.W,657,128,128
+168,84,code flash,0x22,10,"8 ADDS, each needs the last",7,7,7
+168,84,code flash,0x22,10,"16 ADDS, each needs the last",20,15,15
+168,84,code flash,0x22,10,"32 ADDS, each needs the last",44,31,31
+168,84,code flash,0x22,10,"64 ADDS, each needs the last",80,63,63
+168,84,code flash,0x22,10,8 pairs of ADD.W,39,8,8
+168,84,code flash,0x22,10,32 pairs of ADD.W,155,32,32
+168,84,code flash,0x22,10,64 pairs of ADD.W,313,64,64
+168,84,code flash,0x22,10,"4 UDIV, then 16 NOP.W, twice",159,93,64
+168,84,code flash,0x22,10,"8 UDIV, then 16 NOP.W, twice",239,120,130
+168,84,code flash,0x22,10,1 branches to the next line,15,1,1
+168,84,code flash,0x22,10,2 branches to the next line,33,2,2
+168,84,code flash,0x22,10,4 branches to the next line,69,4,4
+168,84,code flash,0x22,10,8 branches to the next line,141,8,8
+168,84,code flash,0x22,10,1 branches over a line,21,1,1
+168,84,code flash,0x22,10,2 branches over a line,33,2,2
+168,84,code flash,0x22,10,4 branches over a line,69,4,4
+168,84,code flash,0x22,10,8 branches over a line,141,8,8
+168,84,code flash,0x22,10,"loop of 2 NOP.W, 10 times",53,29,29
+168,84,code flash,0x22,10,"loop of 6 NOP.W, 10 times",65,49,49
+168,84,code flash,0x22,10,"loop of 14 NOP.W, 10 times",121,89,89
+168,84,code flash,0x22,10,"loop of 30 NOP.W, 10 times",233,169,169
+168,84,code flash,0x22,10,"4 loads from DTCM, a line each",5,5,5
+168,84,code flash,0x22,10,"16 loads from DTCM, a line each",36,17,17
+168,84,code flash,0x22,10,"4 stores to DTCM, 3 NOP.W after each",34,9,9
+168,84,code flash,0x22,10,"16 stores to DTCM, 3 NOP.W after each",154,33,33
+168,84,code flash,0x22,10,"8 times a load from DTCM, 7 NOP.W",155,33,33
+168,84,code flash,0x22,10,"4 loads from AXI SRAM, a line each",40,48,40
+168,84,code flash,0x22,10,"16 loads from AXI SRAM, a line each",170,165,160
+168,84,code flash,0x22,10,"4 stores to AXI SRAM, 3 NOP.W after each",34,9,9
+168,84,code flash,0x22,10,"16 stores to AXI SRAM, 3 NOP.W after each",154,33,33
+168,84,code flash,0x22,10,"8 times a load from AXI SRAM, 7 NOP.W",157,97,97
+168,84,code flash,0x22,11,0 NOP,1,1,1
+168,84,code flash,0x22,11,8 NOP,4,4,4
+168,84,code flash,0x22,11,16 NOP,19,8,8
+168,84,code flash,0x22,11,32 NOP,39,16,16
+168,84,code flash,0x22,11,64 NOP,79,32,32
+168,84,code flash,0x22,11,128 NOP,159,64,64
+168,84,code flash,0x22,11,256 NOP,319,128,128
+168,84,code flash,0x22,11,8 NOP.W,15,4,4
+168,84,code flash,0x22,11,16 NOP.W,35,8,8
+168,84,code flash,0x22,11,32 NOP.W,75,16,16
+168,84,code flash,0x22,11,64 NOP.W,155,32,32
+168,84,code flash,0x22,11,128 NOP.W,315,64,64
+168,84,code flash,0x22,11,256 NOP.W,657,128,128
+168,84,code flash,0x22,11,"8 ADDS, each needs the last",7,7,7
+168,84,code flash,0x22,11,"16 ADDS, each needs the last",20,15,15
+168,84,code flash,0x22,11,"32 ADDS, each needs the last",40,31,31
+168,84,code flash,0x22,11,"64 ADDS, each needs the last",80,63,63
+168,84,code flash,0x22,11,8 pairs of ADD.W,35,8,8
+168,84,code flash,0x22,11,32 pairs of ADD.W,173,32,32
+168,84,code flash,0x22,11,64 pairs of ADD.W,335,64,64
+168,84,code flash,0x22,11,"4 UDIV, then 16 NOP.W, twice",161,93,64
+168,84,code flash,0x22,11,"8 UDIV, then 16 NOP.W, twice",247,120,130
+168,84,code flash,0x22,11,1 branches to the next line,15,1,1
+168,84,code flash,0x22,11,2 branches to the next line,33,2,2
+168,84,code flash,0x22,11,4 branches to the next line,69,4,4
+168,84,code flash,0x22,11,8 branches to the next line,141,8,8
+168,84,code flash,0x22,11,1 branches over a line,15,1,1
+168,84,code flash,0x22,11,2 branches over a line,33,2,2
+168,84,code flash,0x22,11,4 branches over a line,69,4,4
+168,84,code flash,0x22,11,8 branches over a line,141,8,8
+168,84,code flash,0x22,11,"loop of 2 NOP.W, 10 times",53,29,29
+168,84,code flash,0x22,11,"loop of 6 NOP.W, 10 times",65,49,49
+168,84,code flash,0x22,11,"loop of 14 NOP.W, 10 times",121,89,89
+168,84,code flash,0x22,11,"loop of 30 NOP.W, 10 times",233,169,169
+168,84,code flash,0x22,11,"4 loads from DTCM, a line each",5,5,5
+168,84,code flash,0x22,11,"16 loads from DTCM, a line each",36,17,17
+168,84,code flash,0x22,11,"4 stores to DTCM, 3 NOP.W after each",34,9,9
+168,84,code flash,0x22,11,"16 stores to DTCM, 3 NOP.W after each",154,33,33
+168,84,code flash,0x22,11,"8 times a load from DTCM, 7 NOP.W",155,33,33
+168,84,code flash,0x22,11,"4 loads from AXI SRAM, a line each",50,5,5
+168,84,code flash,0x22,11,"16 loads from AXI SRAM, a line each",208,17,17
+168,84,code flash,0x22,11,"4 stores to AXI SRAM, 3 NOP.W after each",42,9,9
+168,84,code flash,0x22,11,"16 stores to AXI SRAM, 3 NOP.W after each",162,33,33
+168,84,code flash,0x22,11,"8 times a load from AXI SRAM, 7 NOP.W",177,33,33
+168,84,data flash,0x22,00,"1 loads, a line each",13,9,8
+168,84,data flash,0x22,00,"2 loads, a line each",20,24,25
+168,84,data flash,0x22,00,"3 loads, a line each",36,36,37
+168,84,data flash,0x22,00,"4 loads, a line each",48,48,49
+168,84,data flash,0x22,00,"8 loads, a line each",96,96,97
+168,84,data flash,0x22,00,"16 loads, a line each",192,192,193
+168,84,data flash,0x22,00,"2 loads, a word each",13,9,8
+168,84,data flash,0x22,00,"4 loads, a word each",16,16,17
+168,84,data flash,0x22,00,"8 loads, a word each",32,32,33
+168,84,data flash,0x22,00,"16 loads, a word each",94,98,99
+168,84,data flash,0x22,00,"32 loads, a word each",218,218,219
+168,84,data flash,0x22,00,"4 loads, a doubleword each",36,32,33
+168,84,data flash,0x22,00,"8 loads, a doubleword each",68,72,73
+168,84,data flash,0x22,00,2 loads of one word,20,16,17
+168,84,data flash,0x22,00,4 loads of one word,32,32,33
+168,84,data flash,0x22,00,8 loads of one word,64,64,65
+168,84,data flash,0x22,00,"2 loads, a line each, 4 NOP.W between",25,25,24
+168,84,data flash,0x22,00,"2 loads, a line each, 8 NOP.W between",27,27,26
+168,84,data flash,0x22,00,"2 loads, a line each, 16 NOP.W between",33,33,32
+168,84,data flash,0x22,00,"2 loads, a line each, 32 NOP.W between",41,41,40
+168,84,data flash,0x22,01,"1 loads, a line each",12,2,2
+168,84,data flash,0x22,01,"2 loads, a line each",21,3,3
+168,84,data flash,0x22,01,"3 loads, a line each",37,4,4
+168,84,data flash,0x22,01,"4 loads, a line each",49,5,5
+168,84,data flash,0x22,01,"8 loads, a line each",97,9,9
+168,84,data flash,0x22,01,"16 loads, a line each",193,21,21
+168,84,data flash,0x22,01,"2 loads, a word each",13,2,2
+168,84,data flash,0x22,01,"4 loads, a word each",11,3,3
+168,84,data flash,0x22,01,"8 loads, a word each",15,5,5
+168,84,data flash,0x22,01,"16 loads, a word each",34,14,14
+168,84,data flash,0x22,01,"32 loads, a word each",74,30,30
+168,84,data flash,0x22,01,"4 loads, a doubleword each",19,5,5
+168,84,data flash,0x22,01,"8 loads, a doubleword each",33,9,9
+168,84,data flash,0x22,01,2 loads of one word,14,3,3
+168,84,data flash,0x22,01,4 loads of one word,12,5,5
+168,84,data flash,0x22,01,8 loads of one word,16,9,9
+168,84,data flash,0x22,01,"2 loads, a line each, 4 NOP.W between",20,4,4
+168,84,data flash,0x22,01,"2 loads, a line each, 8 NOP.W between",26,7,7
+168,84,data flash,0x22,01,"2 loads, a line each, 16 NOP.W between",32,11,11
+168,84,data flash,0x22,01,"2 loads, a line each, 32 NOP.W between",55,19,19
+168,84,code flash,0x33,00,0 NOP,1,1,1
+168,84,code flash,0x33,00,8 NOP,4,4,4
+168,84,code flash,0x33,00,16 NOP,18,18,18
+168,84,code flash,0x33,00,32 NOP,36,36,36
+168,84,code flash,0x33,00,64 NOP,72,72,72
+168,84,code flash,0x33,00,128 NOP,144,144,144
+168,84,code flash,0x33,00,256 NOP,288,288,288
+168,84,code flash,0x33,00,8 NOP.W,18,18,18
+168,84,code flash,0x33,00,16 NOP.W,36,36,36
+168,84,code flash,0x33,00,32 NOP.W,72,72,72
+168,84,code flash,0x33,00,64 NOP.W,144,144,144
+168,84,code flash,0x33,00,128 NOP.W,288,288,288
+168,84,code flash,0x33,00,256 NOP.W,610,576,576
+168,84,code flash,0x33,00,"8 ADDS, each needs the last",7,7,7
+168,84,code flash,0x33,00,"16 ADDS, each needs the last",19,19,19
+168,84,code flash,0x33,00,"32 ADDS, each needs the last",37,37,37
+168,84,code flash,0x33,00,"64 ADDS, each needs the last",73,73,73
+168,84,code flash,0x33,00,8 pairs of ADD.W,36,36,36
+168,84,code flash,0x33,00,32 pairs of ADD.W,144,144,144
+168,84,code flash,0x33,00,64 pairs of ADD.W,288,288,288
+168,84,code flash,0x33,00,"4 UDIV, then 16 NOP.W, twice",158,112,94
+168,84,code flash,0x33,00,"8 UDIV, then 16 NOP.W, twice",244,146,156
+168,84,code flash,0x33,00,1 branches to the next line,16,16,16
+168,84,code flash,0x33,00,2 branches to the next line,34,34,34
+168,84,code flash,0x33,00,4 branches to the next line,70,70,70
+168,84,code flash,0x33,00,8 branches to the next line,142,142,142
+168,84,code flash,0x33,00,1 branches over a line,16,16,16
+168,84,code flash,0x33,00,2 branches over a line,34,34,34
+168,84,code flash,0x33,00,4 branches over a line,70,70,70
+168,84,code flash,0x33,00,8 branches over a line,142,142,142
+168,84,code flash,0x33,00,"loop of 2 NOP.W, 10 times",82,42,42
+168,84,code flash,0x33,00,"loop of 6 NOP.W, 10 times",96,64,64
+168,84,code flash,0x33,00,"loop of 14 NOP.W, 10 times",412,394,394
+168,84,code flash,0x33,00,"loop of 30 NOP.W, 10 times",772,754,754
+168,84,code flash,0x33,00,"4 loads from DTCM, a line each",5,5,5
+168,84,code flash,0x33,00,"16 loads from DTCM, a line each",37,37,37
+168,84,code flash,0x33,00,"4 stores to DTCM, 3 NOP.W after each",35,35,35
+168,84,code flash,0x33,00,"16 stores to DTCM, 3 NOP.W after each",143,143,143
+168,84,code flash,0x33,00,"8 times a load from DTCM, 7 NOP.W",144,144,144
+168,84,code flash,0x33,00,"4 loads from AXI SRAM, a line each",41,43,43
+168,84,code flash,0x33,00,"16 loads from AXI SRAM, a line each",173,179,179
+168,84,code flash,0x33,00,"4 stores to AXI SRAM, 3 NOP.W after each",35,35,35
+168,84,code flash,0x33,00,"16 stores to AXI SRAM, 3 NOP.W after each",143,143,143
+168,84,code flash,0x33,00,"8 times a load from AXI SRAM, 7 NOP.W",160,158,158
+168,84,code flash,0x33,10,0 NOP,1,1,1
+168,84,code flash,0x33,10,8 NOP,4,4,4
+168,84,code flash,0x33,10,16 NOP,21,8,8
+168,84,code flash,0x33,10,32 NOP,43,16,16
+168,84,code flash,0x33,10,64 NOP,87,32,32
+168,84,code flash,0x33,10,128 NOP,175,64,64
+168,84,code flash,0x33,10,256 NOP,351,128,128
+168,84,code flash,0x33,10,8 NOP.W,17,4,4
+168,84,code flash,0x33,10,16 NOP.W,39,8,8
+168,84,code flash,0x33,10,32 NOP.W,83,16,16
+168,84,code flash,0x33,10,64 NOP.W,171,32,32
+168,84,code flash,0x33,10,128 NOP.W,347,64,64
+168,84,code flash,0x33,10,256 NOP.W,723,128,128
+168,84,code flash,0x33,10,"8 ADDS, each needs the last",7,7,7
+168,84,code flash,0x33,10,"16 ADDS, each needs the last",22,15,15
+168,84,code flash,0x33,10,"32 ADDS, each needs the last",44,31,31
+168,84,code flash,0x33,10,"64 ADDS, each needs the last",88,63,63
+168,84,code flash,0x33,10,8 pairs of ADD.W,39,8,8
+168,84,code flash,0x33,10,32 pairs of ADD.W,171,32,32
+168,84,code flash,0x33,10,64 pairs of ADD.W,347,64,64
+168,84,code flash,0x33,10,"4 UDIV, then 16 NOP.W, twice",157,93,64
+168,84,code flash,0x33,10,"8 UDIV, then 16 NOP.W, twice",243,120,130
+168,84,code flash,0x33,10,1 branches to the next line,17,1,1
+168,84,code flash,0x33,10,2 branches to the next line,37,2,2
+168,84,code flash,0x33,10,4 branches to the next line,77,4,4
+168,84,code flash,0x33,10,8 branches to the next line,157,8,8
+168,84,code flash,0x33,10,1 branches over a line,17,1,1
+168,84,code flash,0x33,10,2 branches over a line,37,2,2
+168,84,code flash,0x33,10,4 branches over a line,77,4,4
+168,84,code flash,0x33,10,8 branches over a line,157,8,8
+168,84,code flash,0x33,10,"loop of 2 NOP.W, 10 times",55,29,29
+168,84,code flash,0x33,10,"loop of 6 NOP.W, 10 times",67,49,49
+168,84,code flash,0x33,10,"loop of 14 NOP.W, 10 times",125,89,89
+168,84,code flash,0x33,10,"loop of 30 NOP.W, 10 times",241,169,169
+168,84,code flash,0x33,10,"4 loads from DTCM, a line each",5,5,5
+168,84,code flash,0x33,10,"16 loads from DTCM, a line each",40,17,17
+168,84,code flash,0x33,10,"4 stores to DTCM, 3 NOP.W after each",38,9,9
+168,84,code flash,0x33,10,"16 stores to DTCM, 3 NOP.W after each",170,33,33
+168,84,code flash,0x33,10,"8 times a load from DTCM, 7 NOP.W",171,33,33
+168,84,code flash,0x33,10,"4 loads from AXI SRAM, a line each",40,40,40
+168,84,code flash,0x33,10,"16 loads from AXI SRAM, a line each",164,165,160
+168,84,code flash,0x33,10,"4 stores to AXI SRAM, 3 NOP.W after each",38,9,9
+168,84,code flash,0x33,10,"16 stores to AXI SRAM, 3 NOP.W after each",170,33,33
+168,84,code flash,0x33,10,"8 times a load from AXI SRAM, 7 NOP.W",173,97,97
+168,84,code flash,0x33,11,0 NOP,1,1,1
+168,84,code flash,0x33,11,8 NOP,4,4,4
+168,84,code flash,0x33,11,16 NOP,21,8,8
+168,84,code flash,0x33,11,32 NOP,43,16,16
+168,84,code flash,0x33,11,64 NOP,87,32,32
+168,84,code flash,0x33,11,128 NOP,175,64,64
+168,84,code flash,0x33,11,256 NOP,351,128,128
+168,84,code flash,0x33,11,8 NOP.W,17,4,4
+168,84,code flash,0x33,11,16 NOP.W,39,8,8
+168,84,code flash,0x33,11,32 NOP.W,83,16,16
+168,84,code flash,0x33,11,64 NOP.W,171,32,32
+168,84,code flash,0x33,11,128 NOP.W,347,64,64
+168,84,code flash,0x33,11,256 NOP.W,723,128,128
+168,84,code flash,0x33,11,"8 ADDS, each needs the last",7,7,7
+168,84,code flash,0x33,11,"16 ADDS, each needs the last",22,15,15
+168,84,code flash,0x33,11,"32 ADDS, each needs the last",44,31,31
+168,84,code flash,0x33,11,"64 ADDS, each needs the last",88,63,63
+168,84,code flash,0x33,11,8 pairs of ADD.W,39,8,8
+168,84,code flash,0x33,11,32 pairs of ADD.W,171,32,32
+168,84,code flash,0x33,11,64 pairs of ADD.W,347,64,64
+168,84,code flash,0x33,11,"4 UDIV, then 16 NOP.W, twice",157,93,64
+168,84,code flash,0x33,11,"8 UDIV, then 16 NOP.W, twice",243,120,130
+168,84,code flash,0x33,11,1 branches to the next line,17,1,1
+168,84,code flash,0x33,11,2 branches to the next line,37,2,2
+168,84,code flash,0x33,11,4 branches to the next line,77,4,4
+168,84,code flash,0x33,11,8 branches to the next line,157,8,8
+168,84,code flash,0x33,11,1 branches over a line,17,1,1
+168,84,code flash,0x33,11,2 branches over a line,37,2,2
+168,84,code flash,0x33,11,4 branches over a line,77,4,4
+168,84,code flash,0x33,11,8 branches over a line,157,8,8
+168,84,code flash,0x33,11,"loop of 2 NOP.W, 10 times",55,29,29
+168,84,code flash,0x33,11,"loop of 6 NOP.W, 10 times",67,49,49
+168,84,code flash,0x33,11,"loop of 14 NOP.W, 10 times",125,89,89
+168,84,code flash,0x33,11,"loop of 30 NOP.W, 10 times",241,169,169
+168,84,code flash,0x33,11,"4 loads from DTCM, a line each",5,5,5
+168,84,code flash,0x33,11,"16 loads from DTCM, a line each",40,17,17
+168,84,code flash,0x33,11,"4 stores to DTCM, 3 NOP.W after each",38,9,9
+168,84,code flash,0x33,11,"16 stores to DTCM, 3 NOP.W after each",170,33,33
+168,84,code flash,0x33,11,"8 times a load from DTCM, 7 NOP.W",171,33,33
+168,84,code flash,0x33,11,"4 loads from AXI SRAM, a line each",50,5,5
+168,84,code flash,0x33,11,"16 loads from AXI SRAM, a line each",210,17,17
+168,84,code flash,0x33,11,"4 stores to AXI SRAM, 3 NOP.W after each",46,9,9
+168,84,code flash,0x33,11,"16 stores to AXI SRAM, 3 NOP.W after each",184,33,33
+168,84,code flash,0x33,11,"8 times a load from AXI SRAM, 7 NOP.W",179,33,33
+168,84,data flash,0x33,00,"1 loads, a line each",15,9,8
+168,84,data flash,0x33,00,"2 loads, a line each",22,28,29
+168,84,data flash,0x33,00,"3 loads, a line each",42,42,43
+168,84,data flash,0x33,00,"4 loads, a line each",56,56,57
+168,84,data flash,0x33,00,"8 loads, a line each",112,112,113
+168,84,data flash,0x33,00,"16 loads, a line each",224,224,225
+168,84,data flash,0x33,00,"2 loads, a word each",15,9,8
+168,84,data flash,0x33,00,"4 loads, a word each",16,16,17
+168,84,data flash,0x33,00,"8 loads, a word each",32,32,33
+168,84,data flash,0x33,00,"16 loads, a word each",96,102,103
+168,84,data flash,0x33,00,"32 loads, a word each",226,226,227
+168,84,data flash,0x33,00,"4 loads, a doubleword each",38,32,33
+168,84,data flash,0x33,00,"8 loads, a doubleword each",70,76,77
+168,84,data flash,0x33,00,2 loads of one word,22,16,17
+168,84,data flash,0x33,00,4 loads of one word,32,32,33
+168,84,data flash,0x33,00,8 loads of one word,64,64,65
+168,84,data flash,0x33,00,"2 loads, a line each, 4 NOP.W between",23,29,28
+168,84,data flash,0x33,00,"2 loads, a line each, 8 NOP.W between",31,31,30
+168,84,data flash,0x33,00,"2 loads, a line each, 16 NOP.W between",37,37,36
+168,84,data flash,0x33,00,"2 loads, a line each, 32 NOP.W between",45,45,44
+168,84,data flash,0x33,01,"1 loads, a line each",14,2,2
+168,84,data flash,0x33,01,"2 loads, a line each",23,3,3
+168,84,data flash,0x33,01,"3 loads, a line each",43,4,4
+168,84,data flash,0x33,01,"4 loads, a line each",57,5,5
+168,84,data flash,0x33,01,"8 loads, a line each",113,9,9
+168,84,data flash,0x33,01,"16 loads, a line each",225,21,21
+168,84,data flash,0x33,01,"2 loads, a word each",14,2,2
+168,84,data flash,0x33,01,"4 loads, a word each",11,3,3
+168,84,data flash,0x33,01,"8 loads, a word each",15,5,5
+168,84,data flash,0x33,01,"16 loads, a word each",36,14,14
+168,84,data flash,0x33,01,"32 loads, a word each",82,30,30
+168,84,data flash,0x33,01,"4 loads, a doubleword each",21,5,5
+168,84,data flash,0x33,01,"8 loads, a doubleword each",35,9,9
+168,84,data flash,0x33,01,2 loads of one word,16,3,3
+168,84,data flash,0x33,01,4 loads of one word,12,5,5
+168,84,data flash,0x33,01,8 loads of one word,15,9,9
+168,84,data flash,0x33,01,"2 loads, a line each, 4 NOP.W between",28,4,4
+168,84,data flash,0x33,01,"2 loads, a line each, 8 NOP.W between",30,7,7
+168,84,data flash,0x33,01,"2 loads, a line each, 16 NOP.W between",36,11,11
+168,84,data flash,0x33,01,"2 loads, a line each, 32 NOP.W between",44,19,19
+64,64,code flash,0x33,00,0 NOP,1,1,1
+64,64,code flash,0x33,00,8 NOP,4,4,4
+64,64,code flash,0x33,00,16 NOP,11,11,11
+64,64,code flash,0x33,00,32 NOP,21,21,21
+64,64,code flash,0x33,00,64 NOP,42,42,42
+64,64,code flash,0x33,00,128 NOP,84,84,84
+64,64,code flash,0x33,00,256 NOP,168,168,168
+64,64,code flash,0x33,00,8 NOP.W,10,10,10
+64,64,code flash,0x33,00,16 NOP.W,20,20,20
+64,64,code flash,0x33,00,32 NOP.W,40,40,40
+64,64,code flash,0x33,00,64 NOP.W,80,80,80
+64,64,code flash,0x33,00,128 NOP.W,160,160,160
+64,64,code flash,0x33,00,256 NOP.W,343,320,320
+64,64,code flash,0x33,00,"8 ADDS, each needs the last",7,7,7
+64,64,code flash,0x33,00,"16 ADDS, each needs the last",15,15,15
+64,64,code flash,0x33,00,"32 ADDS, each needs the last",31,31,31
+64,64,code flash,0x33,00,"64 ADDS, each needs the last",63,63,63
+64,64,code flash,0x33,00,8 pairs of ADD.W,20,20,20
+64,64,code flash,0x33,00,32 pairs of ADD.W,80,80,80
+64,64,code flash,0x33,00,64 pairs of ADD.W,160,160,160
+64,64,code flash,0x33,00,"4 UDIV, then 16 NOP.W, twice",151,100,75
+64,64,code flash,0x33,00,"8 UDIV, then 16 NOP.W, twice",231,132,142
+64,64,code flash,0x33,00,1 branches to the next line,11,9,9
+64,64,code flash,0x33,00,2 branches to the next line,21,19,19
+64,64,code flash,0x33,00,4 branches to the next line,41,39,39
+64,64,code flash,0x33,00,8 branches to the next line,81,79,79
+64,64,code flash,0x33,00,1 branches over a line,11,9,9
+64,64,code flash,0x33,00,2 branches over a line,21,19,19
+64,64,code flash,0x33,00,4 branches over a line,41,41,41
+64,64,code flash,0x33,00,8 branches over a line,81,79,79
+64,64,code flash,0x33,00,"loop of 2 NOP.W, 10 times",60,34,34
+64,64,code flash,0x33,00,"loop of 6 NOP.W, 10 times",70,54,54
+64,64,code flash,0x33,00,"loop of 14 NOP.W, 10 times",229,219,219
+64,64,code flash,0x33,00,"loop of 30 NOP.W, 10 times",429,419,419
+64,64,code flash,0x33,00,"4 loads from DTCM, a line each",5,5,5
+64,64,code flash,0x33,00,"16 loads from DTCM, a line each",22,22,22
+64,64,code flash,0x33,00,"4 stores to DTCM, 3 NOP.W after each",19,19,19
+64,64,code flash,0x33,00,"16 stores to DTCM, 3 NOP.W after each",79,79,79
+64,64,code flash,0x33,00,"8 times a load from DTCM, 7 NOP.W",80,80,80
+64,64,code flash,0x33,00,"4 loads from AXI SRAM, a line each",25,25,25
+64,64,code flash,0x33,00,"16 loads from AXI SRAM, a line each",102,105,105
+64,64,code flash,0x33,00,"4 stores to AXI SRAM, 3 NOP.W after each",19,19,19
+64,64,code flash,0x33,00,"16 stores to AXI SRAM, 3 NOP.W after each",79,79,79
+64,64,code flash,0x33,00,"8 times a load from AXI SRAM, 7 NOP.W",88,88,88
+64,64,code flash,0x33,10,0 NOP,1,1,1
+64,64,code flash,0x33,10,8 NOP,4,4,4
+64,64,code flash,0x33,10,16 NOP,8,8,8
+64,64,code flash,0x33,10,32 NOP,20,16,16
+64,64,code flash,0x33,10,64 NOP,46,32,32
+64,64,code flash,0x33,10,128 NOP,98,64,64
+64,64,code flash,0x33,10,256 NOP,202,128,128
+64,64,code flash,0x33,10,8 NOP.W,8,4,4
+64,64,code flash,0x33,10,16 NOP.W,21,8,8
+64,64,code flash,0x33,10,32 NOP.W,47,16,16
+64,64,code flash,0x33,10,64 NOP.W,99,32,32
+64,64,code flash,0x33,10,128 NOP.W,203,64,64
+64,64,code flash,0x33,10,256 NOP.W,430,128,128
+64,64,code flash,0x33,10,"8 ADDS, each needs the last",7,7,7
+64,64,code flash,0x33,10,"16 ADDS, each needs the last",15,15,15
+64,64,code flash,0x33,10,"32 ADDS, each needs the last",31,31,31
+64,64,code flash,0x33,10,"64 ADDS, each needs the last",63,63,63
+64,64,code flash,0x33,10,8 pairs of ADD.W,21,8,8
+64,64,code flash,0x33,10,32 pairs of ADD.W,99,32,32
+64,64,code flash,0x33,10,64 pairs of ADD.W,203,64,64
+64,64,code flash,0x33,10,"4 UDIV, then 16 NOP.W, twice",151,93,64
+64,64,code flash,0x33,10,"8 UDIV, then 16 NOP.W, twice",231,120,130
+64,64,code flash,0x33,10,1 branches to the next line,8,1,1
+64,64,code flash,0x33,10,2 branches to the next line,21,2,2
+64,64,code flash,0x33,10,4 branches to the next line,47,4,4
+64,64,code flash,0x33,10,8 branches to the next line,99,8,8
+64,64,code flash,0x33,10,1 branches over a line,11,1,1
+64,64,code flash,0x33,10,2 branches over a line,24,2,2
+64,64,code flash,0x33,10,4 branches over a line,50,4,4
+64,64,code flash,0x33,10,8 branches over a line,102,8,8
+64,64,code flash,0x33,10,"loop of 2 NOP.W, 10 times",46,29,29
+64,64,code flash,0x33,10,"loop of 6 NOP.W, 10 times",56,49,49
+64,64,code flash,0x33,10,"loop of 14 NOP.W, 10 times",105,89,89
+64,64,code flash,0x33,10,"loop of 30 NOP.W, 10 times",203,169,169
+64,64,code flash,0x33,10,"4 loads from DTCM, a line each",5,5,5
+64,64,code flash,0x33,10,"16 loads from DTCM, a line each",23,17,17
+64,64,code flash,0x33,10,"4 stores to DTCM, 3 NOP.W after each",20,9,9
+64,64,code flash,0x33,10,"16 stores to DTCM, 3 NOP.W after each",98,33,33
+64,64,code flash,0x33,10,"8 times a load from DTCM, 7 NOP.W",99,33,33
+64,64,code flash,0x33,10,"4 loads from AXI SRAM, a line each",25,25,25
+64,64,code flash,0x33,10,"16 loads from AXI SRAM, a line each",102,99,97
+64,64,code flash,0x33,10,"4 stores to AXI SRAM, 3 NOP.W after each",20,9,9
+64,64,code flash,0x33,10,"16 stores to AXI SRAM, 3 NOP.W after each",98,33,33
+64,64,code flash,0x33,10,"8 times a load from AXI SRAM, 7 NOP.W",101,73,73
+64,64,code flash,0x33,11,0 NOP,1,1,1
+64,64,code flash,0x33,11,8 NOP,4,4,4
+64,64,code flash,0x33,11,16 NOP,8,8,8
+64,64,code flash,0x33,11,32 NOP,20,16,16
+64,64,code flash,0x33,11,64 NOP,46,32,32
+64,64,code flash,0x33,11,128 NOP,98,64,64
+64,64,code flash,0x33,11,256 NOP,202,128,128
+64,64,code flash,0x33,11,8 NOP.W,8,4,4
+64,64,code flash,0x33,11,16 NOP.W,21,8,8
+64,64,code flash,0x33,11,32 NOP.W,47,16,16
+64,64,code flash,0x33,11,64 NOP.W,99,32,32
+64,64,code flash,0x33,11,128 NOP.W,203,64,64
+64,64,code flash,0x33,11,256 NOP.W,430,128,128
+64,64,code flash,0x33,11,"8 ADDS, each needs the last",7,7,7
+64,64,code flash,0x33,11,"16 ADDS, each needs the last",15,15,15
+64,64,code flash,0x33,11,"32 ADDS, each needs the last",31,31,31
+64,64,code flash,0x33,11,"64 ADDS, each needs the last",63,63,63
+64,64,code flash,0x33,11,8 pairs of ADD.W,21,8,8
+64,64,code flash,0x33,11,32 pairs of ADD.W,99,32,32
+64,64,code flash,0x33,11,64 pairs of ADD.W,203,64,64
+64,64,code flash,0x33,11,"4 UDIV, then 16 NOP.W, twice",151,93,64
+64,64,code flash,0x33,11,"8 UDIV, then 16 NOP.W, twice",231,120,130
+64,64,code flash,0x33,11,1 branches to the next line,8,1,1
+64,64,code flash,0x33,11,2 branches to the next line,21,2,2
+64,64,code flash,0x33,11,4 branches to the next line,47,4,4
+64,64,code flash,0x33,11,8 branches to the next line,99,8,8
+64,64,code flash,0x33,11,1 branches over a line,11,1,1
+64,64,code flash,0x33,11,2 branches over a line,24,2,2
+64,64,code flash,0x33,11,4 branches over a line,50,4,4
+64,64,code flash,0x33,11,8 branches over a line,102,8,8
+64,64,code flash,0x33,11,"loop of 2 NOP.W, 10 times",46,29,29
+64,64,code flash,0x33,11,"loop of 6 NOP.W, 10 times",56,49,49
+64,64,code flash,0x33,11,"loop of 14 NOP.W, 10 times",105,89,89
+64,64,code flash,0x33,11,"loop of 30 NOP.W, 10 times",203,169,169
+64,64,code flash,0x33,11,"4 loads from DTCM, a line each",5,5,5
+64,64,code flash,0x33,11,"16 loads from DTCM, a line each",23,17,17
+64,64,code flash,0x33,11,"4 stores to DTCM, 3 NOP.W after each",20,9,9
+64,64,code flash,0x33,11,"16 stores to DTCM, 3 NOP.W after each",98,33,33
+64,64,code flash,0x33,11,"8 times a load from DTCM, 7 NOP.W",99,33,33
+64,64,code flash,0x33,11,"4 loads from AXI SRAM, a line each",25,5,5
+64,64,code flash,0x33,11,"16 loads from AXI SRAM, a line each",104,17,17
+64,64,code flash,0x33,11,"4 stores to AXI SRAM, 3 NOP.W after each",20,9,9
+64,64,code flash,0x33,11,"16 stores to AXI SRAM, 3 NOP.W after each",103,33,33
+64,64,code flash,0x33,11,"8 times a load from AXI SRAM, 7 NOP.W",101,33,33
+64,64,data flash,0x33,00,"1 loads, a line each",9,6,6
+64,64,data flash,0x33,00,"2 loads, a line each",14,17,17
+64,64,data flash,0x33,00,"3 loads, a line each",25,25,25
+64,64,data flash,0x33,00,"4 loads, a line each",33,33,33
+64,64,data flash,0x33,00,"8 loads, a line each",65,65,65
+64,64,data flash,0x33,00,"16 loads, a line each",130,130,130
+64,64,data flash,0x33,00,"2 loads, a word each",9,6,6
+64,64,data flash,0x33,00,"4 loads, a word each",11,11,11
+64,64,data flash,0x33,00,"8 loads, a word each",21,21,21
+64,64,data flash,0x33,00,"16 loads, a word each",59,62,62
+64,64,data flash,0x33,00,"32 loads, a word each",134,134,134
+64,64,data flash,0x33,00,"4 loads, a doubleword each",24,21,21
+64,64,data flash,0x33,00,"8 loads, a doubleword each",44,47,47
+64,64,data flash,0x33,00,2 loads of one word,14,11,11
+64,64,data flash,0x33,00,4 loads of one word,21,21,21
+64,64,data flash,0x33,00,8 loads of one word,41,41,41
+64,64,data flash,0x33,00,"2 loads, a line each, 4 NOP.W between",15,18,18
+64,64,data flash,0x33,00,"2 loads, a line each, 8 NOP.W between",20,20,20
+64,64,data flash,0x33,00,"2 loads, a line each, 16 NOP.W between",25,25,25
+64,64,data flash,0x33,00,"2 loads, a line each, 32 NOP.W between",33,33,33
+64,64,data flash,0x33,01,"1 loads, a line each",9,2,2
+64,64,data flash,0x33,01,"2 loads, a line each",14,3,3
+64,64,data flash,0x33,01,"3 loads, a line each",25,4,4
+64,64,data flash,0x33,01,"4 loads, a line each",33,5,5
+64,64,data flash,0x33,01,"8 loads, a line each",65,9,9
+64,64,data flash,0x33,01,"16 loads, a line each",130,21,21
+64,64,data flash,0x33,01,"2 loads, a word each",9,2,2
+64,64,data flash,0x33,01,"4 loads, a word each",7,3,3
+64,64,data flash,0x33,01,"8 loads, a word each",9,5,5
+64,64,data flash,0x33,01,"16 loads, a word each",23,14,14
+64,64,data flash,0x33,01,"32 loads, a word each",53,30,30
+64,64,data flash,0x33,01,"4 loads, a doubleword each",12,5,5
+64,64,data flash,0x33,01,"8 loads, a doubleword each",20,9,9
+64,64,data flash,0x33,01,2 loads of one word,10,3,3
+64,64,data flash,0x33,01,4 loads of one word,9,5,5
+64,64,data flash,0x33,01,8 loads of one word,14,9,9
+64,64,data flash,0x33,01,"2 loads, a line each, 4 NOP.W between",18,4,4
+64,64,data flash,0x33,01,"2 loads, a line each, 8 NOP.W between",20,7,7
+64,64,data flash,0x33,01,"2 loads, a line each, 16 NOP.W between",25,11,11
+64,64,data flash,0x33,01,"2 loads, a line each, 32 NOP.W between",33,19,19

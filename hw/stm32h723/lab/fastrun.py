@@ -20,7 +20,7 @@ def build(i,c,W):
     d=f'{W}/{i}'; os.makedirs(d,exist_ok=True); out=[]
     for j,(n,b,_) in enumerate(c): out.append(f'begin 0\n.thumb_func\nt{j}:\n nop\n b.w u{j}\n .balign 32\nu{j}:\n ldr r1,[r0]\n {b}\n ldr r3,[r0]\n subs r3,r3,r1\n str r3,[r8],#4\n bx lr\n .ltorg\n')
     out.append('.section .table,"a"\n'+''.join(f'.word t{j}, 0\n' for j in range(len(c)))); open(d+'/body.inc','w').write(''.join(out))
-    subprocess.run(['arm-none-eabi-gcc','-mcpu=cortex-m7','-mthumb','-mfloat-abi=hard','-mfpu=fpv5-d16','-nostdlib','-Wa,--no-warn','-Wa,--defsym,REPS=1','-I'+d,'-T',L+('/lab_axi.ld' if AX() else '/lab.ld'),L+'/lab.S','-o',d+'/lab.elf'],check=True,cwd=d)
+    subprocess.run(['arm-none-eabi-gcc','-mcpu=cortex-m7','-mthumb','-mfloat-abi=hard','-mfpu=fpv5-d16','-nostdlib','-Wa,--no-warn','-Wa,--defsym,REPS=1',*([f'-Wa,--defsym,CLOCK={os.environ["CLOCK"]}'] if os.environ.get('CLOCK') else []),'-I'+d,'-T',L+('/lab_axi.ld' if AX() else '/lab.ld'),L+'/lab.S','-o',d+'/lab.elf'],check=True,cwd=d)
     subprocess.run(['arm-none-eabi-objcopy','-O','binary',d+'/lab.elf',d+'/lab.bin'],check=True); return d
 def port():
     s=socket.socket(); s.bind(('127.0.0.1',0)); p=s.getsockname()[1]; s.close(); return p

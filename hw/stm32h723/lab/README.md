@@ -126,6 +126,15 @@ dfu-util -d 0483:df11 -a 0 -s 0x080e0000 -D build/lab/flash7_770003.bin
 SEED=770003 python3 hw/stm32h723/lab/f2.py board
 ```
 
+`r1.py` compares other clocks. With `CLOCK` set to 1, 2 or 3 `lab.S` runs any script's probes with the core at 64 MHz and AXI at 32, both at 84, or 168 and 84, and puts the clocks back
+before the boot ROM runs again. It leaves the core voltage alone, which allows no more than 170 and 85 MHz. Fluffy cannot run those images. `r1.py flash` needs the image of `f1.py` in flash:
+
+```sh
+python3 hw/stm32h723/lab/r1.py board
+python3 hw/stm32h723/lab/r1.py flash
+python3 hw/stm32h723/lab/r1.py
+```
+
 `score.py board` measures the AXI tables, and `score.py fluffy` compares
 Fluffy with them. Set `FLUFFY` to use another build than `build/gcc`.
 

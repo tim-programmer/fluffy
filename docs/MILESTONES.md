@@ -212,10 +212,19 @@ measured with both off. What a miss costs builds on M14's model of AXI SRAM.
 - Measure hits, misses, replacement, write-back, write-through and the MPU's memory attributes on
   the STM32H723, from RAM. Done for AXI SRAM, and modelled, exceptions included.
 - Measure flash wait states, with code and data in the last sector of the board's flash. Done at 64 MHz, and modelled:
-  see [flash wait states](AS-BUILT.md#flash-wait-states). Then measure at a higher clock, which also shows whether AXI SRAM's timing holds there.
-- Consider reproducing or reporting stale data, where firmware does not maintain the data cache
-  around another bus master. That needs a board model with DMA.
+  see [flash wait states](AS-BUILT.md#flash-wait-states).
+- Measure at a higher clock. Done: only the ratio of the core's clock to the AXI bus's matters, see
+  [other clocks](AS-BUILT.md#other-clocks). A core clock of twice the bus's is not modelled yet.
 
 **Exit:** the timing probes and the mixed benchmark, with their code and data in AXI SRAM and both
 caches on, take the board's cycles within a tolerance set once the board has been measured. Firmware
 that leaves the caches off keeps its cycles and its speed.
+
+## M19: Cortex-M7 stale data
+
+After M18.
+
+- Consider reproducing or reporting stale data, where firmware does not maintain the data cache
+  around another bus master. That needs a board model with DMA.
+
+**Exit:** to be set once it is decided whether stale data is reproduced, reported or both.
