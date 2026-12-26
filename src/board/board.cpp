@@ -93,6 +93,16 @@ Board::Board(const BoardSpec& spec, Options options)
         }
       }
     }
+    if (made.requests.size() < p.dma_requests.size()) {
+      throw BoardFileError(
+          p.table.line,
+          p.name + " has only " + std::to_string(made.requests.size()) + " requests for DMA");
+    }
+    for (std::size_t i = 0; i < p.dma_requests.size(); ++i) {
+      made.requests[i]->connect([this, number = p.dma_requests[i]](bool level) {
+        if (dmamux_ != nullptr) dmamux_->request(number, level);
+      });
+    }
     if (made.peripheral != nullptr) {
       if (p.write_wait_states) made.peripheral->set_write_wait_states(*p.write_wait_states);
       const Unmodelled fallback = p.type == "registers" ? Unmodelled::Storage : spec_.unmodelled;
@@ -184,16 +194,47 @@ void Board::map(Addr base, std::uint64_t size, Device& device, std::uint8_t perm
   }
 }
 
-// They see what the first core does, but for the memory that is tightly coupled to a Cortex-M7.
-void Board::connect_dmas() {
-  if (!dmas_.empty() && !cpus_.empty() && cpu(0).config().data_cache != 0) {
-    stale_ = std::make_unique<m7::StaleLines>(cpu(0).config().data_cache);
-    stale_->report = [this](const m7::StaleData& stale) {
-      if (on_stale) on_stale(stale);
-    };
-    cpu(0).watch_stale(stale_.get());
+void Board::watch_stale() {
+  if (stale_ != nullptr || cpus_.empty() || cpu(0).config().type != CoreType::CortexM7 ||
+      (cpu(0).config().data_cache == 0 && cpu(0).config().instruction_cache == 0))
+    return;
+  stale_ = std::make_unique<m7::StaleLines>(cpu(0).config().data_cache);
+  stale_->report = [this](const m7::StaleData& stale) {
+    if (on_stale) on_stale(stale);
+  };
+  cpu(0).watch_stale(stale_.get());
+}
+
+bool Board::set_dma_request(unsigned number, bool level) {
+  if (dmamux_ == nullptr || number == 0 || number >= Stm32h7Dmamux::kRequests) return false;
+  dmamux_->request(number, level);
+  return true;
+}
+
+void Board::other_master(Addr addr, std::uint64_t size, bool write, const std::string& by) {
+  if (stale_ == nullptr) return;
+  // A line at a time, as the size may be all there is.
+  for (std::uint64_t at = addr; at < std::uint64_t{addr} + size; at = (at | 31) + 1) {
+    const std::uint64_t end = std::min((at | 31) + 1, std::uint64_t{addr} + size);
+    stale_->other(static_cast<Addr>(at), static_cast<std::uint32_t>(end - at), write, by);
   }
-  for (Stm32Dma* dma : dmas_) {
+}
+
+// Firmware that changes code goes wrong without DMA too, so all boards look for that.
+// The controllers see what the first core does, but for the memory that is tightly coupled to a
+// Cortex-M7.
+void Board::connect_dmas() {
+  watch_stale();
+  // DMA1 comes before DMA2, there and in the multiplexer.
+  std::sort(dmas_.begin(), dmas_.end());
+  if (dmamux_ != nullptr) {
+    for (const auto& [base, dma] : dmas_) dma->expect_requests();
+    dmamux_->on_request = [this](unsigned channel, bool level) {
+      const unsigned n = channel / Stm32Dma::kStreams;
+      if (n < dmas_.size()) dmas_[n].second->request(channel % Stm32Dma::kStreams, level);
+    };
+  }
+  for (const auto& [base, dma] : dmas_) {
     const PortId own = system_.add_master(dma->master(), {.held = true});
     dma->attach(own);
     system_.copy_map(port(0), own);
@@ -440,10 +481,23 @@ MadePeripheral Board::make(const PeripheralSpec& spec) {
   if (spec.type == "stm32-dma") {
     auto& dma = system_.add_device<Stm32Dma>(spec.name, spec.wait_states);
     dma.log = [this](const std::string& message) { log(message); };
-    dmas_.push_back(&dma);
+    dmas_.emplace_back(spec.base, &dma);
     MadePeripheral made{&dma, &dma, {}};
     for (Signal& signal : dma.interrupts) made.interrupts.push_back(&signal);
     return made;
+  }
+  if (spec.type == "stm32h7-dmamux") {
+    if (dmamux_ != nullptr)
+      throw BoardFileError(spec.table.line, "only one stm32h7-dmamux is allowed");
+    dmamux_ = &system_.add_device<Stm32h7Dmamux>(spec.wait_states);
+    dmamux_->log = [this](const std::string& message) { log(message); };
+    return {dmamux_, dmamux_, {}};
+  }
+  if (spec.type == "stm32h7-usart") {
+    auto& usart = system_.add_device<Stm32h7Usart>(spec.name, options_.uart_output,
+                                                   spec.clock_cycles, spec.wait_states);
+    usart.log = [this](const std::string& message) { log(message); };
+    return {&usart, &usart, {&usart.interrupt}, {&usart.receive_request, &usart.transmit_request}};
   }
   if (spec.type == "esp32c6-intmtx") return {matrix_, matrix_, {}};
   if (spec.type == "esp32c6-intpri") {
@@ -578,6 +632,13 @@ std::string Board::describe(const m7::StaleData& stale) const {
              " wrote while the data cache could have it: it has to be invalidated first";
     case Kind::OtherReads:
       return stale.by + " reads " + what + ", which the core wrote" + at +
+             " and did not clean from the data cache";
+    case Kind::OldCode:
+      return "the core runs " + what + ", which " +
+             (stale.by.empty() ? "it wrote" + at : stale.by + " wrote") +
+             " while the instruction cache could have it: it has to be invalidated first";
+    case Kind::NewCode:
+      return "the core runs " + what + ", which it wrote" + at +
              " and did not clean from the data cache";
     case Kind::BothWrote:
       return stale.by + " and the core" + at + " both write to the cache line of " + what +

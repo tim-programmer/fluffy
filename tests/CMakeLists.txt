@@ -29,7 +29,7 @@ if(ARM_GCC)
               ${ARGN} -T ${m7_dir}/probe.ld ${m7_dir}/probe.S -o ${elf}
       DEPENDS ${m7_dir}/probe.ld ${m7_dir}/probe.S ${m7_dir}/batch.S ${m7_dir}/split.inc
               ${m7_dir}/context.S ${m7_dir}/integer.S ${m7_dir}/frames.S
-              ${m7_dir}/stale.c ${m7_dir}/results.inc ${m7_dir}/flow.inc ${m7_dir}/pipeline.inc VERBATIM)
+              ${m7_dir}/stale.c ${m7_dir}/code.c ${m7_dir}/requests.c ${m7_dir}/results.inc ${m7_dir}/flow.inc ${m7_dir}/pipeline.inc VERBATIM)
     add_custom_target(firmware_${name} DEPENDS ${elf})
     add_dependencies(test_firmware firmware_${name})
   endfunction()
@@ -80,8 +80,10 @@ if(ARM_GCC)
   build_m7_timing(split batch.S -DPROBE_SPLIT)
   build_m7_timing(itcm batch.S -DPROBE_ITCM)
   build_m7_timing(frames frames.S)
-  build_m7_probe(stm32h723_stale 0x24008000 -DPROBE_DFU -DPROBE_BATCH -Os -ffreestanding -Wall
-                 -Wextra -Werror ${m7_dir}/stale.c)
+  foreach(name stale code requests)
+    build_m7_probe(stm32h723_${name} 0x24008000 -DPROBE_DFU -DPROBE_BATCH -Os -ffreestanding -Wall
+                   -Wextra -Werror ${m7_dir}/${name}.c)
+  endforeach()
   add_test(NAME stm32h723 COMMAND fluffy run --board ${m7_dir}/board.toml
     --max-cycles 100000 ${CMAKE_CURRENT_BINARY_DIR}/stm32h723.elf)
   set(cache_m7 ${CMAKE_CURRENT_BINARY_DIR}/cache_m7.elf)

@@ -603,6 +603,7 @@ typedef struct stale_log {
   uint32_t address[4];
   uint32_t pc[4];
   int named;
+  int ours;
 } stale_log;
 
 static void record_stale(fluffy_system* f, const fluffy_stale_data* stale, void* user) {
@@ -615,6 +616,7 @@ static void record_stale(fluffy_system* f, const fluffy_stale_data* stale, void*
   }
   ++log->count;
   log->named += strcmp(stale->other, "dma1 stream 0") == 0 && stale->cycle != 0;
+  log->ours += strcmp(stale->other, "ours") == 0;
 }
 
 int main(int argc, char** argv) {
@@ -949,6 +951,8 @@ int main(int argc, char** argv) {
       uint32_t word = 0;
       OK(fluffy_mem_read(f, 0x100, &word, 4));
       CHECK(word == 0xFFFFFFFFu); /* Erased flash. */
+      OK(fluffy_note_dma(f, 0, 4, 1, "ours")); /* No caches. */
+      CHECK(fluffy_dma_request(f, 9, 1) == FLUFFY_ERROR_ARGUMENT);
       fluffy_close(f);
     }
   }
@@ -984,10 +988,23 @@ int main(int argc, char** argv) {
           slog.pc[0] == 0x24000114u);
     CHECK(slog.kind[1] == FLUFFY_STALE_CORE_READS && slog.address[1] == 0x24000420u &&
           slog.pc[1] == 0x24000132u);
+    /* The host's own DMA. The core's word at 0x24000400 is still in its cache. */
+    OK(fluffy_note_dma(f, 0x24000420u, 32, 0, "ours"));
+    CHECK(slog.count == 2);
+    OK(fluffy_note_dma(f, 0x240003F0u, 64, 1, "ours"));
+    CHECK(slog.count == 3 && slog.ours == 1);
+    CHECK(slog.kind[2] == FLUFFY_STALE_BOTH_WROTE && slog.address[2] == 0x24000400u &&
+          slog.pc[2] == 0x24000114u);
+    CHECK(fluffy_note_dma(f, 0xFFFFFFF0u, 0x20, 1, "ours") == FLUFFY_ERROR_ARGUMENT);
+    CHECK(fluffy_note_dma(f, 0, 4, 1, NULL) == FLUFFY_ERROR_ARGUMENT);
+    OK(fluffy_dma_request(f, 9, 1));
+    OK(fluffy_dma_request(f, 9, 0));
+    CHECK(fluffy_dma_request(f, 0, 1) == FLUFFY_ERROR_ARGUMENT);
+    CHECK(fluffy_dma_request(f, 128, 1) == FLUFFY_ERROR_ARGUMENT);
     OK(fluffy_hook_remove(f, shook));
     OK(fluffy_reset(f));
     CHECK(run(f, 5000, 0, 0) == FLUFFY_STOP_CYCLES);
-    CHECK(slog.count == 2);
+    CHECK(slog.count == 3);
     fluffy_close(f);
   }
 

@@ -35,6 +35,19 @@ type = "stm32-dma"
 base = 0x40020000
 size = 0x400
 irqs = [11, 12, 13, 14, 15, 16, 17, 47]
+[[peripheral]]
+name = "dmamux1"
+type = "stm32h7-dmamux"
+base = 0x40020800
+size = 0x400
+[[peripheral]]
+name = "usart1"
+type = "stm32h7-usart"
+base = 0x40011000
+size = 0x400
+irqs = [37]
+dma-requests = [41, 42]
+clock-cycles = 2
 )";
 
 constexpr std::uint32_t kEnable = 1;
@@ -52,8 +65,10 @@ class Dma : public testing::Test {
  protected:
   Dma()
       : board(parse_board(kDmaBoard),
-              {.log = [this](const std::string& m) { logged.push_back(m); }}),
-        dma(dynamic_cast<Stm32Dma&>(*board.device("dma1"))) {
+              {.uart_output = [this](char c) { sent.push_back(c); },
+               .log = [this](const std::string& m) { logged.push_back(m); }}),
+        dma(dynamic_cast<Stm32Dma&>(*board.device("dma1"))),
+        usart(dynamic_cast<Stm32h7Usart&>(*board.device("usart1"))) {
     board.on_stale = [this](const m7::StaleData& s) { found.push_back(s); };
     // The core sleeps at once.
     const std::vector<std::uint32_t> image{0x2002'0000, 0x2400'0101};
@@ -90,8 +105,20 @@ class Dma : public testing::Test {
 
   std::vector<m7::StaleData> found;
   std::vector<std::string> logged;
+  std::string sent;
   Board board;
   Stm32Dma& dma;
+  Stm32h7Usart& usart;
+
+  void route(unsigned channel, std::uint32_t request) {
+    EXPECT_FALSE(board.device("dmamux1")
+                     ->access({.addr = 4 * channel, .data = request, .write = true})
+                     .fault);
+  }
+  void set(std::uint32_t offset, std::uint32_t value) {
+    EXPECT_FALSE(usart.access({.addr = offset, .data = value, .write = true}).fault);
+  }
+  std::uint32_t get(std::uint32_t offset) { return usart.access({.addr = offset}).data; }
 };
 
 constexpr Addr kFrom = 0x2400'1000;
@@ -203,12 +230,11 @@ TEST_F(Dma, Errors) {
   start(0, kFrom, kTo, 4, kCopy | sizes(2, 2) | 1U << 23, 3);
   run();
   EXPECT_EQ(read(0), kComplete | kHalf);
-  // Requests of peripherals are not modelled.
-  EXPECT_TRUE(logged.empty());
+  // Nothing asks for this one.
   start(5, kFrom, kTo, 4, 1U << 6);
   run();
   EXPECT_EQ(read(stream(5)) & kEnable, kEnable);
-  EXPECT_EQ(logged.size(), 1U);
+  EXPECT_TRUE(logged.empty());
   board.reset();
   EXPECT_EQ(read(0), 0U);
   EXPECT_EQ(read(stream(5)), 0U);
@@ -216,6 +242,172 @@ TEST_F(Dma, Errors) {
 }
 
 using Kind = m7::StaleData::Kind;
+
+// The host has the peripheral, whose data register is a word of memory.
+TEST_F(Dma, ServesTheHostsRequests) {
+  store(kFrom, {0x44});
+  store(kTo, {0, 0});
+  route(2, 9);
+  start(2, kFrom, kTo, 8, 1U << 10);
+  run();
+  EXPECT_EQ(read(stream(2) + 4), 8U);  // Nothing was asked for.
+  unsigned served = 0;
+  const auto told = std::move(dma.on_transfer);
+  dma.on_transfer = [&](const Stm32Dma::Transfer& t) {
+    told(t);
+    if (t.addr == kFrom && ++served == 3) board.set_dma_request(9, false);
+  };
+  EXPECT_TRUE(board.set_dma_request(9, true));
+  run();
+  EXPECT_EQ(served, 3U);
+  EXPECT_EQ(read(stream(2) + 4), 5U);
+  EXPECT_EQ(bytes(kTo, 4), (std::vector<std::uint8_t>{0x44, 0x44, 0x44, 0}));
+  board.set_dma_request(10, true);  // Not this one's.
+  run();
+  EXPECT_EQ(read(stream(2) + 4), 5U);
+  route(2, 10);  // Now it is.
+  run();
+  EXPECT_EQ(read(stream(2) + 4), 0U);
+  EXPECT_EQ(read(0) >> 16 & 0x3F, kComplete | kHalf);
+  EXPECT_FALSE(board.set_dma_request(0, true));
+  EXPECT_FALSE(board.set_dma_request(128, true));
+  EXPECT_TRUE(logged.empty());
+}
+
+// A request brings a burst, whose items come and go as the widths say.
+TEST_F(Dma, BurstsForARequest) {
+  store(kFrom, {0x0302'0100, 0x0706'0504, 0x0B0A'0908, 0x0F0E'0D0C});
+  route(0, 9);
+  unsigned served = 0;
+  dma.on_transfer = [&](const Stm32Dma::Transfer& t) {
+    if (t.addr >= kFrom && t.addr < kFrom + 16 && ++served % 4 == 1)
+      board.set_dma_request(9, false);
+  };
+  for (const bool to_peripheral : {false, true}) {
+    store(kTo, {0, 0, 0, 0});
+    served = 0;
+    const std::uint32_t both = 1U << 9 | 1U << 10 | 1U << 21;  // PINC, MINC and 4 beats.
+    if (to_peripheral) {
+      dma.on_transfer = [&](const Stm32Dma::Transfer& t) {
+        if (t.addr >= kTo && t.addr < kTo + 16 && ++served % 4 == 1)
+          board.set_dma_request(9, false);
+      };
+      write(stream(0) + 4, 16);
+      write(stream(0) + 8, kTo);
+      write(stream(0) + 0xC, kFrom);
+      write(stream(0) + 0x14, 7);
+      write(stream(0), both | sizes(0, 2) | 1U << 6 | kEnable);
+    } else {
+      start(0, kFrom, kTo, 16, both | sizes(0, 2), 7);
+    }
+    run();
+    for (unsigned n = 1; n <= 4; ++n) {
+      board.set_dma_request(9, true);
+      run();
+      EXPECT_EQ(served, 4 * n) << to_peripheral;
+      EXPECT_EQ(read(stream(0) + 4), 16 - 4 * n) << to_peripheral;
+    }
+    EXPECT_EQ(bytes(kTo, 16), bytes(kFrom, 16)) << to_peripheral;
+    EXPECT_EQ(read(0) & kComplete, kComplete);
+    write(8, 0x3F);
+  }
+}
+
+TEST(DmaBoard, NeedsAMultiplexerForRequests) {
+  const std::string text(kDmaBoard);
+  const std::string alone = text.substr(0, text.find("[[peripheral]]\nname = \"dmamux1\""));
+  std::vector<std::string> logged;
+  Board board(parse_board(alone), {.log = [&](const std::string& m) { logged.push_back(m); }});
+  EXPECT_FALSE(board.set_dma_request(9, true));
+  board.device("dma1")->access({.addr = 0x10, .data = kEnable, .write = true});
+  ASSERT_EQ(logged.size(), 1U);
+  EXPECT_NE(logged[0].find("dma1 stream 0"), std::string::npos);
+  const auto fails = [](const std::string& description) {
+    EXPECT_THROW(Board(parse_board(description), {}), BoardFileError) << description;
+  };
+  fails(alone + "dma-requests = [1]\n");  // DMA1 has none itself.
+  fails(text + "[[peripheral]]\nname = \"two\"\ntype = \"stm32h7-dmamux\"\nbase = 0x40030000\n");
+  fails(alone + "clock-cycles = 2\n");
+}
+
+TEST_F(Dma, SaysWhatIsNotModelled) {
+  start(3, kFrom, kTo, 4, 1U << 5);  // PFCTRL
+  route(1, 1U << 16);                // SE
+  board.device("dmamux1")->access({.addr = 0x100, .data = 1U << 16, .write = true});
+  set(4, 1U << 14);  // LINEN
+  set(0, 1);
+  ASSERT_EQ(logged.size(), 4U);
+  EXPECT_NE(logged[0].find("PFCTRL"), std::string::npos);
+  EXPECT_NE(logged[3].find("usart1"), std::string::npos);
+}
+
+constexpr std::uint32_t kUsart = 1U << 0 | 1U << 2 | 1U << 3;  // UE, RE and TE.
+constexpr Cycle kBit = 32;                                     // BRR 16, at 2 cycles.
+
+TEST_F(Dma, SendsAndReceivesThroughAUsart) {
+  set(0xC, 16);
+  set(8, 3U << 6);  // DMAR and DMAT.
+  route(0, 41);
+  route(1, 42);
+  start(0, 0x4001'1024, kTo, 5, 1U << 10);
+  std::vector<std::uint32_t> text(2);
+  std::memcpy(text.data(), "world", 5);
+  store(kFrom, text);
+  write(stream(1) + 4, 5);
+  write(stream(1) + 8, 0x4001'1028);
+  write(stream(1) + 0xC, kFrom);
+  write(stream(1), 1U << 6 | 1U << 10 | kEnable);
+  set(0, kUsart);
+  usart.receive("hello!");
+  run(10 * kBit * 8);
+  EXPECT_EQ(sent, "world");
+  EXPECT_EQ(bytes(kTo, 6), (std::vector<std::uint8_t>{'h', 'e', 'l', 'l', 'o', 0}));
+  EXPECT_EQ(read(0) & kComplete, kComplete);
+  EXPECT_EQ(get(0x1C) & 0x20, 0x20U);  // The last one waits.
+  EXPECT_EQ(get(0x24), std::uint32_t{'!'});
+  EXPECT_EQ(get(0x1C) & 0x20, 0U);
+}
+
+TEST_F(Dma, UsartInterruptsAndFlags) {
+  unsigned interrupts = 0;
+  usart.interrupt.connect([&](bool on) { interrupts += on ? 1 : 0; });
+  set(0xC, 16);
+  set(0, kUsart | 1U << 4 | 1U << 5);  // IDLEIE and RXNEIE.
+  run(10 * kBit + 20);
+  EXPECT_EQ(interrupts, 1U);  // The line was idle from the start.
+  set(0x20, 1U << 4);
+  usart.receive("ab");
+  run(10 * kBit + 5);
+  EXPECT_EQ(interrupts, 2U);
+  EXPECT_EQ(get(0x24), std::uint32_t{'a'});
+  run(10 * kBit);
+  EXPECT_EQ(interrupts, 3U);
+  EXPECT_EQ(get(0x1C) & 0x10, 0U);  // No IDLE between them,
+  EXPECT_EQ(get(0x24), std::uint32_t{'b'});
+  run(10 * kBit);
+  EXPECT_EQ(get(0x1C) & 0x10, 0x10U);  // only after.
+  EXPECT_EQ(interrupts, 4U);
+  // Too many of them.
+  set(0x20, ~0U);
+  usart.receive("cde");
+  run(31 * kBit);
+  EXPECT_EQ(get(0x1C) & 8, 8U);
+  EXPECT_EQ(get(0x24), std::uint32_t{'c'});
+  set(0, 0);
+  EXPECT_EQ(get(0x1C), 0xC0U);
+  // 7 bits, even parity and 2 stop bits, with the FIFOs, whose threshold is half.
+  set(4, 2U << 12);
+  set(8, 2U << 25 | 1U << 28);
+  set(0, kUsart | 1U << 29);
+  interrupts = 0;
+  usart.receive("12345678");
+  run(11 * kBit * 7 + 20);
+  EXPECT_EQ(interrupts, 0U);
+  run(11 * kBit);
+  EXPECT_EQ(interrupts, 1U);
+  for (const char c : std::string("12345678")) EXPECT_EQ(get(0x24), std::uint32_t(c));
+  EXPECT_TRUE(logged.empty());
+}
 
 class Stale : public testing::Test {
  protected:
@@ -355,6 +547,76 @@ TEST_F(Stale, BySetAndWay) {
   EXPECT_EQ(news(), News{});
   dma_reads(kLine + 0x20);
   EXPECT_EQ(news(), (News{{Kind::OtherReads, kLine + 0x20}}));
+}
+
+TEST_F(Stale, RunsOldCode) {
+  const auto run = [&](Addr pc, bool wide = false) {
+    if (lines.wants(pc, wide)) lines.run(pc, wide, true);
+  };
+  run(kLine);
+  store(kLine + 8);
+  clean(kLine);
+  run(kLine);  // Not what was written.
+  EXPECT_EQ(news(), News{});
+  run(kLine + 10);
+  run(kLine + 10);
+  ASSERT_EQ(found.size(), 1U);
+  EXPECT_EQ(found[0].pc, 2U);
+  EXPECT_EQ(found[0].by, "");
+  EXPECT_EQ(news(), (News{{Kind::OldCode, kLine + 10}}));
+  store(kLine + 8);
+  clean(kLine);
+  lines.maintain_code(kLine);
+  run(kLine + 8);
+  EXPECT_EQ(news(), News{});
+  // By DMA, or past the data cache.
+  dma_writes(kLine, 32);
+  run(kLine);
+  ASSERT_EQ(found.size(), 1U);
+  EXPECT_EQ(found[0].by, "dma");
+  EXPECT_EQ(news(), (News{{Kind::OldCode, kLine}}));
+  lines.store(kLine, 4, 3);
+  run(kLine);
+  EXPECT_EQ(news(), (News{{Kind::OldCode, kLine}}));
+  lines.store(kLine, 4, 3);
+  lines.forget_code();
+  run(kLine);
+  EXPECT_EQ(news(), News{});
+  // An instruction in two lines, of which the second is old.
+  run(kLine + 32);
+  dma_writes(kLine + 32);
+  run(kLine + 30, true);
+  EXPECT_EQ(news(), (News{{Kind::OldCode, kLine + 32}}));
+}
+
+TEST_F(Stale, RunsCodeThatIsNotCleaned) {
+  for (const bool cached : {true, false}) {
+    store(kLine);
+    lines.maintain_code(kLine);
+    lines.run(kLine + 8, false, cached);
+    EXPECT_EQ(news(), News{});
+    lines.run(kLine, false, cached);
+    lines.run(kLine, false, cached);
+    ASSERT_EQ(found.size(), 1U);
+    EXPECT_EQ(found[0].pc, 2U);
+    EXPECT_EQ(news(), (News{{Kind::NewCode, kLine}}));
+    clean(kLine);
+    lines.maintain_code(kLine);
+    lines.run(kLine, false, cached);
+    EXPECT_EQ(news(), News{});
+    // The clean came too late, if the instruction cache has it.
+    store(kLine);
+    lines.maintain_code(kLine);
+    lines.run(kLine + 8, false, cached);
+    clean(kLine);
+    lines.run(kLine, false, cached);
+    EXPECT_EQ(news(), cached ? (News{{Kind::NewCode, kLine}}) : News{});
+    store(kLine);
+    invalidate(kLine);
+    lines.maintain_code(kLine);
+    lines.run(kLine, false, cached);
+    EXPECT_EQ(news(), (News{{Kind::Dropped, kLine}}));
+  }
 }
 
 TEST_F(Stale, AcrossLines) {

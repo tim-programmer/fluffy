@@ -28,10 +28,10 @@ case ${1:-} in
   pipeline) set -- -DPROBE_PIPELINE; tcm=1 ;;
   itcm) set -- -DPROBE_ITCM ;;
   context|integer|frames|state) source=$1.S; set -- ;;
-  stale) source=stale.c; set -- -Os -ffreestanding -Wall -Wextra -Werror ;;
+  stale|code|requests) source=$1.c; set -- -Os -ffreestanding -Wall -Wextra -Werror ;;
   split) set -- -DPROBE_SPLIT ;;
   "") set -- ;;
-  *) echo "usage: $0 [flow|pipeline|mixed|mixed-phases|mixed-cached|mixed-cached-phases|mixed-cached-half|split|context|itcm|integer|frames|state|stale]" >&2; exit 2 ;;
+  *) echo "usage: $0 [flow|pipeline|mixed|mixed-phases|mixed-cached|mixed-cached-phases|mixed-cached-half|split|context|itcm|integer|frames|state|stale|code|requests]" >&2; exit 2 ;;
 esac
 if [ -n "$tcm" ] && [ -z "$extra" ]; then extra="-DPROBE_ITCM -DPROBE_DTCM"; fi
 arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -g -nostdlib -DPROBE_DFU -DPROBE_BATCH $extra "$@" \

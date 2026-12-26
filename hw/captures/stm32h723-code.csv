@@ -1,0 +1,9 @@
+name,run1,run2,run3
+rewritten_wrong,29,29,29
+rewritten_right,0,0,0
+not_cleaned_wrong,32,32,32
+not_cleaned_right,0,0,0
+by_dma_wrong,29,29,29
+by_dma_right,0,0,0
+data_cache_off_wrong,29,29,29
+data_cache_off_right,0,0,0

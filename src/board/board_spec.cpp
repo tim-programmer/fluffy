@@ -306,12 +306,12 @@ MemorySpec read_memory(const toml::Value& table) {
 
 PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type) {
   // Types the host adds may have keys of their own, so only built-in types are strict.
-  const bool built_in = type == "uart" || type == "gpio" || type == "core-control" ||
-                        type == "registers" || type == "svd" || type == "model" ||
-                        type == "mcxn-cpu-control" || type == "esp32c6-intmtx" ||
-                        type == "esp32c6-intpri" || type == "esp32c6-plic" ||
-                        type == "esp32c6-clint" || type == "esp32c6-systimer" ||
-                        type == "esp32c6-uart" || type == "esp32c6-pcr" || type == "stm32-dma";
+  const bool built_in =
+      type == "uart" || type == "gpio" || type == "core-control" || type == "registers" ||
+      type == "svd" || type == "model" || type == "mcxn-cpu-control" || type == "esp32c6-intmtx" ||
+      type == "esp32c6-intpri" || type == "esp32c6-plic" || type == "esp32c6-clint" ||
+      type == "esp32c6-systimer" || type == "esp32c6-uart" || type == "esp32c6-pcr" ||
+      type == "stm32-dma" || type == "stm32h7-dmamux" || type == "stm32h7-usart";
   PeripheralSpec peripheral;
   peripheral.table = table;
   toml::Value checked{toml::Table{}, table.line};
@@ -319,7 +319,7 @@ PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type
     const std::string_view key = entry.key;
     const bool common =
         key == "name" || key == "type" || key == "base" || key == "size" || key == "irqs" ||
-        key == "cores" || key == "unmodelled" || key == "wait-states" ||
+        key == "cores" || key == "dma-requests" || key == "unmodelled" || key == "wait-states" ||
         key == "write-wait-states" || key == "privileged-only" || key == "svd" ||
         key == "peripheral" || key == "library" || key == "options" || key == "aliases" ||
         key == "visible-to" || key == "core-wait-states" || key == "core-write-wait-states";
@@ -332,6 +332,8 @@ PeripheralSpec read_peripheral(const toml::Value& table, const std::string& type
   reader.integer("size", peripheral.size, 4, 0xFFFF'FFFCLL);
   reader.integers("irqs", peripheral.irqs, 479);
   reader.integers("cores", peripheral.cores, 7);
+  reader.integers("dma-requests", peripheral.dma_requests, 127);
+  if (type == "stm32h7-usart") reader.integer("clock-cycles", peripheral.clock_cycles, 1, 1024);
   std::vector<unsigned> aliases;
   reader.integers("aliases", aliases, 0xFFFF'FFFFU);
   peripheral.aliases.assign(aliases.begin(), aliases.end());

@@ -17,6 +17,8 @@
 #include "board/esp32c6_systimer.hpp"
 #include "board/esp32c6_uart.hpp"
 #include "board/stm32_dma.hpp"
+#include "board/stm32h7_dmamux.hpp"
+#include "board/stm32h7_usart.hpp"
 #include "board/svd.hpp"
 #include "board/uart.hpp"
 #include "core/core_view.hpp"
@@ -36,6 +38,7 @@ struct MadePeripheral {
   Device* device = nullptr;          // Added to the board's system. Mapped by the board.
   Peripheral* peripheral = nullptr;  // The same, if it is one: reset with the board.
   std::vector<Signal*> interrupts;   // Outputs, wired to the entry's irqs in order.
+  std::vector<Signal*> requests{};   // The same for its dma-requests.
 };
 
 // Makes one kind of peripheral. Throws BoardFileError, or std::exception, if it cannot.
@@ -74,9 +77,14 @@ class Board {
   std::function<bool(unsigned core, std::uint32_t comment)> on_breakpoint;
   // Handles EBREAK on an RV32 hart, for semihosting. Returns true if it was handled.
   std::function<bool(unsigned core)> on_ebreak;
-  // Told when firmware on a Cortex-M7 does not maintain its data cache around a DMA controller, so
-  // that what it does can go wrong on the chip. Once for each cache line.
+  // Told when firmware on a Cortex-M7 does not maintain its caches around a DMA controller or code
+  // that it writes, so that what it does can go wrong on the chip. Once for each cache line.
   std::function<void(const m7::StaleData&)> on_stale;
+  // Drives an input of the board's DMA request multiplexer. False if there is no such input.
+  bool set_dma_request(unsigned number, bool level);
+  // Something that is not modelled here, called `by`, read or wrote memory at an address of the
+  // first core's.
+  void other_master(Addr addr, std::uint64_t size, bool write, const std::string& by);
   // Sees problem accesses before the board's policy. Return Resolution::Default to leave
   // them to it.
   System::ProblemHandler on_problem;
@@ -167,7 +175,9 @@ class Board {
   std::vector<Named> named_;
   std::vector<Peripheral*> peripherals_;
   CoreControl* control_ = nullptr;
-  std::vector<Stm32Dma*> dmas_;
+  std::vector<std::pair<Addr, Stm32Dma*>> dmas_;
+  Stm32h7Dmamux* dmamux_ = nullptr;
+  void watch_stale();
   std::unique_ptr<m7::StaleLines> stale_;
   esp32c6::Clock clock_{system_};
   esp32c6::Pcr* pcr_ = nullptr;

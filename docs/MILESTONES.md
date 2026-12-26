@@ -233,12 +233,15 @@ After M18.
 
 - Report stale data, where firmware does not maintain the data cache around another bus master. It is not
   reproduced: the program still gets the right data. Done: see [stale data](AS-BUILT.md#stale-data).
-- That needs a board model with DMA. Done for the STM32's DMA1 and DMA2, from memory to memory: see
+- That needs a board model with DMA. Done for the STM32's DMA1 and DMA2: see
   [the DMA controller](AS-BUILT.md#the-stm32s-dma-controller).
+- Transfers that a peripheral asks for. Done for the STM32H7, with [its USART](AS-BUILT.md#the-stm32h7s-usart) and for
+  peripherals that a host models.
+- Report what a host's own DMA does. Done, with `fluffy_note_dma`.
+- Report old code in the instruction cache. Done.
 
 **Exit:** one firmware leaves out each step of the maintenance, and also does it right. On the board the
-mistakes give wrong data. In Fluffy each is reported, and nothing is where it is done right. Firmware on a board
-without DMA keeps its cycles and its speed.
+mistakes give wrong data. In Fluffy each is reported, and nothing is where it is done right. Firmware keeps its cycles, and
+with the caches off its speed. With them on it takes 7% more host instructions.
 
-Done. Not covered: transfers that a peripheral asks for, old code in the instruction cache, and lines that the core
-reads ahead by itself.
+Done. Not covered: lines that the core reads ahead by itself.

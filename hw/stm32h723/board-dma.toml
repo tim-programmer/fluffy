@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# As board.toml, with DMA1 for stale.c.
-name = "STM32H723 RAM probe with DMA1"
+# As board.toml, with DMA1 for stale.c and code.c, and USART1 for requests.c.
+name = "STM32H723 RAM probe with DMA1 and USART1"
 
 [core]
 type = "cortex-m7"
@@ -41,4 +41,26 @@ irqs = [11, 12, 13, 14, 15, 16, 17, 47]
 name = "rcc"
 type = "registers"
 base = 0x5802_4400
+size = 0x400
+
+[[peripheral]]
+name = "dmamux1"
+type = "stm32h7-dmamux"
+base = 0x4002_0800
+size = 0x400
+
+[[peripheral]]
+name = "usart1"
+type = "stm32h7-usart"
+base = 0x4001_1000
+size = 0x400
+irqs = [37]
+dma-requests = [41, 42]  # To receive and to transmit.
+clock-cycles = 1
+
+# Its registers are only stored.
+[[peripheral]]
+name = "gpiob"
+type = "registers"
+base = 0x5802_0400
 size = 0x400

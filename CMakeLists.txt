@@ -81,7 +81,8 @@ target_link_libraries(fluffy_system PUBLIC fluffy_core PRIVATE fluffy_options)
 
 add_library(fluffy_board STATIC
   src/board/board.cpp src/board/board_spec.cpp src/board/core_control.cpp src/board/esp32c6_clint.cpp src/board/esp32c6_clocks.cpp src/board/esp32c6_interrupts.cpp src/board/esp32c6_lp.cpp src/board/esp32c6_systimer.cpp src/board/esp32c6_uart.cpp src/board/mcxn_cpu_control.cpp src/board/svd.cpp src/board/toml.cpp
-  src/board/model.cpp src/board/stm32_dma.cpp src/board/uart.cpp src/board/xml.cpp)
+  src/board/model.cpp src/board/stm32_dma.cpp src/board/stm32h7_dmamux.cpp
+  src/board/stm32h7_usart.cpp src/board/uart.cpp src/board/xml.cpp)
 set_target_properties(fluffy_board PROPERTIES INTERPROCEDURAL_OPTIMIZATION ${fluffy_ipo})
 target_include_directories(fluffy_board PUBLIC include)
 target_compile_definitions(fluffy_board PRIVATE $<$<BOOL:${FLUFFY_BUILD_MODELS}>:FLUFFY_WITH_MODELS>)

@@ -1237,6 +1237,17 @@ int fluffy_hook_stale_data(fluffy_system* f, fluffy_stale_fn hook, void* user, f
   });
 }
 
+int fluffy_note_dma(fluffy_system* f, uint32_t address, uint64_t size, int write,
+                    const char* name) {
+  return guarded(f, [&]() -> int {
+    if (name == nullptr) return f->fail(FLUFFY_ERROR_ARGUMENT, "name is null");
+    if (size > (std::uint64_t{1} << 32) - address)
+      return f->fail(FLUFFY_ERROR_ARGUMENT, "the range goes beyond 4 GB");
+    f->board->other_master(address, size, write != 0, name);
+    return FLUFFY_OK;
+  });
+}
+
 int fluffy_hook_remove(fluffy_system* f, fluffy_hook id) {
   return guarded(f, [&]() -> int {
     const auto found = std::find_if(f->hooks.begin(), f->hooks.end(),
@@ -1411,6 +1422,14 @@ void fluffy_dbt_profile_print(void) {
 #ifdef FLUFFY_DBT_PROFILE
   fluffy::dbt::profile.print();
 #endif
+}
+
+int fluffy_dma_request(fluffy_system* f, uint32_t request, int level) {
+  return guarded(f, [&]() -> int {
+    if (!f->board->set_dma_request(request, level != 0))
+      return f->fail(FLUFFY_ERROR_ARGUMENT, "no such DMA request");
+    return FLUFFY_OK;
+  });
 }
 
 int fluffy_irq_set(fluffy_system* f, uint32_t core, uint32_t irq, int level) {

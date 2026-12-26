@@ -41,6 +41,10 @@ struct PeripheralSpec {
   // Interrupt lines for the peripheral's outputs, in order, raised on each listed core.
   std::vector<unsigned> irqs;
   std::vector<unsigned> cores{0};
+  // The inputs of the board's DMA request multiplexer for its requests, in order.
+  std::vector<unsigned> dma_requests{};
+  // How many of the core's cycles the peripheral's own clock takes, if it has one.
+  std::uint32_t clock_cycles = 1;
   std::vector<Addr> aliases;  // Further addresses where the same registers appear.
   std::optional<Unmodelled> unmodelled;  // Otherwise the board's default.
   std::uint32_t wait_states = 0;

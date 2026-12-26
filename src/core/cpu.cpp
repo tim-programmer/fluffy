@@ -503,8 +503,7 @@ void Cpu::resume(bool only_after_breakpoint) {
   stop_next_ = false;
 }
 
-// Stops after this instruction if a watchpoint covers the access.
-// The same for a transfer of `count` words. Watchpoints do not see an exception's frame.
+// As below, for a transfer of `count` words. Watchpoints do not see an exception's frame.
 void Cpu::watch(After after, Addr addr, unsigned count, bool write) {
   if (after == After::LoadMultiple || after == After::StoreMultiple || after == After::Pop) {
     watch(addr, count * 4, write);
@@ -514,7 +513,7 @@ void Cpu::watch(After after, Addr addr, unsigned count, bool write) {
 }
 
 void Cpu::update_watching() {
-  watching_ = !watchpoints_.empty() || (stale_ != nullptr && m7_data_on_);
+  watching_ = !watchpoints_.empty() || (stale_ != nullptr && (m7_data_on_ || m7_instructions_on_));
 }
 
 void Cpu::watch_stale(m7::StaleLines* lines) {
@@ -542,11 +541,16 @@ m7::Cacheable Cpu::m7_cacheable_data(Addr addr) const {
 
 // Tells the record of what the data cache may hold about an access.
 void Cpu::note_stale(Addr addr, std::uint32_t size, bool write, bool preload) {
-  if (stale_ == nullptr || !m7_data_on_) return;
-  const m7::Cacheable how = m7_cacheable_data(addr);
-  if (how.reads) stale_->core(addr, size, write, preload, how, instruction_);
+  if (stale_ == nullptr || (!write && !stale_->wants_load(addr, size))) return;
+  const m7::Cacheable how = m7_data_on_ ? m7_cacheable_data(addr) : m7::Cacheable{};
+  if (how.reads) {
+    stale_->core(addr, size, write, preload, how, instruction_);
+  } else if (write && !m7_tightly_coupled(addr)) {
+    stale_->store(addr, size, instruction_);
+  }
 }
 
+// Stops after this instruction if a watchpoint covers the access.
 void Cpu::watch(Addr addr, std::uint32_t size, bool write) {
   note_stale(addr, size, write, false);
   const Watch kind = write ? Watch::Write : Watch::Read;
@@ -2426,6 +2430,8 @@ template <bool Careful>
   const auto how = [this](Addr addr) { return m7_cacheable(addr); };
   const unsigned code =
       m7_instructions_on_ ? m7_instructions_->look(pc_, info.wide, how) : m7::Lines::kNotCached;
+  if (stale_ != nullptr && stale_->wants(pc_, info.wide) && !m7_tightly_coupled(pc_))
+    stale_->run(pc_, info.wide, m7_instructions_on_ && m7_cacheable_data(pc_).reads);
   if (t_ != m7_end_) m7_pipeline_->restart(t_, pc_, code);
   // Flash has one line at hand, of code or data.
   if ((code & 3) != m7::Lines::kHits && m7_timed_flash(pc_) && pc_ >> 5 != m7_flash_code_)
@@ -2512,6 +2518,7 @@ m7::Cacheable Cpu::m7_cacheable(Addr addr) const {
 // CCR has turned them on or off. What is in them stays.
 void Cpu::m7_caches_changed() {
   const bool was_on = m7_data_on_;
+  const bool had_code = m7_instructions_on_;
   m7_instructions_on_ =
       m7_pipeline_ != nullptr && config_.instruction_cache != 0 && (ccr_ >> 17 & 1) != 0;
   m7_data_on_ = m7_pipeline_ != nullptr && config_.data_cache != 0 && (ccr_ >> 16 & 1) != 0;
@@ -2523,6 +2530,7 @@ void Cpu::m7_caches_changed() {
   if (m7_instructions_ != nullptr) m7_instructions_->forget();
   // What was noted before the data cache was off says nothing about it now.
   if (stale_ != nullptr && m7_data_on_ != was_on) stale_->turned(m7_data_on_);
+  if (stale_ != nullptr && m7_instructions_on_ && !had_code) stale_->forget_code();
   update_watching();
   m7_cached_ = m7_instructions_on_ || m7_data_on_ || config_.flash_wait_states >= 0;
   attention_ = true;

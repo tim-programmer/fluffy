@@ -453,21 +453,25 @@ typedef void (*fluffy_fault_fn)(fluffy_system* f, const fluffy_fault* fault, voi
 FLUFFY_API int fluffy_hook_fault(fluffy_system* f, fluffy_fault_fn hook, void* user,
                                  fluffy_hook* out);
 
-/* Version 5: firmware on a Cortex-M7 with a data cache does not maintain it around a DMA
- * controller, of the board file's type stm32-dma. It gets the right data in Fluffy, but on the
- * chip it can get old data, or lose some. */
+/* Version 5: firmware on a Cortex-M7 does not maintain its caches around DMA, or around code that
+ * it writes. It gets the right data in Fluffy, but on the chip it can get old data, or lose some.
+ * DMA is what a board file's stm32-dma does, and what the host tells of with fluffy_note_dma. */
 typedef enum fluffy_stale_kind {
   FLUFFY_STALE_CORE_READS = 0,  /* The core reads what DMA wrote after the core cached it. */
   FLUFFY_STALE_OTHER_READS = 1, /* DMA reads what the core wrote and has not cleaned. */
   FLUFFY_STALE_BOTH_WROTE = 2,  /* Both write to a cache line, so one can undo the other. */
   FLUFFY_STALE_DROPPED = 3,     /* One reads what the core wrote, invalidated and did not clean. */
+  FLUFFY_STALE_OLD_CODE = 4,    /* The core runs what was written after the instruction cache had
+                                 * the line. */
+  FLUFFY_STALE_NEW_CODE = 5,    /* The core runs what it wrote and has not cleaned. */
 } fluffy_stale_kind;
 
 typedef struct fluffy_stale_data {
   uint32_t size;
   uint32_t kind;     /* A fluffy_stale_kind. */
   uint32_t address;  /* The first byte concerned. */
-  uint32_t pc;       /* The core's load, or if DMA read or wrote, the core's last store. */
+  uint32_t pc;       /* The core's load, or if DMA read or wrote, the core's last store. For code
+                      * the store that wrote it, or 0 if DMA did. */
   const char* other; /* Such as "dma1 stream 0", or "" if only the core had a part. Valid in the
                       * hook. */
   uint64_t cycle;
@@ -477,6 +481,12 @@ typedef struct fluffy_stale_data {
 typedef void (*fluffy_stale_fn)(fluffy_system* f, const fluffy_stale_data* stale, void* user);
 FLUFFY_API int fluffy_hook_stale_data(fluffy_system* f, fluffy_stale_fn hook, void* user,
                                       fluffy_hook* out);
+/* Version 5: tells that a bus master which the host models itself read or wrote memory, at an
+ * address of core 0's. `name` is what fluffy_stale_data then has as `other`. This does not touch
+ * the memory: use fluffy_mem_read or fluffy_mem_write too. Does nothing on a system without a
+ * Cortex-M7's caches. Hooks can be called before it returns. */
+FLUFFY_API int fluffy_note_dma(fluffy_system* f, uint32_t address, uint64_t size, int write,
+                               const char* name);
 
 /* Version 5: called as an RV32 hart takes each trap, an exception or an interrupt, before its
  * registers change. They cannot be written in the hook. */
@@ -576,6 +586,11 @@ FLUFFY_API void fluffy_dbt_profile_print(void);
  * mip, 0 to 31, such as 11 for the external interrupt. For core 0 of a board with an ESP32-C6's
  * interrupt matrix it is one of the matrix's sources, 0 to 76, instead. */
 FLUFFY_API int fluffy_irq_set(fluffy_system* f, uint32_t core, uint32_t irq, int level);
+/* Version 5: drives an input of the board file's DMA request multiplexer (stm32h7-dmamux), 1 to 127
+ * as in the chip's manual, for a peripheral that the host models. As long as it is 1 the DMA
+ * controller serves it: set it to 0 in the access to the data register that uses up the last data
+ * or room there is. */
+FLUFFY_API int fluffy_dma_request(fluffy_system* f, uint32_t request, int level);
 
 #ifdef __cplusplus
 }

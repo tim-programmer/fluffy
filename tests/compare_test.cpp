@@ -1259,71 +1259,123 @@ TEST(Firmware, Stm32h723FlowCached) {
   replay_m7("flow_cached", pending, 6);
 }
 
-// Each mistake in how the data cache is maintained around DMA1 gives wrong data on the board. Here
-// the data is right, and it is reported. What DMA1's registers read is as on the board, and how
-// long it takes is close.
+// One of the STM32H723's probes in C. Has it run to its end, and gives what was found, by the step
+// it had reached.
+struct H723Probe {
+  using Kind = m7::StaleData::Kind;
+
+  explicit H723Probe(const std::string& name) {
+    auto spec = load_board(FLUFFY_SOURCE_DIR "/hw/stm32h723/board-dma.toml");
+    spec.core.vector_table = 0x2400'8000;
+    Board board(spec, {.uart_output = [](char) {}, .log = [](const std::string&) {}});
+    board.on_stale = [&](const m7::StaleData& s) {
+      std::array<std::uint8_t, 4> step{};
+      ASSERT_TRUE(board.system().debug_read(board.port(), 0x2000'0000, step));
+      ++found[step[0]][s.kind];
+      told.push_back(s);
+    };
+    const auto file = load(FLUFFY_TEST_FIRMWARE "/stm32h723_" + name + ".elf");
+    const auto parsed = parse_elf(file);
+    const auto symbols = code_symbols(file);
+    const auto done = std::find_if(symbols.begin(), symbols.end(),
+                                   [](const auto& s) { return s.name == "batch_done"; });
+    if (!std::holds_alternative<ElfImage>(parsed) || done == symbols.end() ||
+        !load_elf(std::get<ElfImage>(parsed), board.system(), board.port()).empty()) {
+      ADD_FAILURE() << name;
+      return;
+    }
+    board.cpu().set_special(20, 4);
+    board.cpu().add_breakpoint(done->address);
+    EXPECT_EQ(board.system().run(20'000'000), StopReason::Stopped);
+    std::array<std::uint32_t, 256> r{};
+    std::array<std::uint8_t, sizeof r> bytes{};
+    EXPECT_TRUE(board.system().debug_read(board.port(), 0x2400'9000, bytes));
+    std::memcpy(r.data(), bytes.data(), bytes.size());
+    EXPECT_EQ(r[10], 0x4d37524dU);
+
+    std::ifstream capture(FLUFFY_CAPTURES "/stm32h723-" + name + ".csv");
+    std::string line;
+    EXPECT_TRUE(std::getline(capture, line));
+    for (unsigned n = 16; std::getline(capture, line); ++n) {
+      std::replace(line.begin(), line.end(), ',', ' ');
+      std::istringstream row(line);
+      Row& now = rows.emplace_back();
+      EXPECT_TRUE(row >> now.name >> now.board);
+      now.here = r.at(n);
+    }
+  }
+
+  // Every mistake gives wrong data on the board and none here, and the rest is as on the board.
+  // Times are close.
+  void check(double part, double cycles) const {
+    for (const Row& row : rows) {
+      if (row.name.ends_with("_wrong") || row.name.ends_with("_right")) {
+        EXPECT_EQ(row.here, 0U) << row.name;
+        EXPECT_EQ(row.board != 0, row.name.ends_with("_wrong")) << row.name;
+      } else if (row.name.starts_with("cycles_")) {
+        EXPECT_NEAR(row.here, row.board, row.board * part + cycles) << row.name;
+      } else {
+        // At the end of the last character BUSY is still set on the board, but not after a read of
+        // ISR.
+        const std::uint32_t apart = row.name == "two_end_isr" ? 1U << 16 : 0;
+        EXPECT_EQ(row.here | apart, row.board | apart)
+            << row.name << std::hex << " " << row.here << " " << row.board;
+      }
+    }
+  }
+
+  struct Row {
+    std::string name;
+    std::uint32_t board = 0;
+    std::uint32_t here = 0;
+  };
+  std::vector<Row> rows;
+  std::map<unsigned, std::map<Kind, unsigned>> found;
+  std::vector<m7::StaleData> told;
+};
+
+using Found = std::map<unsigned, std::map<m7::StaleData::Kind, unsigned>>;
+
+// Each mistake in how the data cache is maintained around DMA1 is reported. The steps are twice the
+// case, and 1 more where it is done right.
 TEST(Firmware, Stm32h723Stale) {
   using Kind = m7::StaleData::Kind;
-  std::map<unsigned, std::set<Kind>> found;
-  std::map<unsigned, unsigned> lines;
-  auto spec = load_board(FLUFFY_SOURCE_DIR "/hw/stm32h723/board-dma.toml");
-  spec.core.vector_table = 0x2400'8000;
-  Board board(spec, {.log = [](const std::string&) {}});
-  board.on_stale = [&](const m7::StaleData& s) {
-    std::array<std::uint8_t, 4> step{};
-    ASSERT_TRUE(board.system().debug_read(board.port(), 0x2000'0000, step));
-    found[step[0]].insert(s.kind);
-    ++lines[step[0]];
+  const H723Probe probe("stale");
+  probe.check(0.1, 20);
+  EXPECT_EQ(probe.rows.size(), 63U);
+  EXPECT_EQ(probe.found, (Found{{0, {{Kind::CoreReads, 64}}},
+                                {2, {{Kind::OtherReads, 8}}},
+                                {4, {{Kind::OtherReads, 8}}},
+                                {6, {{Kind::BothWrote, 8}}},
+                                {8, {{Kind::Dropped, 8}}}}));
+  for (const m7::StaleData& s : probe.told) {
     EXPECT_GE(s.pc, 0x2400'8000U);
     EXPECT_LT(s.pc, 0x2400'9000U);
     EXPECT_EQ(s.by, s.kind == Kind::Dropped ? "" : "dma1 stream 0");
-  };
-  const auto file = load(FLUFFY_TEST_FIRMWARE "/stm32h723_stale.elf");
-  const auto parsed = parse_elf(file);
-  ASSERT_TRUE(std::holds_alternative<ElfImage>(parsed));
-  ASSERT_EQ(load_elf(std::get<ElfImage>(parsed), board.system(), board.port()), "");
-  board.cpu().set_special(20, 4);
-  const auto symbols = code_symbols(file);
-  const auto done = std::find_if(symbols.begin(), symbols.end(),
-                                 [](const auto& s) { return s.name == "batch_done"; });
-  ASSERT_NE(done, symbols.end());
-  board.cpu().add_breakpoint(done->address);
-  ASSERT_EQ(board.system().run(20'000'000), StopReason::Stopped);
-
-  // Twice the case, and 1 more where it is done right.
-  const std::map<unsigned, std::set<Kind>> expected{{0, {Kind::CoreReads}},
-                                                    {2, {Kind::OtherReads}},
-                                                    {4, {Kind::OtherReads}},
-                                                    {6, {Kind::BothWrote}},
-                                                    {8, {Kind::Dropped}}};
-  EXPECT_EQ(found, expected);
-  for (const auto& [step, count] : lines) EXPECT_EQ(count, step == 0 ? 64U : 8U) << step;
-
-  std::array<std::uint32_t, 256> r{};
-  std::array<std::uint8_t, sizeof r> bytes{};
-  ASSERT_TRUE(board.system().debug_read(board.port(), 0x2400'9000, bytes));
-  std::memcpy(r.data(), bytes.data(), bytes.size());
-  ASSERT_EQ(r[10], 0x4d37524dU);
-  std::ifstream capture(FLUFFY_CAPTURES "/stm32h723-stale.csv");
-  std::string line;
-  ASSERT_TRUE(std::getline(capture, line));
-  unsigned n = 16;
-  for (; std::getline(capture, line); ++n) {
-    std::replace(line.begin(), line.end(), ',', ' ');
-    std::istringstream row(line);
-    std::string name;
-    std::uint32_t measured = 0;
-    ASSERT_TRUE(row >> name >> measured);
-    if (n < 26) {
-      EXPECT_EQ(r[n], 0U) << name;
-      EXPECT_EQ(measured != 0, name.ends_with("_wrong")) << name;
-    } else if (name.starts_with("cycles_")) {
-      EXPECT_NEAR(r[n], measured, measured * 0.1 + 20) << name;
-    } else {
-      EXPECT_EQ(r[n], measured) << name;
-    }
   }
-  EXPECT_EQ(n, 79U);
+}
+
+// The same for code that is written while a cache can have what was there.
+TEST(Firmware, Stm32h723Code) {
+  using Kind = m7::StaleData::Kind;
+  const H723Probe probe("code");
+  probe.check(0, 0);
+  EXPECT_EQ(probe.rows.size(), 8U);
+  EXPECT_EQ(probe.found, (Found{{0, {{Kind::OldCode, 32}}},
+                                {2, {{Kind::NewCode, 32}}},
+                                {4, {{Kind::OldCode, 32}}},
+                                {6, {{Kind::OldCode, 32}}}}));
+  for (const m7::StaleData& s : probe.told)
+    EXPECT_EQ(s.pc == 0, s.by == "dma1 stream 0") << std::hex << s.addr;
+}
+
+// And for a USART's DMA. What that and the DMA controller do is as on the board.
+TEST(Firmware, Stm32h723Requests) {
+  using Kind = m7::StaleData::Kind;
+  const H723Probe probe("requests");
+  probe.check(0.01, 80);
+  EXPECT_EQ(probe.rows.size(), 91U);
+  EXPECT_EQ(probe.found, (Found{{0, {{Kind::CoreReads, 32}}}, {2, {{Kind::OtherReads, 1}}}}));
 }
 
 // The same firmware as the exceptions test, which checks itself, by every route to memory.

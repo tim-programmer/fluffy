@@ -121,7 +121,7 @@ release. `fluffy_version()` returns C feature level 5, which includes
 `FLUFFY_CORTEX_M7` (level 4) and `fluffy_set_timer`, `fluffy_cycles`, `fluffy_sysreg_write`, `fluffy_mmio_wait` and
 `fluffy_on_unmodelled_system_register` (level 5). RV32 harts are in level 5 too: `FLUFFY_RISCV32` with
 `fluffy_options.riscv`, `FLUFFY_REG_X0`, `FLUFFY_REG_CSR`, `fluffy_hook_trap`,
-`fluffy_stack_bounds`, `fluffy_hook_stack` and `fluffy_set_reset_pc`. So is `fluffy_hook_stale_data`. Model hosts advertise level 2. A model exports
+`fluffy_stack_bounds`, `fluffy_hook_stack` and `fluffy_set_reset_pc`. So are `fluffy_hook_stale_data`, `fluffy_note_dma` and `fluffy_dma_request`. Model hosts advertise level 2. A model exports
 `fluffy_model_create`, checks host version
 and size before using optional callbacks and returns FLUFFY_MODEL_ERROR_VERSION
 when required features are missing. See the installed examples/vendor-timer

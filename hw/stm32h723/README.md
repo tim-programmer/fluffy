@@ -133,16 +133,22 @@ are of the image beside them, which the test `stm32h723_mixed_cached` runs in Fl
 The caches are off and cleaned before the image returns to DFU. The captures end in `_cached.csv`. Their first sweep has empty caches, and `--compare` is strict, so it
 reports [the known differences](../../docs/AS-BUILT.md#the-recorded-probes-with-the-caches-on).
 
-### Stale data and DMA
+### Stale data, DMA and the USART
 
 ```sh
 hw/stm32h723/build-dfu.sh stale
-hw/stm32h723/stale.py SERIAL > stale.csv
+hw/stm32h723/stale.py SERIAL stale > stale.csv
 ```
 
-[stale.c](stale.c) leaves out each step of the data cache's maintenance around DMA1, and then does it right. It also has DMA1 do what the reference
-manual leaves open, and times it. [Three runs](../captures/stm32h723-stale.csv) on 2026-12-27 gave the same. `board-dma.toml` is the board for it in Fluffy.
-See [stale data](../../docs/AS-BUILT.md#stale-data).
+There are three programs, which `code` and `requests` name in both commands. Each leaves out each step of the caches' maintenance, and then does it right:
+
+- [stale.c](stale.c) for data around DMA1. It also has DMA1 do what the reference manual leaves open, and times it.
+- [code.c](code.c) for code that the core or DMA1 writes.
+- [requests.c](requests.c) for what USART1 sends and receives by DMA1. It also asks what those do by themselves. USART1 sends to itself through PB14, open-drain with the
+  chip's pull-up. On the WeAct board that only goes to header P1: connect nothing there.
+
+Three runs of each on 2026-12-27 gave the same: [stale](../captures/stm32h723-stale.csv), [code](../captures/stm32h723-code.csv) and [requests](../captures/stm32h723-requests.csv).
+`board-dma.toml` is the board for them in Fluffy. See [stale data](../../docs/AS-BUILT.md#stale-data).
 
 ### Extend the batch
 

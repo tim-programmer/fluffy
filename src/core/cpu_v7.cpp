@@ -1456,6 +1456,8 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
 
 // One of the caches' maintenance operations.
 void Cpu::m7_maintain(Addr operation, std::uint32_t value) {
+  if (stale_ != nullptr && operation == kIciallu) stale_->forget_code();
+  if (stale_ != nullptr && operation == kIcimvau) stale_->maintain_code(value);
   if (m7_instructions_ != nullptr) {
     m7::Tags& tags = m7_instructions_->tags();
     if (operation == kIciallu) tags.clear();
