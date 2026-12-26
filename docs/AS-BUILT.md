@@ -27,7 +27,7 @@ Last updated: 2026-12-26
 | M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing-1). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | Done, and [measured](PERFORMANCE.md#m16-exit). It is off unless built with `FLUFFY_DBT`. The x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
 | M17 The ESP32-C6's low-power core | Done. [boards/esp32c6.toml](../boards/esp32c6.toml) has both CPUs, and the same pairs of images run on both of the chip's and of Fluffy's. In the [exit test](#exit-test-of-m17) each CPU wakes the other, and a counter that both add to with atomic instructions loses nothing. See [the low-power core](#the-esp32-c6s-low-power-core) |
-| M18 Cortex-M7 caches | Started. The caches' registers, operations and timing in AXI SRAM are there, exceptions included. With code, data and stack in AXI SRAM and both caches on, the mixed benchmark takes 0.09% more cycles than the board, and 220 of 240 timing probes repeat exactly once the caches are filled. Flash is timed too, for wait states that the board file gives, as measured at 64 MHz. The board's cycles are the same at 84 MHz, but not once the core runs at twice the clock of its bus, as it does above 85 to 275 MHz depending on the voltage. `bus-divider` in the board file times that, and the benchmark is as close with it. See [the caches](#cortex-m7-caches) |
+| M18 Cortex-M7 caches | Done, with [two known gaps](#exit-of-m18). The caches' registers, operations and timing in AXI SRAM are there, exceptions included. With code, data and stack in AXI SRAM and both caches on, the mixed benchmark takes 0.09% more cycles than the board, and 220 of 240 timing probes repeat exactly once the caches are filled. Flash is timed too, for wait states that the board file gives, as measured at 64 MHz. The board's cycles are the same at 84 MHz, but not once the core runs at twice the clock of its bus, as it does above 85 to 275 MHz depending on the voltage. `bus-divider` in the board file times that, and the benchmark is as close with it. See [the caches](#cortex-m7-caches) |
 
 ## Cortex-M4 dynamic translation
 
@@ -1135,6 +1135,28 @@ Random sequences that no rule was fitted to say more. Errors are added up withou
 
 So code that runs more than once is about as good as at one clock, and an exception's first entry with cold caches is the weakest: it can be 50 cycles short. The gaps that the rules for one clock leave, such as a
 return whose frame was dropped from the cache, are there too and about twice as long.
+
+##### Exit of M18
+
+The tolerance is 0.5% for the mixed benchmark, and 2% of the cycles in total for each kind of timing probe, with code and data in AXI SRAM and both caches on.
+It is about totals: how far off single ones can be is in the sections above.
+
+| Measured | AXI bus at the core's clock | At half of it |
+|---|---|---|
+| Mixed benchmark | +0.09% | +0.09% |
+| Random sequences, all in the caches | +0.3% | -0.1% |
+| Random sequences, nothing in the caches | -0.7% | -1.7% |
+| Exceptions, repeated | entries +0.1%, returns +2.0% | +0.9% |
+| Exceptions, first ones | **entries -7%**, returns +1.0% | **-10%** |
+| Recorded probes, repeated: batch, split, frames, pipeline | -0.1 to +0.1% | not measured |
+| Recorded probes, repeated: flow | **+3.5%** | not measured |
+
+Those in bold are outside the tolerance, and are the known gaps:
+
+- The first exceptions, which find the caches empty, take too few cycles.
+- Storing or pushing to the same place again and again takes up to 6 cycles too many. That is what puts the flow probes over.
+
+Flash is not part of the exit. Its repeated sequences are off by up to 5.5% in total, see [flash wait states](#flash-wait-states).
 
 The probe also showed that the board's MPU has 16 regions, as `mpu-regions` in its board file now says, and that `ITCMCR`, `DTCMCR`, `AHBPCR`, `AHBSCR`, `ACTLR`,
 `ID_MMFR0` and `ID_MMFR2` are not zero, as Fluffy reads them.

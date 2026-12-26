@@ -221,6 +221,12 @@ measured with both off. What a miss costs builds on M14's model of AXI SRAM.
 caches on, take the board's cycles within a tolerance set once the board has been measured. Firmware
 that leaves the caches off keeps its cycles and its speed.
 
+The tolerance is 0.5% for the mixed benchmark, and 2% of the cycles in total for each kind of timing probe.
+Single probes can be further off.
+
+Done, with two known gaps: the first exceptions with cold caches, and storing to the same place again and again. See
+[the exit](AS-BUILT.md#exit-of-m18).
+
 ## M19: Cortex-M7 stale data
 
 After M18.
