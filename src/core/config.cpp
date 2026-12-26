@@ -32,6 +32,9 @@ std::string_view validate(const CoreConfig& config) noexcept {
       (config.priority_bits < 3 || config.priority_bits > 8)) {
     return "priorities must have 3 to 8 bits";
   }
+  if (config.mpu_regions != 8 && !(m7 && config.mpu && config.mpu_regions == 16)) {
+    return "an MPU has 8 regions, or 16 on a Cortex-M7";
+  }
   if (!m7 && (config.instruction_cache != 0 || config.data_cache != 0)) {
     return "caches require Cortex-M7";
   }

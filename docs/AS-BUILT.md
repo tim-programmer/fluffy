@@ -27,7 +27,7 @@ Last updated: 2026-12-26
 | M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing-1). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | Done, and [measured](PERFORMANCE.md#m16-exit). It is off unless built with `FLUFFY_DBT`. The x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
 | M17 The ESP32-C6's low-power core | Done. [boards/esp32c6.toml](../boards/esp32c6.toml) has both CPUs, and the same pairs of images run on both of the chip's and of Fluffy's. In the [exit test](#exit-test-of-m17) each CPU wakes the other, and a counter that both add to with atomic instructions loses nothing. See [the low-power core](#the-esp32-c6s-low-power-core) |
-| M18 Cortex-M7 caches | Started. The caches' registers and operations are there. Their timing is still to be measured. See [the caches](#cortex-m7-caches) |
+| M18 Cortex-M7 caches | Started. The caches' registers and operations are there. Their timing has been measured in AXI SRAM, and is still to be modelled. See [the caches](#cortex-m7-caches) |
 
 ## Cortex-M4 dynamic translation
 
@@ -980,16 +980,25 @@ was dropped, and the registers that describe them read as zero.
 
 `tests/firmware/cache_m7.c` finds, turns on, maintains and turns off both caches as vendors' start-up code does.
 The lab's `k1.py` ran three times on the STM32H723 on 2026-12-26, from ITCM, and gave [this capture](../hw/captures/stm32h723-caches.csv).
-The cache registers above read the same on the board. With the data cache on, for data in AXI SRAM:
+The cache registers above read the same on the board. `k2.py` and `k3.py` then measured the caches in time, for code and data in AXI SRAM. Each of their
+three runs gave the same ([data](../hw/captures/stm32h723-dcache.csv), [instructions](../hw/captures/stm32h723-icache.csv)). Fluffy does none of this yet:
 
-- A load that hits takes 2 cycles by this measure, and one that misses 7, as every load does with the cache off.
-- The rest of a missed line is there for a load that follows, in whatever order. The sequences wait between loads, so they do not show how soon.
-- A store alone takes 3 cycles whether it hits or misses, as with the cache off. A load of what was stored then hits.
-- `DSB` after a store takes 19 cycles, or 22 after one that hit, against 16 with the cache off. Fluffy takes 14 for the last.
-- Which lines stay in a full set differs between runs, so the replacement is not simply the oldest or the least used.
+- **Hits** cost what TCM does. Code that is in the instruction cache took ITCM's cycles in all 44 blocks but one, which was 3 slower
+  the second time and exact the third. Loads that hit took DTCM's in the five blocks that have them.
+- **A load that misses** takes 7 cycles by this measure, as every load does with the cache off. It gets its own doubleword first, and the others of the
+  line follow one a cycle, in order and round to the start. A miss in another line takes 6 more, whether or not the first line is complete.
+- **A line of code that misses** takes 11 cycles, against 8 with the cache off.
+- **Stores** issue as with the cache off. One word in each of many lines costs 6 cycles a line from the seventh on. A load from a line that a store
+  missed waits for the whole line if it comes 6 cycles after the store or later: until 15 cycles after for that line, and 18 for another.
+- **Lines written whole** in a row, as by `memset`, are not in the cache afterwards, not even the first, and take about what they do with the cache off.
+- **Lines pushed out** cost nothing if they are clean. If they are dirty the first two misses in a row cost no more, and each after that 10 cycles instead of 6.
+- **Which line goes** from a full set differs between runs, so the replacement is not simply the oldest or the least used.
+- **Attributes**, set by the MPU: shared memory is not cached. Write-through and write-back without write-allocate do not
+  put a line in the cache when a store misses. A `DSB` after a store that hits takes 23 cycles with write-through, 15 with write-back, and 16 with the cache off.
+  A load just after a store to Device memory takes 17 cycles.
 - `DCCMVAC` leaves a line in the cache. `DCIMVAC` and `DCCIMVAC` drop it.
 
-The probe also showed that the board's MPU has 16 regions, where Fluffy's always has 8, and that `ITCMCR`, `DTCMCR`, `AHBPCR`, `AHBSCR`, `ACTLR`,
+The probe also showed that the board's MPU has 16 regions, as `mpu-regions` in its board file now says, and that `ITCMCR`, `DTCMCR`, `AHBPCR`, `AHBSCR`, `ACTLR`,
 `ID_MMFR0` and `ID_MMFR2` are not zero, as Fluffy reads them.
 
 ### MPU performance

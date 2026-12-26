@@ -160,6 +160,7 @@ void read_core(Reader& reader, CoreConfig& core, unsigned& count) {
                  {"cortex-m7", CoreType::CortexM7}});
   reader.integer("count", count, 1, 8);
   reader.boolean("mpu", core.mpu);
+  reader.integer("mpu-regions", core.mpu_regions, 8, 16);
   reader.boolean("fpu", core.fpu);
   core.dsp = core.type == CoreType::CortexM4 || core.type == CoreType::CortexM7;
   reader.boolean("dsp", core.dsp);

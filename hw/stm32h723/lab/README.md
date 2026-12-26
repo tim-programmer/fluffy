@@ -109,7 +109,8 @@ download, and `dfu` reports "DFU device is not idle" until it gets a `DFU_ABORT`
 
 `k1.py` is the first for the caches. It reads their registers and times loads and stores in AXI SRAM with the
 data cache off and on: hits, misses, which lines stay in a set, and lines pushed out. `k1.py board` runs it
-three times and says what differs.
+three times and says what differs. `k2.py` measures the data cache in time (what is left of a missed line, streams of misses
+and stores, `memset`, lines pushed out, the MPU's attributes), and `k3.py` the instruction cache. `kc.py` is what they share.
 
 `score.py board` measures the AXI tables, and `score.py fluffy` compares
 Fluffy with them. Set `FLUFFY` to use another build than `build/gcc`.

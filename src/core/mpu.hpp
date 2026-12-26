@@ -9,9 +9,9 @@
 
 namespace fluffy {
 
-// The memory protection unit, with eight regions. It only answers questions. The core
-// decides when to ask, since the system registers, vector fetches and (usually) HardFault
-// are exempt.
+// The memory protection unit, with eight regions, or 16 on some Cortex-M7s. It only answers
+// questions. The core decides when to ask, since the system registers, vector fetches and (usually)
+// HardFault are exempt.
 //
 // Armv6-M's regions (PMSAv6) are powers of two of at least 256 bytes, each split into eight
 // subregions. Armv7-M's (PMSAv7) differ only in allowing regions of 32 bytes (without
@@ -21,14 +21,19 @@ namespace fluffy {
 class Mpu {
  public:
   enum class Pmsa : std::uint8_t { V6, V7, V8 };
-  explicit Mpu(Pmsa pmsa = Pmsa::V6) : pmsa_(pmsa) { invalidate_allowed(); }
+  static constexpr unsigned kMaxRegions = 16;
+  // `regions` is 8 or 16.
+  explicit Mpu(Pmsa pmsa = Pmsa::V6, unsigned regions = 8)
+      : pmsa_(pmsa), count_(static_cast<std::uint8_t>(regions)) {
+    invalidate_allowed();
+  }
 
   // Permissions never change within this many bytes, so one answer covers them all.
   static constexpr std::uint32_t kGranule = 32;
 
   enum class Access : std::uint8_t { Read, Write, Execute };
 
-  void reset() { *this = Mpu{pmsa_}; }
+  void reset() { *this = Mpu{pmsa_, count_}; }
   // The size of the register block, from MPU_TYPE.
   [[nodiscard]] std::uint32_t register_bytes() const {
     switch (pmsa_) {
@@ -82,7 +87,7 @@ class Mpu {
   // -2 if there is more than one.
   [[nodiscard]] int region_of(Addr addr) const {
     int found = -1;
-    for (unsigned i = 0; i < regions_.size(); ++i) {
+    for (unsigned i = 0; i < count_; ++i) {
       if (holds_v8(regions_[i], addr)) found = found == -1 ? static_cast<int>(i) : -2;
     }
     return found;
@@ -98,7 +103,7 @@ class Mpu {
     if (pmsa_ == Pmsa::V7 && offset >= 0x14) offset = (offset & 4) != 0 ? 0xC : 0x10;  // The aliases.
     switch (offset) {
       case 0x0:
-        return 8U << 8;
+        return std::uint32_t{count_} << 8;
       case 0x4:
         return control_;
       case 0x8:
@@ -124,10 +129,10 @@ class Mpu {
         control_ = value & 7;
         break;
       case 0x8:
-        number_ = value & 7;
+        number_ = value & (count_ - 1U);
         break;
       case 0xC:
-        if ((value & 0x10) != 0) number_ = value & 7;
+        if ((value & 0x10) != 0) number_ = value & (count_ - 1U);
         regions_[number_].base = value & (v7 ? ~0x1FU : ~0xFFU);
         break;
       case 0x10:
@@ -163,13 +168,13 @@ class Mpu {
   // as measured on an MCXN947.
   [[nodiscard]] unsigned alias_v8(std::uint32_t offset) const {
     const unsigned n = (offset - 0xC) / 8;
-    return n == 0 ? number_ : ((number_ & ~3U) + n) & 7;
+    return n == 0 ? number_ : ((number_ & ~3U) + n) & (count_ - 1U);
   }
 
   [[nodiscard]] std::uint32_t read_v8(std::uint32_t offset) const {
     switch (offset) {
       case 0x0:
-        return 8U << 8;
+        return std::uint32_t{count_} << 8;
       case 0x4:
         return control_;
       case 0x8:
@@ -193,7 +198,7 @@ class Mpu {
         control_ = value & 7;
         break;
       case 0x8:
-        number_ = value & 7;
+        number_ = value & (count_ - 1U);
         break;
       case 0x30:
         mair_[0] = value;
@@ -230,11 +235,12 @@ class Mpu {
       return allowed_v8(rbar >> 1 & 3, access, privileged);
     }
     // The highest numbered region that matches decides.
-    for (auto region = regions_.rbegin(); region != regions_.rend(); ++region) {
-      const std::uint32_t bits = region->attributes;
+    for (unsigned i = count_; i-- > 0;) {
+      const Region& region = regions_[i];
+      const std::uint32_t bits = region.attributes;
       if ((bits & 1) == 0) continue;
-      const std::uint32_t log2 = region_log2(*region);
-      if (((std::uint64_t{addr} ^ region->base) >> log2) != 0) continue;
+      const std::uint32_t log2 = region_log2(region);
+      if (((std::uint64_t{addr} ^ region.base) >> log2) != 0) continue;
       const std::uint32_t subregion = addr >> (log2 - 3) & 7;
       if (log2 >= 8 && (bits >> (8 + subregion) & 1) != 0) continue;
 
@@ -251,11 +257,12 @@ class Mpu {
 
   // Permissions change only where a region or one of its subregions starts or ends.
   [[nodiscard]] Span find_span(Addr addr, Access access, bool privileged) const {
-    std::array<std::uint64_t, 8 * 9 + 2> edges;
+    std::array<std::uint64_t, kMaxRegions * 9 + 2> edges;
     std::size_t count = 0;
     edges[count++] = 0;
     edges[count++] = std::uint64_t{1} << 32;
-    for (const Region& region : regions_) {
+    for (unsigned n = 0; n < count_; ++n) {
+      const Region& region = regions_[n];
       if ((region.attributes & 1) == 0) continue;
       if (pmsa_ == Pmsa::V8) {
         edges[count++] = region.base & ~0x1FU;
@@ -286,9 +293,10 @@ class Mpu {
   }
 
   Pmsa pmsa_ = Pmsa::V6;
+  std::uint8_t count_ = 8;  // Regions.
   std::uint32_t control_ = 0;
   std::uint32_t number_ = 0;
-  std::array<Region, 8> regions_{};
+  std::array<Region, kMaxRegions> regions_{};
   std::array<std::uint32_t, 2> mair_{};
   std::array<std::array<Addr, kCacheEntries>, 6> allowed_{};
   struct Spans {

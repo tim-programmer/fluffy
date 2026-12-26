@@ -77,7 +77,7 @@ names must be unique. Only those that no core sees both of may share addresses: 
 [Several cores](#several-cores).
 
 The experimental Cortex-M7 accepts up to 240 external interrupts, with
-3 to 8 priority bits (default 4), an optional Armv7-M MPU and an optional
+3 to 8 priority bits (default 4), an optional Armv7-M MPU with `mpu-regions` of 8, the default, or 16, and an optional
 FPv5-D16 FPU with single and double precision. Bit-banding and TrustZone are unavailable.
 `instruction-cache` and `data-cache` give the sizes of its caches in bytes: 4, 8, 16, 32 or 64 KB, or 0, the default, for none.
 Firmware can then find them, turn them on and maintain them, but Fluffy takes the cycles of a chip with them off, and

@@ -27,6 +27,16 @@ TEST(CoreConfig, M7Options) {
   EXPECT_NE(validate({.type = CoreType::CortexM7, .dsp = true, .trustzone = true}), "");
 }
 
+TEST(CoreConfig, OnlyM7HasSixteenRegions) {
+  EXPECT_EQ(validate({.type = CoreType::CortexM7, .mpu = true, .dsp = true, .mpu_regions = 16}),
+            "");
+  EXPECT_NE(validate({.type = CoreType::CortexM7, .mpu = true, .dsp = true, .mpu_regions = 12}),
+            "");
+  EXPECT_NE(validate({.type = CoreType::CortexM7, .dsp = true, .mpu_regions = 16}), "");
+  EXPECT_NE(validate({.type = CoreType::CortexM4, .mpu = true, .dsp = true, .mpu_regions = 16}),
+            "");
+}
+
 TEST(CoreConfig, OnlyM7HasCaches) {
   CoreConfig c{.type = CoreType::CortexM7, .dsp = true};
   for (const std::uint32_t size : {0U, 0x1000U, 0x2000U, 0x4000U, 0x8000U, 0x1'0000U}) {

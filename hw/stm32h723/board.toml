@@ -7,6 +7,7 @@ type = "cortex-m7"
 cpuid = 0x411fc272  # Cortex-M7 r1p2 on the reference STM32H723.
 vector-table = 0x24000000
 mpu = true
+mpu-regions = 16
 fpu = true
 priority-bits = 4
 instruction-cache = 0x8000

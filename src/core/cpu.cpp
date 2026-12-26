@@ -230,7 +230,8 @@ Cpu::Cpu(const CoreConfig& config)
       nvic_(config.irq_count, priority_bits(config), config.trustzone),
       mpu_(config.type == CoreType::CortexM0Plus ? Mpu::Pmsa::V6
            : v8_                                 ? Mpu::Pmsa::V8
-                                                 : Mpu::Pmsa::V7),
+                                                 : Mpu::Pmsa::V7,
+           config.mpu_regions),
       security_(config.trustzone),
       pages_(kCachedPages) {
   const std::string_view problem = validate(config);

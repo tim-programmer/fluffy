@@ -1120,6 +1120,33 @@ TEST(Cpu, PmsaV7MpuAliasesMapCorrectly) {
   EXPECT_EQ(mpu.read(0x18), 0x0300'001FU);
 }
 
+// Region 15 goes before region 7, and a core with eight regions has no region 15.
+TEST(Cpu, M7MpuMayHaveSixteenRegions) {
+  for (const unsigned regions : {8U, 16U}) {
+    Cpu cpu({.type = CoreType::CortexM7, .mpu = true, .dsp = true, .mpu_regions = regions});
+    System system;
+    system.add_master(cpu);
+    ASSERT_TRUE(cpu.skip_reset_vectors());
+    std::uint32_t type = 0;
+    EXPECT_TRUE(cpu.peek_system(0xE000'ED90, type));
+    EXPECT_EQ(type, regions << 8);
+    Mpu mpu(Mpu::Pmsa::V7, regions);
+    mpu.write(0x4, 1);
+    mpu.write(0xC, kRam | 0x17);  // Region 7: 4 KB that all may write.
+    mpu.write(0x10, 0x0300'0017);
+    EXPECT_TRUE(mpu.permits(kRam, Mpu::Access::Write, false));
+    mpu.write(0x14, kRam | 0x1F);  // Region 15, or 7 again: 256 bytes, read-only.
+    mpu.write(0x18, 0x0600'000F);
+    EXPECT_EQ(mpu.read(0x8), regions - 1);
+    EXPECT_EQ(mpu.read(0xC), kRam | (regions - 1));
+    EXPECT_FALSE(mpu.permits(kRam, Mpu::Access::Write, true));
+    EXPECT_TRUE(mpu.permits(kRam, Mpu::Access::Read, false));
+    EXPECT_EQ(mpu.permits(kRam + 0x100, Mpu::Access::Write, false), regions == 16);
+    mpu.reset();
+    EXPECT_EQ(mpu.read(0), regions << 8);
+  }
+}
+
 TEST(Cpu, MpuPermissionCacheTracksRegionChanges) {
   for (const auto pmsa : {Mpu::Pmsa::V6, Mpu::Pmsa::V7, Mpu::Pmsa::V8}) {
     Mpu mpu(pmsa);

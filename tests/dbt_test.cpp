@@ -1887,12 +1887,14 @@ TEST(Mpu, SpansAreAsLongAsTheirAnswerHolds) {
   const auto pick = [&](unsigned n) {
     return std::uniform_int_distribution<unsigned>(0, n - 1)(random);
   };
-  for (const auto pmsa : {Mpu::Pmsa::V6, Mpu::Pmsa::V7, Mpu::Pmsa::V8}) {
+  using Kind = std::pair<Mpu::Pmsa, unsigned>;  // And how many regions.
+  for (const auto& [pmsa, regions] : {Kind{Mpu::Pmsa::V6, 8}, Kind{Mpu::Pmsa::V7, 8},
+                                      Kind{Mpu::Pmsa::V7, 16}, Kind{Mpu::Pmsa::V8, 8}}) {
     const bool v8 = pmsa == Mpu::Pmsa::V8;
     for (unsigned round = 0; round < 60; ++round) {
-      Mpu mpu(pmsa);
+      Mpu mpu(pmsa, regions);
       const Addr base = pick(3) == 0 ? 0xffff'c000 : pick(2) != 0 ? 0 : 0x2000'0000;
-      for (unsigned n = 0; n < 1 + pick(8); ++n) {
+      for (unsigned n = 0; n < 1 + pick(regions); ++n) {
         mpu.write(8, n);
         if (v8) {
           const Addr first = base + pick(0x200) * 32;

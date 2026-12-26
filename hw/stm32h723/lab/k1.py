@@ -7,29 +7,7 @@
 
 The code runs from ITCM. Each sequence invalidates the data cache before it turns it on, and turns it off and
 cleans it at its end, so the bootloader finds the caches as it left them. Only RAM is written."""
-import os,pickle,shutil,sys
-os.environ.pop('LABAXI',None)
-import fastrun as f
-P=24                                  # Results of each sequence. Those not used are zero.
-A,B=0x2401c000,0x24020000             # Free AXI SRAM: 16 KB, and the block after the first 128 KB.
-STEP=0x2000                           # Lines this far apart share a set of the 32 KB data cache.
-OUT=f.OUT+'/k1.pkl'
-with open(f.BOARD) as x: b=x.read()
-f.BOARD=f.OUT+'/board_k1.toml'
-with open(f.BOARD,'w') as x: x.write(b.replace('size = 0x20000','size = 0x50000',1))   # AXI SRAM to 0x24050000.
-
-SYNC='dsb\nisb\n'
-KEEP='str r4,[r8],#4\n'
-def read(a): return f'ldr r4,={a:#x}\nldr r4,[r4]\n'+KEEP
-def write(a,v): return f'ldr r4,={a:#x}\nldr r5,={v:#x}\nstr r5,[r4]\n'+SYNC
-def change(a,on=0,off=0): return f'ldr r4,={a:#x}\nldr r5,[r4]\nldr r7,={on:#x}\norr r5,r5,r7\nldr r7,={off:#x}\nbic r5,r5,r7\nstr r5,[r4]\n'+SYNC
-def lines(op):                        # Every set and way.
-    return f'ldr r4,={op:#x}\nldr r5,=0x1fe0\n91: movs r7,#0\n92: orr r3,r5,r7,lsl #30\nstr r3,[r4]\nadds r7,#1\ncmp r7,#4\nbne 92b\nsubs r5,#32\nbpl 91b\n'+SYNC
-CCR,DC,IC=0xE000ED14,1<<16,1<<17
-ON=lines(0xE000EF60)+change(CCR,DC)
-OFF=change(CCR,0,DC)+lines(0xE000EF74)
-def at(a): return f'ldr r6,={a:#x}\n'
-def time(op): return SYNC+'ldr r1,[r0]\n'+op+'\nldr r3,[r0]\nsubs r3,r3,r1\nstr r3,[r8],#4\n'
+from kc import *
 
 REGISTERS=[('CCR',read(CCR)),('CLIDR',read(0xE000ED78)),('CTR',read(0xE000ED7C)),
   ('CSSELR at first',read(0xE000ED84)),
@@ -71,27 +49,10 @@ TIMED={
    +[''.join(at(B+0x80+n*STEP)+store(0)+'\n' for n in range(4,8)),SYNC]+[at(B+0x80+n*STEP)+time(load(0)) for n in (8,9,10,11)],
  'cleaned, invalidated':[at(A+0xe00),load(0)+'\n']+[f'str r6,[r12,#{o:#x}]\n'+time(load(0)) for o in (0x68,0x5c,0x68,0x70)],
 }
-def case(parts,on):
-    body=''.join(parts); n=body.count('[r8],#4'); assert n<P
-    ops='ldr r12,=0xE000EF00\n'
-    # The last result is the time of the whole, which the lab takes from r1.
-    return (ON if on else '')+ops+body+f'movs r4,#0\n.rept {P-n}\n'+KEEP+'.endr\n'+(OFF if on else '')+'ldr r1,[r0]\n'
-C=[('registers',''.join(x[1] for x in REGISTERS)+'ldr r1,[r0]\n',4000)]
+C=[('registers',far(''.join(x[1] for x in REGISTERS)+'ldr r1,[r0]\n'),4000)]
 for k,parts in TIMED.items():
     for on in (1,0): C.append((f'{k}|{on}',case(parts,on),4000))
-cs=f.chunks(C,P); W=f.OUT+'/w_k1'; ds=[f.build(i,c,W) for i,c in enumerate(cs)]
-fl=f.parse(cs,[f.fluffy(d,f.FL) for d in ds],P)
-print(len(C),'sequences in',len(cs),'images')
-hw=None
-if 'board' in sys.argv:
-    runs=[f.parse(cs,[f.board(d) for d in ds],P) for _ in range(3)]
-    with open(OUT,'wb') as x: pickle.dump(runs,x)
-elif 'dry' not in sys.argv:
-    if not os.path.exists(OUT): raise SystemExit(f'{OUT} is not there: use `board` to measure, or `dry` to run Fluffy only')
-    with open(OUT,'rb') as x: runs=pickle.load(x)
-else: runs=[]
-if runs:
-    hw=runs[0]; print('runs that differ:',[k for k in hw if any(r[k]!=hw[k] for r in runs)] or 'none')
+fl,runs=go(C,'k1'); hw=runs[0] if runs else None
 for i,(n,_) in enumerate(REGISTERS):
     print(f'{n:22} Fluffy {fl["registers"][i]:#010x}'+(f'  board {hw["registers"][i]:#010x}'+('' if hw['registers'][i]==fl['registers'][i] else '  *') if hw else ''))
 for k,parts in TIMED.items():
@@ -99,4 +60,3 @@ for k,parts in TIMED.items():
     for on in (0,1):
         print('  cache','on ' if on else 'off','Fluffy',*(f'{x:4}' for x in fl[f'{k}|{on}'][:n]))
         if hw: print('            board ',*(f'{x:4}' for x in hw[f'{k}|{on}'][:n]))
-shutil.rmtree(W)

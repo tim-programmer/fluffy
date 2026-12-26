@@ -41,6 +41,7 @@ struct CoreConfig {
   // M4 only: the bit-band regions at 0x22000000 and 0x42000000, which alias each bit of the
   // first megabyte of SRAM and of peripherals as a word.
   bool bitband = false;
+  unsigned mpu_regions = 8;  // With an MPU. The M7 may have 16.
   // M7 only: the bytes of its caches, 4 to 64 KB each, or zero for none. Firmware can find
   // them, turn them on and maintain them, but data and cycles are the same as with them off.
   std::uint32_t instruction_cache = 0;
