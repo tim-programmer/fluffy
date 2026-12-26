@@ -1293,7 +1293,7 @@ Both examples run from one suite on the MCXN947 model. CTest also compares
 their serial output against the hardware captures. The shared library uses
 SONAME 1. The static archive includes the core, system and board implementation
 as native objects. The candidate includes experimental Cortex-M7 support
-at C feature level 5 and model level 2. The package CI job builds a
+at C feature level 4 and model level 2. The package CI job builds a
 separate consumer against both targets after extracting the archive.
 
 The [randomized checks](TESTING.md#local-randomized-tests) run together for
@@ -1330,6 +1330,17 @@ and the RP2040 exception in [known gaps](#known-gaps) still apply. The
 [release workflow](../.github/workflows/ci.yml) passed all jobs on commit
 `964b823` before the annotated `v1.0.0` tag was pushed. The 1.0 scope
 includes experimental M7 with the AXI timing gaps that M14 has since closed to within a cycle.
+
+### 1.1.0
+
+Checked on 2026-12-27, before the release was committed. See the [release notes](RELEASE-NOTES.md).
+
+- GCC and Clang each passed 778 tests, and a build without the translator 682. The sanitizers passed 775, with the three code-only RP2040 cases skipped.
+- The randomized checks ran for ten minutes each without findings, with the translator in the build: 128,943,728 inputs for the decoder, 35,196,572 for the ELF reader, 2,158,623
+  for board files and 504,467 for GDB sessions.
+- The TGZ and ZIP archives passed their checksums, and the C and RISC-V consumers with the shared and the static library. From the ZIP, both FreeRTOS demos, the timer model, the M7 mixed
+  workload and an RV32 program ran.
+- The C test program of 1.0.0, not compiled again, passed with the new shared library, and 1.0.0's timer model ran in the new `fluffy`. No exported function was removed.
 
 After 1.0.0, the scheduler was corrected to retain the cycle at which a
 master sleeps until system time reaches that cycle. Returning
@@ -2188,7 +2199,7 @@ either would wipe the bootloader.
   over eight minutes each. `Firmware.SeveralCoresByEveryMemoryPath` covers that path.
 - Under the sanitizers, the three single-core RP2040 replays take about 140 seconds each,
   and can pass CTest's 300-second limit when every test runs at once.
-- The Cortex-M7's caches have timing for AXI SRAM only, and stale data is not shown. See [the caches](#cortex-m7-caches).
+- The Cortex-M7's caches have timing for AXI SRAM and flash. Stale data is reported, but the program still gets the right data. See [the caches](#cortex-m7-caches).
 - Cortex-M4 timing is measured only from RAM through the Code RAM alias. Fetches from the
   system bus, flash wait states and caches take no time. Late arrival, preemption, sleep and
   device interrupts use the M0+ rules.

@@ -10,4 +10,9 @@ foreach(api c c_static)
   add_test(NAME check_${api} COMMAND check_${api}
     ${CMAKE_PREFIX_PATH}/share/fluffy/boards/generic.toml
     ${CMAKE_PREFIX_PATH}/share/fluffy/hw/stm32h723/board-dma.toml)
+  add_executable(check_riscv_${api} ../c_api_riscv_test.c)
+  target_link_libraries(check_riscv_${api} PRIVATE fluffy::${api})
+  add_test(NAME check_riscv_${api} COMMAND check_riscv_${api}
+    ${CMAKE_PREFIX_PATH}/share/fluffy/boards/esp32c6.toml
+    ${CMAKE_PREFIX_PATH}/share/fluffy/tests/riscv_harts.toml)
 endforeach()

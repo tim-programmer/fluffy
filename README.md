@@ -1,19 +1,23 @@
 # Fluffy
 
-A cycle-accurate emulator for Arm Cortex-M0+, Cortex-M4 and Cortex-M33 systems,
-including multi-core ones. It is built for testing firmware on the bench and in CI.
+A cycle-accurate emulator for Arm Cortex-M0+, Cortex-M4 and Cortex-M33 and for 32-bit RISC-V
+systems, including multi-core ones. It is built for testing firmware on the bench and in CI.
 
-The [1.0 user guide](docs/USER-GUIDE.md) covers installation, FreeRTOS examples,
+The [1.1 user guide](docs/USER-GUIDE.md) covers installation, FreeRTOS examples,
 debugging and the C and model interfaces. See [performance](docs/PERFORMANCE.md)
 for reproducible measurements and [as-built status](docs/AS-BUILT.md) for
-hardware comparisons, release checks and known timing gaps.
+hardware comparisons, release checks and known timing gaps. The
+[release notes](docs/RELEASE-NOTES.md) say what is new.
 
-Fluffy 1.0 includes experimental [Cortex-M7 support](hw/stm32h723/README.md).
+Fluffy includes experimental [Cortex-M7 support](hw/stm32h723/README.md).
 Use `--core cortex-m7` for generic firmware. With samples buffered in DTCM
 and both caches off, 191 of 192 timing probes match the STM32H723, the
 last to within a cycle, and a mixed benchmark takes the board's cycles to
-within 0.001%.
-[Shared AXI SRAM timing](docs/AS-BUILT.md#hardware-comparison) still differs.
+within 0.001%. With code and data in AXI SRAM and both caches on it is
+within [0.5%](docs/AS-BUILT.md#exit-of-m18).
+
+The [ESP32-C6](boards/esp32c6.toml)'s two RISC-V CPUs run the same probe
+firmware [as the chip](hw/esp32c6/README.md).
 
 ## Aims
 
@@ -116,6 +120,7 @@ on Windows with MinGW-w64, without the `fluffy` program and its GDB server.
 ## Documents
 
 - [Design](docs/DESIGN.md): how it is designed, and why
+- [Release notes](docs/RELEASE-NOTES.md): what each release adds and changes
 - [Milestones](docs/MILESTONES.md): the order of work
 - [As built](docs/AS-BUILT.md): current state, decisions and measurements
 - [Boards](docs/BOARDS.md): board files, SVD files and vendor models

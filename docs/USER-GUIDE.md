@@ -1,7 +1,7 @@
-# Fluffy 1.0 user guide
+# Fluffy 1.1 user guide
 
-Fluffy runs Arm Cortex-M0+, Cortex-M4 and Cortex-M33 firmware on a host CPU.
-Cortex-M7 support is experimental. Start with an ELF file built for the
+Fluffy runs Arm Cortex-M0+, Cortex-M4 and Cortex-M33 firmware and 32-bit RISC-V firmware on a host CPU.
+Cortex-M7 support is experimental. The [release notes](RELEASE-NOTES.md) say what is new. Start with an ELF file built for the
 memory map of the board you select.
 
 ## Install on Linux
@@ -77,9 +77,8 @@ For a board with an RV32 hart, use a RISC-V GDB such as `riscv32-esp-elf-gdb`.
 For Cortex-M7, use `--core cortex-m7` or select `cortex-m7` in the board
 file. Compile FPv5-D16 code with
 `-mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16` and enable the FPU in CPACR before using it. The
-[STM32H723 measurements](AS-BUILT.md#hardware-comparison) cover RAM
-execution with both caches disabled. Shared AXI SRAM has known timing
-differences. The H723 board file omits vendor peripherals.
+[STM32H723 measurements](AS-BUILT.md#hardware-comparison) cover code and data in
+RAM and flash, with the [caches](AS-BUILT.md#cortex-m7-caches) off and on. The H723 board file omits vendor peripherals.
 
 A firmware exit returns its exit code. Exit 124 indicates a cycle limit.
 For a fault at startup check the vector table, initial stack pointer, Thumb
