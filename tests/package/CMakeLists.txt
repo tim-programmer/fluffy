@@ -7,5 +7,7 @@ enable_testing()
 foreach(api c c_static)
   add_executable(check_${api} ../c_api_test.c)
   target_link_libraries(check_${api} PRIVATE fluffy::${api})
-  add_test(NAME check_${api} COMMAND check_${api} ${CMAKE_PREFIX_PATH}/share/fluffy/boards/generic.toml)
+  add_test(NAME check_${api} COMMAND check_${api}
+    ${CMAKE_PREFIX_PATH}/share/fluffy/boards/generic.toml
+    ${CMAKE_PREFIX_PATH}/share/fluffy/hw/stm32h723/board-dma.toml)
 endforeach()
