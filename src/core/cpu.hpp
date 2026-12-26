@@ -490,6 +490,14 @@ class Cpu final : public Master {
   void m7_caches_changed();
   [[nodiscard]] unsigned m7_code_line(Addr addr);
   [[nodiscard]] bool m7_code_near(Addr addr) const;
+  // Whether `addr` is in flash that the board has given wait states.
+  [[nodiscard]] bool m7_timed_flash(Addr addr) const {
+    return config_.flash_wait_states >= 0 && m7::in_flash(addr);
+  }
+  [[nodiscard]] bool m7_measured(Addr addr) const {
+    return m7::measured(addr) || m7_timed_flash(addr);
+  }
+  void m7_reads_flash(m7::Access& access);
   void m7_maintain(Addr operation, std::uint32_t value);
   // Whether the next instruction has issued already, and only waited for the system.
   [[nodiscard]] bool m7_waited() const;
@@ -963,7 +971,9 @@ class Cpu final : public Master {
   std::unique_ptr<m7::DataCache> m7_data_;
   bool m7_instructions_on_ = false;  // As CCR has them.
   bool m7_data_on_ = false;
-  bool m7_cached_ = false;   // Either is.
+  bool m7_cached_ = false;         // Either is, or flash has a time of its own.
+  Addr m7_flash_line_ = ~Addr{0};  // The line that flash was last read for,
+  Addr m7_flash_code_ = ~Addr{0};  // and the last of code.
   bool m7_careful_ = false;  // The loop that looks at them runs.
   Addr m7_stored_by_ = 0;    // What comes after the last store to the data cache.
   InstructionTrace trace_;

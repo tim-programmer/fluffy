@@ -43,6 +43,7 @@ std::string_view validate(const CoreConfig& config) noexcept {
       return "a cache has 4, 8, 16, 32 or 64 KB";
     }
   }
+  if (!m7 && config.flash_wait_states >= 0) return "flash-wait-states requires Cortex-M7";
   if (!m4 && config.bitband) return "bit-banding requires Cortex-M4";
   if (!m0plus && !config.unprivileged) return "only Cortex-M0+ can omit unprivileged mode";
   if (!m0plus && !config.vtor) return "only Cortex-M0+ can omit VTOR";

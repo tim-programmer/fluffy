@@ -182,6 +182,7 @@ void read_core(Reader& reader, CoreConfig& core, unsigned& count) {
   reader.boolean("bitband", core.bitband);
   reader.integer("instruction-cache", core.instruction_cache);
   reader.integer("data-cache", core.data_cache);
+  reader.integer("flash-wait-states", core.flash_wait_states, 0, 15);
   reader.integer("vector-table", core.vector_table);
   reader.integer("cpuid", core.cpuid);
   reader.integer("systick-calib", core.systick_calib);

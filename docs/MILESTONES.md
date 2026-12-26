@@ -210,8 +210,9 @@ measured with both off. What a miss costs builds on M14's model of AXI SRAM.
   and turns them on. Then model those registers and operations. Done: see
   [the caches](AS-BUILT.md#cortex-m7-caches).
 - Measure hits, misses, replacement, write-back, write-through and the MPU's memory attributes on
-  the STM32H723, from RAM and without writing its flash. Done for AXI SRAM, and modelled, exceptions included.
-- Decide how flash wait states can be measured, as the board only runs what its flash already holds.
+  the STM32H723, from RAM. Done for AXI SRAM, and modelled, exceptions included.
+- Measure flash wait states, with code and data in the last sector of the board's flash. Done at 64 MHz, and modelled:
+  see [flash wait states](AS-BUILT.md#flash-wait-states). Then measure at a higher clock, which also shows whether AXI SRAM's timing holds there.
 - Consider reproducing or reporting stale data, where firmware does not maintain the data cache
   around another bus master. That needs a board model with DMA.
 

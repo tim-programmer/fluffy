@@ -164,7 +164,9 @@ class StoreBuffer {
 
 class DataCache {
  public:
-  explicit DataCache(std::uint32_t bytes) : tags_(bytes, 4) {}
+  // `flash_waits` are the wait states of flash.
+  explicit DataCache(std::uint32_t bytes, int flash_waits = -1)
+      : tags_(bytes, 4), waits_(static_cast<unsigned>(std::max(flash_waits, 1)) - 1) {}
 
   // An access to AXI SRAM that is about to issue, not before `now`. Returns before when it cannot,
   // and gives it an address of its own, at which the pipeline takes it for one that hits, but
@@ -312,7 +314,11 @@ class DataCache {
     bool pushes = false;
   };
 
-  static void hits(Access& x) { x.addr = (x.addr & 0xFF'FFFF) | kInCache; }
+  static Addr place(Addr addr) { return (addr & 0x7F'FFFF) | (in_flash(addr) ? kFlashInCache : 0); }
+  static void hits(Access& x) {
+    x.addr = place(x.addr) | kInCache;
+    x.flash = 0;
+  }
   static std::uint32_t bytes_of(const Access& x, Addr line) {
     const Addr from = std::max(x.addr, line << 5);
     const Addr to = std::min(x.addr + x.size - 1, line << 5 | 31);
@@ -412,7 +418,7 @@ class DataCache {
       if (loads_ < asks_.size())
         asks_[loads_++] = {line, line == first ? x.addr >> 3 & 3 : 0, pushes};
     }
-    const Addr at = x.addr & 0xFF'FFFF;
+    const Addr at = place(x.addr);
     for (const Stored& s : stored_) {
       // They wait for each other if they are in one doubleword, unless they issue together. If the
       // load needs what is stored, it cannot, and has to start again.
@@ -430,6 +436,15 @@ class DataCache {
         x.later =
             static_cast<std::uint8_t>(kMiss + (x.multiple && x.size >= 8 ? x.across(there) : 0));
         if (!x.multiple && first != last && there == 0) x.later += kFills;
+        // Lines of flash after the first take as much longer as a whole one does.
+        const unsigned more = last - first;
+        const bool odd = x.multiple && more != 0 && (x.addr >> 2 & 7) == 7;
+        if (odd && there == 0) x.later += 3;
+        if (x.flash != 0) {
+          x.later = static_cast<std::uint8_t>(x.later + x.flash - 2);
+          if (there == 0)
+            x.later = static_cast<std::uint8_t>(x.later + more * waits_ - (odd ? 1 : 0));
+        }
       }
     } else {
       quiet_ = first;
@@ -483,6 +498,7 @@ class DataCache {
   static constexpr unsigned kPlaces = 4;  // In the store buffer.
 
   Tags tags_;
+  unsigned waits_;  // How much longer a line of flash takes than of AXI SRAM.
   std::array<Pending, kPlaces> pending_{};
   unsigned waiting_ = 0;
   std::array<Stored, 2> stored_{};  // The last stores to the cache, the newest first.
@@ -514,6 +530,8 @@ class InstructionCache {
     if (wide && (pc & 31) == 30) state |= look(line + 1, how) << 2;
     return state;
   }
+  // Whether it has the line at `addr`.
+  [[nodiscard]] bool has(Addr addr) { return tags_.find(addr >> 5) != nullptr; }
   void forget() { last_ = kNowhere; }
   [[nodiscard]] Tags& tags() { return tags_; }
 
@@ -523,7 +541,8 @@ class InstructionCache {
     last_ = line;
     state_ = Lines::kHits;
     if (tags_.find(line) != nullptr) return state_;
-    if (!in_lines(line << 5) || !how(line << 5).reads) return state_ = Lines::kNotCached;
+    if ((!in_lines(line << 5) && !in_flash(line << 5)) || !how(line << 5).reads)
+      return state_ = Lines::kNotCached;
     tags_.put(line, false);
     return Lines::kMisses;
   }

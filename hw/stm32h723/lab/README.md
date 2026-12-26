@@ -115,6 +115,17 @@ and `k6.py` transfers of several registers. `kc.py` is what they share. `k7.py` 
 that has not been used, and `COUNT` for more or fewer. `k8.py` has exceptions with their parts in either memory and each cache on or off, `k9.py` those that miss, chains
 and floating-point frames, and `k10.py` random ones, with `SEED` and `COUNT` (660001 to 660003 are used). `k11.py` has handlers with `MRS`, and `k12.py` barriers after a return. `RUNS` sets how often the board runs them. Importing `kc.py` clears `LABAXI`, so set it after that.
 
+`f1.py` to `f4.py` are for flash. They write to the last sector, at 0x080E0000, and nothing else: keep a copy of the flash first, and leave the other sectors and the option bytes alone.
+`f1.py` has blocks of code and loads, `f2.py` random sequences to judge a rule by (`SEED`, 770001 and 770002 are used), `f3.py` pairs of loads from flash and AXI SRAM, from ITCM and without an image, and
+`f4.py` exceptions (`SHIFT`, `ACRS`, `KINDS`). Each prints how it is used. For `f1.py`, `f2.py` and `f4.py` make an image and write it before `board`:
+
+```sh
+SEED=770003 python3 hw/stm32h723/lab/f2.py image
+SEED=770003 python3 hw/stm32h723/lab/f2.py dry
+dfu-util -d 0483:df11 -a 0 -s 0x080e0000 -D build/lab/flash7_770003.bin
+SEED=770003 python3 hw/stm32h723/lab/f2.py board
+```
+
 `score.py board` measures the AXI tables, and `score.py fluffy` compares
 Fluffy with them. Set `FLUFFY` to use another build than `build/gcc`.
 

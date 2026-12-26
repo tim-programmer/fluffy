@@ -287,7 +287,8 @@ void Cpu::reset(Cycle at) {
   fpccr_ = config_.fpu ? kFpccrAspen | kFpccrLspen | (security_ ? kFpccrSecure : 0) : 0;
   fpca_ = sfpa_ = false;
   if (config_.type == CoreType::CortexM7) {
-    m7_pipeline_ = std::make_unique<m7::Pipeline>();
+    m7_pipeline_ = std::make_unique<m7::Pipeline>(true, config_.flash_wait_states);
+    m7_flash_line_ = m7::kNowhere;
     m7_end_ = m7_waits_at_ = kNever;
     m7_csselr_ = 0;
     m7_cacr_ = 0;
@@ -1049,6 +1050,9 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
                                .instruction = code,
                                .privileged = privileged_access,
                                .secure = secure_ && (!security_ || data_secure(addr))};
+      // A Cortex-M7's second load of a pair issues with the first, which the system may have seen
+      // the end of. The pipeline has the cycles that it takes, whenever it is asked for.
+      t_ = std::max(t_, advance_start_);
       const std::optional<Cycle> next = direct_data_ ? memory_->request(request, t_) : std::nullopt;
       if (!next) {
         action = Action::access(t_, request);
@@ -1787,14 +1791,16 @@ bool Cpu::abandon_return(Cycle by) {
 
 // What the instruction cache has of the line at `addr`, which is read now.
 unsigned Cpu::m7_code_line(Addr addr) {
-  if (!m7_instructions_on_ || !m7::in_lines(addr)) return m7::Lines::kNotCached;
+  if (!m7_instructions_on_ || (!m7::in_lines(addr) && !m7_timed_flash(addr)))
+    return m7::Lines::kNotCached;
   return m7_instructions_->look(addr, false, [this](Addr at) { return m7_cacheable(at); });
 }
 
 // Whether the code that runs at `addr` takes as long as in tightly coupled memory.
 bool Cpu::m7_code_near(Addr addr) const {
   return m7_tightly_coupled(addr) ||
-         (m7_instructions_on_ && m7::in_lines(addr) && m7_cacheable(addr).reads);
+         (m7_instructions_on_ && (m7::in_lines(addr) || m7_timed_flash(addr)) &&
+          m7_cacheable(addr).reads);
 }
 
 // The handler's first instruction comes later if its vector or it is not in tightly coupled memory.
@@ -1839,21 +1845,47 @@ void Cpu::m7_entered() {
   }
   if (m7_entry_ == M7Entry::Eager) return;
   const bool from_far_code = !m7_code_near(instruction_);
-  if (far_vector) {
-    if (m7_pipeline_ != nullptr)
-      t_ += m7_pipeline_->fetches(t_ - kM7VectorRead, !far_code, from_far_code);
-    t_ += kM7ReadExtra;
+  // The lines after the code's are being read, and flash is only read after them, or AXI SRAM if
+  // they come from flash.
+  Cycle ahead = 0;
+  Cycle vector_took = 0;
+  if (m7_pipeline_ != nullptr && (far_vector || far_code) && config_.flash_wait_states >= 0 &&
+      m7_entry_ != M7Entry::TailChain && !m7_tightly_coupled(instruction_)) {
+    unsigned lines = 2;
+    if (m7_instructions_on_) {
+      for (lines = 0; lines < 2 && !m7_instructions_->has(instruction_ + 32 * (lines + 1));)
+        ++lines;
+    }
+    ahead = m7_pipeline_->reading(t_ - kM7VectorRead, lines, m7_instructions_on_ && lines != 0);
   }
-  if (far_code) {
-    if (m7_pipeline_ != nullptr)
-      t_ += m7_pipeline_->fetches(t_ - kM7HandlerRead, true, from_far_code);
+  const auto waits = [&](Addr addr, Cycle before) {
+    if (!m7_timed_flash(addr) && !m7_timed_flash(instruction_)) return;
+    const Cycle at = t_ - (far_vector ? kM7VectorRead + vector_took : before);
+    if (ahead > at) t_ += ahead - at;
+    ahead = 0;
+  };
+  const auto reads = [&](Addr addr, Cycle before, bool last) {
+    waits(addr, before);
+    if (m7_timed_flash(addr)) {
+      // The line read last may be a vector's. After a handler's the next has been read.
+      const bool there = before == kM7VectorRead && addr >> 5 == m7_flash_line_;
+      t_ += kM7ReadExtra - 1 + (there ? 0 : static_cast<Cycle>(config_.flash_wait_states));
+      m7_flash_line_ = addr >> 5;
+      return;
+    }
+    if (m7_pipeline_ != nullptr) t_ += m7_pipeline_->fetches(t_ - before, last, from_far_code);
     t_ += kM7ReadExtra;
-  }
+  };
+  const Cycle before = t_;
+  if (far_vector) reads(vtor_ + ipsr_ * 4, kM7VectorRead, !far_code || m7_timed_flash(pc_));
+  vector_took = t_ - before;
+  if (far_code) reads(pc_, kM7HandlerRead, true);
   if (vector != m7::Lines::kNotCached && code != m7::Lines::kNotCached) {
     const bool floating = (regs_[kLr] & kReturnBasicFrame) == 0;
     if (far_vector && far_code) {
       t_ += kM7BothMiss;
-      if (missing) t_ += *missing == 0 ? 0 : *missing == 1 ? kM7FrameFills : kM7FrameFillsTwo;
+      if (missing && m7::in_lines(pc_))
+        t_ += *missing == 0 ? 0 : *missing == 1 ? kM7FrameFills : kM7FrameFillsTwo;
     }
     if (m7_entry_ == M7Entry::TailChain || !floating) --t_;
   } else if (m7_entry_ == M7Entry::TailChain && far_vector && far_code) {
@@ -1864,10 +1896,13 @@ void Cpu::m7_entered() {
 // From the end of reading the frame at `frame` to the code it returns to.
 Cycle Cpu::m7_resuming(Addr frame, bool eager, bool fp_frame, unsigned code) const {
   const bool far_code = !m7_tightly_coupled(pc_) && code != m7::Lines::kHits;
+  // How much longer a line of code takes from flash than from AXI SRAM.
+  const Cycle longer =
+      far_code && m7_timed_flash(pc_) ? static_cast<Cycle>(config_.flash_wait_states) - 1 : 0;
   if (m7_tightly_coupled(frame) || m7_frame_cached_) {
-    Cycle reads = 0;
+    Cycle reads = longer;
     if (m7_frame_cached_ && m7_frame_missing_ != 0) {
-      reads = kM7FrameMisses + kM7FrameMissesMore * (m7_frame_missing_ - 1) * (far_code ? 2 : 1);
+      reads += kM7FrameMisses + kM7FrameMissesMore * (m7_frame_missing_ - 1) * (far_code ? 2 : 1);
     }
     if (eager) return reads;
     // One with room for floating-point state never saved is a cycle quicker, or slower to ITCM.
@@ -1879,8 +1914,13 @@ Cycle Cpu::m7_resuming(Addr frame, bool eager, bool fp_frame, unsigned code) con
   const unsigned at = (frame & 31) / 8;  // The doubleword of its line that the frame starts at.
   if (eager && at == 0) cycles += kM7WholeLineExtra;
   if (!eager) cycles += m7_unstacking_;
-  if (far_code) cycles += (eager ? 3 : 4) + (at == 0 ? 2 : 3 - at);
-  if (!eager && !m7_code_near(instruction_)) --cycles;  // The handler's last.
+  if (far_code && m7_timed_flash(pc_)) {
+    cycles += longer + 3;  // It is read beside the frame.
+  } else if (far_code) {
+    cycles += (eager ? 3 : 4) + (at == 0 ? 2 : 3 - at);
+  }
+  // The handler's last, if that is read from there too.
+  if (!eager && !m7_code_near(instruction_) && !m7_timed_flash(instruction_)) --cycles;
   return cycles;
 }
 
@@ -2261,7 +2301,7 @@ template <bool Careful>
   if (info.memory) {
     m7_access_ = m7_access(op, info, pc_);
     // The bus takes one access at a time, so elsewhere none issues before it can start.
-    Cycle earliest = t_ == m7_end_ && m7::measured(pc_) ? 0 : t_;
+    Cycle earliest = t_ == m7_end_ && m7_measured(pc_) ? 0 : t_;
     if (op.kind == OpKind::VStr || op.kind == OpKind::VStm) [[unlikely]]
       earliest = std::max(earliest, m7_fp_stored(op));
     t_ = m7_pipeline_->issue(op, info, pc_, m7_access_, earliest);
@@ -2292,16 +2332,25 @@ template <bool Careful>
   const unsigned code =
       m7_instructions_on_ ? m7_instructions_->look(pc_, info.wide, how) : m7::Lines::kNotCached;
   if (t_ != m7_end_) m7_pipeline_->restart(t_, pc_, code);
-  Cycle earliest = t_ == m7_end_ && m7::measured(pc_) ? 0 : t_;
+  // Flash has one line at hand, of code or data.
+  if ((code & 3) != m7::Lines::kHits && m7_timed_flash(pc_) && pc_ >> 5 != m7_flash_code_)
+    m7_flash_line_ = m7_flash_code_ = pc_ >> 5;
+  Cycle earliest = t_ == m7_end_ && m7_measured(pc_) ? 0 : t_;
   if (info.memory) {
     m7_access_ = m7_access(op, info, pc_);
     if (op.kind == OpKind::VStr || op.kind == OpKind::VStm)
       earliest = std::max(earliest, m7_fp_stored(op));
-    if (m7_data_on_ && m7::in_lines(m7_access_.addr)) {
+    const Addr addr = m7_access_.addr;
+    const bool flash = m7_timed_flash(addr) && !m7_access_.write;
+    if (flash) m7_reads_flash(m7_access_);
+    if (m7_data_on_ && (m7::in_lines(addr) || flash)) {
       earliest = std::max(earliest, m7_data_->issues(m7_access_, m7_pipeline_->cycle(),
                                                      info.preload, pc_ == m7_stored_by_, how));
     }
     t_ = m7_pipeline_->issue(op, info, pc_, m7_access_, earliest, code);
+    // It is read if that is not from the cache.
+    if (flash && !info.preload && (!m7::in_cache(m7_access_.addr) || m7_access_.later != 0))
+      m7_flash_line_ = (addr + m7_access_.size - 1) >> 5;
     if (m7::in_cache(m7_access_.addr)) {
       m7_data_->issued(m7_access_, t_);
       if (m7_access_.write) m7_stored_by_ = pc_ + (info.wide ? 4 : 2);
@@ -2322,9 +2371,18 @@ template <bool Careful>
     if (info.special)
       t_ = std::max(t_ + kM7SpecialWaits, m7_frame_at_) - kM7SpecialWaits + kM7Special - 1;
     if (op.kind == OpKind::Barrier && op.imm == kIsb)
-      t_ = std::min(t_ + (pc_ < 0x10000 || (code & 3) == m7::Lines::kHits ? 5 : 12),
+      t_ = std::min(t_ + (pc_ < 0x10000 || (code & 3) == m7::Lines::kHits ? 5
+                          : m7_timed_flash(pc_) ? 11 + static_cast<Cycle>(config_.flash_wait_states)
+                                                : 12),
                     std::max(t_, next_interrupt_));
   }
+}
+
+// How long a load of flash takes. That has the line it read last at hand.
+void Cpu::m7_reads_flash(m7::Access& access) {
+  access.flash = (access.addr >> 5) == m7_flash_line_
+                     ? 1
+                     : static_cast<std::uint8_t>(config_.flash_wait_states + 1);
 }
 
 // How the data at `addr`, in AXI SRAM, is cached, by the MPU and CACR.
@@ -2363,9 +2421,9 @@ void Cpu::m7_caches_changed() {
   if (m7_instructions_on_ && m7_instructions_ == nullptr)
     m7_instructions_ = std::make_unique<m7::InstructionCache>(config_.instruction_cache);
   if (m7_data_on_ && m7_data_ == nullptr)
-    m7_data_ = std::make_unique<m7::DataCache>(config_.data_cache);
+    m7_data_ = std::make_unique<m7::DataCache>(config_.data_cache, config_.flash_wait_states);
   if (m7_instructions_ != nullptr) m7_instructions_->forget();
-  m7_cached_ = m7_instructions_on_ || m7_data_on_;
+  m7_cached_ = m7_instructions_on_ || m7_data_on_ || config_.flash_wait_states >= 0;
   attention_ = true;
 }
 
@@ -2392,8 +2450,8 @@ void Cpu::m7_caches_changed() {
   if (info.memory && op.kind != K::Hint) {
     // Only the tightly coupled memories and the core's own registers take no other time.
     const Addr addr = m7_access_.addr;
-    if (!m7::measured(m7_address_) || (addr - 0x2000'0000 >= 0x20000 && !is_private(addr) &&
-                                       !m7::measured(addr) && !m7::in_cache(addr))) {
+    if (!m7_measured(m7_address_) || (addr - 0x2000'0000 >= 0x20000 && !is_private(addr) &&
+                                      !m7_measured(addr) && !m7::in_cache(addr))) {
       m7_pipeline_->busy(t_);
       m7_end_ = t_;
       return;
@@ -2442,7 +2500,7 @@ void Cpu::m7_caches_changed() {
 
 // An instruction in ITCM or AXI SRAM that has not issued.
 std::optional<Op> Cpu::m7_peek(Addr at) {
-  if (at >= 0x10000 && !m7::in_lines(at)) return std::nullopt;
+  if (at >= 0x10000 && !m7::in_lines(at) && !m7_timed_flash(at)) return std::nullopt;
   const DirectWindow* w = code_window(at);
   if (w == nullptr || at - w->base + 4 > w->size) return std::nullopt;
   std::array<std::uint16_t, 2> half{};

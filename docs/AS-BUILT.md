@@ -27,7 +27,7 @@ Last updated: 2026-12-26
 | M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing-1). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | Done, and [measured](PERFORMANCE.md#m16-exit). It is off unless built with `FLUFFY_DBT`. The x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
 | M17 The ESP32-C6's low-power core | Done. [boards/esp32c6.toml](../boards/esp32c6.toml) has both CPUs, and the same pairs of images run on both of the chip's and of Fluffy's. In the [exit test](#exit-test-of-m17) each CPU wakes the other, and a counter that both add to with atomic instructions loses nothing. See [the low-power core](#the-esp32-c6s-low-power-core) |
-| M18 Cortex-M7 caches | Started. The caches' registers, operations and timing in AXI SRAM are there, exceptions included. With code, data and stack in AXI SRAM and both caches on, the mixed benchmark takes 0.09% more cycles than the board, and 220 of 240 timing probes repeat exactly once the caches are filled. Flash wait states and stale data are still to be decided. See [the caches](#cortex-m7-caches) |
+| M18 Cortex-M7 caches | Started. The caches' registers, operations and timing in AXI SRAM are there, exceptions included. With code, data and stack in AXI SRAM and both caches on, the mixed benchmark takes 0.09% more cycles than the board, and 220 of 240 timing probes repeat exactly once the caches are filled. Flash is timed too, for wait states that the board file gives, as measured at 64 MHz. Higher clocks and stale data are open. See [the caches](#cortex-m7-caches) |
 
 ## Cortex-M4 dynamic translation
 
@@ -652,8 +652,8 @@ latencies, including FP arithmetic, inherit M4 estimates.
 
 M13's cycle agreement holds for the documented DTCM recording configuration.
 The shared-AXI tests pin the model's unresolved values so a further regression
-fails CTest. The strict comparison still reports every difference. Flash
-wait states and general AXI arbitration remain unverified. The same probes with
+fails CTest. The strict comparison still reports every difference. General
+AXI arbitration remains unverified, and [flash](#flash-wait-states) was measured later. The same probes with
 the caches on are [below](#the-recorded-probes-with-the-caches-on). The H723 profile models RAM and the core, without vendor peripherals.
 
 ### Cortex-M7 exceptions
@@ -977,7 +977,7 @@ was dropped, and the registers that describe them read as zero.
 - The operations that clean and invalidate only change what is in the caches in time. No data is kept there: every master sees what was written at once, so there is never stale data.
   Firmware that forgets to maintain the data cache works here and can fail on the chip. So does one that
   invalidates lines it has written, which loses them on the chip.
-- A cache that is on changes the cycles of code and data in AXI SRAM, and of no other memory: see [below](#the-caches-in-time).
+- A cache that is on changes the cycles of code and data in AXI SRAM, and in flash if the board file gives its wait states, and of no other memory: see [below](#the-caches-in-time).
 
 `tests/firmware/cache_m7.c` finds, turns on, maintains and turns off both caches as vendors' start-up code does.
 The lab's `k1.py` ran three times on the STM32H723 on 2026-12-26, from ITCM, and gave [this capture](../hw/captures/stm32h723-caches.csv).
@@ -1063,9 +1063,39 @@ What is not modelled:
 - A `DSB` or `DMB` right after an exception return takes a cycle less than on the board (`k12.py`), with the caches on or off. If the stack is in AXI SRAM
   and the data cache is off, it takes 2 more after a frame with room for floating-point state and 15 more after a basic one, as Fluffy waits for the frame to be written.
 - The first return from a handler that ends in `MRS` and `BX` can take the board some cycles more than later ones (`k11.py`).
-- Only AXI SRAM is cached in time. Flash, the other SRAMs and external memory take what they do with the caches off.
+- Only AXI SRAM, and [flash](#flash-wait-states) with wait states, are cached in time. The other SRAMs and external memory take what they do with the caches off.
 - `ACTLR` does not change when lines written as a whole stay out of the cache.
 - Cleaning a line takes no time by itself.
+
+##### Flash wait states
+
+`flash-wait-states` in the board file, 0 to 15, has the core time what it reads from flash, in the 2 MB from `0x08000000`. Without it flash takes no time of its own, as before.
+The lab wrote its code and data to the last sector of the STM32H723's flash and measured them on 2026-12-26 at 64 MHz, with 2 to 7 wait states set in `FLASH_ACR`
+([blocks and loads](../hw/captures/stm32h723-flash.csv), [pairs](../hw/captures/stm32h723-flash-pairs.csv), [exceptions](../hw/captures/stm32h723-flash-exceptions.csv)). With WS wait states:
+
+- **Flash is AXI SRAM with WS - 1 more cycles for each line** of 32 bytes. Code takes 7 + WS a line, and a load 5 + WS longer than one from DTCM. What a cache has costs what it does for AXI SRAM.
+- **The line read last** is still at hand, for one more read or many: a load from it takes a cycle less than from AXI SRAM, whatever the wait states. Code and data share that one line.
+- **Flash and AXI SRAM are read side by side.** Code from one does not wait for loads from the other, and a load from AXI SRAM that issues together with one from flash adds 3 cycles to it.
+- **A load from flash takes the place of a fetch from ITCM**, as one from ITCM does, even if it hits the data cache. It holds up that fetch by one cycle at most.
+- **A vector or a handler's first line** in flash adds 3 + WS cycles to entry, or 3 for a vector in the line read last. An exception stops the lines of code that are read ahead, but
+  a line that was started is read to its end before a vector or a handler can be, if either comes from flash. That added up to 7 cycles.
+- **A return to code in flash** takes WS - 1 more than one to AXI SRAM, and 3 less than that if the frame is read from AXI SRAM meanwhile.
+
+The model was judged on 80 random sequences with loads, stores, literals and branches (`f2.py`, seed 770002), measured after the rules for them had been chosen. Of the second and third runs, with 2, 4 and 7 wait states:
+
+| Code | Caches | Exact | Within 2 cycles | Cycles in total | Sum of errors |
+|---|---|---|---|---|---|
+| Flash | both | 102 of 160 | 149 | 1.8 to 3.0% fewer | 3.3 to 4.5% |
+| Flash | instructions | 49 to 54 | 91 to 115 | 2.3 to 4.8% fewer | 2.7 to 5.0% |
+| Flash | none | 8 to 21 | 30 to 79 | 3.6% more to 5.5% fewer | 5.1 to 7.2% |
+| ITCM, loads from flash | none | 88 to 90 | 146 | 0.5 to 0.7% fewer | 1.1 to 1.6% |
+| ITCM, loads from flash | data | 72 to 73 | 132 to 133 | 3.7 to 4.5% fewer | 6.1 to 6.9% |
+
+First runs, which find the caches empty, are off by up to 11.5% in sum. Exceptions were judged with 6 wait states and the `SVC` elsewhere in its line (`f4.py`, `SHIFT=3`): once
+they repeat, all 456 entries with the instruction cache on are exact, and 195 of 228 with both caches off, the others within 2 cycles.
+
+What is not modelled: `FLASH_ACR`, so firmware that changes its wait states keeps the cycles of the board file's. Programming and erasing. Other clocks than 64 MHz, where AXI SRAM may
+differ too. The probes changed `FLASH_ACR` as they ran, and with 7 wait states that made code with loads from AXI SRAM slower than it is without the change.
 
 The probe also showed that the board's MPU has 16 regions, as `mpu-regions` in its board file now says, and that `ITCMCR`, `DTCMCR`, `AHBPCR`, `AHBSCR`, `ACTLR`,
 `ID_MMFR0` and `ID_MMFR2` are not zero, as Fluffy reads them.
@@ -1410,6 +1440,7 @@ For M15, built so far against [DESIGN-RISCV.md](DESIGN-RISCV.md):
 | 2026-12-25 | Wait states that depend on the core belong to its map, not to the device | A device need not know who is asking, and each core has a map of its own already |
 | 2026-12-26 | `LR.W` locks the bank on every board with several harts, whatever their profiles | It is what the C6 does. The standard lets an implementation choose, and code that is right without it stays right |
 | 2026-12-26 | The C6's low-power core has a timing file of its own, cycle by cycle, and shares the rest of the hart | Its fetches run beside its instructions, which the other harts' timing cannot express. It is slow, but runs at 20 MHz and mostly sleeps |
+| 2026-12-26 | Flash wait states are a `[core]` key of the board file, not a register | How long a line takes depends on the core's bus and buffer, which its pipeline model has. Following `FLASH_ACR` would need a vendor's device |
 
 ## Timing status
 

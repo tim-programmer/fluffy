@@ -181,6 +181,17 @@ TEST(BoardFile, Caches) {
                BoardFileError);
 }
 
+TEST(BoardFile, FlashWaitStates) {
+  EXPECT_EQ(parse_board("[core]\ntype = \"cortex-m7\"\n").core.flash_wait_states, -1);
+  EXPECT_EQ(
+      parse_board("[core]\ntype = \"cortex-m7\"\nflash-wait-states = 7\n").core.flash_wait_states,
+      7);
+  EXPECT_THROW((void)parse_board("[core]\ntype = \"cortex-m7\"\nflash-wait-states = 16\n"),
+               BoardFileError);
+  EXPECT_THROW((void)parse_board("[core]\ntype = \"cortex-m4\"\nflash-wait-states = 2\n"),
+               BoardFileError);
+}
+
 TEST(BoardFile, SecurityAndCoprocessors) {
   const BoardSpec spec = parse_board(
       "[core]\ntype = \"cortex-m33\"\ntrustzone = true\ncoprocessors = [0, 3]\n"

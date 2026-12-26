@@ -46,6 +46,8 @@ struct CoreConfig {
   // them, turn them on and maintain them, but data and cycles are the same as with them off.
   std::uint32_t instruction_cache = 0;
   std::uint32_t data_cache = 0;
+  // M7 only: the wait states of the flash at 0x08000000, or -1 if it takes no time of its own.
+  int flash_wait_states = -1;
   std::uint32_t vector_table = 0;  // VTOR at reset.
   std::uint32_t cpuid = 0;         // Non-zero overrides CPUID (0xE000ED00).
   std::uint32_t systick_calib = 0; // Value returned by SYST_CALIB (0xE000E01C).

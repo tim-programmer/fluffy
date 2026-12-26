@@ -80,8 +80,9 @@ The experimental Cortex-M7 accepts up to 240 external interrupts, with
 3 to 8 priority bits (default 4), an optional Armv7-M MPU with `mpu-regions` of 8, the default, or 16, and an optional
 FPv5-D16 FPU with single and double precision. Bit-banding and TrustZone are unavailable.
 `instruction-cache` and `data-cache` give the sizes of its caches in bytes: 4, 8, 16, 32 or 64 KB, or 0, the default, for none.
-Firmware can then find them, turn them on and maintain them. They change the cycles of code and data in AXI SRAM, at `0x24000000`, only. Fluffy
-never shows stale data. See [the Cortex-M7's caches](AS-BUILT.md#cortex-m7-caches).
+Firmware can then find them, turn them on and maintain them. They change the cycles of code and data in AXI SRAM, at `0x24000000`, and in flash, only. Fluffy
+never shows stale data. `flash-wait-states`, 0 to 15, times what the core reads from flash at `0x08000000`, as
+[measured](AS-BUILT.md#flash-wait-states) on an STM32H723. Without it, as by default, flash takes no time of its own. Do not give that memory `wait-states` as well. See [the Cortex-M7's caches](AS-BUILT.md#cortex-m7-caches).
 The [STM32H723 probe](../hw/stm32h723/README.md) uses a RAM-only board.
 
 A Cortex-M33 may also have `coprocessors`, the numbers from 0 to 7 its coprocessor interface

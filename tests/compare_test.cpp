@@ -177,6 +177,8 @@ class M7Cycles : public ::testing::Test {
   static constexpr Addr kStart = kAxi - 0x100;
   Addr data_ = 0x2401'7000;  // What R6 is.
   Cpu::Direct path_ = Cpu::Direct::CodeAndData;
+  static constexpr Addr kFlash = 0x0801'0000;
+  int flash_waits_ = -1;  // With 0 or more there is flash.
 
   static Code repeat(const Code& code, unsigned times, Code before = {}) {
     for (unsigned n = 0; n < times; ++n) before.insert(before.end(), code.begin(), code.end());
@@ -196,6 +198,10 @@ class M7Cycles : public ::testing::Test {
                                     const Handlers& handlers) {
     auto spec = load_board(FLUFFY_SOURCE_DIR "/hw/stm32h723/board.toml");
     spec.core.vector_table = handlers.vectors;
+    if (flash_waits_ >= 0) {
+      spec.core.flash_wait_states = flash_waits_;
+      spec.memories.push_back({.name = "flash", .base = 0x0800'0000, .size = 0x10'0000});
+    }
     Board board(spec, {.direct_memory = path_});
     const auto write = [&](Addr addr, const Code& code) {
       if (code.empty()) return;
@@ -408,10 +414,13 @@ TEST(M7Pipeline, RemembersExactly) {
   constexpr std::array<Addr, 10> kPlaces{
       0x4000,      0x2000'1000, 0x2400'9000, 0xE000'E100,           0x2000'1100,
       0x2400'9000, 0x2400'9020, 0x2400'9058, m7::kInCache + 0x9000, m7::kInCache + 0x9018};
-  for (unsigned round = 0; round < 600; ++round) {
-    m7::Pipeline remembers;
-    m7::Pipeline works_out(false);
-    const Addr base = round % 2 == 0 ? 0x1000 : 0x2400'8000;
+  for (unsigned round = 0; round < 800; ++round) {
+    // The last rounds have flash with wait states, and three in four of them run from there.
+    const bool flash = round >= 600;
+    const int waits = flash ? static_cast<int>(round / 4 % 16) : -1;
+    m7::Pipeline remembers(true, waits);
+    m7::Pipeline works_out(false, waits);
+    const Addr base = flash && round % 4 != 0 ? 0x0800'8000 : round % 2 == 0 ? 0x1000 : 0x2400'8000;
     // Every other time that code is in AXI SRAM, the instruction cache is on.
     const bool cached = round % 4 == 3;
     Addr fetched = 0;
@@ -441,10 +450,14 @@ TEST(M7Pipeline, RemembersExactly) {
         m7::Access& x = line.access;
         x.addr = kPlaces[below(kPlaces.size())] + below(16);
         x.size = dual ? 4 + 4 * below(8) : line.info.both ? 8 : 1U << below(3);
+        if (flash && below(3) == 0)
+          x.addr =
+              (below(2) == 0 ? 0x0800'9000 : m7::kInCache + m7::kFlashInCache + 0x9000) + below(64);
         x.floating = dual && below(4) == 0;
         x.write = dual ? below(2) == 0 : line.info.kind == m7::Class::Store;
         x.multiple = dual;
         x.elsewhere = x.write && !x.is_private() && below(4) == 0;
+        if (m7::in_flash(x.addr)) x.write = x.elsewhere = false;
         if (dual) x.addr &= ~3U;
         if (dual && !x.write) x.loaded = static_cast<std::uint16_t>(below(0x2000));
         if (below(4) == 0) x.writeback = static_cast<std::uint8_t>(below(8));
@@ -460,6 +473,8 @@ TEST(M7Pipeline, RemembersExactly) {
         access.addr += line.step * (times % 32);
         if (m7::in_cache(access.addr) && below(8) == 0)
           access.later = static_cast<std::uint8_t>(1 + below(30));
+        if (m7::in_flash(access.addr))
+          access.flash = static_cast<std::uint8_t>(below(2) == 0 ? 1 : waits + 1);
         const unsigned code = look(line.pc, line.info.wide);
         const Cycle extra = below(4) == 0 ? below(100) : 3;
         const bool taken = !line.info.conditional || below(16) < 14;
@@ -682,6 +697,82 @@ TEST_F(M7Cycles, ExceptionsWithTheCachesOn) {
   }
 }
 
+// The lab's f1.py and f3.py measured these with 2 and 7 wait states and the caches off. R6 is in
+// flash.
+TEST_F(M7Cycles, Flash) {
+  data_ = 0x0800'0400;
+  const Addr nearby = kFlash + 8;  // The probes began here in a line.
+  const Code nop_w{0xF3AF, 0x8000};
+  const Code load12{0xF8D6, 0x500C};
+  const Code load36{0xF8D6, 0x5024};
+  struct Case {
+    Addr at;
+    Code body;
+    std::uint32_t two, seven;
+  };
+  const std::vector<Case> cases{
+      {kItcm, kLoad, 8, 13},
+      {kItcm, join(kLoad, {0xF8D6, 0x5004}), 8, 13},  // Of one doubleword,
+      {kItcm, join(kLoad, load12), 11, 16},           // of one line,
+      {kItcm, join(kLoad, load36), 13, 23},           // and of two.
+      {kItcm, {0xF8D6, 0x201E}, 15, 25},              // Not aligned, from two lines.
+      {nearby, repeat(nop_w, 16), 18, 28},
+      {nearby, repeat(nop_w, 32), 36, 56},
+      {nearby, repeat(nop_w, 64), 72, 112},
+  };
+  for (const auto path : {Cpu::Direct::CodeAndData, Cpu::Direct::Code}) {
+    path_ = path;
+    for (const Cycle slice : {Cycle{7}, Cycle{100'000}}) {
+      for (std::size_t n = 0; n < cases.size(); ++n) {
+        const Case& x = cases[n];
+        flash_waits_ = 2;
+        EXPECT_EQ(measure(x.at, x.body, slice), x.two) << n << ' ' << slice;
+        flash_waits_ = 7;
+        EXPECT_EQ(measure(x.at, x.body, slice), x.seven) << n << ' ' << slice;
+      }
+    }
+  }
+}
+
+// The lab's f4.py measured entry and return with the vectors, the handler and the code in flash.
+TEST_F(M7Cycles, ExceptionsInFlash) {
+  Code loop = repeat({0xBF00}, 14, {0xF3BF, 0x8F4F});  // As above, with the caches off.
+  loop = join(loop, {0xF3BF, 0x8F6F, 0xF8D9, 0x4000, 0xDF00, 0xF8D9, 0x1000, 0xF3BF, 0x8F4F});
+  loop = join(repeat({0xBF00}, 8, loop), {0x3A01});
+  loop.push_back(static_cast<std::uint16_t>(0xD100 | ((256 - loop.size() - 2) & 0xFF)));
+  const Code body = join(repeat({0xBF00}, 13, {0x2205}), loop);
+  const Code handler{0xF8D9, 0xA000, 0xBF00, 0xBF00, 0xBF00, 0xBF00, 0xF8D9, 0xB000, 0x4770};
+  struct Case {
+    char vectors, handler, code;
+    Both two, seven;
+  };
+  for (const Case& x :
+       {Case{'T', 'T', 'F', {19, 20}, {19, 25}}, Case{'T', 'F', 'T', {24, 14}, {29, 14}},
+        Case{'T', 'F', 'F', {24, 20}, {29, 25}}, Case{'A', 'T', 'F', {23, 20}, {25, 25}},
+        Case{'A', 'F', 'T', {28, 14}, {33, 14}}, Case{'F', 'T', 'T', {22, 14}, {22, 14}},
+        Case{'F', 'T', 'F', {24, 20}, {31, 25}}, Case{'F', 'F', 'F', {29, 20}, {41, 25}},
+        Case{'T', 'F', 'A', {25, 19}, {30, 19}}, Case{'F', 'T', 'A', {26, 19}, {26, 19}},
+        Case{'F', 'F', 'A', {33, 19}, {43, 19}}}) {
+    const Handlers handlers{.svc = handler,
+                            .at = x.handler == 'F' ? kFlash + 0x2000 : kItcmHandler,
+                            .vectors = x.vectors == 'F'   ? kFlash + 0x4000
+                                       : x.vectors == 'A' ? kAxiVectors
+                                                          : kDtcmVectors};
+    const Addr at = x.code == 'F' ? kFlash : x.code == 'A' ? kAxi : kItcm;
+    for (const auto path : {Cpu::Direct::CodeAndData, Cpu::Direct::Code}) {
+      path_ = path;
+      for (const Cycle slice : {Cycle{7}, Cycle{100'000}}) {
+        for (const int waits : {2, 7}) {
+          flash_waits_ = waits;
+          const auto regs = run(at, body, slice, handlers);
+          EXPECT_EQ(Both(regs[10] - regs[4], regs[1] - regs[11]), waits == 2 ? x.two : x.seven)
+              << x.vectors << x.handler << x.code << ' ' << waits << ' ' << slice;
+        }
+      }
+    }
+  }
+}
+
 // Two words go to DTCM in a cycle, whether or not the bus is used for the first.
 TEST_F(M7Cycles, FloatingPointFramesInPieces) {
   // FPCCR = 0x80000000, VMOV S0, R2, DSB, ISB and SVC. The handler is two NOPs and BX LR.
@@ -703,9 +794,11 @@ TEST_F(M7Cycles, FloatingPointFramesInPieces) {
 TEST_F(M7Cycles, InSlices) {
   for (const Addr at : {kItcm, kAxi}) {
     for (const Code& body : {repeat(kAdds, 20), repeat(kNop, 40), repeat(kStore, 10),
-                             repeat(kLoad, 6), repeat(kMrs, 3)}) {
+                             repeat(kLoad, 6), repeat(kMrs, 3),
+                             // Pairs of loads from one doubleword.
+                             repeat({0xF8D6, 0x3000, 0xF8D6, 0x5004}, 6)}) {
       const std::uint32_t whole = measure(at, body);
-      for (const Cycle slice : {Cycle{5}, Cycle{7}, Cycle{13}})
+      for (Cycle slice = 5; slice < 14; ++slice)
         EXPECT_EQ(measure(at, body, slice), whole) << slice;
     }
   }
