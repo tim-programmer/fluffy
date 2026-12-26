@@ -30,8 +30,13 @@ export PATH="$prefix/bin:$PATH"
 CPack writes TGZ and ZIP archives and SHA-256 files in build/release.
 Use a compatible host C++ runtime. Build from source on older Linux distributions
 if the dynamic loader reports a missing GLIBCXX version. The Windows build
-supports the libraries with MinGW-w64, with `FLUFFY_DBT` if wanted. The CLI uses POSIX
+supports the libraries with MinGW-w64. The CLI uses POSIX
 sockets.
+
+On x86-64, Fluffy translates Cortex-M0+, M4, M33 and RV32 code to the host's own, for speed. The
+results and cycles are the same as without. It needs a host that lets a program make memory
+executable, and interprets where it may not. To leave the translator out, configure with
+`-DFLUFFY_DBT=OFF`. Other hosts, and the Cortex-M7, always use the interpreter.
 
 ## Run the FreeRTOS demonstrations
 

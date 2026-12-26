@@ -6,7 +6,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(FLUFFY_BUILD_FUZZERS "Build the Clang libFuzzer tests" OFF)
-option(FLUFFY_DBT "Experimental Cortex-M0+, M4 and M33 dynamic translator (x86-64 Linux, or Windows with MinGW-w64)" OFF)
+# Its callers need GCC's or Clang's sysv_abi attribute on Windows.
+set(fluffy_dbt_supported OFF)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8
+    AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR (WIN32 AND NOT MSVC)))
+  set(fluffy_dbt_supported ON)
+endif()
+option(FLUFFY_DBT "Translate Cortex-M0+, M4, M33 and RV32 code to the host's (x86-64 Linux, or Windows with MinGW-w64)" ${fluffy_dbt_supported})
 option(FLUFFY_DBT_PROFILE "Count translated block shapes and exits (not for timed builds)" OFF)
 option(FLUFFY_SANITIZE "Enable address and undefined-behaviour sanitizers" OFF)
 option(FLUFFY_WERROR "Treat warnings as errors" OFF)
@@ -52,10 +58,8 @@ if(FLUFFY_SANITIZE AND CMAKE_BUILD_TYPE STREQUAL "Debug")
   target_compile_options(fluffy_core PRIVATE -O1)
 endif()
 if(FLUFFY_DBT)
-  # Its callers need GCC's or Clang's sysv_abi attribute on Windows, and the profile
-  # build writes a map for Linux perf.
-  if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8
-      OR NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR (WIN32 AND NOT MSVC))
+  # The profile build writes a map for Linux perf.
+  if(NOT fluffy_dbt_supported
       OR (FLUFFY_DBT_PROFILE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     message(FATAL_ERROR "FLUFFY_DBT requires x86-64 Linux, or x86-64 Windows with MinGW-w64; "
                         "FLUFFY_DBT_PROFILE requires Linux")

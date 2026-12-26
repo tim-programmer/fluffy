@@ -13,6 +13,7 @@
       }
     },
     { "name": "gcc", "inherits": "base", "cacheVariables": { "CMAKE_CXX_COMPILER": "g++" } },
+    { "name": "interpreter", "inherits": "gcc", "cacheVariables": { "FLUFFY_DBT": "OFF" } },
     { "name": "clang", "inherits": "base", "cacheVariables": { "CMAKE_CXX_COMPILER": "clang++" } },
     {
       "name": "sanitize",
@@ -41,11 +42,13 @@
     { "name": "fuzz", "configurePreset": "fuzz" },
     { "name": "release", "configurePreset": "release" },
     { "name": "gcc", "configurePreset": "gcc" },
+    { "name": "interpreter", "configurePreset": "interpreter" },
     { "name": "clang", "configurePreset": "clang" },
     { "name": "sanitize", "configurePreset": "sanitize" }
   ],
   "testPresets": [
     { "name": "gcc", "configurePreset": "gcc", "output": { "outputOnFailure": true } },
+    { "name": "interpreter", "configurePreset": "interpreter", "output": { "outputOnFailure": true } },
     { "name": "clang", "configurePreset": "clang", "output": { "outputOnFailure": true } },
     { "name": "sanitize", "configurePreset": "sanitize", "output": { "outputOnFailure": true } }
   ]

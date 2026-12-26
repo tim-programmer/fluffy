@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        preset: [gcc, clang, sanitize]
+        preset: [gcc, clang, sanitize, interpreter]
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libgtest-dev gcc-arm-none-eabi libnewlib-arm-none-eabi gcc-riscv64-unknown-elf
@@ -35,6 +35,15 @@ jobs:
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
       - run: >-
+          cmake -B build/mingw64-interpreter -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DFLUFFY_WERROR=ON
+          -DFLUFFY_BUILD_CLI=OFF
+          -DFLUFFY_BUILD_TESTS=ON
+          -DFLUFFY_DBT=OFF
+      - run: cmake --build build/mingw64-interpreter
+      - run: ctest --test-dir build/mingw64-interpreter --output-on-failure
+      - run: >-
           cmake -B build/mingw64 -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DFLUFFY_WERROR=ON
@@ -42,15 +51,6 @@ jobs:
           -DFLUFFY_BUILD_TESTS=ON
       - run: cmake --build build/mingw64
       - run: ctest --test-dir build/mingw64 --output-on-failure
-      - run: >-
-          cmake -B build/mingw64-dbt -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          -DFLUFFY_WERROR=ON
-          -DFLUFFY_BUILD_CLI=OFF
-          -DFLUFFY_BUILD_TESTS=ON
-          -DFLUFFY_DBT=ON
-      - run: cmake --build build/mingw64-dbt
-      - run: ctest --test-dir build/mingw64-dbt --output-on-failure
 
   package:
     runs-on: ubuntu-24.04

@@ -703,8 +703,8 @@ matches. Its extra indirection would need benchmarking.
 
 ## Cortex-M4 dynamic translation
 
-M16 starts with an opt-in x86-64 backend, for Linux and for Windows
-with MinGW-w64. The first implementation
+M16 started with an opt-in x86-64 backend, for Linux and for Windows
+with MinGW-w64. It is on by default there since 2026-12-27. The first implementation
 translates selected register operations and branches within a single
 decode page. See [AS-BUILT.md](AS-BUILT.md#cortex-m4-dynamic-translation)
 for eligibility, timing and cache limits.
@@ -720,12 +720,12 @@ and `arm-none-eabi-as`.
 ```sh
 cmake --preset gcc
 cmake --build --preset gcc -j6
-cmake --preset gcc -B build/dbt -DFLUFFY_DBT=ON
-cmake --build build/dbt -j6
-ctest --test-dir build/dbt -j6 --output-on-failure
-build/dbt/fluffy run --stats --core cortex-m4 build/dbt/tests/mixed_m4.elf
-python3 bench/compare-m4-boundaries.py build/gcc/libfluffy.so build/dbt/libfluffy.so
-taskset -c 3 python3 bench/compare-unicorn.py build/gcc/libfluffy.so build/dbt/libfluffy.so
+ctest --preset gcc -j6
+cmake --preset interpreter
+cmake --build --preset interpreter -j6
+build/gcc/fluffy run --stats --core cortex-m4 build/gcc/tests/mixed_m4.elf
+python3 bench/compare-m4-boundaries.py build/interpreter/libfluffy.so build/gcc/libfluffy.so
+taskset -c 3 python3 bench/compare-unicorn.py build/interpreter/libfluffy.so build/gcc/libfluffy.so
 ```
 
 The DBT build adds a line to `--stats` for each M4 core showing the
@@ -1380,7 +1380,7 @@ same as on Linux. The profile build stays Linux only.
 
 ```bat
 cmake -B build\mingw -G Ninja -DCMAKE_BUILD_TYPE=Release -DFLUFFY_BUILD_CLI=OFF
-cmake -B build\mingw-dbt -G Ninja -DCMAKE_BUILD_TYPE=Release -DFLUFFY_BUILD_CLI=OFF -DFLUFFY_DBT=ON
+cmake -B build\mingw-dbt -G Ninja -DCMAKE_BUILD_TYPE=Release -DFLUFFY_BUILD_CLI=OFF
 cmake --build build\mingw && cmake --build build\mingw-dbt
 ctest --test-dir build\mingw-dbt
 python bench\compare-m4-boundaries.py build\mingw\libfluffy.dll build\mingw-dbt\libfluffy.dll
@@ -2143,7 +2143,7 @@ Keep a speed change only when the improvement repeats on its intended
 workload and other regressions are understood. Require identical guest
 instruction and cycle totals, return values and RAM digests. Run the
 boundary harness, full suite and focused sanitizers before combining
-experiments. DBT stays opt-in.
+experiments.
 
 ## RV32 hart: direct memory and decoded pages
 

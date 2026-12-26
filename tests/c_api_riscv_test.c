@@ -348,9 +348,10 @@ static void check_board(const char* board_file) {
   stats.size = sizeof stats;
   OK(fluffy_get_stats(f, &stats));
   CHECK(stats.instructions > 2900 && reg(f, X(10)) > 900);
-#ifdef FLUFFY_DBT
+/* Not defined outside of Fluffy's own build, which does not know how the library was made. */
+#if defined FLUFFY_DBT && FLUFFY_DBT
   CHECK(stats.translated_instructions > 2500 && stats.translated_instructions < stats.instructions);
-#else
+#elif defined FLUFFY_DBT
   CHECK(stats.translated_instructions == 0);
 #endif
   fluffy_close(f);

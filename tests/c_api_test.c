@@ -718,9 +718,10 @@ int main(int argc, char** argv) {
     CHECK(run(f, 1000, 0, 0) == FLUFFY_STOP_CYCLES);
     const fluffy_stats all = stats(f);
     CHECK(all.instructions > 600);
-#ifdef FLUFFY_DBT
+/* Not defined outside of Fluffy's own build, which does not know how the library was made. */
+#if defined FLUFFY_DBT && FLUFFY_DBT
     CHECK(all.translated_instructions > 500 && all.translated_instructions < all.instructions);
-#else
+#elif defined FLUFFY_DBT
     CHECK(all.translated_instructions == 0);
 #endif
     /* A caller built before the count was added gets the fields it has. */

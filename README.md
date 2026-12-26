@@ -33,7 +33,8 @@ cmake --build --preset gcc
 ctest --preset gcc
 ```
 
-Other presets: `clang`, and `sanitize` for address and undefined-behaviour checks.
+Other presets: `clang`, `sanitize` for address and undefined-behaviour checks, and `interpreter` without
+dynamic translation.
 
 Firmware tests also need the Arm GNU toolchain, and are skipped without it.
 
