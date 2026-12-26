@@ -89,8 +89,10 @@ TEST(Firmware, Stm32h723Dfu) {
 
 // Each pending value is the current model prediction for an unresolved timing.
 // Fail on any new difference or change to an unresolved result. A hardware
-// match is always accepted, and capture.py --compare remains strict.
-void replay_m7(const std::string& name, const std::map<std::string, unsigned>& pending) {
+// match is always accepted, and capture.py --compare remains strict. The first of five sweeps may
+// be `first` cycles off. The board runs `slice` cycles at a time.
+void replay_m7(const std::string& name, const std::map<std::string, unsigned>& pending,
+               unsigned first = 0, Cycle slice = 1'000'000) {
   auto spec = load_board(FLUFFY_SOURCE_DIR "/hw/stm32h723/board.toml");
   spec.core.vector_table = 0x2400'8000;
   Board board(spec, {});
@@ -104,7 +106,11 @@ void replay_m7(const std::string& name, const std::map<std::string, unsigned>& p
                                  [](const auto& s) { return s.name == "batch_done"; });
   ASSERT_NE(done, symbols.end());
   board.cpu().add_breakpoint(done->address);
-  ASSERT_EQ(board.system().run(100'000), StopReason::Stopped);
+  StopReason stopped = StopReason::Limit;
+  while (stopped != StopReason::Stopped && board.system().now() < 1'000'000) {
+    stopped = board.system().run(board.system().now() + slice);
+  }
+  ASSERT_EQ(stopped, StopReason::Stopped);
   ASSERT_EQ(board.cpu().reg(15), done->address);
   std::array<std::uint32_t, 256> r{};
   std::array<std::uint8_t, sizeof r> bytes{};
@@ -134,6 +140,7 @@ void replay_m7(const std::string& name, const std::map<std::string, unsigned>& p
       unsigned expected = 0;
       ASSERT_TRUE(row >> expected);
       const auto got = r[16 + run * samples + i];
+      if (run == 0 && std::max(got, expected) - std::min(got, expected) <= first) continue;
       if (expected != got) {
         if (matches) std::cout << label << ": chip " << expected << ", model " << got << '\n';
         matches = false;
@@ -169,6 +176,7 @@ class M7Cycles : public ::testing::Test {
   static constexpr Addr kAxi = 0x2401'0000;
   static constexpr Addr kStart = kAxi - 0x100;
   Addr data_ = 0x2401'7000;  // What R6 is.
+  Cpu::Direct path_ = Cpu::Direct::CodeAndData;
 
   static Code repeat(const Code& code, unsigned times, Code before = {}) {
     for (unsigned n = 0; n < times; ++n) before.insert(before.end(), code.begin(), code.end());
@@ -188,7 +196,7 @@ class M7Cycles : public ::testing::Test {
                                     const Handlers& handlers) {
     auto spec = load_board(FLUFFY_SOURCE_DIR "/hw/stm32h723/board.toml");
     spec.core.vector_table = handlers.vectors;
-    Board board(spec, {});
+    Board board(spec, {.direct_memory = path_});
     const auto write = [&](Addr addr, const Code& code) {
       if (code.empty()) return;
       std::vector<std::uint8_t> bytes(code.size() * 2);
@@ -641,6 +649,56 @@ TEST_F(M7Cycles, CachesTurnedOnByTheCode) {
   }
 }
 
+// With both caches on and everything in them, an exception takes what it does in tightly coupled
+// memory, and enters a cycle sooner if its vector and handler are both cached (the lab's k8.py).
+TEST_F(M7Cycles, ExceptionsWithTheCachesOn) {
+  // CCR to R0, LDR R1, [R0], ORR.W R1, R1, #0x30000, STR R1, [R0], DSB, ISB and MOVS R2, #5.
+  const Code on{0xF64E, 0x5014, 0xF2CE, 0x0000, 0x6801, 0xF441, 0x3140,
+                0x6001, 0xF3BF, 0x8F4F, 0xF3BF, 0x8F6F, 0x2205, 0xBF00};
+  // From the start of a line: DSB, NOPs, ISB, LDR.W R4, [R9], SVC, LDR.W R1, [R9] and DSB.
+  Code loop = repeat({0xBF00}, 14, {0xF3BF, 0x8F4F});
+  loop = join(loop, {0xF3BF, 0x8F6F, 0xF8D9, 0x4000, 0xDF00, 0xF8D9, 0x1000, 0xF3BF, 0x8F4F});
+  loop = join(repeat({0xBF00}, 8, loop), {0x3A01});  // SUBS R2, #1, then BNE.
+  loop.push_back(static_cast<std::uint16_t>(0xD100 | ((256 - loop.size() - 2) & 0xFF)));
+  const Code body = join(on, loop);
+  // LDR.W R10, [R9], four NOPs, LDR.W R11, [R9] and BX LR.
+  const Code handler{0xF8D9, 0xA000, 0xBF00, 0xBF00, 0xBF00, 0xBF00, 0xF8D9, 0xB000, 0x4770};
+  for (const Addr at : {kItcm, kAxi}) {
+    for (unsigned place = 0; place < 8; ++place) {
+      const Handlers handlers{.svc = handler,
+                              .at = (place & 2) != 0 ? kAxiHandler : kItcmHandler,
+                              .vectors = (place & 4) != 0 ? kAxiVectors : kDtcmVectors,
+                              .stack = (place & 1) != 0 ? 0x2401'8000U : 0x2001'0000U};
+      const Both board{place >= 6 ? 18 : 19, at == kAxi ? 15 : 14};
+      for (const auto path : {Cpu::Direct::CodeAndData, Cpu::Direct::Code}) {
+        path_ = path;
+        for (const Cycle slice : {Cycle{7}, Cycle{13}, Cycle{100'000}}) {
+          const auto regs = run(at, body, slice, handlers);
+          EXPECT_EQ(Both(regs[10] - regs[4], regs[1] - regs[11]), board)
+              << at << ' ' << place << ' ' << slice;
+        }
+      }
+    }
+  }
+}
+
+// Two words go to DTCM in a cycle, whether or not the bus is used for the first.
+TEST_F(M7Cycles, FloatingPointFramesInPieces) {
+  // FPCCR = 0x80000000, VMOV S0, R2, DSB, ISB and SVC. The handler is two NOPs and BX LR.
+  const Code body{0xF64E, 0x7034, 0xF2CE, 0x0000, 0xF04F, 0x4100, 0x6001,
+                  0xEE00, 0x2A10, 0xF3BF, 0x8F4F, 0xF3BF, 0x8F6F, 0xDF00};
+  const auto cycles = [&](Cycle slice) {
+    const auto regs = run(kItcm, body, slice, {.svc = {0xBF00, 0xBF00, 0x4770}});
+    return regs[5] - regs[4];
+  };
+  const std::uint32_t whole = cycles(100'000);
+  for (const auto path : {Cpu::Direct::CodeAndData, Cpu::Direct::Code}) {
+    path_ = path;
+    for (const Cycle slice : {Cycle{5}, Cycle{7}, Cycle{13}, Cycle{100'000}})
+      EXPECT_EQ(cycles(slice), whole) << slice;
+  }
+}
+
 // Where a run ends and the next begins does not matter.
 TEST_F(M7Cycles, InSlices) {
   for (const Addr at : {kItcm, kAxi}) {
@@ -1053,6 +1111,26 @@ TEST(Firmware, Stm32h723Frames) {
                                                 {"eager_return_off2", 22}, {"eager_entry_off4", 28},
                                                 {"eager_return_off4", 22}};
   replay_m7("frames", pending);
+}
+
+// With code, data and stack in AXI SRAM and both caches on. The first sweep finds them empty. The
+// others are exact, but for some that go to one address again and again.
+TEST(Firmware, Stm32h723BatchCached) { replay_m7("batch_cached", {{"svc", 43}}, 6); }
+TEST(Firmware, Stm32h723SplitCached) { replay_m7("split_cached", {}, 6); }
+TEST(Firmware, Stm32h723FramesCached) {
+  replay_m7("frames_cached", {}, 6);
+  replay_m7("frames_cached", {}, 6, 7);
+}
+TEST(Firmware, Stm32h723PipelineCached) {
+  replay_m7("pipeline_cached",
+            {{"ldr_same", 17}, {"str_pair", 21}, {"ldr_same_bank", 17}, {"ldr_post", 37}}, 6);
+}
+TEST(Firmware, Stm32h723FlowCached) {
+  const std::map<std::string, unsigned> pending{
+      {"short_pad1", 35}, {"short_pad5", 36}, {"stack1", 17}, {"stack2", 17}, {"stack3", 25},
+      {"stack4", 21},     {"stack6", 29},     {"stack8", 36}, {"store3", 14}, {"store4", 13},
+      {"store5", 15},     {"store6", 18},     {"store7", 26}, {"store8", 23}, {"load3", 9}};
+  replay_m7("flow_cached", pending, 6);
 }
 
 // The same firmware as the exceptions test, which checks itself, by every route to memory.

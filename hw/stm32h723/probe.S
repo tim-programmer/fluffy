@@ -139,6 +139,30 @@ probe_done:
     ldr r0, =batch
     uxth r0, r0
     blx r0
+#elif defined(PROBE_CACHED)
+    // Stack, code and data in AXI SRAM. The caches are off again, and what they held is in
+    // memory, before the boot ROM reads the results.
+    ldr r1, =0x24020000
+    mov sp, r1
+    ldr r5, =0xe000ef60   // DCISW: they start with anything in them.
+    bl every_line
+    ldr r4, =0xe000ed14
+    ldr r1, [r4]
+    orr r1, r1, #0x30000
+    str r1, [r4]
+    dsb
+    isb
+    bl batch
+    ldr r4, =0xe000ed14
+    ldr r1, [r4]
+    bic r1, r1, #0x30000
+    str r1, [r4]
+    dsb
+    isb
+    ldr r5, =0xe000ef74   // DCCISW
+    bl every_line
+    ldr r1, =0x20020000
+    mov sp, r1
 #else
     bl batch
 #endif
@@ -158,6 +182,27 @@ probe_done:
     bne 1b
     dsb
 #ifdef PROBE_BATCH
+#ifdef PROBE_CACHED
+    b 9f
+// Does the operation at r5 to every line of the data cache, and empties the instruction cache.
+.thumb_func
+every_line:
+    movw r2, #0x1fe0
+1:  movs r1, #0
+2:  orr r3, r2, r1, lsl #30
+    str r3, [r5]
+    adds r1, #1
+    cmp r1, #4
+    bne 2b
+    subs r2, #32
+    bpl 1b
+    ldr r3, =0xe000ef50   // ICIALLU
+    str r1, [r3]
+    dsb
+    isb
+    bx lr
+9:
+#endif
 .global batch_done
 batch_done:
     // Re-enter the H723 system bootloader without sampling BOOT0 or running flash.

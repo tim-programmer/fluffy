@@ -112,7 +112,8 @@ data cache off and on: hits, misses, which lines stay in a set, and lines pushed
 three times and says what differs. `k2.py` measures the data cache in time (what is left of a missed line, streams of misses
 and stores, `memset`, lines pushed out, the MPU's attributes), and `k3.py` the instruction cache. `k4.py` has loads after stores that hit, `k5.py` how fast such stores leave the store buffer,
 and `k6.py` transfers of several registers. `kc.py` is what they share. `k7.py` makes random sequences to judge a rule by: set `SEED` to one
-that has not been used, and `COUNT` for more or fewer. Importing `kc.py` clears `LABAXI`, so set it after that.
+that has not been used, and `COUNT` for more or fewer. `k8.py` has exceptions with their parts in either memory and each cache on or off, `k9.py` those that miss, chains
+and floating-point frames, and `k10.py` random ones, with `SEED` and `COUNT` (660001 to 660003 are used). `k11.py` has handlers with `MRS`, and `k12.py` barriers after a return. `RUNS` sets how often the board runs them. Importing `kc.py` clears `LABAXI`, so set it after that.
 
 `score.py board` measures the AXI tables, and `score.py fluffy` compares
 Fluffy with them. Set `FLUFFY` to use another build than `build/gcc`.

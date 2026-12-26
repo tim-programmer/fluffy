@@ -488,6 +488,8 @@ class Cpu final : public Master {
   void m7_issue_cached(const Op& op, const m7::Info& info);
   [[nodiscard]] m7::Cacheable m7_cacheable(Addr addr) const;
   void m7_caches_changed();
+  [[nodiscard]] unsigned m7_code_line(Addr addr);
+  [[nodiscard]] bool m7_code_near(Addr addr) const;
   void m7_maintain(Addr operation, std::uint32_t value);
   // Whether the next instruction has issued already, and only waited for the system.
   [[nodiscard]] bool m7_waited() const;
@@ -559,6 +561,7 @@ class Cpu final : public Master {
   bool transfer(Cycle horizon, Action& action);
   [[nodiscard]] bool needs_care() const;
   void finish_word();
+  [[nodiscard]] bool m7_paired(Addr addr);
   void finish_transfer();
   void abandon_transfer();
 
@@ -591,8 +594,8 @@ class Cpu final : public Master {
   void enter(std::uint32_t return_address);
   void fetch_vector(Cycle by);
   void m7_entered();
-  [[nodiscard]] Cycle m7_resuming(Addr frame, bool eager, bool fp_frame) const;
-  [[nodiscard]] bool m7_abandons(const Op& op) const;
+  [[nodiscard]] Cycle m7_resuming(Addr frame, bool eager, bool fp_frame, unsigned code) const;
+  [[nodiscard]] bool m7_abandons(const Op& op);
   // How much longer than an M4 the Cortex-M7 runs instructions for before it takes an interrupt.
   [[nodiscard]] Cycle m7_recognition() const { return m7_pipeline_ != nullptr ? 4 : 0; }
   void tail_chain(unsigned number, std::uint32_t return_value, Cycle at);
@@ -951,6 +954,8 @@ class Cpu final : public Master {
   bool m7_interrupt_ = false;      // Being entered, and not made by an instruction.
   Cycle m7_frame_at_ = 0;          // When a return can read the frame that was written last.
   std::array<Cycle, 32> m7_s_loaded_at_{};  // When a load of each S register issued.
+  bool m7_frame_cached_ = false;            // The frame that a return loads is, or was before,
+  unsigned m7_frame_missing_ = 0;           // without so many of its lines.
   Cycle m7_unstacking_ = 0;  // How much longer a return takes as its frame is in AXI SRAM.
   std::uint32_t m7_csselr_ = 0;  // Which cache CCSIDR describes: 1 for instructions, 0 for data.
   std::uint32_t m7_cacr_ = 0;

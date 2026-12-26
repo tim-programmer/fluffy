@@ -35,7 +35,7 @@ def simulate(mixed=False):
     dump.unlink(missing_ok=True)
     result = subprocess.run([HERE / "fluffy.sh", "build/gcc", "batch"], cwd=ROOT,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
-                            env={**os.environ, "MAX_CYCLES": "300000000" if mixed else "100000"})
+                            env={**os.environ, "MAX_CYCLES": "300000000" if mixed else "1000000"})
     if result.returncode or not dump.exists():
         sys.exit(result.stdout.decode())
     return dump.read_bytes()
@@ -165,6 +165,8 @@ def main():
                               const=name, default="batch", help=help_text)
     parser.add_argument("--dtcm", action="store_true",
                         help="record timing samples in DTCM before copying the results to AXI")
+    parser.add_argument("--cached", action="store_true",
+                        help="code, data and stack in AXI SRAM with both caches on")
     parser.add_argument("--compare", action="store_true",
                         help="compare Fluffy to hardware, returning 1 for any mismatch")
     parser.add_argument("--repeat", type=int, default=1, help="independent mixed runs")
@@ -178,12 +180,16 @@ def main():
         parser.error("--state reads chip-specific clock registers. Use --serial or --dump.")
     if args.dtcm and profile not in ("batch", "split", "frames", "itcm"):
         parser.error("--dtcm is only for timing profiles")
+    if args.cached and (args.dtcm or profile not in ("batch", "split", "frames", "pipeline", "flow")):
+        parser.error("--cached is only for timing profiles, without --dtcm")
     names = names_for(profile)
     if not args.dump or args.compare:
         subprocess.run([HERE / "build-dfu.sh", profile if profile != "batch" else "",
-                        "dtcm" if args.dtcm else ""], check=True)
+                        "dtcm" if args.dtcm else "cached" if args.cached else ""], check=True)
     if args.dtcm:
         profile += "_dtcm"
+    if args.cached:
+        profile += "_cached"
     if args.serial:
         data = collect(args.serial)
         (BIN / f"{profile}-hardware.bin").write_bytes(data)

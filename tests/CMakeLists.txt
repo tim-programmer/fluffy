@@ -63,6 +63,16 @@ if(ARM_GCC)
     build_m7_probe(stm32h723_${name}_dtcm 0x24008000 -DPROBE_DFU -DPROBE_BATCH
                    -DPROBE_DTCM ${ARGN} ${m7_dir}/${source})
   endfunction()
+  # With code, data and stack in AXI SRAM and both caches on.
+  foreach(profile batch split frames flow pipeline)
+    string(TOUPPER ${profile} define)
+    set(source batch.S)
+    if(profile STREQUAL frames)
+      set(source frames.S)
+    endif()
+    build_m7_probe(stm32h723_${profile}_cached 0x24008000 -DPROBE_DFU -DPROBE_BATCH
+                   -DPROBE_CACHED -DPROBE_${define} ${m7_dir}/${source})
+  endforeach()
   build_m7_timing(batch batch.S)
   build_m7_timing(split batch.S -DPROBE_SPLIT)
   build_m7_timing(itcm batch.S -DPROBE_ITCM)

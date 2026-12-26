@@ -14,7 +14,9 @@ cc -O2 -Wall -Wextra -Werror "$here/dfu.c" $(pkg-config --cflags --libs libusb-1
 
 extra=
 if [ "${2:-}" = dtcm ]; then extra=-DPROBE_DTCM; fi
+if [ "${2:-}" = cached ]; then extra=-DPROBE_CACHED; fi
 source=batch.S
+tcm=
 case ${1:-} in
   mixed|mixed-phases|mixed-cached|mixed-cached-phases)
     profile=${1#mixed}
@@ -22,14 +24,15 @@ case ${1:-} in
     sh "$here/build-mixed.sh" "$out/batch.elf" arm-none-eabi-gcc "$profile"
     arm-none-eabi-objcopy -O binary "$out/batch.elf" "$out/batch.bin"
     exit 0 ;;
-  flow) set -- -DPROBE_FLOW -DPROBE_ITCM -DPROBE_DTCM ;;
-  pipeline) set -- -DPROBE_PIPELINE -DPROBE_ITCM -DPROBE_DTCM ;;
+  flow) set -- -DPROBE_FLOW; tcm=1 ;;
+  pipeline) set -- -DPROBE_PIPELINE; tcm=1 ;;
   itcm) set -- -DPROBE_ITCM ;;
   context|integer|frames|state) source=$1.S; set -- ;;
   split) set -- -DPROBE_SPLIT ;;
   "") set -- ;;
   *) echo "usage: $0 [flow|pipeline|mixed|mixed-phases|mixed-cached|mixed-cached-phases|split|context|itcm|integer|frames|state]" >&2; exit 2 ;;
 esac
+if [ -n "$tcm" ] && [ -z "$extra" ]; then extra="-DPROBE_ITCM -DPROBE_DTCM"; fi
 arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -g -nostdlib -DPROBE_DFU -DPROBE_BATCH $extra "$@" \
   -Wl,--defsym=image_base=0x24008000 -T "$here/probe.ld" "$here/probe.S" "$here/$source" -o "$out/batch.elf"
 arm-none-eabi-objcopy -O binary "$out/batch.elf" "$out/batch.bin"

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // One sweep per iteration. The start read is 32-byte aligned except in the offset sweep.
-// r0 is CYCCNT, r6 points to DTCM, r8 is the output cursor and r9 counts sweeps.
+// r0 is CYCCNT, r6 points to DTCM, or AXI SRAM if that is cached, r8 is the output cursor and r9 counts sweeps.
 // The first two fields of each sample are also read by capture.py.
 .syntax unified
 .cpu cortex-m7
@@ -11,7 +11,7 @@
 .global batch
 batch:
     ldr r0, =0xe0001004
-    ldr r6, =0x20001000
+    ldr r6, =DATA
     str r6, [r6]
     ldr r8, =RESULTS
     movs r9, #5

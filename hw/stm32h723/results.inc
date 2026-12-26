@@ -5,6 +5,21 @@
 #else
 #define RESULTS 0x24009040
 #endif
+#ifdef PROBE_CACHED
+#define DATA 0x24018000
+#else
+#define DATA 0x20001000
+#endif
+// A vector was written to \at + 44, which this changes. The instruction cache reads it from memory.
+.macro vector_written at, with
+#ifdef PROBE_CACHED
+    adds \at, #44
+    ldr \with, =0xe000ef68   // DCCMVAC
+    str \at, [\with]
+    dsb
+    str \at, [\with, #-16]   // ICIMVAU
+#endif
+.endm
 .macro publish
 #ifdef PROBE_DTCM
     ldr r1, =RESULTS

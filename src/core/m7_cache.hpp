@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "core/m7_pipeline.hpp"
@@ -206,9 +208,38 @@ class DataCache {
     loads_ = 0;
   }
 
+  // An exception frame of `size` bytes, stored at `t`. Returns how many of its lines were not
+  // there, or nothing if it does not go to the cache, and in `wait` how much longer it takes.
+  template <class How>
+  std::optional<unsigned> stacked(Addr addr, std::uint8_t size, Cycle t, const How& how,
+                                  Cycle& wait) {
+    const unsigned missing = missing_of(addr, size);
+    Access x{.addr = addr, .size = size, .write = true, .multiple = true};
+    static_cast<void>(issues(x, t, false, false, how));
+    if (!in_cache(x.addr)) return std::nullopt;
+    issued(x, t);
+    wait = std::min<Cycle>(kStaysLonger, x.later);
+    frame_ = addr;
+    return missing;
+  }
+  // The same for a return that loads one. Unless a DSB came between, the last one can still be read
+  // back, even if all of a line was stored so that it did not go to the cache.
+  template <class How>
+  std::optional<unsigned> unstacks(Addr addr, std::uint8_t size, Cycle t, const How& how) {
+    if (std::exchange(frame_, kNowhere) == addr) return 0;
+    Access x{.addr = addr, .size = size, .multiple = true};
+    requests(t);
+    const unsigned missing = missing_of(addr, size);
+    static_cast<void>(issues(x, t, false, false, how));
+    if (!in_cache(x.addr)) return std::nullopt;
+    issued(x, t);
+    return missing;
+  }
+
   // When a DSB that could issue at `now` does.
   [[nodiscard]] Cycle drained(Cycle now) {
     while (waiting_ != 0) request();
+    frame_ = kNowhere;
     Cycle t = now;
     if (done_[0] != 0) t = std::max(t, done_[0] - kDrains);
     if (evicted_[0] > now) t = std::max(t, evicted_[0]);
@@ -220,6 +251,7 @@ class DataCache {
   void drop(Tags::Line* line) {
     if (line != nullptr) *line = {};
     quiet_ = kNowhere;
+    frame_ = kNowhere;
   }
   void clean(Tags::Line* line) {
     if (line != nullptr) line->dirty = false;
@@ -239,7 +271,7 @@ class DataCache {
     buffer_ = {};
     fill_ = {};
     port_ = settled_ = asked_ = 0;
-    quiet_ = kNowhere;
+    quiet_ = frame_ = kNowhere;
     loads_ = 0;
   }
 
@@ -252,7 +284,8 @@ class DataCache {
   static constexpr Cycle kDrains = 2;    // How long before the last is over a DSB can issue.
   static constexpr Cycle kPushes = 10;   // How long it takes to write a dirty line.
   static constexpr Cycle kForwards = 2;  // From a store to a load of it.
-  static constexpr Cycle kWhole = 8;     // How long a line that was stored to as a whole takes.
+  static constexpr Cycle kStaysLonger = 4;  // The most a frame waits for room in the store buffer.
+  static constexpr Cycle kWhole = 8;        // How long a line that was stored to as a whole takes.
 
   // A line that was stored to and is not in the cache. If all of it is before it is asked for, it
   // goes to memory instead.
@@ -285,6 +318,12 @@ class DataCache {
     const Addr to = std::min(x.addr + x.size - 1, line << 5 | 31);
     return static_cast<std::uint32_t>((std::uint64_t{2} << (to & 31)) -
                                       (std::uint64_t{1} << (from & 31)));
+  }
+  [[nodiscard]] unsigned missing_of(Addr addr, std::uint32_t size) {
+    unsigned missing = 0;
+    for (Addr line = addr >> 5; line <= (addr + size - 1) >> 5; ++line)
+      missing += tags_.find(line) == nullptr ? 1 : 0;
+    return missing;
   }
   [[nodiscard]] Pending* pending(Addr line) {
     for (unsigned n = 0; n < waiting_; ++n) {
@@ -455,6 +494,7 @@ class DataCache {
   Fill fill_{};
   std::array<Asked, 4> asks_{};  // The lines that the load about to issue misses.
   unsigned loads_ = 0;
+  Addr frame_ = kNowhere;  // The last exception frame, while it can be read back.
   Cycle asked_ = 0;        // When a line stored to was last asked for.
   Cycle port_ = 0;         // Until when the memory is read.
   Cycle whole_ = 0;        // Until when lines stored to as a whole are written.

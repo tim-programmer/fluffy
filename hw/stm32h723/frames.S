@@ -18,6 +18,7 @@ batch:
     ldr r0, =image_base
     ldr r1, =stamp
     str r1, [r0, #44]
+    vector_written r0, r1
     ldr r0, =0xe0001004
     ldr r4, =0xe000ef34
     dsb

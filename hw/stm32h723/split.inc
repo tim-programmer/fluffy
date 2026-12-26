@@ -4,6 +4,7 @@
     ldr r3, =image_base
     ldr r4, =stamp
     str r4, [r3, #44]
+    vector_written r3, r4
     dsb
     isb
 .macro split offset

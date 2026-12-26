@@ -26,7 +26,7 @@
     sample pair_pad6, 1, "movs r7, #16; 1: adds r2, #1; adds r4, #1; subs r7, #1; bne 1b", 6
     sample pair_pad7, 1, "movs r7, #16; 1: adds r2, #1; adds r4, #1; subs r7, #1; bne 1b", 7
 // R12 points below the stack. Stores use a fixed base without writeback.
-    ldr r12, =0x20004000
+    ldr r12, =DATA + 0x3000
 // Measure transfer throughput at different burst lengths in DTCM.
     sample stack1, 4, "push {r2}; pop {r2}"
     sample stack2, 4, "push {r2-r3}; pop {r2-r3}"

@@ -39,7 +39,7 @@ def go(C,name,limit=50000):
         fl=f.parse(cs,list(x.map(lambda d:f.fluffy(d,f.FL),ds)),P)
     print(len(C),'sequences in',len(cs),'images'); runs=[]
     if 'board' in sys.argv:
-        runs=[f.parse(cs,[f.board(d) for d in ds],P) for _ in range(3)]
+        runs=[f.parse(cs,[f.board(d) for d in ds],P) for _ in range(int(os.environ.get('RUNS','3')))]
         with open(out,'wb') as x: pickle.dump(runs,x)
     elif 'dry' not in sys.argv:
         if not os.path.exists(out): raise SystemExit(f'{out} is not there: use `board` to measure, or `dry` to run Fluffy only')

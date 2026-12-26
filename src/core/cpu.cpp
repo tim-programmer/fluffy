@@ -129,8 +129,18 @@ constexpr Cycle kM7VectorRead = 5;
 constexpr Cycle kM7HandlerRead = 2;
 constexpr Cycle kM7ReturnRead = 6;
 constexpr Cycle kM7TailChainDelay = 8;
+// If neither the vector nor the handler is in the instruction cache, how much longer the second
+// takes, and if a line of the frame, or two, has to be read for the data cache too.
+constexpr Cycle kM7BothMiss = 4;
+constexpr Cycle kM7FrameFills = 3;
+constexpr Cycle kM7FrameFillsTwo = 9;
+// A return whose frame is not in the data cache any more, by one line and then by more.
+constexpr Cycle kM7FrameMisses = 6;
+constexpr Cycle kM7FrameMissesMore = 2;
 // From when the handler could have started to when a return can read the frame.
 constexpr Cycle kM7FrameWritten = 4;
+// How long before that an MRS or the like, as the handler's first instruction, can go on.
+constexpr Cycle kM7SpecialWaits = 1;
 // How long before that its last doubleword goes to the store buffer, if it is in AXI SRAM.
 constexpr Cycle kM7Stacked = 8;
 // From the last word of a frame that is not in DTCM to the first instruction, with and without
@@ -909,6 +919,37 @@ void Cpu::begin(After after, Addr addr, unsigned count, bool write) {
   }
 }
 
+// DTCM and the data cache give two words in a cycle. If the word at `addr` of the current transfer
+// goes with the one before, this makes the access, which then takes no time, whatever else uses
+// the bus. A full floating-point frame pairs only S0 through S15.
+bool Cpu::m7_paired(Addr addr) {
+  Transfer& x = transfer_;
+  const bool near = addr - 0x2000'0000 < 0x20000;
+  if (!near && !(x.after == After::Unstack && m7_frame_cached_)) return false;
+  const bool fp = (x.after == After::Stack || x.after == After::Unstack) && x.index >= 8 &&
+                  x.index < 24 && (addr & 7) == 4;
+  if (!fp) {
+    const bool several =
+        x.after == After::LoadMultiple || x.after == After::StoreMultiple || x.after == After::Pop;
+    const bool returns = x.after == After::Pop && (x.registers >> 15) != 0;
+    if (!several || x.count < 2 || (instruction_ >= 0x10000 && !returns)) return false;
+  }
+  const DirectWindow* w = window(addr);
+  const std::uint32_t offset = w != nullptr ? addr - w->base : 0;
+  if (w == nullptr || offset + std::uint64_t{4} > w->size || !(x.write ? w->writable : w->readable))
+    return false;
+  std::uint32_t& data = x.data[x.word()];
+  if (x.write) {
+    std::memcpy(w->data + offset, &data, 4);
+    std::uint32_t& version = w->versions[offset / DirectWindow::kPageSize];
+    ++version;
+    if (page_ != nullptr && page_->current_version == &version) page_ = nullptr;
+  } else {
+    std::memcpy(&data, w->data + offset, 4);
+  }
+  return true;
+}
+
 // Continues the current transfer. Returns false if the system must act first.
 bool Cpu::transfer(Cycle horizon, Action& action) {
   Transfer& x = transfer_;
@@ -993,19 +1034,12 @@ bool Cpu::transfer(Cycle horizon, Action& action) {
       }
       ++t_;
       finish_word();
+    } else if ((x.index & 1) != 0 && config_.type == CoreType::CortexM7 && m7_paired(addr)) {
+      finish_word();
     } else if (const bool code =
                    x.after == After::Fetch || x.after == After::Vector || x.after == After::Reset;
                code ? direct<true>(addr, size, x.write, data)
                     : direct<false>(addr, size, x.write, data)) {
-      // DTCM bursts use both word banks. Keep permission checks and wait
-      // states for every word. A full FP frame pairs only S0 through S15.
-      if (config_.type == CoreType::CortexM7 && addr - 0x2000'0000 < 0x20000) {
-        const bool fp = (x.after == After::Stack || x.after == After::Unstack) && x.index >= 8 &&
-                        x.index < 24 && (addr & 7) == 4;
-        const bool returns = x.after == After::Pop && (x.registers >> 15) != 0;
-        const bool burst = restartable && (instruction_ < 0x10000 || returns) && x.count > 1;
-        if ((fp || burst) && (x.index & 1)) --t_;
-      }
       finish_word();
     } else {
       const BusRequest request{.addr = addr,
@@ -1384,14 +1418,18 @@ void Cpu::finish_transfer() {
       } else {
         update_next_interrupt();
         if (config_.type == CoreType::CortexM7) {
-          const Cycle cycles = m7_resuming(x.addr, x.count > 8, fp_frame);
+          const unsigned code = m7_code_line(pc_);
+          const bool far_code = !m7_tightly_coupled(pc_) && code != m7::Lines::kHits;
+          const Cycle cycles = m7_resuming(x.addr, x.count > 8, fp_frame, code);
           // A return that was loaded starts as the word arrives. Time cannot go back for that, so
           // the cycle comes off here.
-          t_ += m7_loaded_return_ && cycles != 0 ? cycles - 1 : cycles;
+          // With the frame in the data cache it is quicker still.
+          const Cycle early = !m7_loaded_return_ ? 0 : m7_frame_cached_ ? 3 : 1;
+          t_ += cycles - std::min(cycles, early);
           // The line that it returns to. What a frame in AXI SRAM or a floating-point one takes was
           // measured with this in it.
-          if (m7_pipeline_ != nullptr && x.count <= 8 && m7_tightly_coupled(x.addr) &&
-              !m7_tightly_coupled(pc_))
+          if (m7_pipeline_ != nullptr && x.count <= 8 &&
+              (m7_tightly_coupled(x.addr) || m7_frame_cached_) && far_code)
             t_ += m7_pipeline_->fetches(t_ - kM7ReturnRead, true, false);
         }
         refill(kExceptionRefill);
@@ -1617,7 +1655,8 @@ void Cpu::enter(std::uint32_t return_address) {
   if (config_.type == CoreType::CortexM7) {
     m7_entry_ = fp_frame && !lazy ? M7Entry::Eager : M7Entry::Basic;
     // Writing floating-point state elsewhere than to DTCM, a word at a time, takes these up.
-    const bool slow = m7_entry_ == M7Entry::Eager && !m7_tightly_coupled(frame);
+    const bool slow = m7_entry_ == M7Entry::Eager && !m7_tightly_coupled(frame) &&
+                      !(m7_data_on_ && m7::in_lines(frame) && m7_cacheable(frame).reads);
     if (!m7_interrupt_ && !slow) t_ += kEntryDelay + kM7EntryDelay;
   } else if (!m33_short_entry_) {
     t_ += kEntryDelay;
@@ -1746,27 +1785,60 @@ bool Cpu::abandon_return(Cycle by) {
   return true;
 }
 
+// What the instruction cache has of the line at `addr`, which is read now.
+unsigned Cpu::m7_code_line(Addr addr) {
+  if (!m7_instructions_on_ || !m7::in_lines(addr)) return m7::Lines::kNotCached;
+  return m7_instructions_->look(addr, false, [this](Addr at) { return m7_cacheable(at); });
+}
+
+// Whether the code that runs at `addr` takes as long as in tightly coupled memory.
+bool Cpu::m7_code_near(Addr addr) const {
+  return m7_tightly_coupled(addr) ||
+         (m7_instructions_on_ && m7::in_lines(addr) && m7_cacheable(addr).reads);
+}
+
 // The handler's first instruction comes later if its vector or it is not in tightly coupled memory.
 void Cpu::m7_entered() {
-  const bool far_vector = !m7_tightly_coupled(vtor_);
-  const bool far_code = !m7_tightly_coupled(pc_);
+  const unsigned vector = m7_code_line(vtor_ + ipsr_ * 4);
+  const unsigned code = m7_code_line(pc_);
+  const bool far_vector = !m7_tightly_coupled(vtor_) && vector != m7::Lines::kHits;
+  const bool far_code = !m7_tightly_coupled(pc_) && code != m7::Lines::kHits;
+  std::optional<unsigned> missing;  // Lines of a frame that is cached.
   if (m7_entry_ != M7Entry::TailChain) {
     m7_frame_at_ = t_ + (m7_interrupt_ ? 0 : kExceptionRefill) + kM7FrameWritten;
     const Addr frame = regs_[kSp];
     if (m7_pipeline_ != nullptr) {
-      const bool shared = m7::in_lines(frame);
       const bool floating = (regs_[kLr] & kReturnBasicFrame) == 0;
+      if (m7_data_on_ && m7::in_lines(frame)) {
+        const std::uint8_t size = m7_entry_ == M7Entry::Eager ? 104 : 32;
+        Cycle wait = 0;
+        missing = m7_data_->stacked(
+            frame, size, std::max(m7_frame_at_ - kM7Stacked, m7_pipeline_->cycle()),
+            [this](Addr at) { return m7_cacheable(at); }, wait);
+        // One with floating-point state takes long enough to hide that, and a cycle less.
+        if (m7_entry_ == M7Entry::Eager && missing) {
+          --t_;
+          --m7_frame_at_;
+        } else if (m7_entry_ == M7Entry::Basic) {
+          t_ += wait;
+          m7_frame_at_ += wait;
+        }
+      }
+      const bool shared = m7::in_lines(frame) && !missing;
       const Addr before = frame + (floating ? 104 : 32);
       const bool at_end = m7::place_of(before) != m7::place_of(frame);
-      m7_pipeline_->entered(m7_frame_at_ - kM7Stacked,
-                            {.nearby = !shared, .at_end = at_end, .floating = floating});
+      m7_pipeline_->entered(
+          m7_frame_at_ - kM7Stacked,
+          {.nearby = !shared && !missing, .at_end = at_end, .floating = floating});
       if (shared && m7_entry_ == M7Entry::Basic)
         m7_pipeline_->stacked({.addr = frame, .size = 32, .write = true, .multiple = true},
                               m7_frame_at_ - kM7Stacked);
+      // Without room for floating-point state it can be read back a cycle sooner, if not from AXI.
+      if (!floating && !shared) --m7_frame_at_;
     }
   }
   if (m7_entry_ == M7Entry::Eager) return;
-  const bool from_far_code = !m7_tightly_coupled(instruction_);
+  const bool from_far_code = !m7_code_near(instruction_);
   if (far_vector) {
     if (m7_pipeline_ != nullptr)
       t_ += m7_pipeline_->fetches(t_ - kM7VectorRead, !far_code, from_far_code);
@@ -1777,23 +1849,38 @@ void Cpu::m7_entered() {
       t_ += m7_pipeline_->fetches(t_ - kM7HandlerRead, true, from_far_code);
     t_ += kM7ReadExtra;
   }
-  if (m7_entry_ == M7Entry::TailChain && far_vector && far_code) --t_;
+  if (vector != m7::Lines::kNotCached && code != m7::Lines::kNotCached) {
+    const bool floating = (regs_[kLr] & kReturnBasicFrame) == 0;
+    if (far_vector && far_code) {
+      t_ += kM7BothMiss;
+      if (missing) t_ += *missing == 0 ? 0 : *missing == 1 ? kM7FrameFills : kM7FrameFillsTwo;
+    }
+    if (m7_entry_ == M7Entry::TailChain || !floating) --t_;
+  } else if (m7_entry_ == M7Entry::TailChain && far_vector && far_code) {
+    --t_;
+  }
 }
 
 // From the end of reading the frame at `frame` to the code it returns to.
-Cycle Cpu::m7_resuming(Addr frame, bool eager, bool fp_frame) const {
-  const bool far_code = !m7_tightly_coupled(pc_);
-  if (m7_tightly_coupled(frame)) {
-    if (eager) return 0;
+Cycle Cpu::m7_resuming(Addr frame, bool eager, bool fp_frame, unsigned code) const {
+  const bool far_code = !m7_tightly_coupled(pc_) && code != m7::Lines::kHits;
+  if (m7_tightly_coupled(frame) || m7_frame_cached_) {
+    Cycle reads = 0;
+    if (m7_frame_cached_ && m7_frame_missing_ != 0) {
+      reads = kM7FrameMisses + kM7FrameMissesMore * (m7_frame_missing_ - 1) * (far_code ? 2 : 1);
+    }
+    if (eager) return reads;
     // One with room for floating-point state never saved is a cycle quicker, or slower to ITCM.
-    return far_code ? (fp_frame ? 7 : 8) : (fp_frame ? 4 : 3);
+    // Code that is cached comes a cycle later or earlier than from there.
+    if (code == m7::Lines::kHits) return reads + (fp_frame ? 3 : 4);
+    return reads + (far_code ? (fp_frame ? 7 : 8) : (fp_frame ? 4 : 3));
   }
   Cycle cycles = eager ? kM7FpFrameExtra : kM7FrameExtra;
   const unsigned at = (frame & 31) / 8;  // The doubleword of its line that the frame starts at.
   if (eager && at == 0) cycles += kM7WholeLineExtra;
   if (!eager) cycles += m7_unstacking_;
   if (far_code) cycles += (eager ? 3 : 4) + (at == 0 ? 2 : 3 - at);
-  if (!eager && !m7_tightly_coupled(instruction_)) --cycles;  // The handler's last.
+  if (!eager && !m7_code_near(instruction_)) --cycles;  // The handler's last.
   return cycles;
 }
 
@@ -1919,12 +2006,22 @@ void Cpu::restore(std::uint32_t value) {
     return;
   }
   m7_unstacking_ = 0;
-  if (m7_pipeline_ != nullptr && !fp_state && m7::in_lines(sp)) {
+  m7_frame_cached_ = false;
+  m7_frame_missing_ = 0;
+  if (m7_data_on_ && m7::in_lines(sp)) {
+    if (const auto missing =
+            m7_data_->unstacks(sp, fp_state ? 100 : 32, std::max(t_, m7_pipeline_->cycle()),
+                               [this](Addr at) { return m7_cacheable(at); })) {
+      m7_frame_cached_ = true;
+      m7_frame_missing_ = *missing;
+    }
+  }
+  if (m7_pipeline_ != nullptr && !fp_state && m7::in_lines(sp) && !m7_frame_cached_) {
     // What still waits in the store buffer comes from there. If the code to return to does not,
     // the frame is read, and that takes longer if it goes on in the next line early.
     bool read = false;
     const Cycle wait = m7_pipeline_->unstacks({.addr = sp, .size = 32, .multiple = true}, t_,
-                                              m7_tightly_coupled(instruction_), read);
+                                              m7_code_near(instruction_), read);
     if (read) m7_unstacking_ = kM7WholeLineExtra * ((sp & 31) < 16 ? 1 : 2) + wait;
   }
   begin(After::Unstack, sp, !fp_state ? 8 : fp_high_saved() ? 42 : 25, false);
@@ -2181,7 +2278,8 @@ template <bool Careful>
   t_ = m7_pipeline_->issue(op, info, pc_, t_ == m7_end_ ? 0 : t_);
   if (info.kind == m7::Class::Other) [[unlikely]] {
     if (op.kind == OpKind::Svc) ++t_;
-    if (info.special) t_ += kM7Special - 1;
+    if (info.special)
+      t_ = std::max(t_ + kM7SpecialWaits, m7_frame_at_) - kM7SpecialWaits + kM7Special - 1;
     if (op.kind == OpKind::Barrier && op.imm == kIsb) {  // An interrupt cuts the refill short.
       t_ = std::min(t_ + (pc_ < 0x10000 ? 5 : 12), std::max(t_, next_interrupt_));
     }
@@ -2221,7 +2319,8 @@ template <bool Careful>
   t_ = m7_pipeline_->issue(op, info, pc_, earliest, code);
   if (info.kind == m7::Class::Other) {
     if (op.kind == OpKind::Svc) ++t_;
-    if (info.special) t_ += kM7Special - 1;
+    if (info.special)
+      t_ = std::max(t_ + kM7SpecialWaits, m7_frame_at_) - kM7SpecialWaits + kM7Special - 1;
     if (op.kind == OpKind::Barrier && op.imm == kIsb)
       t_ = std::min(t_ + (pc_ < 0x10000 || (code & 3) == m7::Lines::kHits ? 5 : 12),
                     std::max(t_, next_interrupt_));
@@ -2364,8 +2463,11 @@ std::optional<Op> Cpu::m7_peek(Addr at) {
   if (info.kind == m7::Class::Load) m7_pipeline_->misled(info, m7_access(*op, info, at));
 }
 
-// Whether an interrupt will be taken before a divide is over. It starts again after the handler.
-bool Cpu::m7_abandons(const Op& op) const {
+// Whether an interrupt will be taken before a divide is over, or a DSB that waits for what goes to
+// the data cache. It starts again after the handler.
+bool Cpu::m7_abandons(const Op& op) {
+  if (m7_data_on_ && op.kind == OpKind::Barrier && op.imm == 4)
+    return m7_data_->drained(t_) > next_interrupt_;
   if (op.kind != OpKind::Udiv && op.kind != OpKind::Sdiv) return false;
   return t_ + m7::divide_cycles(regs_[op.b], regs_[op.c], op.kind == OpKind::Sdiv) >
          next_interrupt_;
