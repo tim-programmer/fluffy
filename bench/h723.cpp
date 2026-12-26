@@ -4,12 +4,14 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "board/board.hpp"
@@ -17,7 +19,8 @@
 
 int main(int argc, char** argv) try {
   using namespace fluffy;
-  if (argc != 3) throw std::runtime_error("usage: h723 board.toml mixed.elf");
+  if (argc != 3 && argc != 4)
+    throw std::runtime_error("usage: h723 board.toml mixed.elf [capture.csv]");
   auto spec = load_board(argv[1]);
   spec.core.vector_table = 0x2400'8000;
   Board board(spec, {});
@@ -52,6 +55,18 @@ int main(int argc, char** argv) try {
   std::cout << result[16] << " DWT cycles, checksum " << std::hex << result[18] << std::dec << ", "
             << board.cpu().instructions() << " instructions, " << board.system().now()
             << " system cycles, " << wall.count() << " seconds\n";
+  if (argc == 4) {
+    // The first run that was captured on the board: its cycles are the third field.
+    std::ifstream capture(argv[3]);
+    std::string line, field;
+    std::getline(capture, line);
+    for (int n = 0; n < 3; ++n) std::getline(capture, field, ',');
+    if (!capture) throw std::runtime_error("cannot read the capture");
+    const double board_cycles = std::stod(field);
+    const double off = result[16] / board_cycles - 1;
+    std::cout << "The board took " << field << ". The difference is " << off * 100 << "%\n";
+    if (std::abs(off) > 0.005) throw std::runtime_error("more than 0.5% from the board");
+  }
   return 0;
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';

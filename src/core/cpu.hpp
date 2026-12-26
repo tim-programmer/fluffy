@@ -14,6 +14,7 @@
 #include "core/config.hpp"
 #include "core/coprocessor.hpp"
 #include "core/debug.hpp"
+#include "core/m7_cache.hpp"
 #include "core/m7_pipeline.hpp"
 #include "core/mpu.hpp"
 #include "core/nvic.hpp"
@@ -482,7 +483,12 @@ class Cpu final : public Master {
   // Before each instruction, applies what the instruction before it allows, if anything.
   void m4_before(const Op& op);
   // For code in ITCM: moves the time to when the instruction issues, and past it once it ran.
+  template <bool Careful>
   void m7_issue(const Op& op, const m7::Info& info);
+  void m7_issue_cached(const Op& op, const m7::Info& info);
+  [[nodiscard]] m7::Cacheable m7_cacheable(Addr addr) const;
+  void m7_caches_changed();
+  void m7_maintain(Addr operation, std::uint32_t value);
   // Whether the next instruction has issued already, and only waited for the system.
   [[nodiscard]] bool m7_waited() const;
   void m7_issued(const Op& op, const m7::Info& info);
@@ -948,6 +954,13 @@ class Cpu final : public Master {
   Cycle m7_unstacking_ = 0;  // How much longer a return takes as its frame is in AXI SRAM.
   std::uint32_t m7_csselr_ = 0;  // Which cache CCSIDR describes: 1 for instructions, 0 for data.
   std::uint32_t m7_cacr_ = 0;
+  std::unique_ptr<m7::InstructionCache> m7_instructions_;
+  std::unique_ptr<m7::DataCache> m7_data_;
+  bool m7_instructions_on_ = false;  // As CCR has them.
+  bool m7_data_on_ = false;
+  bool m7_cached_ = false;   // Either is.
+  bool m7_careful_ = false;  // The loop that looks at them runs.
+  Addr m7_stored_by_ = 0;    // What comes after the last store to the data cache.
   InstructionTrace trace_;
 };
 

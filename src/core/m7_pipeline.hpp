@@ -499,6 +499,18 @@ constexpr bool in_lines(Addr addr) { return addr - 0x2400'0000 < 0x5'0000; }
 // The memories whose timing with code in them was measured: ITCM and AXI SRAM.
 constexpr bool measured(Addr addr) { return addr < 0x10000 || in_lines(addr); }
 
+// Where the pipeline has what goes to the data cache: see DataCache. Nothing else is there.
+inline constexpr Addr kInCache = 0x0400'0000;
+constexpr bool in_cache(Addr addr) { return addr - kInCache < 0x100'0000; }
+
+// What the instruction cache has of the line that an instruction begins in, and in the next two
+// bits of the one it ends in, if that is another.
+struct Lines {
+  static constexpr unsigned kNotCached = 0;
+  static constexpr unsigned kHits = 1;  // It is as fast as ITCM.
+  static constexpr unsigned kMisses = 2;
+};
+
 // A load, store or transfer of several registers.
 struct Access {
   // How many cycles it takes. A store writes an aligned doubleword in each, and a load reads
@@ -533,6 +545,7 @@ struct Access {
   bool multiple = false;   // PUSH, POP, LDM or STM, or those of floating-point registers.
   bool floating = false;   // The latter.
   bool elsewhere = false;  // Not in the memory the base register is in.
+  std::uint8_t later = 0;  // How much longer it takes, as it is not in the data cache.
 };
 
 // The frame that an exception stores.
@@ -805,10 +818,11 @@ class Model {
     }
   }
   // Starts again at `now`, as after an exception.
-  void restart(Cycle now, Addr pc) {
+  void restart(Cycle now, Addr pc, unsigned code) {
     cycle_ = now;
     slots_ = 0;
     refetch(now, pc);
+    direct_ = (code & 3) == Lines::kHits;
   }
 
   [[nodiscard]] Cycle cycle() const { return cycle_; }
@@ -877,14 +891,16 @@ class Model {
   }
 
   // The cycle in which the instruction at `pc` issues.
-  Cycle issue(const Info& i, Addr pc, const Access& access, Cycle earliest) {
+  Cycle issue(const Info& i, Addr pc, const Access& access, Cycle earliest, unsigned code) {
     settle_writes();
     if (redirect_ != kNever) {
-      redirected(redirect_, pc);
+      // Longer ago is not kept. An exception can come between.
+      redirected(std::max(redirect_ + kRedirected, cycle_) - kRedirected, pc, code & 3);
       redirect_ = kNever;
     }
-    Cycle available = supply(pc);
-    if (i.wide && (pc & 7) == 6) available = supply(pc + 2, true);
+    Cycle available = supply(pc, code & 3);
+    if (i.wide && (pc & 7) == 6)
+      available = supply(pc + 2, (pc & 31) == 30 ? code >> 2 : code & 3, true);
     if (slots_ == 1 && i.kind == Class::Shifted && first_.kind == Class::Shift && first_early_) {
       // A shift in the first slot gives up its early result to the shifted operand after it.
       first_early_ = false;
@@ -916,14 +932,17 @@ class Model {
         alone = true;
       }
     }
-    if (access.write && (wrote_ != 0 || waiting_ != 0) && !in_lines(access.addr))
+    const bool cached = in_cache(access.addr);
+    if (access.write && (wrote_ != 0 || waiting_ != 0) && !in_lines(access.addr) && !cached)
       asks_ = std::min(t, std::max({asks(i, was), available, earliest}));
     if (t != cycle_) slots_ = 0;
     if (i.memory) {
       // If it waits for the store buffer, so does what issued with it.
       const bool shared = in_lines(access.addr);
       bool again = false;
-      Cycle ready = shared ? after_shared(i, access, t) : after_stores(access, t, &again);
+      Cycle ready = shared   ? after_shared(i, access, t)
+                    : cached ? t  // See DataCache.
+                             : after_stores(access, t, &again);
       if (i.preload) ready = std::min(ready, t + 2);
       if (shared) {
         if (ready != t) cycle_ = t = ready;
@@ -940,6 +959,11 @@ class Model {
       }
       if (access.overruns()) [[unlikely]]
         cycle_ = ++t;
+      if (access.later != 0) [[unlikely]] {
+        // A line of code on its way to the other cache is in the way of one for this.
+        if (!access.write && from_lines() && last_ > t) t += kBoth;
+        cycle_ = t += access.later;
+      }
     }
     record(i, access, t, latest <= t);
     if (alone) slots_ = 2;
@@ -969,7 +993,7 @@ class Model {
   // An exception comes after the last instruction, and writes its frame at `t`.
   void entered(Cycle t, const Frame& frame) {
     // The line after the one that was running has been read by then.
-    if (in_lines(held_ << 5) && held_ == word_ >> 2)
+    if (from_lines() && held_ == word_ >> 2)
       static_cast<void>(reads_line(std::max(last_, walked_) + kLine));
     if (frame.nearby) crowded(t);
     if (frame.nearby && frame.at_end) crowded(t, 1, frame.floating);
@@ -1017,7 +1041,9 @@ class Model {
   Cycle followed(const Info& i, Addr pc) {
     if (slots_ != 1 || i.kind != Class::Store || operands(i) > cycle_) return cycle_;
     const Cycle available =
-        (pc + (i.wide ? 2 : 0)) >> 3 == word_ ? available_ : arrival(pc + (i.wide ? 2 : 0));
+        (pc + (i.wide ? 2 : 0)) >> 3 == word_
+            ? available_
+            : arrival(pc + (i.wide ? 2 : 0), direct_ ? Lines::kHits : Lines::kNotCached);
     if (available > cycle_) return cycle_;
     crowded(cycle_);  // It had asked for a place in the store buffer by then.
     ++cycle_;
@@ -1053,7 +1079,9 @@ class Model {
   }
   [[nodiscard]] Addr wrong_way() const { return wrong_; }
   void misled(const Info& i, const Access& access) {
-    if (supply(wrong_) > cycle_ || (i.wide && (wrong_ & 7) == 6 && supply(wrong_ + 2) > cycle_))
+    const unsigned code = direct_ ? Lines::kHits : Lines::kNotCached;
+    if (supply(wrong_, code) > cycle_ ||
+        (i.wide && (wrong_ & 7) == 6 && supply(wrong_ + 2, code) > cycle_))
       return;
     if (operands(i) > cycle_ || !pairs(i, access, cycle_)) return;
     const Cycle ready = after_stores(access, cycle_);
@@ -1066,9 +1094,12 @@ class Model {
   // The queue holds instructions of either size: how far back the one is that has to have left.
   static constexpr std::uint32_t kQueue = 12;
   static constexpr Cycle kNarrow = 4;  // How long the word that a narrow store changes takes.
-  static constexpr Cycle kLine = 5;  // From the last of one line's bytes to the first of the next.
+  static constexpr Cycle kLine = 5;  // From the last of one line's bytes to the first of the next,
+  static constexpr Cycle kBoth = 5;  // How much longer a line of data takes beside one of code.
+  static constexpr Cycle kMissed = 3;  // How much more if both go to the instruction cache.
   // How far past a branch lines are asked for before it is known to have gone another way.
   static constexpr Addr kAheadBytes = 36;
+  static constexpr Addr kAheadCached = 4;  // The same for the instruction cache: one line.
   // A doubleword of a line follows the one before it, once the last instruction of the one
   // `kBuffer` before it is among the `kDecoded` next to issue, and `kSame` cycles have passed.
   static constexpr std::uint32_t kDecoded = 7;
@@ -1093,6 +1124,8 @@ class Model {
   // one that waited for another divide none do.
   static constexpr std::uint32_t kBehind = 2;
   static constexpr Cycle kData = 3;   // From a load's read to the fetch whose place it takes.
+  static constexpr unsigned kRedirected =
+      8;                              // How long after a branch it matters when it was known.
   static constexpr Cycle kAhead = 4;  // How long before it issues an instruction is there.
   // Lines to be written to AXI SRAM wait for the second tick of a timer, which starts with the
   // first store when none wait. The memory is busy with them `kDrain` later. There is room for
@@ -1238,6 +1271,13 @@ class Model {
     }
   };
 
+  // Whether the line that is held is read as AXI SRAM is, and not from the instruction cache.
+  [[nodiscard]] bool from_lines() const { return in_lines(held_ << 5) && !direct_; }
+  // From the line that is held to the next.
+  [[nodiscard]] Cycle gap(unsigned code) const {
+    return kLine + (code == Lines::kMisses && !direct_ ? kMissed : 0);
+  }
+
   void refetch(Cycle now, Addr pc, Cycle last = 0) {
     row_ = 0;
     word_ = pc >> 3;
@@ -1254,13 +1294,16 @@ class Model {
   }
   // After a branch that went another way than expected. A read of a line cannot be stopped, and
   // the next line's may have started too.
-  void redirected(Cycle now, Addr pc) {
-    if (in_lines(pc)) {
+  void redirected(Cycle now, Addr pc, unsigned code) {
+    const bool lines = in_lines(pc) && code != Lines::kHits;
+    if (lines) {
       const Cycle known = now - kMissEarly;
       // What it went on to read: the way the branch did not go, and the lines after that.
       Addr next = wrong_ != kNowhere && (wrong_ >> 5) != held_ ? wrong_ : (held_ + 1) << 5;
       // A loop within the line reads nothing.
-      const Addr end = loops_ && (wrong_ >> 5) == held_ ? 0 : next + kAheadBytes;
+      const Addr end = loops_ && (wrong_ >> 5) == held_
+                           ? 0
+                           : next + (code == Lines::kMisses ? kAheadCached : kAheadBytes);
       while (known + 1 >= last_ && next < end) {
         last_ += kLine + 3 - (next >> 3 & 3);
         held_ = next >> 5;
@@ -1275,21 +1318,24 @@ class Model {
         last_ = last;
         return;
       }
-      now = reads_line(known + 3 <= last_ ? last_ + kLine : known + kMissEarly + kLine);
+      now = reads_line(known + 3 <= last_ ? last_ + gap(code) : known + kMissEarly + kLine);
     }
     refetch(now, pc);
+    direct_ = in_lines(pc) && !lines;
   }
 
   // ITCM is read eight aligned bytes at a time, one read a cycle, when the queue has room. A
   // load from ITCM takes the place of a fetch.
-  Cycle supply(Addr pc, bool across = false) {
+  Cycle supply(Addr pc, unsigned code, bool across = false) {
     if (word_ != pc >> 3) {
       Cycle read = 0;
-      available_ = arrival(pc, &read);
+      available_ = arrival(pc, code, &read);
       if ((pc >> 5) != held_) {
+        const bool lines = in_lines(pc) && code != Lines::kHits;
+        direct_ = in_lines(pc) && !lines;
         // It is read when the memory is free, and waits for room.
         late_ = 0;
-        if (in_lines(pc) && ahead_ == kNever) {
+        if (lines && ahead_ == kNever) {
           const Cycle got = std::max(available_, reads_line(std::min(read, available_)));
           if (row_ == kRow)
             late_ = static_cast<std::uint8_t>(std::min<Cycle>(got - available_, kThere));
@@ -1300,7 +1346,7 @@ class Model {
         walked_ = 0;
         kept_ = false;
         // When a line came long ago is not kept exactly.
-        const bool lately = in_lines(pc) && available_ + kThere >= cycle_;
+        const bool lately = lines && available_ + kThere >= cycle_;
         held_up_ = (held_up_ && ahead_ != kNever) || (lately && available_ == turn_);
         dry_ = lately && available_ >= left_[(count_ - kDecoded) % left_.size()] + kDry;
         // A branch taken to it left nothing before it. A whole 32-bit instruction makes room a
@@ -1311,7 +1357,7 @@ class Model {
         ahead_ = kNever;
       }
       // The rest of the line follows.
-      if (in_lines(pc) && waits_for_second(pc)) last_ = std::max(last_, available_ + 2);
+      if (from_lines() && waits_for_second(pc)) last_ = std::max(last_, available_ + 2);
       row_ = word_ + 1 == pc >> 3 ? std::min(row_ + 1, kRow) : 0;
       word_ = pc >> 3;
       begun_[++entry_ % begun_.size()] = count_;
@@ -1334,8 +1380,8 @@ class Model {
   }
   // When the next eight bytes can be used. For a new line, `read` is when they would be there if
   // there were room for them.
-  [[nodiscard]] Cycle arrival(Addr pc, Cycle* read_by = nullptr) const {
-    if (in_lines(pc)) {
+  [[nodiscard]] Cycle arrival(Addr pc, unsigned code, Cycle* read_by = nullptr) const {
+    if (in_lines(pc) && (pc >> 5 == held_ ? !direct_ : code != Lines::kHits)) {
       // AXI SRAM is read to the end of an aligned 32 bytes, eight bytes a cycle, and the next
       // read follows that.
       // Seven instructions wait to issue, and three doublewords before them.
@@ -1359,7 +1405,7 @@ class Model {
         const std::uint32_t back = std::min(since_third() + kWaiting, 31U);
         passed = left_[(count_ - back) % left_.size()] + kTwo - (whole_ ? 1 : 0);
       }
-      const Cycle read = std::max({std::max(last_, walked) + kLine, port_, turn_});
+      const Cycle read = std::max({std::max(last_, walked) + gap(code), port_, turn_});
       if (read_by != nullptr) *read_by = read;
       return std::max({read, parts_[(parts_out_ - 1 - kLeft) % parts_.size()] + kRoom,
                        left_[(count_ - kDepth) % left_.size()] + kTwo, passed});
@@ -1510,7 +1556,7 @@ class Model {
         if (from_[access.writeback] != From::Conditional) from_[access.writeback] = From::Plain;
       }
       if (access.write) {
-        if (!in_lines(access.addr)) {  // Otherwise store_shared() has done it.
+        if (!in_lines(access.addr) && !in_cache(access.addr)) {  // store_shared() has done those.
           store(access, t);
           if (wrote_ != 0 || waiting_ != 0) needs_place(access, t);
         }
@@ -1718,7 +1764,7 @@ class Model {
       return last ? std::max(t, stored_at_ + 2) : t;
     }
     Cycle free = std::max(t, port_ == 0 ? 0 : port_ + 1);
-    if (in_lines(held_ << 5) && held_ == word_ >> 2) {
+    if (from_lines() && held_ == word_ >> 2) {
       if (ahead_ == kNever && turn_ > last_ && turn_ + 1 > free) {
         // The line that the load before it was read ahead of is on its way.
         ahead_ = turn_;
@@ -2195,8 +2241,9 @@ class Model {
 
     s.raw(word_);
     s.raw(held_);
+    small(direct_);
     s.time(available_, s.fetched);
-    s.time(redirect_, 8);
+    s.time(redirect_, kRedirected);
     if (redirect_ != kNever) {
       s.raw(wrong_);
       small(loops_);
@@ -2450,7 +2497,8 @@ class Model {
   bool kept_ = false;      // as this one was.
   bool loops_ = false;     // Whether the branch was expected to be taken.
   std::uint8_t late_ = 0;  // How much later than it could a write let it be read.
-  Addr held_ = 0;          // The line, by its number.
+  Addr held_ = 0;          // The line, by its number,
+  bool direct_ = false;    // and whether it is in the instruction cache.
   unsigned run_ = 0;
   std::array<Cycle, 8> data_{};  // When ITCM was read as data instead.
   std::size_t next_data_ = 0;
@@ -2479,7 +2527,7 @@ class Pipeline {
   Pipeline& operator=(const Pipeline&) = delete;
 
   // Starts again at `now`, as after an exception.
-  void restart(Cycle now, Addr pc) {
+  void restart(Cycle now, Addr pc, unsigned code = Lines::kNotCached) {
     if (now < cycle_) {
       branches_.settle();  // Time was set back.
       model_ = {};
@@ -2491,21 +2539,23 @@ class Pipeline {
     } else {
       load();
     }
-    model_.restart(relative(now), pc);
+    model_.restart(relative(now), pc, code);
     settle();
   }
 
   [[nodiscard]] Cycle cycle() const { return cycle_; }
 
   // The cycle in which `op`, at `pc`, issues, not before `earliest`.
-  [[gnu::always_inline]] Cycle issue(const Op& op, const Info& i, Addr pc, Cycle earliest) {
-    const std::uint32_t kind = kIssue | changing() | std::uint32_t{i.in_it} << 3;
-    return issue({std::bit_cast<std::uint64_t>(op), pc, kind}, i, nullptr, earliest);
+  [[gnu::always_inline]] Cycle issue(const Op& op, const Info& i, Addr pc, Cycle earliest,
+                                     unsigned code = Lines::kNotCached) {
+    const std::uint32_t kind = kIssue | changing() | std::uint32_t{i.in_it} << 3 | code << 15;
+    return issue({std::bit_cast<std::uint64_t>(op), pc, kind}, i, nullptr, earliest, code);
   }
   // A load, store or transfer.
   [[gnu::always_inline]] Cycle issue(const Op& op, const Info& i, Addr pc, const Access& access,
-                                     Cycle earliest) {
-    std::uint32_t kind = kIssue | changing() | std::uint32_t{i.in_it} << 3 | kind_of(access);
+                                     Cycle earliest, unsigned code = Lines::kNotCached) {
+    std::uint32_t kind =
+        kIssue | changing() | std::uint32_t{i.in_it} << 3 | code << 15 | kind_of(access);
     if (!access.write && node_->seen.stores != 0 && overlaps(access)) [[unlikely]]
       kind = kUnknown;
     const bool older = access.write && (node_->seen.shares != 0 || node_->seen.open) &&
@@ -2517,7 +2567,7 @@ class Pipeline {
       kind = recent == kUnknown ? kUnknown : kind | recent << 20;
     }
     const bool lone = node_ == &lone_;
-    const Cycle t = issue({std::bit_cast<std::uint64_t>(op), pc, kind}, i, &access, earliest);
+    const Cycle t = issue({std::bit_cast<std::uint64_t>(op), pc, kind}, i, &access, earliest, code);
     note(access);
     // The line that was stored to last is then not the newest.
     if ((older || lone) && access.write && in_lines(access.addr)) line_ = model_.newest();
@@ -2679,7 +2729,8 @@ class Pipeline {
   static constexpr std::uint32_t kLongest = 1 << 18;
 
   // What the model can tell of an access besides the instruction, other than whether it
-  // overlaps a store. Bits 0 to 3 are the kind of step.
+  // overlaps a store. Bits 0 to 3 are the kind of step, and 15 to 18 what the instruction cache
+  // has.
   [[nodiscard]] std::uint32_t kind_of(const Access& x) const {
     // Bits 2 to 4 of the address, with its lowest two after them.
     std::uint32_t kind = (x.addr >> 2 & 1) << 4 | (x.addr & 3) << 7 |
@@ -2692,6 +2743,7 @@ class Pipeline {
       if (x.write && x.addr >> 5 < line_) kind |= 1U << 19;
       return kind;
     }
+    if (in_cache(x.addr)) return kind | 1U << 14 | std::min<std::uint32_t>(x.later, 63) << 20;
     return kind | (x.addr < 0x10000 ? 2U : x.is_private() ? 3U : 0U) << 9;
   }
   [[nodiscard]] bool overlaps(const Access& x) const {
@@ -2735,6 +2787,7 @@ class Pipeline {
   void note(const Access& x) {
     last_ = x.addr;
     if (!x.write) return;
+    if (in_cache(x.addr)) return;
     if (in_lines(x.addr)) {
       line_ = (x.addr + x.size - 1) >> 5;
       shares_[shared_++ % shares_.size()] = {x.addr, x.size};
@@ -2765,8 +2818,8 @@ class Pipeline {
     model_.branched(way);
     settle(step);
   }
-  [[gnu::always_inline]] Cycle issue(Step step, const Info& i, const Access* access,
-                                     Cycle earliest) {
+  [[gnu::always_inline]] Cycle issue(Step step, const Info& i, const Access* access, Cycle earliest,
+                                     unsigned code) {
     if (earliest > cycle_) [[unlikely]] {
       const Cycle wait = earliest - cycle_;
       step.kind = step.kind == kUnknown || wait >= 64
@@ -2778,13 +2831,13 @@ class Pipeline {
       follow(*edge);
       return t;
     }
-    return issue_slowly(step, i, access, earliest);
+    return issue_slowly(step, i, access, earliest, code);
   }
   [[gnu::noinline]] Cycle issue_slowly(Step step, const Info& i, const Access* access,
-                                       Cycle earliest) {
+                                       Cycle earliest, unsigned code) {
     load();
     const Cycle issued = model_.issue(i, step.pc, access != nullptr ? *access : Access{},
-                                      earliest > cycle_ ? relative(earliest) : 0) -
+                                      earliest > cycle_ ? relative(earliest) : 0, code) -
                          model_at_;
     const Cycle t = cycle_ + issued;
     if (issued >= 0x100) step.kind = kUnknown;

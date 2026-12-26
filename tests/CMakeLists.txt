@@ -53,6 +53,10 @@ if(ARM_GCC)
   target_link_libraries(fluffy_h723 PRIVATE fluffy_board fluffy_host fluffy_options)
   add_dependencies(fluffy_h723 firmware_stm32h723_mixed)
   add_test(NAME stm32h723_mixed COMMAND fluffy_h723 ${m7_dir}/board.toml ${mixed_probe})
+  # In AXI SRAM with both caches on. This is the image that was measured, from build-mixed.sh.
+  set(captured ${PROJECT_SOURCE_DIR}/hw/captures/stm32h723-mixed-cached)
+  add_test(NAME stm32h723_mixed_cached COMMAND fluffy_h723 ${m7_dir}/board.toml ${captured}.elf
+    ${captured}.csv)
   function(build_m7_timing name source)
     build_m7_probe(stm32h723_${name} 0x24008000 -DPROBE_DFU -DPROBE_BATCH
                    ${ARGN} ${m7_dir}/${source})

@@ -20,6 +20,8 @@
 batch:
 #ifdef MIXED_PHASES
     push {r4-r8,lr}
+#elif defined(MIXED_CACHED)
+    push {r4-r7,lr}
 #else
     push {r4-r6,lr}
 #endif
@@ -33,12 +35,23 @@ batch:
     b 1b
 2:  dsb
     isb
+#ifdef MIXED_CACHED
+    // The stack goes to AXI SRAM too, and both caches are on.
+    bl caches_on
+    mov r7, sp
+    ldr r4, =0x24020000
+    mov sp, r4
+#endif
     ldr r4, =0xe0001004
     ldr r6, =main
     ldr r5, [r4]
     blx r6
     ldr r1, [r4]
     subs r1, r5
+#ifdef MIXED_CACHED
+    mov sp, r7
+    bl caches_off
+#endif
     ldr r2, =mixed_checksum
     ldr r2, [r2]
     ldr r3, =0x24009000
@@ -58,6 +71,51 @@ batch:
     adds r0, r3, #40
 #ifdef MIXED_PHASES
     pop {r4-r8,pc}
+#elif defined(MIXED_CACHED)
+    pop {r4-r7,pc}
 #else
     pop {r4-r6,pc}
+#endif
+
+#ifdef MIXED_CACHED
+// Uses r2 to r7.
+.thumb_func
+caches_on:
+    ldr r2, =0xe000ef60   // DCISW
+    b 1f
+.thumb_func
+caches_off:
+    ldr r2, =0xe000ed14   // CCR
+    ldr r3, [r2]
+    bic r3, #0x30000
+    dsb
+    str r3, [r2]
+    dsb
+    isb
+    ldr r2, =0xe000ef74   // DCCISW
+1:  movw r3, #0x1fe0
+2:  movs r4, #0
+3:  orr r5, r3, r4, lsl #30
+    str r5, [r2]
+    adds r4, #1
+    cmp r4, #4
+    bne 3b
+    subs r3, #32
+    bpl 2b
+    movs r3, #0
+    ldr r4, =0xe000ef50   // ICIALLU
+    str r3, [r4]
+    dsb
+    isb
+    uxtb r2, r2
+    cmp r2, #0x74
+    beq 4f
+    ldr r2, =0xe000ed14
+    ldr r3, [r2]
+    orr r3, #0x30000
+    str r3, [r2]
+    dsb
+    isb
+4:  bx lr
+.ltorg
 #endif

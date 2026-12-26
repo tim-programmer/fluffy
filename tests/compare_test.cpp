@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "board/board.hpp"
+#include "core/m7_cache.hpp"
 #include "core/m7_pipeline.hpp"
 #include "core/thumb.hpp"
 #include "host/elf.hpp"
@@ -393,14 +394,29 @@ TEST(M7Pipeline, RemembersExactly) {
     Addr pc = 0;
     std::uint32_t step = 0;  // How far the address moves each time round.
   };
-  std::mt19937 random(1);
+  const char* const seed = std::getenv("M7_SEED");  // For more than the usual rounds.
+  std::mt19937 random(seed != nullptr ? static_cast<unsigned>(std::atoi(seed)) : 1);
   const auto below = [&](std::uint32_t n) { return static_cast<std::uint32_t>(random() % n); };
-  constexpr std::array<Addr, 8> kPlaces{0x4000,      0x2000'1000, 0x2400'9000, 0xE000'E100,
-                                        0x2000'1100, 0x2400'9000, 0x2400'9020, 0x2400'9058};
+  constexpr std::array<Addr, 10> kPlaces{
+      0x4000,      0x2000'1000, 0x2400'9000, 0xE000'E100,           0x2000'1100,
+      0x2400'9000, 0x2400'9020, 0x2400'9058, m7::kInCache + 0x9000, m7::kInCache + 0x9018};
   for (unsigned round = 0; round < 600; ++round) {
     m7::Pipeline remembers;
     m7::Pipeline works_out(false);
     const Addr base = round % 2 == 0 ? 0x1000 : 0x2400'8000;
+    // Every other time that code is in AXI SRAM, the instruction cache is on.
+    const bool cached = round % 4 == 3;
+    Addr fetched = 0;
+    const auto look = [&](Addr pc, bool wide) {
+      if (!cached) return m7::Lines::kNotCached;
+      const auto line = [&](Addr number) {
+        const bool misses = number != fetched && below(6) == 0;
+        fetched = number;
+        return misses ? m7::Lines::kMisses : m7::Lines::kHits;
+      };
+      const unsigned first = line(pc >> 5);
+      return wide && (pc & 31) == 30 ? first | line((pc >> 5) + 1) << 2 : first;
+    };
     std::vector<Line> body;
     Addr pc = base + 2 * below(16);
     while (body.size() < 24) {
@@ -434,6 +450,9 @@ TEST(M7Pipeline, RemembersExactly) {
         const Line& line = body[n];
         m7::Access access = line.access;
         access.addr += line.step * (times % 32);
+        if (m7::in_cache(access.addr) && below(8) == 0)
+          access.later = static_cast<std::uint8_t>(1 + below(30));
+        const unsigned code = look(line.pc, line.info.wide);
         const Cycle extra = below(4) == 0 ? below(100) : 3;
         const bool taken = !line.info.conditional || below(16) < 14;
         const Addr after = line.pc + (line.info.wide ? 4 : 2);
@@ -441,9 +460,9 @@ TEST(M7Pipeline, RemembersExactly) {
         const auto run = [&](m7::Pipeline& p) {
           Cycle t = 0;
           if (line.info.memory) {
-            t = p.issue(line.op, line.info, line.pc, access, 0);
+            t = p.issue(line.op, line.info, line.pc, access, 0, code);
           } else {
-            t = p.issue(line.op, line.info, line.pc, 0);
+            t = p.issue(line.op, line.info, line.pc, 0, code);
           }
           if (line.info.kind == m7::Class::Other) p.busy(t + extra);
           if (line.info.memory && access.is_private()) p.followed(body[0].info, after);
@@ -488,10 +507,137 @@ TEST(M7Pipeline, RemembersExactly) {
       }
       if (below(50) == 0) {
         const Cycle now = remembers.cycle() + below(30);
-        remembers.restart(now, body[0].pc);
-        works_out.restart(now, body[0].pc);
+        const unsigned code = look(body[0].pc, body[0].info.wide);
+        remembers.restart(now, body[0].pc, code);
+        works_out.restart(now, body[0].pc, code);
       }
     }
+  }
+}
+
+// The data cache beside the pipeline, with the board's numbers from k2.py, k4.py and k5.py.
+class M7DataCache : public ::testing::Test {
+ protected:
+  // Issues LDR.W or STR.W, each in the line after the other, and returns when it did.
+  Cycle access(Addr addr, bool write, m7::Cacheable how = {true, true, true}) {
+    const Op op = decode_v7m(write ? 0xF8C6 : 0xF8D6, 0x3000, true, true, false, true);
+    m7::Access x{.addr = addr, .size = 4, .write = write};
+    const Cycle earliest =
+        cache_.issues(x, pipeline_.cycle(), false, wrote_, [&](Addr) { return how; });
+    wrote_ = write;
+    const Cycle t = pipeline_.issue(op, m7::info(op), pc_, x, earliest);
+    pc_ += 4;
+    if (m7::in_cache(x.addr)) cache_.issued(x, t);
+    return t;
+  }
+  // As after a DSB.
+  void rest() { pipeline_.busy(cache_.drained(pipeline_.cycle()) + 200); }
+  // Puts lines in the cache, and waits until nothing is on its way.
+  void warm(unsigned lines) {
+    for (unsigned n = 0; n < lines; ++n) access(kData + 32 * n, false);
+    rest();
+  }
+  std::vector<Cycle> times(const std::vector<std::pair<unsigned, bool>>& accesses) {
+    std::vector<Cycle> t;
+    for (const auto& [offset, write] : accesses) t.push_back(access(kData + offset, write));
+    for (std::size_t n = t.size(); n-- > 0;) t[n] -= t[0];
+    return t;
+  }
+
+  static constexpr Addr kData = 0x2401'8000;
+  m7::DataCache cache_{0x8000};
+  m7::Pipeline pipeline_;
+  Addr pc_ = 0x1000;
+  bool wrote_ = false;
+};
+
+using Cycles = std::vector<Cycle>;
+
+TEST_F(M7DataCache, Loads) {
+  // Misses are 6 cycles apart. The rest of a line follows its first doubleword.
+  EXPECT_EQ(times({{0, false}, {32, false}, {64, false}, {96, false}}), (Cycles{0, 6, 12, 18}));
+  rest();
+  EXPECT_EQ(times({{0x110, false}, {0x108, false}}), (Cycles{0, 3}));
+  rest();
+  EXPECT_EQ(times({{0, false}, {4, false}, {32, false}, {36, false}}), (Cycles{0, 0, 1, 1}));
+}
+
+TEST_F(M7DataCache, Stores) {
+  warm(16);
+  // Four places. Then one is free 9 cycles after a store of half a doubleword.
+  EXPECT_EQ(times({{0, true}, {8, true}, {16, true}, {24, true}, {32, true}, {40, true}}),
+            (Cycles{0, 1, 2, 3, 9, 11}));
+  rest();
+  // Both halves share a place.
+  EXPECT_EQ(times({{0, true},
+                   {4, true},
+                   {8, true},
+                   {12, true},
+                   {16, true},
+                   {20, true},
+                   {24, true},
+                   {28, true},
+                   {32, true},
+                   {36, true}}),
+            (Cycles{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+  rest();
+  // Two halves that stay make a transfer wait, but not one that comes after a DSB.
+  for (const bool before : {false, true}) {
+    if (before) times({{0x100, true}, {0x108, true}});
+    pipeline_.busy(pipeline_.cycle() + 200);
+    m7::Access x{.addr = kData + 0x140, .size = 32, .write = true, .multiple = true};
+    static_cast<void>(
+        cache_.issues(x, pipeline_.cycle(), false, false, [](Addr) { return m7::Cacheable{}; }));
+    EXPECT_GE(x.later, before ? 3 : 0);
+    EXPECT_LE(x.later, before ? 4 : 0);
+    rest();
+  }
+  // A load of the same word, which cannot issue with the store, and of another line.
+  EXPECT_EQ(times({{0, true}, {0, false}}), (Cycles{0, 3}));
+  rest();
+  EXPECT_EQ(times({{0, true}, {64, false}}), (Cycles{0, 0}));
+}
+
+TEST_F(M7DataCache, WhatStaysInIt) {
+  // Five lines share a set of four ways.
+  for (unsigned n = 0; n < 5; ++n) access(kData + 0x2000 * n, false);
+  EXPECT_EQ(cache_.tags().find(kData >> 5), nullptr);
+  EXPECT_NE(cache_.tags().find((kData + 0x2000) >> 5), nullptr);
+  // A line that is written as a whole does not go to the cache. Part of one does.
+  for (unsigned n = 0; n < 32; n += 4) access(kData + 0x100 + n, true);
+  access(kData + 0x200, true);
+  rest();
+  cache_.settle();
+  EXPECT_EQ(cache_.tags().find((kData + 0x100) >> 5), nullptr);
+  ASSERT_NE(cache_.tags().find((kData + 0x200) >> 5), nullptr);
+  EXPECT_TRUE(cache_.tags().find((kData + 0x200) >> 5)->dirty);
+  // Not if stores do not allocate, or nothing is cached.
+  access(kData + 0x300, true, {.reads = true});
+  access(kData + 0x320, false, {});
+  cache_.settle();
+  EXPECT_EQ(cache_.tags().find((kData + 0x300) >> 5), nullptr);
+  EXPECT_EQ(cache_.tags().find((kData + 0x320) >> 5), nullptr);
+}
+
+// Code that turns on the caches runs with them from the next instruction on.
+TEST_F(M7Cycles, CachesTurnedOnByTheCode) {
+  // LDR R1 from CCR, ORR.W R1, R1, #0x30000, MOVS R2, #0
+  const Code before{0xF64E, 0x5014, 0xF2CE, 0x0000, 0x6801, 0xF441, 0x3140, 0x2200};
+  // DSB, ISB, MOVS R2, #100, then as often LDR.W R3, [R6], SUBS R2, #1 and BNE.
+  const Code after{0xF3BF, 0x8F4F, 0xF3BF, 0x8F6F, 0x2264, 0xF8D6, 0x3000, 0x3A01, 0xD1FB};
+  const auto with = [&](const Code& store, Cycle slice) {
+    return measure(kAxi, join(join(before, store), after), slice);
+  };
+  const std::uint32_t off = with({0xBF00}, 100'000);
+  const std::uint32_t one = with({0x6001}, 100'000);  // STR R1, [R0]
+  // STM R0!, {R1, R2}, which goes on to SHPR1 after CCR.
+  const std::uint32_t two = with({0xC006}, 100'000);
+  EXPECT_LT(one + 200, off);
+  EXPECT_LE(two, one + 5);
+  EXPECT_GE(two + 5, one);
+  for (const Cycle slice : {Cycle{5}, Cycle{7}, Cycle{13}}) {
+    EXPECT_EQ(with({0x6001}, slice), one) << slice;
+    EXPECT_EQ(with({0xC006}, slice), two) << slice;
   }
 }
 

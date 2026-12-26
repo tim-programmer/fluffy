@@ -27,7 +27,7 @@ Last updated: 2026-12-26
 | M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing-1). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | Done, and [measured](PERFORMANCE.md#m16-exit). It is off unless built with `FLUFFY_DBT`. The x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
 | M17 The ESP32-C6's low-power core | Done. [boards/esp32c6.toml](../boards/esp32c6.toml) has both CPUs, and the same pairs of images run on both of the chip's and of Fluffy's. In the [exit test](#exit-test-of-m17) each CPU wakes the other, and a counter that both add to with atomic instructions loses nothing. See [the low-power core](#the-esp32-c6s-low-power-core) |
-| M18 Cortex-M7 caches | Started. The caches' registers and operations are there. Their timing has been measured in AXI SRAM, and is still to be modelled. See [the caches](#cortex-m7-caches) |
+| M18 Cortex-M7 caches | Started. The caches' registers, operations and timing in AXI SRAM are there. With code, data and stack in AXI SRAM and both caches on, the mixed benchmark takes 0.09% more cycles than the board. Exceptions, the recorded probes with the caches on, and flash are still to do. See [the caches](#cortex-m7-caches) |
 
 ## Cortex-M4 dynamic translation
 
@@ -972,16 +972,17 @@ was dropped, and the registers that describe them read as zero.
 - `CLIDR`, `CTR`, `CCSIDR` and `CSSELR` read what the TRM (DDI 0489F, tables 3-1, 3-5 and 3-7) gives for the sizes.
   Without caches, `CLIDR` and `CCSIDR` are zero, and `CCR.IC` and `CCR.DC` cannot be set.
 - `CCR.BP`, bit 18, always reads as one on an M7, as on the STM32H723.
-- `CACR` keeps `SIWT`, `ECCDIS` and `FORCEWT`, and is zero at reset, as on the STM32H723. They have no effect.
-- The operations that clean and invalidate are accepted and do nothing. Every master sees what was written at once, so there is never stale data.
+- `CACR` keeps `SIWT`, `ECCDIS` and `FORCEWT`, and is zero at reset, as on the STM32H723. `SIWT` and `FORCEWT` decide what is
+  cached and written back.
+- The operations that clean and invalidate only change what is in the caches in time. No data is kept there: every master sees what was written at once, so there is never stale data.
   Firmware that forgets to maintain the data cache works here and can fail on the chip. So does one that
   invalidates lines it has written, which loses them on the chip.
-- Turning the caches on changes no cycles yet: accesses take what they do with both off.
+- A cache that is on changes the cycles of code and data in AXI SRAM, and of no other memory: see [below](#the-caches-in-time).
 
 `tests/firmware/cache_m7.c` finds, turns on, maintains and turns off both caches as vendors' start-up code does.
 The lab's `k1.py` ran three times on the STM32H723 on 2026-12-26, from ITCM, and gave [this capture](../hw/captures/stm32h723-caches.csv).
 The cache registers above read the same on the board. `k2.py` and `k3.py` then measured the caches in time, for code and data in AXI SRAM. Each of their
-three runs gave the same ([data](../hw/captures/stm32h723-dcache.csv), [instructions](../hw/captures/stm32h723-icache.csv)). Fluffy does none of this yet:
+three runs gave the same ([data](../hw/captures/stm32h723-dcache.csv), [instructions](../hw/captures/stm32h723-icache.csv)):
 
 - **Hits** cost what TCM does. Code that is in the instruction cache took ITCM's cycles in all 44 blocks but one, which was 3 slower
   the second time and exact the third. Loads that hit took DTCM's in the five blocks that have them.
@@ -997,6 +998,36 @@ three runs gave the same ([data](../hw/captures/stm32h723-dcache.csv), [instruct
   put a line in the cache when a store misses. A `DSB` after a store that hits takes 23 cycles with write-through, 15 with write-back, and 16 with the cache off.
   A load just after a store to Device memory takes 17 cycles.
 - `DCCMVAC` leaves a line in the cache. `DCIMVAC` and `DCCIMVAC` drop it.
+
+`k4.py` to `k6.py` then measured [stores that hit](../hw/captures/stm32h723-cache-stores.csv), as those do not take DTCM's cycles:
+
+- The store buffer has places for four doublewords. A whole one gives up its place 6 cycles after it was stored. One that was stored in part has to be read first,
+  and takes 9. It does not go by itself, but waits for the rest: for as long as that takes, a `DSB` after it takes 4 cycles more, and `STM` of eight registers
+  after two of them 3 more. Once all four places are taken, those of the two oldest that are not whole go.
+- A load waits until 2 cycles after a store to the same doubleword, even to the other word of it, unless the two issue together.
+
+#### The caches in time
+
+`src/core/m7_cache.hpp` has what is in the caches (`Tags`) and what an access waits for (`DataCache`, `StoreBuffer`), outside the pipeline's remembered states. The pipeline gets
+an access that hits at an address of its own, and otherwise a cycle before which it cannot issue and how much later it then is. It does know whether a line of code is in
+the cache, as that is part of how it fetches. The oldest line of a set makes room for a new one.
+
+The caches are only looked at in the core's careful run loop, which a cache that is on selects. The other loop hands over to it when firmware turns one on.
+With the caches off, the mixed benchmark keeps its 114,447,391 cycles and takes 0.3% more host instructions than before.
+
+With code, data and stack in AXI SRAM and both caches on, the mixed benchmark took the board 114,843,715 cycles in two of [three runs](../hw/captures/stm32h723-mixed-cached.csv) and 11 more in the other.
+Fluffy takes 114,943,964, 0.09% more. The test `stm32h723_mixed_cached` allows 0.5%. By phase, sorting takes 0.21% more and the others differ by less than 0.2%.
+
+`k7.py` makes random sequences of 12 to 60 instructions. Of 240 that were measured after the rules had been chosen (seeds 990017 and 990018), the runs that found
+everything in the caches took 0.3% more cycles in total than on the board. 47% of them were exact and 84% within 2 cycles, and the errors added up to 4.6% of the cycles. The first runs, with nothing in the caches,
+took 0.7% fewer in total, but their errors added up to 8%: a sequence that runs once can be off by 20 cycles or more.
+
+What is not modelled:
+
+- Exceptions take what they do with the caches off, if their frame, vector or handler is in AXI SRAM.
+- Only AXI SRAM is cached in time. Flash, the other SRAMs and external memory take what they do with the caches off.
+- `ACTLR` does not change when lines written as a whole stay out of the cache.
+- Cleaning a line takes no time by itself.
 
 The probe also showed that the board's MPU has 16 regions, as `mpu-regions` in its board file now says, and that `ITCMCR`, `DTCMCR`, `AHBPCR`, `AHBSCR`, `ACTLR`,
 `ID_MMFR0` and `ID_MMFR2` are not zero, as Fluffy reads them.
@@ -1943,7 +1974,7 @@ either would wipe the bootloader.
   over eight minutes each. `Firmware.SeveralCoresByEveryMemoryPath` covers that path.
 - Under the sanitizers, the three single-core RP2040 replays take about 140 seconds each,
   and can pass CTest's 300-second limit when every test runs at once.
-- The Cortex-M7's caches can be turned on, but have no timing, and stale data is not shown. See [the caches](#cortex-m7-caches).
+- The Cortex-M7's caches have timing for AXI SRAM only, not for exceptions, and stale data is not shown. See [the caches](#cortex-m7-caches).
 - Cortex-M4 timing is measured only from RAM through the Code RAM alias. Fetches from the
   system bus, flash wait states and caches take no time. Late arrival, preemption, sleep and
   device interrupts use the M0+ rules.

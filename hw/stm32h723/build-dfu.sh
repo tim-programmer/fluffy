@@ -16,9 +16,9 @@ extra=
 if [ "${2:-}" = dtcm ]; then extra=-DPROBE_DTCM; fi
 source=batch.S
 case ${1:-} in
-  mixed|mixed-phases)
-    profile=
-    if [ "$1" = mixed-phases ]; then profile=phases; fi
+  mixed|mixed-phases|mixed-cached|mixed-cached-phases)
+    profile=${1#mixed}
+    profile=${profile#-}
     sh "$here/build-mixed.sh" "$out/batch.elf" arm-none-eabi-gcc "$profile"
     arm-none-eabi-objcopy -O binary "$out/batch.elf" "$out/batch.bin"
     exit 0 ;;
@@ -28,7 +28,7 @@ case ${1:-} in
   context|integer|frames|state) source=$1.S; set -- ;;
   split) set -- -DPROBE_SPLIT ;;
   "") set -- ;;
-  *) echo "usage: $0 [flow|pipeline|mixed|mixed-phases|split|context|itcm|integer|frames|state]" >&2; exit 2 ;;
+  *) echo "usage: $0 [flow|pipeline|mixed|mixed-phases|mixed-cached|mixed-cached-phases|split|context|itcm|integer|frames|state]" >&2; exit 2 ;;
 esac
 arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -g -nostdlib -DPROBE_DFU -DPROBE_BATCH $extra "$@" \
   -Wl,--defsym=image_base=0x24008000 -T "$here/probe.ld" "$here/probe.S" "$here/$source" -o "$out/batch.elf"

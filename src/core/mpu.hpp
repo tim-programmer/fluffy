@@ -97,6 +97,14 @@ class Mpu {
     return check(addr, access, privileged);
   }
 
+  // For PMSAv7: TEX, S, C and B of the region that decides about `addr`, as RASR has them from bit
+  // 16, or -1 if it is the default memory map.
+  [[nodiscard]] int memory_type(Addr addr) const {
+    if (!enabled()) return -1;
+    const Region* const region = deciding(addr);
+    return region == nullptr ? -1 : static_cast<int>(region->attributes >> 16 & 0x3F);
+  }
+
   // Registers, by offset from MPU_TYPE.
   [[nodiscard]] std::uint32_t read(std::uint32_t offset) const {
     if (pmsa_ == Pmsa::V8) return read_v8(offset);
@@ -225,6 +233,21 @@ class Mpu {
     return access != Access::Write || (ap & 2) == 0;  // Read-only.
   }
 
+  // Before Armv8-M: the highest numbered region that has `addr`, if any does.
+  [[nodiscard]] const Region* deciding(Addr addr) const {
+    for (unsigned i = count_; i-- > 0;) {
+      const Region& region = regions_[i];
+      const std::uint32_t bits = region.attributes;
+      if ((bits & 1) == 0) continue;
+      const std::uint32_t log2 = region_log2(region);
+      if (((std::uint64_t{addr} ^ region.base) >> log2) != 0) continue;
+      const std::uint32_t subregion = addr >> (log2 - 3) & 7;
+      if (log2 >= 8 && (bits >> (8 + subregion) & 1) != 0) continue;
+      return &region;
+    }
+    return nullptr;
+  }
+
   [[nodiscard]] bool check(Addr addr, Access access, bool privileged) const {
     if (pmsa_ == Pmsa::V8) {
       const int number = region_of(addr);
@@ -234,16 +257,8 @@ class Mpu {
       if (access == Access::Execute && (rbar & 1) != 0) return false;
       return allowed_v8(rbar >> 1 & 3, access, privileged);
     }
-    // The highest numbered region that matches decides.
-    for (unsigned i = count_; i-- > 0;) {
-      const Region& region = regions_[i];
-      const std::uint32_t bits = region.attributes;
-      if ((bits & 1) == 0) continue;
-      const std::uint32_t log2 = region_log2(region);
-      if (((std::uint64_t{addr} ^ region.base) >> log2) != 0) continue;
-      const std::uint32_t subregion = addr >> (log2 - 3) & 7;
-      if (log2 >= 8 && (bits >> (8 + subregion) & 1) != 0) continue;
-
+    if (const Region* const region = deciding(addr)) {
+      const std::uint32_t bits = region->attributes;
       const std::uint32_t permission = bits >> 24 & 7;
       if (access == Access::Execute && (bits >> 28 & 1) != 0) return false;
       if (access == Access::Write)

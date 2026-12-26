@@ -110,7 +110,9 @@ download, and `dfu` reports "DFU device is not idle" until it gets a `DFU_ABORT`
 `k1.py` is the first for the caches. It reads their registers and times loads and stores in AXI SRAM with the
 data cache off and on: hits, misses, which lines stay in a set, and lines pushed out. `k1.py board` runs it
 three times and says what differs. `k2.py` measures the data cache in time (what is left of a missed line, streams of misses
-and stores, `memset`, lines pushed out, the MPU's attributes), and `k3.py` the instruction cache. `kc.py` is what they share.
+and stores, `memset`, lines pushed out, the MPU's attributes), and `k3.py` the instruction cache. `k4.py` has loads after stores that hit, `k5.py` how fast such stores leave the store buffer,
+and `k6.py` transfers of several registers. `kc.py` is what they share. `k7.py` makes random sequences to judge a rule by: set `SEED` to one
+that has not been used, and `COUNT` for more or fewer. Importing `kc.py` clears `LABAXI`, so set it after that.
 
 `score.py board` measures the AXI tables, and `score.py fluffy` compares
 Fluffy with them. Set `FLUFFY` to use another build than `build/gcc`.

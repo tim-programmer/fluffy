@@ -142,6 +142,10 @@ constexpr Cycle kM7WholeLineExtra = 5;
 // No divide takes longer. An interrupt gives up one that is not over.
 constexpr Cycle kM7LongestDivide = 20;
 
+// CACR's bits.
+constexpr std::uint32_t kM7SharedWriteThrough = 1;
+constexpr std::uint32_t kM7ForceWriteThrough = 4;
+
 constexpr bool m7_tightly_coupled(Addr addr) {
   return addr < 0x10000 || addr - 0x2000'0000 < 0x20000;
 }
@@ -277,6 +281,9 @@ void Cpu::reset(Cycle at) {
     m7_end_ = m7_waits_at_ = kNever;
     m7_csselr_ = 0;
     m7_cacr_ = 0;
+    m7_instructions_.reset();
+    m7_data_.reset();
+    m7_caches_changed();
   }
   m4_access_stored_ = m4_access_private_ = false;
   m4_pending_ = 0;
@@ -1481,7 +1488,7 @@ int Cpu::execution_priority() const {
 
 // Brings the timer up to date, and works out when the next interrupt will be taken.
 void Cpu::update_next_interrupt() {
-  attention_ = stop_next_;
+  attention_ = stop_next_ || (m7_cached_ && !m7_careful_);
   sync_systick();
   const int priority = execution_priority();
   next_interrupt_ = nvic_.next_ready(priority);
@@ -1999,8 +2006,9 @@ Action Cpu::advance(Cycle now, Cycle horizon) {
     return careful ? run<true, true, false, true>(horizon) : run<false, true, false, true>(horizon);
   }
   if (config_.type == CoreType::CortexM7) {
-    return careful ? run<true, true, false, false, true>(horizon)
-                   : run<false, true, false, false, true>(horizon);
+    m7_careful_ = careful || m7_cached_;
+    return m7_careful_ ? run<true, true, false, false, true>(horizon)
+                       : run<false, true, false, false, true>(horizon);
   }
   if (v7_) {
     return careful ? run<true, true, false, false>(horizon)
@@ -2141,13 +2149,18 @@ static constexpr std::uint32_t bytes_of(std::uint32_t registers) {
   return x;
 }
 
+template <bool Careful>
 [[gnu::always_inline]] inline void Cpu::m7_issue(const Op& op, const m7::Info& info) {
   if (t_ != m7_end_) {
     if (m7_waited()) return;  // It has issued. What is left of it is to run.
-    m7_pipeline_->restart(t_, pc_);
+    if (!Careful || !m7_cached_) m7_pipeline_->restart(t_, pc_);
   }
   m7_address_ = pc_;
   m7_multiple_.kind = m7::Class::Other;
+  if (Careful && m7_cached_) {
+    m7_issue_cached(op, info);
+    return;
+  }
   if (info.memory) {
     m7_access_ = m7_access(op, info, pc_);
     // The bus takes one access at a time, so elsewhere none issues before it can start.
@@ -2175,6 +2188,88 @@ static constexpr std::uint32_t bytes_of(std::uint32_t registers) {
   }
 }
 
+// The same if a cache is on.
+[[gnu::noinline]] void Cpu::m7_issue_cached(const Op& op, const m7::Info& info) {
+  const auto how = [this](Addr addr) { return m7_cacheable(addr); };
+  const unsigned code =
+      m7_instructions_on_ ? m7_instructions_->look(pc_, info.wide, how) : m7::Lines::kNotCached;
+  if (t_ != m7_end_) m7_pipeline_->restart(t_, pc_, code);
+  Cycle earliest = t_ == m7_end_ && m7::measured(pc_) ? 0 : t_;
+  if (info.memory) {
+    m7_access_ = m7_access(op, info, pc_);
+    if (op.kind == OpKind::VStr || op.kind == OpKind::VStm)
+      earliest = std::max(earliest, m7_fp_stored(op));
+    if (m7_data_on_ && m7::in_lines(m7_access_.addr)) {
+      earliest = std::max(earliest, m7_data_->issues(m7_access_, m7_pipeline_->cycle(),
+                                                     info.preload, pc_ == m7_stored_by_, how));
+    }
+    t_ = m7_pipeline_->issue(op, info, pc_, m7_access_, earliest, code);
+    if (m7::in_cache(m7_access_.addr)) {
+      m7_data_->issued(m7_access_, t_);
+      if (m7_access_.write) m7_stored_by_ = pc_ + (info.wide ? 4 : 2);
+    }
+    if (op.kind == OpKind::VLdr || op.kind == OpKind::VLdm) {
+      const unsigned count = op.kind == OpKind::VLdr ? op.c : op.imm;
+      for (unsigned i = 0; i < count && (op.a & 31) + i < 32; ++i)
+        m7_s_loaded_at_[(op.a & 31) + i] = t_ + i / 2;
+    }
+    if (m7_access_.is_private() && info.dest != m7::Info::kNone) m7_private_load(info);
+    return;
+  }
+  if (m7_data_on_ && op.kind == OpKind::Barrier && op.imm == 4)  // DSB
+    earliest = std::max(earliest, m7_data_->drained(m7_pipeline_->cycle()));
+  t_ = m7_pipeline_->issue(op, info, pc_, earliest, code);
+  if (info.kind == m7::Class::Other) {
+    if (op.kind == OpKind::Svc) ++t_;
+    if (info.special) t_ += kM7Special - 1;
+    if (op.kind == OpKind::Barrier && op.imm == kIsb)
+      t_ = std::min(t_ + (pc_ < 0x10000 || (code & 3) == m7::Lines::kHits ? 5 : 12),
+                    std::max(t_, next_interrupt_));
+  }
+}
+
+// How the data at `addr`, in AXI SRAM, is cached, by the MPU and CACR.
+m7::Cacheable Cpu::m7_cacheable(Addr addr) const {
+  // The default memory map has it written back.
+  const int type = mpu_.memory_type(addr);
+  if (type < 0)
+    return {.reads = true, .writes = true, .back = (m7_cacr_ & kM7ForceWriteThrough) == 0};
+  const unsigned tex = static_cast<unsigned>(type) >> 3;
+  const unsigned cb = static_cast<unsigned>(type) & 3;
+  // For the caches in the core, and whether a store that misses has the line fetched.
+  enum : std::uint8_t { kNone, kWriteBackAllocates, kWriteThrough, kWriteBack };
+  unsigned policy = kNone;
+  if (tex >= 4) {
+    policy = cb;
+  } else if (tex == 0 && cb >= 2) {
+    policy = cb;
+  } else if (tex == 1 && cb == 3) {
+    policy = kWriteBackAllocates;
+  }
+  if (policy == kNone) return {};
+  if ((type & 4) != 0) {
+    if ((m7_cacr_ & kM7SharedWriteThrough) == 0) return {};
+    policy = kWriteThrough;
+  }
+  return {.reads = true,
+          .writes = policy == kWriteBackAllocates,
+          .back = policy != kWriteThrough && (m7_cacr_ & kM7ForceWriteThrough) == 0};
+}
+
+// CCR has turned them on or off. What is in them stays.
+void Cpu::m7_caches_changed() {
+  m7_instructions_on_ =
+      m7_pipeline_ != nullptr && config_.instruction_cache != 0 && (ccr_ >> 17 & 1) != 0;
+  m7_data_on_ = m7_pipeline_ != nullptr && config_.data_cache != 0 && (ccr_ >> 16 & 1) != 0;
+  if (m7_instructions_on_ && m7_instructions_ == nullptr)
+    m7_instructions_ = std::make_unique<m7::InstructionCache>(config_.instruction_cache);
+  if (m7_data_on_ && m7_data_ == nullptr)
+    m7_data_ = std::make_unique<m7::DataCache>(config_.data_cache);
+  if (m7_instructions_ != nullptr) m7_instructions_->forget();
+  m7_cached_ = m7_instructions_on_ || m7_data_on_;
+  attention_ = true;
+}
+
 // The instruction has run, and `t_` is where the Cortex-M4's timing left it.
 [[gnu::always_inline]] inline void Cpu::m7_issued(const Op& op, const m7::Info& info) {
   using m7::Class;
@@ -2198,8 +2293,8 @@ static constexpr std::uint32_t bytes_of(std::uint32_t registers) {
   if (info.memory && op.kind != K::Hint) {
     // Only the tightly coupled memories and the core's own registers take no other time.
     const Addr addr = m7_access_.addr;
-    if (!m7::measured(m7_address_) ||
-        (addr - 0x2000'0000 >= 0x20000 && !is_private(addr) && !m7::measured(addr))) {
+    if (!m7::measured(m7_address_) || (addr - 0x2000'0000 >= 0x20000 && !is_private(addr) &&
+                                       !m7::measured(addr) && !m7::in_cache(addr))) {
       m7_pipeline_->busy(t_);
       m7_end_ = t_;
       return;
@@ -2966,8 +3061,9 @@ template <dbt::Core C>
 #endif
 
 // `Careful` adds the timing of fetches, and stopping for a debugger. It is left out when
-// neither is needed, because checking would slow every instruction. `V7` adds IT blocks, and
-// `Secure` the Security extension's checks on where code may run.
+// neither is needed, because checking would slow every instruction. On the Cortex-M7 it also
+// adds the caches. `V7` adds IT blocks, and `Secure` the Security extension's checks on where
+// code may run.
 template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
 [[gnu::noinline]] Action Cpu::run(Cycle horizon) {
   Action action;
@@ -3022,6 +3118,13 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
         continue;
       }
       if (attention_) {
+        // The instruction before has turned on a cache, which only the other loop looks at.
+        if constexpr (M7 && !Careful) {
+          if (m7_cached_) {
+            m7_careful_ = true;
+            return run<true, V7, Secure, M33, M7>(horizon);
+          }
+        }
         if (stop_next_) {
           if (t_ != advance_start_) return Action::yield(t_);
           stop_next_ = stepping_ = false;
@@ -3116,7 +3219,7 @@ template <bool Careful, bool V7, bool Secure, bool M33, bool M7>
             m7_info_ = m7::info(*op);
           }
           if (itstate_ != 0) m7_info_.make_conditional();
-          m7_issue(*op, m7_info_);
+          m7_issue<Careful>(*op, m7_info_);
         } else if (m4_pending_ != 0) {
           m4_before(*op);
         }

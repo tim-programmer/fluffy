@@ -75,6 +75,12 @@ constexpr Addr kCcsidr = 0xE000'ED80;
 constexpr Addr kCsselr = 0xE000'ED84;
 constexpr Addr kIciallu = 0xE000'EF50;
 constexpr Addr kIcimvau = 0xE000'EF58;  // To DCCISW, 0xE000EF74.
+constexpr Addr kDcimvac = 0xE000'EF5C;
+constexpr Addr kDcisw = 0xE000'EF60;
+constexpr Addr kDccmvau = 0xE000'EF64;
+constexpr Addr kDccmvac = 0xE000'EF68;
+constexpr Addr kDccsw = 0xE000'EF6C;
+constexpr Addr kDccisw = 0xE000'EF74;
 constexpr Addr kCacr = 0xE000'EF9C;
 constexpr std::uint32_t kCcrDataCache = 1U << 16;
 constexpr std::uint32_t kCcrInstructionCache = 1U << 17;
@@ -1448,6 +1454,28 @@ std::uint32_t Cpu::system_read_v7(Addr addr) {
   return unmodelled_read(addr);
 }
 
+// One of the caches' maintenance operations.
+void Cpu::m7_maintain(Addr operation, std::uint32_t value) {
+  if (m7_instructions_ != nullptr) {
+    m7::Tags& tags = m7_instructions_->tags();
+    if (operation == kIciallu) tags.clear();
+    if (operation == kIcimvau) {
+      if (m7::Tags::Line* line = tags.find(value >> 5)) *line = {};
+    }
+    m7_instructions_->forget();
+  }
+  if (m7_data_ == nullptr || operation < kDcimvac || operation > kDccisw) return;
+  m7_data_->settle();
+  const bool by_set = operation == kDcisw || operation == kDccsw || operation == kDccisw;
+  m7::Tags::Line* const line =
+      by_set ? m7_data_->tags().at(value) : m7_data_->tags().find(value >> 5);
+  if (operation == kDccmvau || operation == kDccmvac || operation == kDccsw) {
+    m7_data_->clean(line);
+  } else {
+    m7_data_->drop(line);
+  }
+}
+
 std::uint32_t Cpu::m7_cache_register(Addr addr) const {
   const std::uint32_t instructions = config_.instruction_cache;
   const std::uint32_t data = config_.data_cache;
@@ -1595,6 +1623,7 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
                              : kCcrWritable |
                                    (config_.instruction_cache != 0 ? kCcrInstructionCache : 0) |
                                    (config_.data_cache != 0 ? kCcrDataCache : 0));
+      m7_caches_changed();
       break;
     case kShcsr: {
       using namespace exception;
@@ -1670,15 +1699,16 @@ void Cpu::system_write_v7(Addr addr, std::uint32_t data, std::uint32_t lanes) {
       modelled = true;
     } else if (addr == kCacr) {
       // SIWT and FORCEWT, which are the data cache's, and ECCDIS, as on an STM32H723. None of
-      // them does anything here.
+      // them changes what is read here, only how long it takes.
       m7_cacr_ = merge(m7_cacr_, (config_.data_cache != 0 ? 5 : 0) |
                                      (config_.instruction_cache != 0 ? 2 : 0) |
                                      (config_.data_cache != 0 ? 2 : 0));
       modelled = true;
     } else if (addr == kIciallu || (addr >= kIcimvau && addr <= kBpiall) || addr == kClidr ||
                addr == kCtr || addr == kCcsidr) {
-      // Memory always has the latest data here, so there is nothing to clean or invalidate, and
-      // the decoded instructions follow what is written. The others are read-only.
+      // Memory always has the latest data here, and the decoded instructions follow what is
+      // written, so this only matters to the time that they take. The others are read-only.
+      m7_maintain(addr, data);
       modelled = true;
     }
   }

@@ -124,6 +124,10 @@ The driver checks the result and stops at `batch_done`. See the
 [performance measurements](../../docs/PERFORMANCE.md#m14-cortex-m7-throughput)
 for the cross-version comparison.
 
+`build-dfu.sh mixed-cached` and `mixed-cached-phases` build the same benchmark with its code, data and stack in AXI SRAM and
+both caches on. It was measured with `dfu.c` directly, as `capture.py` does not know it. The [three runs](../captures/stm32h723-mixed-cached.csv)
+are of the image beside them, which the test `stm32h723_mixed_cached` runs in Fluffy.
+
 ### Extend the batch
 
 Edit batch.S or split.inc. The sample arguments are a unique label, repeat
