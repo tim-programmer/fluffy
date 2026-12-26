@@ -27,7 +27,7 @@ Last updated: 2026-12-26
 | M15 RISC-V and the ESP32-C6 | Done. An RV32IMAC hart, with machine traps and the C6's CSRs, runs the [C6 probe](../hw/esp32c6/README.md) on [boards/esp32c6.toml](../boards/esp32c6.toml) and writes the same 248 results as the chip. So does the [interrupt probe](../hw/esp32c6/README.md#interrupts), with 855 on the C6's interrupt matrix and controller, and those of its [CLINT](../hw/esp32c6/README.md#clint), [system timer](../hw/esp32c6/README.md#system-timer) [UART0](../hw/esp32c6/README.md#uart0) and its [line](../hw/esp32c6/README.md#uart0s-line), [atomics](../hw/esp32c6/README.md#atomics), [privilege](../hw/esp32c6/README.md#privilege) and [clocks](../hw/esp32c6/README.md#clocks). Its cycles are [close to the chip's](../hw/esp32c6/README.md#timing-1). One firmware runs on the C6's hart, on a generic one without atomics and on one with a sample vendor extension. Board files, `fluffy run`, semihosting, GDB, the C interface and suites support it. See [RV32 hart](#rv32-hart-and-the-esp32-c6) |
 | M16 Dynamic binary translation | Done, and [measured](PERFORMANCE.md#m16-exit). It is off unless built with `FLUFFY_DBT`. The x86-64 backend, for Linux and for Windows with MinGW-w64, runs blocks of M0+, M4, M33 and RV32 register operations, branches, and SRAM loads and stores. See [dynamic translation](#cortex-m4-dynamic-translation) and [RV32 translation](#rv32-translation). |
 | M17 The ESP32-C6's low-power core | Done. [boards/esp32c6.toml](../boards/esp32c6.toml) has both CPUs, and the same pairs of images run on both of the chip's and of Fluffy's. In the [exit test](#exit-test-of-m17) each CPU wakes the other, and a counter that both add to with atomic instructions loses nothing. See [the low-power core](#the-esp32-c6s-low-power-core) |
-| M18 Cortex-M7 caches | Started. The caches' registers, operations and timing in AXI SRAM are there, exceptions included. With code, data and stack in AXI SRAM and both caches on, the mixed benchmark takes 0.09% more cycles than the board, and 220 of 240 timing probes repeat exactly once the caches are filled. Flash is timed too, for wait states that the board file gives, as measured at 64 MHz. The board's cycles are the same at 84 MHz, but not once the core runs at twice the clock of its bus, as it does above 85 to 275 MHz depending on the voltage. That is not modelled yet. See [the caches](#cortex-m7-caches) |
+| M18 Cortex-M7 caches | Started. The caches' registers, operations and timing in AXI SRAM are there, exceptions included. With code, data and stack in AXI SRAM and both caches on, the mixed benchmark takes 0.09% more cycles than the board, and 220 of 240 timing probes repeat exactly once the caches are filled. Flash is timed too, for wait states that the board file gives, as measured at 64 MHz. The board's cycles are the same at 84 MHz, but not once the core runs at twice the clock of its bus, as it does above 85 to 275 MHz depending on the voltage. `bus-divider` in the board file times that, and the benchmark is as close with it. See [the caches](#cortex-m7-caches) |
 
 ## Cortex-M4 dynamic translation
 
@@ -1107,8 +1107,34 @@ and has to above 85 MHz at its default voltage and above 275 MHz at its highest.
 - **The ratio does.** With the core at twice the bus's clock and both caches off, a load from AXI SRAM takes 10 cycles instead of 6, and a line of code 14 instead of 8. Each wait state of flash adds 2 cycles
   instead of 1. What hits a cache costs the same.
 
-Those numbers fit 2 cycles of the core and then 4 of the bus for a load, or 6 for a line. Fluffy does not model the ratio: its cycles are those of a core and a bus at the same clock, whatever the firmware sets.
-Voltages above the default, and so more than 170 MHz, were not measured.
+Those numbers fit 2 cycles of the core and then 4 of the bus for a load, or 6 for a line. Voltages above the default, and so more than 170 MHz, were not measured.
+
+`bus-divider = 2` in the board file has the core take the cycles of such a bus. It is a setting because Fluffy does not follow what firmware writes to the clock registers. The rules come from the lab's probes at
+64 and 32 MHz ([results](../hw/captures/stm32h723-half-bus.csv)), and are those for one clock with other numbers, except for these:
+
+- **Whichever was asked for first goes first**, a load or the next line of code. At one clock the line that is being read goes first when it is nearly there. A load that is ready 12 cycles or more before the next
+  line would come goes before it, and that line then comes 18 cycles after the load. Otherwise the load starts with the line's first bytes.
+- **The first 128 KB of AXI SRAM are slower to fill the data cache**, up to `0x2401FFFF`. Lines that miss one after another take 12 cycles each there, and 10 in the rest, for loads and stores alike (`k13.py`).
+  Without the cache there is no difference. Whether lines of code differ was not measured.
+- **What starts on the bus waits for one of its cycles.** Which of the core's cycles those are differs from image to image on the board, so some sequences take a cycle more or less there than in Fluffy.
+- **Lines of an exception frame go before the handler.** If the code that is interrupted is in AXI SRAM as well, each line of the frame that has to be filled makes the first entry 12 cycles longer.
+
+The other numbers were fitted together, so one of them alone is not always something that could be measured. They are in `slow_bus` and `slow_cache` in the sources.
+
+The mixed benchmark with its code, data and stack in AXI SRAM and both caches on took the board 114,843,884 cycles in each of [three runs](../hw/captures/stm32h723-mixed-cached-half-bus.csv) at 64 and 32 MHz.
+Fluffy takes 114,943,612, 0.09% more. That was worked out before the board had run it, and the test `stm32h723_mixed_cached_half_bus` allows 0.5%. It says little about misses, as nearly everything hits.
+
+Random sequences that no rule was fitted to say more. Errors are added up without their signs:
+
+| Sequences | Exact | Within 2 cycles | In total | Errors |
+|---|---|---|---|---|
+| `k7.py`, seed 880101, all in the caches | 54% | 88% | -0.1% | 4.5% |
+| the same, first runs with nothing in the caches | 8% | 26% | -1.7% | 8.6% |
+| Exceptions, `k10.py`, seed 660101, repeated | 63% | 93% | +0.9% | 2.5% |
+| the same, first two times | 24% | 48% | -10% | 13.5% |
+
+So code that runs more than once is about as good as at one clock, and an exception's first entry with cold caches is the weakest: it can be 50 cycles short. The gaps that the rules for one clock leave, such as a
+return whose frame was dropped from the cache, are there too and about twice as long.
 
 The probe also showed that the board's MPU has 16 regions, as `mpu-regions` in its board file now says, and that `ITCMCR`, `DTCMCR`, `AHBPCR`, `AHBSCR`, `ACTLR`,
 `ID_MMFR0` and `ID_MMFR2` are not zero, as Fluffy reads them.

@@ -57,6 +57,9 @@ if(ARM_GCC)
   set(captured ${PROJECT_SOURCE_DIR}/hw/captures/stm32h723-mixed-cached)
   add_test(NAME stm32h723_mixed_cached COMMAND fluffy_h723 ${m7_dir}/board.toml ${captured}.elf
     ${captured}.csv)
+  # The same with the AXI bus at half the core clock.
+  add_test(NAME stm32h723_mixed_cached_half_bus COMMAND fluffy_h723
+    ${m7_dir}/board-half-bus.toml ${captured}-half-bus.elf ${captured}-half-bus.csv)
   function(build_m7_timing name source)
     build_m7_probe(stm32h723_${name} 0x24008000 -DPROBE_DFU -DPROBE_BATCH
                    ${ARGN} ${m7_dir}/${source})

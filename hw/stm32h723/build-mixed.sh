@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# Usage: build-mixed.sh output.elf [arm-none-eabi-gcc] [phases|cached|cached-phases]
+# Usage: build-mixed.sh output.elf [arm-none-eabi-gcc] [phases|cached|cached-phases|cached-half]
 # With `cached`, code, data and stack are in AXI SRAM and both caches are on.
+# `cached-half` has the AXI bus at half the core clock too.
 set -eu
 here=$(dirname "$0")
 out="$1.objects"
@@ -10,7 +11,10 @@ mkdir -p "$out"
 flags="-mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -O2"
 profile=
 place=
-case "${3:-}" in *phases) profile=-DMIXED_PHASES ;; esac
+case "${3:-}" in
+  *phases) profile=-DMIXED_PHASES ;;
+  *half) profile=-DMIXED_HALF_BUS ;;
+esac
 case "${3:-}" in
   cached*)
     profile="$profile -DMIXED_CACHED"

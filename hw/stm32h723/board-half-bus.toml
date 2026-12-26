@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+# As board.toml, with the AXI bus at half the core clock, for images that set the clocks so.
+name = "STM32H723 RAM probe, bus at half"
+
+[core]
+type = "cortex-m7"
+cpuid = 0x411fc272  # Cortex-M7 r1p2 on the reference STM32H723.
+vector-table = 0x24000000
+mpu = true
+mpu-regions = 16
+fpu = true
+priority-bits = 4
+instruction-cache = 0x8000
+data-cache = 0x8000
+bus-divider = 2
+
+[[memory]]
+name = "AXI SRAM"
+base = 0x24000000
+size = 0x20000
+
+[[memory]]
+name = "DTCM"
+base = 0x20000000
+size = 0x20000
+
+[[memory]]
+name = "ITCM"
+base = 0
+size = 0x10000
+
+# Only holds what the image writes to it. The divider above is what counts.
+[[memory]]
+name = "RCC"
+base = 0x58024400
+size = 0x400

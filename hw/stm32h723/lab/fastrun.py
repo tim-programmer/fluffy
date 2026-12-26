@@ -3,11 +3,14 @@
 import lab,os,struct,subprocess,time,shutil,socket,random
 from concurrent.futures import ThreadPoolExecutor as TP
 L=lab.L
-ROOT=os.path.abspath(L+'/../../..'); OUT=ROOT+'/build/lab'; os.makedirs(OUT,exist_ok=True)
+ROOT=os.path.abspath(L+'/../../..'); OUT=ROOT+'/build/lab'+('/clock'+os.environ['CLOCK'] if os.environ.get('CLOCK') else ''); os.makedirs(OUT,exist_ok=True)
 FL=os.environ.get('FLUFFY',ROOT+'/build/gcc/fluffy')
 # The probes' board, with the vectors where the lab's image has them.
 BOARD=OUT+'/board.toml'
 with open(L+'/../board.toml') as x: _b=x.read().replace('vector-table = 0x24000000','vector-table = 0x24008000')
+if os.environ.get('CLOCK'):
+    # Its own results, and a Fluffy with the clock registers as memory. That does for CLOCK=1, which waits for no PLL.
+    _b=_b.replace('data-cache = 0x8000\n','data-cache = 0x8000\n'+('' if os.environ['CLOCK']=='2' else 'bus-divider = 2\n'),1)+'\n[[memory]]\nname = "RCC"\nbase = 0x58024400\nsize = 0x100\n'
 with open(BOARD,'w') as x: x.write(_b)
 AX=lambda: bool(os.environ.get('LABAXI'))
 def chunks(C,P,lim=50000):

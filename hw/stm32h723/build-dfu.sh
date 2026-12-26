@@ -18,7 +18,7 @@ if [ "${2:-}" = cached ]; then extra=-DPROBE_CACHED; fi
 source=batch.S
 tcm=
 case ${1:-} in
-  mixed|mixed-phases|mixed-cached|mixed-cached-phases)
+  mixed|mixed-phases|mixed-cached|mixed-cached-phases|mixed-cached-half)
     profile=${1#mixed}
     profile=${profile#-}
     sh "$here/build-mixed.sh" "$out/batch.elf" arm-none-eabi-gcc "$profile"
@@ -30,7 +30,7 @@ case ${1:-} in
   context|integer|frames|state) source=$1.S; set -- ;;
   split) set -- -DPROBE_SPLIT ;;
   "") set -- ;;
-  *) echo "usage: $0 [flow|pipeline|mixed|mixed-phases|mixed-cached|mixed-cached-phases|split|context|itcm|integer|frames|state]" >&2; exit 2 ;;
+  *) echo "usage: $0 [flow|pipeline|mixed|mixed-phases|mixed-cached|mixed-cached-phases|mixed-cached-half|split|context|itcm|integer|frames|state]" >&2; exit 2 ;;
 esac
 if [ -n "$tcm" ] && [ -z "$extra" ]; then extra="-DPROBE_ITCM -DPROBE_DTCM"; fi
 arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -g -nostdlib -DPROBE_DFU -DPROBE_BATCH $extra "$@" \

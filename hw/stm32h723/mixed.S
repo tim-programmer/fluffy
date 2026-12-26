@@ -42,12 +42,35 @@ batch:
     ldr r4, =0x24020000
     mov sp, r4
 #endif
+#ifdef MIXED_HALF_BUS
+    // The core stays at 64 MHz and AXI goes at 32, as the lab's CLOCK=1.
+    ldr r0, =0x58024400   // RCC
+    movw r1, #0x40
+    str r1, [r0, #0x20]   // D3CFGR
+    movw r1, #0x440
+    str r1, [r0, #0x1c]   // D2CFGR
+    movs r1, #0x48
+    str r1, [r0, #0x18]   // D1CFGR
+    ldr r1, [r0, #0x18]
+    dsb
+    isb
+#endif
     ldr r4, =0xe0001004
     ldr r6, =main
     ldr r5, [r4]
     blx r6
     ldr r1, [r4]
     subs r1, r5
+#ifdef MIXED_HALF_BUS
+    ldr r2, =0x58024400   // As the bootloader left it.
+    movs r3, #0
+    str r3, [r2, #0x18]
+    str r3, [r2, #0x1c]
+    str r3, [r2, #0x20]
+    ldr r3, [r2, #0x18]
+    dsb
+    isb
+#endif
 #ifdef MIXED_CACHED
     mov sp, r7
     bl caches_off

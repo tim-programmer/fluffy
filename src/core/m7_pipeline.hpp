@@ -19,6 +19,57 @@
 
 namespace fluffy::m7 {
 
+// How many cycles longer things take if a cycle of the AXI bus is two of the core's, than the
+// constants of the same names say. Fitted to what an STM32H723 took at 64 and 32 MHz, together, so
+// one alone is not always a thing that could be measured. Those of its own have no such constant.
+namespace slow_bus {
+// A line of code: from the last bytes of the one before, and more if it goes to the cache too.
+constexpr int kLine = 3;
+constexpr int kMissed = -1;
+// More if it was not branched to.
+constexpr int kMissedOn = 2;
+// To a branch's target, if that is not there.
+constexpr int kRedirected = 1;
+// What the queues of the front end hide.
+constexpr int kSame = -2;
+constexpr int kSecond = -5;
+constexpr int kRoom = 6;
+constexpr int kTwo = 5;
+constexpr int kTwoMissed = 11;
+// A line of data that misses while one of code is on its way,
+constexpr int kBoth = -2;
+// which it cannot come sooner than this before the end of,
+constexpr Cycle kBeforeLine = 3;
+// and after one that has come.
+constexpr int kAfterCode = 2;
+// Loads from AXI SRAM: alone, behind a write, beside another, and not aligned.
+constexpr int kShared = 3;
+constexpr int kBehindWrite = 1;
+constexpr int kBeside = 3;
+constexpr int kUnaligned = 4;
+constexpr int kUnaligned8 = 3;
+// A load goes before the next line of code if it is this long before that would be there, which
+// then comes so long after.
+constexpr Cycle kAsks = 12;
+constexpr Cycle kFollows = 18;
+// Writes, and what is read after one.
+constexpr int kWrite = 2;
+constexpr int kTurned = 4;
+constexpr int kLineReads = 3;
+constexpr int kAsk = 3;
+constexpr int kThere = 8;
+// What a DSB waits for: for each line stored to, and for each doubleword of it. Then the last.
+constexpr int kWrittenLine = 4;
+constexpr int kWrittenBeat = 2;
+constexpr int kLastLine = 4;
+constexpr int kLastBeat = 2;
+// An exception's reads.
+constexpr int kFetches = 4;
+constexpr int kUnstacks = 3;
+// How much longer what was fetched can matter. See Model::slower().
+constexpr unsigned kMatters = 30;
+}  // namespace slow_bus
+
 enum class Class : std::uint8_t {
   Other,    // Issues alone, once every result is ready, and takes what executing it takes.
   Nop,      // Also IT, hints and branches: needs a slot only.
@@ -528,12 +579,13 @@ struct Access {
   // How much longer than for the first doubleword alone it takes until several registers come from
   // AXI SRAM: that reads a line at a time, and pairs of words that are not a doubleword cost more.
   // It does not read `there` of the lines.
-  [[nodiscard]] constexpr Cycle across(unsigned there = 0) const {
+  [[nodiscard]] constexpr Cycle across(unsigned there = 0, Cycle bus = 1) const {
     const unsigned first = addr >> 2 & 7;
     const unsigned more = (first + size / 4 - 1) / 8;  // How many it goes on into.
     const unsigned lines = more - std::min(there, more);
-    if (first % 2 == 0) return 5 * lines;
-    return first == 7 && lines != 0 ? 3 + 6 * (lines - 1) : 1 + 6 * lines;
+    if (first % 2 == 0) return (4 * bus + 1) * lines;
+    const Cycle line = 5 * bus + 1;
+    return first == 7 && lines != 0 ? 2 * bus + 1 + line * (lines - 1) : bus + line * lines;
   }
   // The private peripheral bus, which holds the system registers.
   [[nodiscard]] constexpr bool is_private() const { return (addr >> 20) == 0xE00; }
@@ -831,10 +883,15 @@ class Model {
   }
   // How many wait states flash has, and one more. Zero is none that is timed.
   void flash(Cycle waits) { flash_ = waits; }
+  // How many cycles one of the AXI bus takes, 1 or 2.
+  void bus(Cycle divider) { bus_ = divider; }
+  // Which cycles start one of the bus: those that are even with this added.
+  void odd(unsigned phase) { odd_ = phase; }
   // Lines of flash come as much later as they have wait states more than AXI SRAM, so what was
   // fetched matters for longer, by that for each of three lines.
   [[nodiscard]] unsigned slower() const {
-    return flash_ > 2 ? 3 * static_cast<unsigned>(flash_ - 2) : 0;
+    return (bus_ == 1 ? 0 : slow_bus::kMatters) +
+           (flash_ > 2 ? 3 * static_cast<unsigned>(bus_ * (flash_ - 2)) : 0);
   }
 
   // Starts again at `now`, as after an exception.
@@ -981,8 +1038,13 @@ class Model {
         cycle_ = ++t;
       if (access.later != 0) [[unlikely]] {
         // A line of code on its way to the other cache is in the way of one for this.
-        if (!access.write && from_lines() && last_ > t) t += kBoth;
-        cycle_ = t += access.later;
+        if (!access.write && from_lines() && last_ > t) {
+          t += kBoth + slow(slow_bus::kBoth);
+          if (bus_ != 1) t = std::max(t, last_ - slow_bus::kBeforeLine);
+        }
+        if (!access.write && from_lines()) t += slow(slow_bus::kAfterCode);
+        t += access.later;
+        cycle_ = t = access.write ? t : edge(t);
       }
     }
     record(i, access, t, latest <= t);
@@ -1014,7 +1076,7 @@ class Model {
   void entered(Cycle t, const Frame& frame) {
     // The line after the one that was running has been read by then.
     if (from_lines() && in_lines(held_ << 5) && held_ == word_ >> 2)
-      static_cast<void>(reads_line(std::max(last_, walked_) + kLine));
+      static_cast<void>(reads_line(std::max(last_, walked_) + kLine + slow(slow_bus::kLine)));
     if (frame.nearby) crowded(t);
     if (frame.nearby && frame.at_end) crowded(t, 1, frame.floating);
   }
@@ -1025,7 +1087,8 @@ class Model {
     if (!lines_at(held_ << 5) || (direct_ && !misses)) return 0;
     Cycle end = std::max(last_, available_);
     for (; lines != 0 && end + kStops <= at; --lines) {
-      end += kLine + waits(held_ << 5) + 3 + (misses ? kMissed : 0);
+      end += kLine + slow(slow_bus::kLine) + waits(held_ << 5) + 3 * bus_ +
+             (misses ? kMissed + slow(slow_bus::kMissed) + slow(slow_bus::kMissedOn) : 0);
       misses = false;
     }
     return end - 2;
@@ -1048,7 +1111,7 @@ class Model {
       unread_ = false;
     }
     turned_ = false;
-    busy_ = then + kFetches;
+    busy_ = then + kFetches + slow(slow_bus::kFetches);
     return then - at;
   }
   // An exception return at `t` reads it back. Returns how long that has to wait, and in `read`
@@ -1061,7 +1124,7 @@ class Model {
     for (std::size_t n = 0; n < waiting_; ++n) beats += waits_[n].beats;
     const bool full = nearby && beats >= 4 && waiting(t) != 0;
     if (full) push_out(t, true);
-    t += kUnstacks;
+    t += kUnstacks + slow(slow_bus::kUnstacks);
     start_writes(t);
     read = full || !forwards({.addr = frame.addr + 24, .size = 8}, t);
     const Cycle ready = read ? reads(after_writing(frame, t) + kLoad, true) - kLoad : t;
@@ -1304,23 +1367,30 @@ class Model {
     }
   };
 
+  // How much longer something takes if a cycle of the bus is two of the core's. See slow_bus.
+  [[nodiscard]] Cycle slow(int more) const { return bus_ == 1 ? 0 : static_cast<Cycle>(more); }
+  // The bus begins what it does with a cycle of its own.
+  [[nodiscard]] Cycle edge(Cycle t) const { return bus_ == 1 ? t : t + ((t + odd_) & 1); }
   // Whether the line that is held is read as AXI SRAM is, and not from the instruction cache.
   [[nodiscard]] bool from_lines() const { return lines_at(held_ << 5) && !direct_; }
   [[nodiscard]] bool timed_flash(Addr addr) const { return flash_ != 0 && in_flash(addr); }
   [[nodiscard]] bool lines_at(Addr addr) const { return in_lines(addr) || timed_flash(addr); }
   // How much longer a line of code at `pc` takes than from AXI SRAM. With no wait states it is
   // less.
-  [[nodiscard]] Cycle waits(Addr pc) const { return timed_flash(pc) ? flash_ - 2 : 0; }
+  [[nodiscard]] Cycle waits(Addr pc) const { return timed_flash(pc) ? bus_ * (flash_ - 2) : 0; }
   // From the line that is held to the next.
-  [[nodiscard]] Cycle gap(unsigned code, Addr pc) const {
-    return kLine + waits(pc) + (code == Lines::kMisses && !direct_ ? kMissed : 0);
+  [[nodiscard]] Cycle gap(unsigned code, Addr pc, bool on = false) const {
+    return kLine + slow(slow_bus::kLine) + waits(pc) +
+           (code == Lines::kMisses && !direct_
+                ? kMissed + slow(slow_bus::kMissed) + (on ? slow(slow_bus::kMissedOn) : 0)
+                : 0);
   }
 
   void refetch(Cycle now, Addr pc, Cycle last = 0) {
     row_ = 0;
     word_ = pc >> 3;
     available_ = now;
-    last_ = std::max(last, now + 3 - (pc >> 3 & 3));
+    last_ = std::max(last, now + (lines_at(pc) ? bus_ : 1) * (3 - (pc >> 3 & 3)));
     walked_ = 0;
     kept_ = false;
     held_ = pc >> 5;
@@ -1343,20 +1413,22 @@ class Model {
                            ? 0
                            : next + (code == Lines::kMisses ? kAheadCached : kAheadBytes);
       while (known + 1 >= last_ && next < end) {
-        last_ += kLine + waits(next) + 3 - (next >> 3 & 3);
+        last_ += kLine + slow(slow_bus::kLine) + waits(next) + bus_ * (3 - (next >> 3 & 3));
         held_ = next >> 5;
         next = (held_ + 1) << 5;
       }
       if ((pc >> 5) == held_) {
         // What is there already is not read again.
         const Cycle last = last_;
-        refetch(std::max(now, last_ + (pc >> 3 & 3) - 3), pc, last_);
+        refetch(std::max(now, last_ - bus_ * (3 - (pc >> 3 & 3))), pc, last_);
         walked_ = last_;
         kept_ = true;
         last_ = last;
         return;
       }
-      now = known + 3 <= last_ ? last_ + gap(code, pc) : known + kMissEarly + kLine + waits(pc);
+      now = known + 3 <= last_
+                ? last_ + gap(code, pc)
+                : known + kMissEarly + kLine + slow(slow_bus::kRedirected) + waits(pc);
       if (!timed_flash(pc)) now = reads_line(now);
     }
     refetch(now, pc);
@@ -1366,6 +1438,7 @@ class Model {
   // ITCM is read eight aligned bytes at a time, one read a cycle, when the queue has room. A
   // load from ITCM takes the place of a fetch.
   Cycle supply(Addr pc, unsigned code, bool across = false) {
+    missing_ = code == Lines::kMisses;
     if (word_ != pc >> 3) {
       Cycle read = 0;
       available_ = arrival(pc, code, &read);
@@ -1377,15 +1450,17 @@ class Model {
         if (lines && ahead_ == kNever && !timed_flash(pc)) {
           const Cycle got = std::max(available_, reads_line(std::min(read, available_)));
           if (row_ == kRow)
-            late_ = static_cast<std::uint8_t>(std::min<Cycle>(got - available_, kThere));
+            late_ = static_cast<std::uint8_t>(
+                std::min<Cycle>(got - available_, kThere + slow(slow_bus::kThere)));
           available_ = got;
         }
         held_ = pc >> 5;
-        last_ = std::max(ahead_ == kNever ? 0 : last_, available_ + 3 - (pc >> 3 & 3));
+        last_ = std::max(ahead_ == kNever ? 0 : last_,
+                         available_ + (lines ? bus_ : 1) * (3 - (pc >> 3 & 3)));
         walked_ = 0;
         kept_ = false;
         // When a line came long ago is not kept exactly.
-        const bool lately = lines && available_ + kThere >= cycle_;
+        const bool lately = lines && available_ + kThere + slow(slow_bus::kThere) >= cycle_;
         held_up_ = (held_up_ && ahead_ != kNever) || (lately && available_ == turn_);
         dry_ = lately && available_ >= left_[(count_ - kDecoded) % left_.size()] + kDry;
         // A branch taken to it left nothing before it. A whole 32-bit instruction makes room a
@@ -1396,7 +1471,7 @@ class Model {
         ahead_ = kNever;
       }
       // The rest of the line follows.
-      if (from_lines() && waits_for_second(pc)) last_ = std::max(last_, available_ + 2);
+      if (from_lines() && waits_for_second(pc)) last_ = std::max(last_, available_ + 2 * bus_);
       row_ = word_ + 1 == pc >> 3 ? std::min(row_ + 1, kRow) : 0;
       word_ = pc >> 3;
       begun_[++entry_ % begun_.size()] = count_;
@@ -1427,11 +1502,12 @@ class Model {
       const std::uint32_t begun = begun_[(entry_ + 2 - kBuffer) % begun_.size()];
       const Cycle room = left_[(count_ - 1 - kDecoded - since(begun)) % left_.size()];
       if ((pc >> 5) == held_) {
-        Cycle ready = std::max(available_ + 1, room + kSame);
+        Cycle ready = std::max(available_ + 1, room + kSame + slow(slow_bus::kSame));
+        if (bus_ != 1) ready = std::max(ready, last_ - bus_ * (3 - (pc >> 3 & 3)));
         if (waits_for_second(pc)) {
           const std::uint32_t back = since_third();
-          ready = std::max(
-              ready, left_[(count_ - back - (kDecoded - 1)) % left_.size()] + kSecond + late_);
+          ready = std::max(ready, left_[(count_ - back - (kDecoded - 1)) % left_.size()] + kSecond +
+                                      slow(slow_bus::kSecond) + late_);
         }
         return ready;
       }
@@ -1439,16 +1515,19 @@ class Model {
       // A line that was there already is gone through before the next is read, but a branch from
       // it does not wait for that.
       const Cycle walked = pc >> 5 == held_ + 1 ? walked_ : kept_ ? available_ : 0;
-      Cycle passed = word_ == kNowhere ? 0 : entered_ + kTwo;
+      const Cycle more = code == Lines::kMisses ? slow(slow_bus::kTwoMissed) : 0;
+      Cycle passed = word_ == kNowhere ? 0 : entered_ + kTwo + slow(slow_bus::kTwo) + more;
       if (row_ >= kRow && pc >> 5 == held_ + 1) {
         const std::uint32_t back = std::min(since_third() + kWaiting, 31U);
-        passed = left_[(count_ - back) % left_.size()] + kTwo - (whole_ ? 1 : 0);
+        passed = left_[(count_ - back) % left_.size()] + kTwo + slow(slow_bus::kTwo) + more -
+                 (whole_ ? 1 : 0);
       }
-      const Cycle read = std::max({std::max(last_, walked) + gap(code, pc),
+      const Cycle read = std::max({std::max(last_, walked) + gap(code, pc, word_ != kNowhere),
                                    port_flash_ == timed_flash(pc) ? port_ : 0, turn_});
       if (read_by != nullptr) *read_by = read;
-      return std::max({read, parts_[(parts_out_ - 1 - kLeft) % parts_.size()] + kRoom,
-                       left_[(count_ - kDepth) % left_.size()] + kTwo, passed});
+      return std::max(
+          {read, parts_[(parts_out_ - 1 - kLeft) % parts_.size()] + kRoom + slow(slow_bus::kRoom),
+           left_[(count_ - kDepth) % left_.size()] + kTwo + slow(slow_bus::kTwo) + more, passed});
     }
     Cycle read = std::max(available_ + 1, left_[(count_ - kQueue) % left_.size()] + kFetch);
     if (read <= data_until_ + kData) [[unlikely]] {
@@ -1815,7 +1894,9 @@ class Model {
     Cycle free = std::max(t, port_ == 0 ? 0 : port_ + 1);
     // Flash and AXI SRAM are read side by side.
     if (from_lines() && held_ == word_ >> 2 && in_flash(held_ << 5) == (access.flash != 0)) {
-      if (ahead_ == kNever && turn_ > last_ && turn_ + 1 > free) {
+      if (bus_ != 1) {
+        free = takes_turns(free, access.flash != 0);
+      } else if (ahead_ == kNever && turn_ > last_ && turn_ + 1 > free) {
         // The line that the load before it was read ahead of is on its way.
         ahead_ = turn_;
         last_ = ahead_ + 3;
@@ -1843,37 +1924,68 @@ class Model {
       }
     }
     if (!beside && access.flash == 0) {
-      free = reads(after_writing(access, free) + kLoad, true) - kLoad;
+      const Cycle asked = after_writing(access, free);
+      const bool behind = turned_ || wrote_ != 0 || waiting_ != 0;
+      free = reads(asked + kLoad, true) - kLoad;
+      if (bus_ != 1) free = edge(free + (behind ? slow(slow_bus::kBehindWrite) : 0));
       if (stores_first_) ++free;  // The first after a store.
       stores_first_ = false;
     }
     // Flash takes as many more for its wait states, or one less for the line that it read last.
-    const Cycle longer = access.flash == 0 ? 0 : Cycle{access.flash} - 1;
-    Cycle end = free + kShared + (access.flash == 0 ? 0 : longer - 1);
+    const Cycle longer = access.flash == 0 ? 0 : bus_ * (Cycle{access.flash} - 1);
+    if (access.flash != 0) free = edge(free);
+    Cycle end = free + kShared + slow(slow_bus::kShared) + (access.flash == 0 ? 0 : longer - bus_);
     if (beside) {
       if ((first_addr_ ^ access.addr) >> 3 == 0) return t;
       // Another line of flash takes its wait states too. One of AXI SRAM is read meanwhile.
-      end = t + 3;
-      if (longer != 0) end += in_flash(first_addr_) ? longer : longer - 1;
+      end = t + 3 + slow(slow_bus::kBeside);
+      if (longer != 0) end += in_flash(first_addr_) ? longer : longer - bus_;
     } else if (access.multiple && access.size >= 8) {
-      end += access.across(there) + across_flash(access);
+      end += access.across(there, bus_) + across_flash(access);
     } else if (access.size <= 4 && (access.addr & (access.size - 1)) != 0) {
-      end += kShared;
-      if (access.flash != 0) end += access.crosses() ? flash_ - 2 : 0;
+      end += kShared + slow(slow_bus::kUnaligned);
+      if (access.flash != 0) end += access.crosses() ? bus_ * (flash_ - 2) : 0;
       if (access.flash != 0 && !access.crosses()) --end;
     } else if (access.size == 8 && (access.addr & 7) != 0) {
-      end += 3;
+      end += 3 + slow(slow_bus::kUnaligned8);
     }
     port_ = end;
     port_flash_ = access.flash != 0;
     return end;
+  }
+  // When a load that could be read at `free` is, if a cycle of the bus is two of the core's.
+  // Whichever was asked for first goes first, a load or the next line of code, and the other
+  // starts with the first bytes of that.
+  [[nodiscard]] Cycle takes_turns(Cycle free, bool flash) {
+    const Cycle more = flash ? waits(held_ << 5) : 0;
+    const Cycle rest = 3 * bus_;
+    if (ahead_ == kNever && turn_ > last_ && turn_ + 1 > free) {
+      ahead_ = turn_;
+      last_ = ahead_ + rest;
+      turn_ = 0;
+      return std::max(free, ahead_);
+    }
+    const Cycle next =
+        ahead_ != kNever ? ahead_
+                         : arrival((held_ + 1) << 5, missing_ ? Lines::kMisses : Lines::kNotCached);
+    if (free + slow_bus::kAsks + more <= next) {
+      free = std::max(free, std::max(last_, walked_) - rest);
+      if (ahead_ == kNever) turn_ = std::max(next, free + slow_bus::kFollows + more);
+    } else if (next > free) {
+      free = next;
+      if (ahead_ == kNever) {
+        ahead_ = next;
+        last_ = next + rest;
+      }
+    }
+    return free;
   }
   // How much longer than from AXI SRAM the lines after the first take of a transfer from flash.
   [[nodiscard]] Cycle across_flash(const Access& access) const {
     if (access.flash == 0) return 0;
     const unsigned first = access.addr >> 2 & 7;
     const unsigned lines = (first + access.size / 4 - 1) / 8;
-    return lines * (flash_ - 2) + (first == 7 && lines != 0 ? 1 : 0);
+    return bus_ * (lines * (flash_ - 2) + (first == 7 && lines != 0 ? 1 : 0));
   }
   // Stores to the same 32 bytes are written together, some time after the first of them. Each
   // doubleword of a longer one is stored in a cycle of its own, and may have to wait for a place.
@@ -1957,7 +2069,8 @@ class Model {
       next.order.add(at, 0);
       if (before != nullptr) {
         const Cycle earlier = wrote_ < 2 ? 0 : writes_[(wrote_ - 2) % writes_.size()].done;
-        before->done = std::max(earlier, t) + 3 + 2 * before->beats();
+        before->done = std::max(earlier, t) + 3 + slow(slow_bus::kWrittenLine) +
+                       (2 + slow(slow_bus::kWrittenBeat)) * before->beats();
         write(*before);
       }
       if (follows) {
@@ -2129,8 +2242,11 @@ class Model {
     return x;
   }
   // When a write is over if nothing is in its way. Until then it takes in what is stored there.
-  [[nodiscard]] static Cycle written_by(const Write& w) {
-    return w.ready + (w.due ? 0 : w.beats - 1) + w.cycles + 2;
+  [[nodiscard]] Cycle takes_to_write(const Write& w) const {
+    return w.cycles * bus_ + slow(slow_bus::kWrite);
+  }
+  [[nodiscard]] Cycle written_by(const Write& w) {
+    return w.ready + (w.due ? 0 : w.beats - 1) + w.cycles * bus_ + 2;
   }
   // When a write that waits can start: not while the memory is busy.
   [[nodiscard]] Cycle starts(const Write& w) const {
@@ -2138,12 +2254,12 @@ class Model {
   }
   // Until when a line that was made to go is followed by what is stored to it.
   [[nodiscard]] Cycle followed_until(const Write& w) const {
-    return starts(w) + w.cycles + kWritten;
+    return starts(w) + takes_to_write(w) + kWritten;
   }
   void start(std::size_t n) {
     const Write w = waits_[n];
     const Cycle at = starts(w);
-    busy_ = at + w.cycles;
+    busy_ = at + takes_to_write(w);
     turned_ = true;
     partly_ = w.partly;
     std::copy_backward(sent_.begin(), sent_.end() - 1, sent_.end());
@@ -2186,26 +2302,28 @@ class Model {
         at = busy_;
       } else if (load) {
         at += partly_ && at == busy_ ? 1 : 0;
-      } else if (at < busy_ + kTurned) {
+      } else if (at < busy_ + kTurned + slow(slow_bus::kTurned)) {
         at += partly_ && at + 1 == busy_ ? 2 : 1;
       }
       turned_ = false;
     }
-    busy_ = at + kLineReads;
+    busy_ = at + kLineReads + slow(slow_bus::kLineReads);
     return at;
   }
   // The same for a line of code, which was asked for well before it is there.
   [[nodiscard]] Cycle reads_line(Cycle at) {
     unread_ = false;
     // Nothing waits for one that has been there for long, and when that was is not kept exactly.
-    if (at < kAsk || at + kThere < cycle_) return at;
-    return reads(at - kAsk) + kAsk;
+    if (at < kAsk + slow(slow_bus::kAsk) || at + kThere + slow(slow_bus::kThere) < cycle_)
+      return at;
+    return reads(at - kAsk - slow(slow_bus::kAsk)) + kAsk + slow(slow_bus::kAsk);
   }
   // When everything has been.
   [[nodiscard]] Cycle written(Cycle t) {
     const Written& w = writes_[(wrote_ - 1) % writes_.size()];
     const Cycle before = wrote_ < 2 ? 0 : writes_[(wrote_ - 2) % writes_.size()].done;
-    const Cycle done = std::max(before, t) + 4 + 3 * w.beats();
+    const Cycle done = std::max(before, t) + 4 + slow(slow_bus::kLastLine) +
+                       (3 + slow(slow_bus::kLastBeat)) * w.beats();
     wrote_ = 0;
     waiting_ = 0;
     turned_ = false;
@@ -2273,6 +2391,12 @@ class Model {
       if constexpr (S::kReads) x = v;
     };
     if constexpr (S::kReads) cycle_ = kNow;
+    if (bus_ != 1) {
+      unsigned odd = (odd_ + static_cast<unsigned>(cycle_)) & 1;
+      small(odd);
+      if constexpr (S::kReads) odd_ = odd;
+      small(missing_);
+    }
     small(slots_);
     if (slots_ == 1) {
       s.raw(first_);
@@ -2579,6 +2703,9 @@ class Model {
   Cycle readable_ = 0;        // When all may be read.
   std::uint32_t stored_ = 0;  // Stores.
   Cycle flash_ = 0;           // See flash(). It does not change.
+  Cycle bus_ = 1;             // See bus(). Nor does this. The next two only matter if it is 2:
+  bool missing_ = false;      // the line that is held was not in the instruction cache,
+  unsigned odd_ = 0;          // and which cycles start one of the bus.
 };
 
 // The model, but remembering what it did. Programs repeat the same few thousand steps, so nearly
@@ -2591,9 +2718,12 @@ class Pipeline {
 
   // With `remember` false, each step is the model's. The cycles are the same.
   // `flash_waits` are the wait states of flash, or below zero if it takes no time of its own.
-  explicit Pipeline(bool remember = true, int flash_waits = -1)
-      : flash_(flash_waits < 0 ? 0 : static_cast<Cycle>(flash_waits) + 1), remember_(remember) {
+  explicit Pipeline(bool remember = true, int flash_waits = -1, unsigned bus = 1)
+      : flash_(flash_waits < 0 ? 0 : static_cast<Cycle>(flash_waits) + 1),
+        remember_(remember),
+        bus_(bus) {
     model_.flash(flash_);
+    model_.bus(bus_);
     model_.busy(kNow);
     model_at_ = kNow;
     settle();
@@ -2607,9 +2737,11 @@ class Pipeline {
       branches_.settle();  // Time was set back.
       model_ = {};
       model_.flash(flash_);
+      model_.bus(bus_);
       model_.busy(kNow);
       cycle_ = now;
       model_at_ = kNow;
+      model_.odd(static_cast<unsigned>(now & 1));
       node_ = &lone_;
       alone_ = 1;
     } else {
@@ -2938,6 +3070,7 @@ class Pipeline {
     if (node_ == &lone_) return;
     model_ = {};
     model_.flash(flash_);
+    model_.bus(bus_);
     model_.unpack(
         states_[node_->number], last_, line_,
         [this](std::uint32_t back) { return stores_[(stored_ - back) % stores_.size()]; },
@@ -3032,6 +3165,7 @@ class Pipeline {
   std::deque<std::string> states_;                  // The nodes', packed. They do not move.
   std::unordered_map<std::string_view, std::uint16_t> known_;
   Model::Packed packed_{};
+  Cycle bus_;  // As the model has it.
 };
 
 }  // namespace fluffy::m7

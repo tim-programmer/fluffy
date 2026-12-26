@@ -127,7 +127,8 @@ SEED=770003 python3 hw/stm32h723/lab/f2.py board
 ```
 
 `r1.py` compares other clocks. With `CLOCK` set to 1, 2 or 3 `lab.S` runs any script's probes with the core at 64 MHz and AXI at 32, both at 84, or 168 and 84, and puts the clocks back
-before the boot ROM runs again. It leaves the core voltage alone, which allows no more than 170 and 85 MHz. Fluffy cannot run those images. `r1.py flash` needs the image of `f1.py` in flash:
+before the boot ROM runs again. It leaves the core voltage alone, which allows no more than 170 and 85 MHz. Results go to `build/lab/clock1` and so on. Fluffy runs
+the images of `CLOCK=1` with `bus-divider = 2`, but not the others, which wait for a PLL. `k13.py` compares parts of AXI SRAM. `r1.py flash` needs the image of `f1.py` in flash:
 
 ```sh
 python3 hw/stm32h723/lab/r1.py board

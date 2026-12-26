@@ -179,6 +179,7 @@ class M7Cycles : public ::testing::Test {
   Cpu::Direct path_ = Cpu::Direct::CodeAndData;
   static constexpr Addr kFlash = 0x0801'0000;
   int flash_waits_ = -1;  // With 0 or more there is flash.
+  unsigned bus_ = 1;      // How many cycles one of the AXI bus takes.
 
   static Code repeat(const Code& code, unsigned times, Code before = {}) {
     for (unsigned n = 0; n < times; ++n) before.insert(before.end(), code.begin(), code.end());
@@ -198,6 +199,7 @@ class M7Cycles : public ::testing::Test {
                                     const Handlers& handlers) {
     auto spec = load_board(FLUFFY_SOURCE_DIR "/hw/stm32h723/board.toml");
     spec.core.vector_table = handlers.vectors;
+    spec.core.bus_divider = bus_;
     if (flash_waits_ >= 0) {
       spec.core.flash_wait_states = flash_waits_;
       spec.memories.push_back({.name = "flash", .base = 0x0800'0000, .size = 0x10'0000});
@@ -414,12 +416,14 @@ TEST(M7Pipeline, RemembersExactly) {
   constexpr std::array<Addr, 10> kPlaces{
       0x4000,      0x2000'1000, 0x2400'9000, 0xE000'E100,           0x2000'1100,
       0x2400'9000, 0x2400'9020, 0x2400'9058, m7::kInCache + 0x9000, m7::kInCache + 0x9018};
-  for (unsigned round = 0; round < 800; ++round) {
-    // The last rounds have flash with wait states, and three in four of them run from there.
-    const bool flash = round >= 600;
+  for (unsigned round = 0; round < 1200; ++round) {
+    // The last rounds have a bus at half the core clock. The last of those with each bus have flash
+    // with wait states, and three in four of them run from there.
+    const unsigned bus = round < 800 ? 1 : 2;
+    const bool flash = bus == 1 ? round >= 600 : round >= 1050;
     const int waits = flash ? static_cast<int>(round / 4 % 16) : -1;
-    m7::Pipeline remembers(true, waits);
-    m7::Pipeline works_out(false, waits);
+    m7::Pipeline remembers(true, waits, bus);
+    m7::Pipeline works_out(false, waits, bus);
     const Addr base = flash && round % 4 != 0 ? 0x0800'8000 : round % 2 == 0 ? 0x1000 : 0x2400'8000;
     // Every other time that code is in AXI SRAM, the instruction cache is on.
     const bool cached = round % 4 == 3;
@@ -734,6 +738,33 @@ TEST_F(M7Cycles, Flash) {
   }
 }
 
+// The lab's k3.py and f1.py measured these with the core at 64 MHz and the AXI bus at 32, and the
+// caches off.
+TEST_F(M7Cycles, BusAtHalfTheClock) {
+  bus_ = 2;
+  const Code nop_w{0xF3AF, 0x8000};
+  for (const auto path : {Cpu::Direct::CodeAndData, Cpu::Direct::Code}) {
+    path_ = path;
+    for (const Cycle slice : {Cycle{7}, Cycle{100'000}}) {
+      for (const unsigned lines : {2U, 4U, 8U}) {
+        const Code body = repeat(nop_w, 8 * lines);
+        flash_waits_ = -1;
+        EXPECT_EQ(measure(kAxi + 8, body, slice), 14 * lines) << slice;
+        flash_waits_ = 2;
+        EXPECT_EQ(measure(kFlash + 8, body, slice), 16 * lines) << slice;
+        flash_waits_ = 7;
+        EXPECT_EQ(measure(kFlash + 8, body, slice), 26 * lines) << slice;
+      }
+      flash_waits_ = -1;
+      for (const unsigned loads : {1U, 2U, 4U, 8U}) {
+        // One more if the first does not start with a cycle of the bus.
+        const std::uint32_t cycles = measure(kItcm, repeat(kLoad, loads), slice);
+        EXPECT_EQ(cycles - cycles % 2, 10 * loads) << loads << ' ' << slice;
+      }
+    }
+  }
+}
+
 // The lab's f4.py measured entry and return with the vectors, the handler and the code in flash.
 TEST_F(M7Cycles, ExceptionsInFlash) {
   Code loop = repeat({0xBF00}, 14, {0xF3BF, 0x8F4F});  // As above, with the caches off.
@@ -792,7 +823,8 @@ TEST_F(M7Cycles, FloatingPointFramesInPieces) {
 
 // Where a run ends and the next begins does not matter.
 TEST_F(M7Cycles, InSlices) {
-  for (const Addr at : {kItcm, kAxi}) {
+  for (const auto& [at, bus] : {std::pair{kItcm, 1U}, {kAxi, 1U}, {kItcm, 2U}, {kAxi, 2U}}) {
+    bus_ = bus;
     for (const Code& body : {repeat(kAdds, 20), repeat(kNop, 40), repeat(kStore, 10),
                              repeat(kLoad, 6), repeat(kMrs, 3),
                              // Pairs of loads from one doubleword.

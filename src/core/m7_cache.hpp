@@ -162,11 +162,27 @@ class StoreBuffer {
   Cycle empty_ = 0;    // When the last of the others has gone.
 };
 
+// As slow_bus, for what the data cache reads and writes.
+namespace slow_cache {
+constexpr int kWaits = -3;
+constexpr int kMiss = 3;
+constexpr int kFills = 4;
+constexpr int kFilled = 9;
+constexpr int kArrives = 1;
+constexpr int kPushes = 10;
+constexpr int kWhole = 6;
+// A load of two lines, and one of several registers that starts with the last word of a line.
+constexpr int kCrosses = 6;
+constexpr int kOdd = 2;
+}  // namespace slow_cache
+
 class DataCache {
  public:
   // `flash_waits` are the wait states of flash.
-  explicit DataCache(std::uint32_t bytes, int flash_waits = -1)
-      : tags_(bytes, 4), waits_(static_cast<unsigned>(std::max(flash_waits, 1)) - 1) {}
+  explicit DataCache(std::uint32_t bytes, int flash_waits = -1, unsigned bus = 1)
+      : tags_(bytes, 4),
+        bus_(bus),
+        waits_(bus * (static_cast<unsigned>(std::max(flash_waits, 1)) - 1)) {}
 
   // An access to AXI SRAM that is about to issue, not before `now`. Returns before when it cannot,
   // and gives it an address of its own, at which the pipeline takes it for one that hits, but
@@ -203,9 +219,9 @@ class DataCache {
     for (unsigned n = 0; n < loads_; ++n) {
       const Asked& asked = asks_[n];
       fill_ = {asked.line, asked.doubleword, t};
-      port_ = std::max(port_, t);
+      port_ = std::max(port_, t + block(asked.line));
       if (asked.pushes) pushed_out(t);
-      settled_ = std::max(settled_, t + 4);
+      settled_ = std::max(settled_, t + 4 * bus_);
     }
     loads_ = 0;
   }
@@ -314,6 +330,12 @@ class DataCache {
     bool pushes = false;
   };
 
+  // Lines of the first 128 KB of AXI SRAM follow each other a cycle of the bus later.
+  [[nodiscard]] Cycle block(Addr line) const {
+    return bus_ != 1 && (line << 5) - 0x2400'0000 < 0x20000 ? 2 : 0;
+  }
+  // How much longer something takes if a cycle of the bus is two of the core's.
+  [[nodiscard]] Cycle slow(int more) const { return bus_ == 1 ? 0 : static_cast<Cycle>(more); }
   static Addr place(Addr addr) { return (addr & 0x7F'FFFF) | (in_flash(addr) ? kFlashInCache : 0); }
   static void hits(Access& x) {
     x.addr = place(x.addr) | kInCache;
@@ -362,25 +384,33 @@ class DataCache {
 
   // When the first line that waits is asked for.
   [[nodiscard]] Cycle requested() const {
-    return std::max(
-        {pending_[0].last + kWaits, asked_ == 0 ? 0 : asked_ + 2, done_[1], evicted_[1]});
+    return std::max({pending_[0].last + kWaits + slow(slow_cache::kWaits),
+                     asked_ == 0 ? 0 : asked_ + 2 * bus_, done_[1], evicted_[1]});
   }
   void request() {
     const Pending p = pending_[0];
     const Cycle at = requested();
     remove(pending_.data());
     asked_ = at;
-    port_ = std::max(port_ + kFills, at + kMiss);
-    done_ = {std::max(done_[0] + kFills, at + kFilled), done_[0]};
+    port_ = std::max(port_ + kFills + slow(slow_cache::kFills) + block(p.line),
+                     at + kMiss + slow(slow_cache::kMiss));
+    done_ = {std::max(done_[0] + kFills + slow(slow_cache::kFills) + block(p.line),
+                      at + kFilled + slow(slow_cache::kFilled)),
+             done_[0]};
     arriving_[1] = arriving_[0];
-    arriving_[0] = {p.line, 0, std::max(port_ + kArrives - kMiss, at + kArrives)};
+    arriving_[0] = {
+        p.line, 0,
+        std::max(port_ + kArrives + slow(slow_cache::kArrives) - kMiss - slow(slow_cache::kMiss),
+                 at + kArrives + slow(slow_cache::kArrives))};
     settled_ = std::max(settled_, arriving_[0].at);
     if (tags_.put(p.line, p.back)) pushed_out(at);
   }
   void requests(Cycle now) {
     while (waiting_ != 0 && requested() <= now) request();
   }
-  void pushed_out(Cycle t) { evicted_ = {std::max(evicted_[0], t + 1) + kPushes, evicted_[0]}; }
+  void pushed_out(Cycle t) {
+    evicted_ = {std::max(evicted_[0], t + 1) + kPushes + slow(slow_cache::kPushes), evicted_[0]};
+  }
 
   template <class How>
   Cycle loads(Access& x, Addr first, Addr last, Cycle now, bool preload, bool next,
@@ -406,7 +436,7 @@ class DataCache {
           const Addr from = std::max(x.addr, line << 5) >> 3;
           const Addr to = std::min(x.addr + x.size - 1, line << 5 | 31) >> 3;
           for (Addr n = from; n <= to; ++n) {
-            const Cycle at = fill_.at + ((n - fill_.doubleword) & 3);
+            const Cycle at = fill_.at + bus_ * ((n - fill_.doubleword) & 3);
             earliest = std::max(earliest, at - std::min<Cycle>(at, n - (x.addr >> 3)));
           }
         }
@@ -434,16 +464,19 @@ class DataCache {
       if (asks_[0].pushes) earliest = std::max(earliest, evicted_[1]);
       if (!preload) {
         x.later =
-            static_cast<std::uint8_t>(kMiss + (x.multiple && x.size >= 8 ? x.across(there) : 0));
-        if (!x.multiple && first != last && there == 0) x.later += kFills;
+            static_cast<std::uint8_t>(kMiss + slow(slow_cache::kMiss) +
+                                      (x.multiple && x.size >= 8 ? x.across(there, bus_) : 0));
+        if (!x.multiple && first != last && there == 0)
+          x.later = static_cast<std::uint8_t>(x.later + kFills + slow(slow_cache::kCrosses));
         // Lines of flash after the first take as much longer as a whole one does.
         const unsigned more = last - first;
         const bool odd = x.multiple && more != 0 && (x.addr >> 2 & 7) == 7;
-        if (odd && there == 0) x.later += 3;
+        if (odd && there == 0)
+          x.later = static_cast<std::uint8_t>(x.later + 3 + slow(slow_cache::kOdd));
         if (x.flash != 0) {
-          x.later = static_cast<std::uint8_t>(x.later + x.flash - 2);
+          x.later = static_cast<std::uint8_t>(x.later + bus_ * (x.flash - 2));
           if (there == 0)
-            x.later = static_cast<std::uint8_t>(x.later + more * waits_ - (odd ? 1 : 0));
+            x.later = static_cast<std::uint8_t>(x.later + more * waits_ - (odd ? bus_ : 0));
         }
       }
     } else {
@@ -480,14 +513,15 @@ class DataCache {
           earliest = std::max(earliest, requested());
           request();
         }
-        if (whole_ > now + kWhole) earliest = std::max(earliest, whole_ - kWhole);
+        if (whole_ > now + kWhole + slow(slow_cache::kWhole))
+          earliest = std::max(earliest, whole_ - kWhole - slow(slow_cache::kWhole));
         p = &pending_[waiting_++];
         *p = {line, 0, kNever, cacheable.back};
       }
       p->mask |= mask;
       p->last = kNever;
       if (p->mask == ~0U) {
-        whole_ = std::max(whole_, now) + kWhole;
+        whole_ = std::max(whole_, now) + kWhole + slow(slow_cache::kWhole);
         remove(p);
       }
     }
@@ -498,6 +532,7 @@ class DataCache {
   static constexpr unsigned kPlaces = 4;  // In the store buffer.
 
   Tags tags_;
+  unsigned bus_;
   unsigned waits_;  // How much longer a line of flash takes than of AXI SRAM.
   std::array<Pending, kPlaces> pending_{};
   unsigned waiting_ = 0;

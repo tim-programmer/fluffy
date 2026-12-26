@@ -192,6 +192,17 @@ TEST(BoardFile, FlashWaitStates) {
                BoardFileError);
 }
 
+TEST(BoardFile, BusDivider) {
+  EXPECT_EQ(parse_board("[core]\ntype = \"cortex-m7\"\n").core.bus_divider, 1U);
+  EXPECT_EQ(parse_board("[core]\ntype = \"cortex-m7\"\nbus-divider = 2\n").core.bus_divider, 2U);
+  EXPECT_THROW((void)parse_board("[core]\ntype = \"cortex-m7\"\nbus-divider = 0\n"),
+               BoardFileError);
+  EXPECT_THROW((void)parse_board("[core]\ntype = \"cortex-m7\"\nbus-divider = 3\n"),
+               BoardFileError);
+  EXPECT_THROW((void)parse_board("[core]\ntype = \"cortex-m4\"\nbus-divider = 2\n"),
+               BoardFileError);
+}
+
 TEST(BoardFile, SecurityAndCoprocessors) {
   const BoardSpec spec = parse_board(
       "[core]\ntype = \"cortex-m33\"\ntrustzone = true\ncoprocessors = [0, 3]\n"

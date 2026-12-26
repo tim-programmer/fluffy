@@ -82,7 +82,9 @@ FPv5-D16 FPU with single and double precision. Bit-banding and TrustZone are una
 `instruction-cache` and `data-cache` give the sizes of its caches in bytes: 4, 8, 16, 32 or 64 KB, or 0, the default, for none.
 Firmware can then find them, turn them on and maintain them. They change the cycles of code and data in AXI SRAM, at `0x24000000`, and in flash, only. Fluffy
 never shows stale data. `flash-wait-states`, 0 to 15, times what the core reads from flash at `0x08000000`, as
-[measured](AS-BUILT.md#flash-wait-states) on an STM32H723. Without it, as by default, flash takes no time of its own. Do not give that memory `wait-states` as well. See [the Cortex-M7's caches](AS-BUILT.md#cortex-m7-caches).
+[measured](AS-BUILT.md#flash-wait-states) on an STM32H723. Without it, as by default, flash takes no time of its own. Do not give that memory `wait-states` as well.
+`bus-divider = 2` is for firmware that runs the core at twice the clock of the AXI bus, as an STM32H723 has to above 275 MHz. The default is 1. Fluffy does not find this out from the clock registers. It is less exact
+than 1, see [other clocks](AS-BUILT.md#other-clocks). See [the Cortex-M7's caches](AS-BUILT.md#cortex-m7-caches).
 The [STM32H723 probe](../hw/stm32h723/README.md) uses a RAM-only board.
 
 A Cortex-M33 may also have `coprocessors`, the numbers from 0 to 7 its coprocessor interface

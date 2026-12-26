@@ -48,6 +48,8 @@ struct CoreConfig {
   std::uint32_t data_cache = 0;
   // M7 only: the wait states of the flash at 0x08000000, or -1 if it takes no time of its own.
   int flash_wait_states = -1;
+  // M7 only: how many cycles of the core one of the AXI bus takes, 1 or 2.
+  unsigned bus_divider = 1;
   std::uint32_t vector_table = 0;  // VTOR at reset.
   std::uint32_t cpuid = 0;         // Non-zero overrides CPUID (0xE000ED00).
   std::uint32_t systick_calib = 0; // Value returned by SYST_CALIB (0xE000E01C).

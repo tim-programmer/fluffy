@@ -214,7 +214,8 @@ measured with both off. What a miss costs builds on M14's model of AXI SRAM.
 - Measure flash wait states, with code and data in the last sector of the board's flash. Done at 64 MHz, and modelled:
   see [flash wait states](AS-BUILT.md#flash-wait-states).
 - Measure at a higher clock. Done: only the ratio of the core's clock to the AXI bus's matters, see
-  [other clocks](AS-BUILT.md#other-clocks). A core clock of twice the bus's is not modelled yet.
+  [other clocks](AS-BUILT.md#other-clocks). A core clock of twice the bus's
+  is modelled too, with `bus-divider = 2`.
 
 **Exit:** the timing probes and the mixed benchmark, with their code and data in AXI SRAM and both
 caches on, take the board's cycles within a tolerance set once the board has been measured. Firmware

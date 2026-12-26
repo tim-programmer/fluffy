@@ -490,6 +490,10 @@ class Cpu final : public Master {
   void m7_caches_changed();
   [[nodiscard]] unsigned m7_code_line(Addr addr);
   [[nodiscard]] bool m7_code_near(Addr addr) const;
+  // How much longer something takes if a cycle of the AXI bus is two of the core's.
+  [[nodiscard]] Cycle m7_slow(int more) const {
+    return config_.bus_divider == 1 ? 0 : static_cast<Cycle>(more);
+  }
   // Whether `addr` is in flash that the board has given wait states.
   [[nodiscard]] bool m7_timed_flash(Addr addr) const {
     return config_.flash_wait_states >= 0 && m7::in_flash(addr);

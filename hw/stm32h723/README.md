@@ -127,6 +127,7 @@ for the cross-version comparison.
 `build-dfu.sh mixed-cached` and `mixed-cached-phases` build the same benchmark with its code, data and stack in AXI SRAM and
 both caches on. It was measured with `dfu.c` directly, as `capture.py` does not know it. The [three runs](../captures/stm32h723-mixed-cached.csv)
 are of the image beside them, which the test `stm32h723_mixed_cached` runs in Fluffy.
+`mixed-cached-half` has the AXI bus at half the core clock too, and [its runs](../captures/stm32h723-mixed-cached-half-bus.csv) go with `board-half-bus.toml`.
 
 `--cached` runs the batch, or the probes of `--split`, `--frames`, `--pipeline` or `--flow`, with code, data and stack in AXI SRAM and both caches on.
 The caches are off and cleaned before the image returns to DFU. The captures end in `_cached.csv`. Their first sweep has empty caches, and `--compare` is strict, so it
